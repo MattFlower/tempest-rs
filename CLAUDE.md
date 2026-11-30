@@ -38,6 +38,7 @@ cargo run --release -p tempest-app -- --bench-echo --background 40
 cargo test --workspace
 cargo fmt --all && cargo clippy --workspace --all-targets
 # Smoke runs: TEMPEST_NO_ACTIVATE=1 keeps the window from taking the keyboard; TEMPEST_OPEN_FILE=path[:line] opens a file
+# TEMPEST_RUN_COMMANDS=vcs-view with TEMPEST_VCS_SELECT=path, TEMPEST_VCS_SPLIT=1 or TEMPEST_VCS_SCOPE=commit|trunk sets up the Git view
 ```
 
 Rust is pinned in `rust-toolchain.toml`; GPUI is pinned through `gpui-kit`.

@@ -5,6 +5,7 @@ pub mod agents;
 pub mod attention;
 pub mod commands;
 pub mod config;
+pub mod diff;
 pub mod editorconfig;
 pub mod file_tree;
 pub mod files;

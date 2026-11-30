@@ -12,6 +12,7 @@ mod agents;
 mod dialogs;
 mod files;
 mod find;
+mod vcs;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -61,6 +62,8 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "help.keymap",
     "palette.files",
     "find-in-files",
+    "vcs-view",
+    "vcs.refresh",
     "open-with-neovim",
     "open-with-monaco",
     "attention.next",
@@ -290,6 +293,9 @@ pub struct AppView {
     installed_apps: Vec<&'static tempest_core::open_in::App>,
     /// Find in Files, when it is open.
     find: Option<find::FindPanel>,
+    /// The workspaces showing their VCS view in place of their panes.
+    vcs_mode: HashSet<String>,
+    git_views: HashMap<String, Entity<crate::vcs_view::GitView>>,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
     /// The file tree of each workspace it has been shown for.
@@ -371,6 +377,8 @@ impl AppView {
             quitting: false,
             installed_apps: Vec::new(),
             find: None,
+            vcs_mode: HashSet::new(),
+            git_views: HashMap::new(),
             sidebar_mode: SidebarMode::Workspaces,
             file_trees: HashMap::new(),
             file_menu: None,
@@ -1245,6 +1253,8 @@ impl AppView {
             }
             "palette.files" => self.open_file_palette(None, window, cx),
             "find-in-files" => self.toggle_find(window, cx),
+            "vcs-view" => self.toggle_vcs_view(window, cx),
+            "vcs.refresh" => self.refresh_vcs_view(cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
             "open-with-monaco" => self.open_file_palette(Some(EditorType::BuiltIn), window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),
@@ -2364,7 +2374,9 @@ impl Render for AppView {
         }
         self.release_hidden_terminals(window.is_window_active(), cx);
         let current = self.current_tree().map(|(path, tree)| (path.to_owned(), tree.clone()));
+        let vcs = self.selected.clone().filter(|path| self.vcs_mode.contains(path));
         let main: AnyElement = match current {
+            Some(_) if vcs.is_some() => self.render_vcs_view(&vcs.unwrap_or_default()),
             Some((path, tree)) => {
                 let maximized =
                     self.maximized_panes.get(&path).and_then(|id| tree.find_pane(id)).cloned();

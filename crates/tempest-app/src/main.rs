@@ -15,6 +15,7 @@ mod native;
 mod palette;
 mod terminal_view;
 mod theme;
+mod vcs_view;
 
 use gpui_kit::{
     Action, App, AppContext, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions,

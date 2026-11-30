@@ -27,6 +27,7 @@ use parking_lot::Mutex;
 use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome, KeybindingOverrides, Keymap};
 use tempest_core::config::{PathResolver, Paths, write_atomic};
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_workspace_tab};
+use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::SessionStateStore;
 use tempest_core::types::PaneTabKind;
 use tempest_core::workspace::{SidebarInfo, SourceRepo, Workspace, WorkspaceManager};
@@ -38,6 +39,9 @@ use crate::theme;
 
 const SIDEBAR_REFRESH: Duration = Duration::from_secs(15);
 const SAVE_DELAY: Duration = Duration::from_millis(500);
+const SCROLLBACK_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+/// How many lines of each terminal are kept for the next launch.
+const SCROLLBACK_LINES: usize = 200;
 
 /// Commands this build can run. The registry lists every command so that
 /// keybindings stay stable; the rest arrive with their features.
@@ -89,6 +93,16 @@ fn chord_from_event(event: &KeyDownEvent) -> Option<String> {
     )
 }
 
+/// One terminal's contents waiting to be written out.
+struct PendingScrollback {
+    id: String,
+    /// The live terminal, if its tab has been shown.
+    terminal: Option<Terminal>,
+    /// What the tab was restored with, kept until it is shown.
+    restored: Option<String>,
+    cwd: Option<String>,
+}
+
 /// A divider being dragged.
 struct DividerDrag {
     split_id: String,
@@ -100,6 +114,9 @@ struct DividerDrag {
 struct Loaded {
     manager: WorkspaceManager,
     session: SessionStateStore,
+    scrollback_store: ScrollbackStore,
+    /// Saved terminal contents by the terminal id they were saved under.
+    scrollback: HashMap<String, ScrollbackRecord>,
 }
 
 /// On first run of a development build, start from a copy of the installed
@@ -124,13 +141,36 @@ fn load(paths: Paths) -> Loaded {
     let manager = WorkspaceManager::load(paths, PathResolver::default(), &|id| {
         session.is_repo_collapsed(id)
     });
-    Loaded { manager, session }
+    // Saved contents for every terminal a saved tab refers to; files for
+    // terminals no tab refers to any more are removed.
+    let scrollback_store = ScrollbackStore::new(&Paths::new(session_root(&session)));
+    let ids = session.terminal_ids();
+    let scrollback = scrollback_store.read_many(ids.iter().map(String::as_str));
+    scrollback_store.gc(&ids.into_iter().collect());
+    Loaded {
+        manager,
+        session,
+        scrollback_store,
+        scrollback,
+    }
+}
+
+/// The data directory a session store lives in.
+fn session_root(session: &SessionStateStore) -> PathBuf {
+    session
+        .file()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_default()
 }
 
 pub struct AppView {
     focus: FocusHandle,
     manager: Option<Arc<Mutex<WorkspaceManager>>>,
     session: Option<SessionStateStore>,
+    scrollback_store: Option<ScrollbackStore>,
+    /// Contents saved by the last run, waiting for their tabs to be opened.
+    saved_scrollback: HashMap<String, ScrollbackRecord>,
     repos: Vec<SourceRepo>,
     workspaces: HashMap<String, Vec<Workspace>>,
     sidebar_info: HashMap<String, SidebarInfo>,
@@ -156,6 +196,8 @@ pub struct AppView {
     context_menu: Option<dialogs::ContextMenu>,
     /// A message to show until dismissed, such as a failed prepare script.
     notice: Option<String>,
+    /// Terminals closed since scrollback was last saved; their files go next time.
+    closed_terminals: Vec<String>,
     /// Width of each split as last painted, to turn drag distances into ratios.
     split_widths: Rc<RefCell<HashMap<String, Pixels>>>,
     _tasks: Vec<Task<()>>,
@@ -181,6 +223,8 @@ impl AppView {
             focus,
             manager: None,
             session: None,
+            scrollback_store: None,
+            saved_scrollback: HashMap::new(),
             repos: Vec::new(),
             workspaces: HashMap::new(),
             sidebar_info: HashMap::new(),
@@ -199,13 +243,21 @@ impl AppView {
             dialog: None,
             context_menu: None,
             notice: None,
+            closed_terminals: Vec::new(),
             split_widths: Rc::default(),
             _tasks: vec![load_task],
         }
     }
 
     fn finish_loading(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
-        let Loaded { manager, session } = loaded;
+        let Loaded {
+            manager,
+            session,
+            scrollback_store,
+            scrollback,
+        } = loaded;
+        self.scrollback_store = Some(scrollback_store);
+        self.saved_scrollback = scrollback;
         self.keybinding_overrides = manager.config().keybindings.clone();
         self.keymap = Keymap::new(self.keybinding_overrides.as_ref());
         self.repos = manager.repos();
@@ -268,6 +320,39 @@ impl AppView {
             }
         });
         self._tasks.push(refresh);
+
+        let autosave = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(SCROLLBACK_SAVE_INTERVAL)
+                    .await;
+                if this
+                    .update(cx, |this, cx| this.save_scrollback(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self._tasks.push(autosave);
+
+        // On quit, write the layout and every terminal's contents before exiting.
+        cx.on_app_quit(|this, cx| {
+            let session = this
+                .session
+                .as_mut()
+                .and_then(SessionStateStore::take_pending_write);
+            let scrollback = this.scrollback_job(cx);
+            cx.background_executor().spawn(async move {
+                if let Some((file, bytes)) = session {
+                    let _ = write_atomic(&file, &bytes);
+                }
+                if let Some(job) = scrollback {
+                    job();
+                }
+            })
+        })
+        .detach();
 
         // Development aid: run commands at startup, e.g.
         // TEMPEST_RUN_COMMANDS=split-pane,palette.toggle, to script a
@@ -342,11 +427,30 @@ impl AppView {
                 .as_ref()
                 .and_then(|session| session.pane_state(path));
             let tree = match saved {
-                Some(state) => PaneNode::from_state(state),
+                Some(state) => {
+                    // Hand each tab what its terminal showed last time. The
+                    // tab gets a new terminal id, so the old file is moved on.
+                    let mut state = state.clone();
+                    let mut consumed = Vec::new();
+                    state.for_each_tab_mut(&mut |tab| {
+                        let Some(old_id) = &tab.terminal_id else {
+                            return;
+                        };
+                        if let Some(record) = self.saved_scrollback.remove(old_id) {
+                            tab.scrollback_content = Some(record.scrollback);
+                            tab.shell_cwd = tab.shell_cwd.take().or(record.cwd);
+                            consumed.push(old_id.clone());
+                        }
+                    });
+                    let tree = PaneNode::from_state(&state);
+                    self.discard_scrollback(consumed, cx);
+                    tree
+                }
                 None => new_workspace_tree(),
             };
             self.trees.insert(path.to_owned(), tree);
             self.save_tree(path, cx);
+            self.save_scrollback(cx);
         }
         self.selected = Some(path.to_owned());
         if let Some(session) = &mut self.session {
@@ -392,7 +496,87 @@ impl AppView {
             .flat_map(|pane| pane.tabs.iter())
             .filter_map(|tab| tab.terminal_id.as_deref())
             .collect();
+        let closed: Vec<String> = self
+            .terminals
+            .keys()
+            .filter(|id| !open.contains(id.as_str()))
+            .cloned()
+            .collect();
         self.terminals.retain(|id, _| open.contains(id.as_str()));
+        self.closed_terminals.extend(closed);
+    }
+
+    // --- Scrollback persistence ---
+
+    /// Delete saved contents that are no longer needed.
+    fn discard_scrollback(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let Some(store) = self.scrollback_store.clone().filter(|_| !ids.is_empty()) else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                for id in ids {
+                    store.delete(&id);
+                }
+            })
+            .detach();
+    }
+
+    /// What to write for every open terminal, gathered without doing any I/O.
+    fn scrollback_job(&mut self, cx: &mut Context<Self>) -> Option<impl FnOnce() + Send + use<>> {
+        let store = self.scrollback_store.clone()?;
+        let closed = std::mem::take(&mut self.closed_terminals);
+        // A tab not yet shown has no terminal; keep what it was restored with.
+        let mut pending: Vec<PendingScrollback> = Vec::new();
+        for tab in self
+            .trees
+            .values()
+            .flat_map(PaneNode::all_panes)
+            .flat_map(|pane| pane.tabs.iter())
+        {
+            let Some(id) = &tab.terminal_id else {
+                continue;
+            };
+            let terminal = self
+                .terminals
+                .get(id)
+                .map(|view| view.read(cx).terminal().clone());
+            pending.push(PendingScrollback {
+                id: id.clone(),
+                terminal,
+                restored: tab.scrollback_content.clone(),
+                cwd: tab.shell_cwd.clone(),
+            });
+        }
+        Some(move || {
+            for id in closed {
+                store.delete(&id);
+            }
+            for PendingScrollback {
+                id,
+                terminal,
+                restored,
+                cwd,
+            } in pending
+            {
+                let scrollback = match terminal {
+                    Some(terminal) => terminal.serialize(SCROLLBACK_LINES),
+                    None => restored.unwrap_or_default(),
+                };
+                if !scrollback.is_empty() {
+                    let _ = store.write(&id, &ScrollbackRecord { scrollback, cwd });
+                }
+            }
+        })
+    }
+
+    /// Save every terminal's recent output in the background.
+    fn save_scrollback(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.scrollback_job(cx) {
+            cx.background_executor()
+                .spawn(async move { job() })
+                .detach();
+        }
     }
 
     fn terminal_for(
@@ -414,6 +598,7 @@ impl AppView {
             .unwrap_or_else(|| workspace_path.to_owned());
         let options = SpawnOptions {
             cwd: Some(PathBuf::from(cwd)),
+            restored_scrollback: tab.scrollback_content.clone(),
             ..Default::default()
         };
         let (terminal, events) = Terminal::spawn(options, TermSize::new(120, 40)).ok()?;

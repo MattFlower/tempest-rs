@@ -6,6 +6,7 @@ pub mod config;
 pub mod fuzzy;
 pub mod keystroke;
 pub mod pane;
+pub mod scrollback_store;
 pub mod secrets;
 pub mod session_state;
 pub mod types;

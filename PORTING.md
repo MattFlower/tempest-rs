@@ -36,7 +36,7 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `commands/registry.ts`, `keybindings/keystroke.ts`, `keybindings/dispatcher.ts`, `palette/fuzzy-match.ts` | `tempest-core::{commands, keystroke, fuzzy}`, `AppView::on_key` | 2 | ported at `5f8899d0`. Commands run only once their feature exists; see `AVAILABLE_COMMANDS` |
 | `components/palette/CommandPalette.tsx` | `crates/tempest-app/src/palette.rs` | 2 | in progress: command mode. Not yet: file mode, open-in-pane with ←/→, match highlighting, mouse |
 | `components/palette/RecentFilesPalette.tsx`, `CreateClaudeSettingsDialog.tsx` | | 5 | not started |
-| `src/bun/scrollback-store.ts`, `state/scrollback-autosave.ts` | | 2 | not started |
+| `src/bun/scrollback-store.ts`, `state/scrollback-autosave.ts` | `tempest-core::scrollback_store`, `tempest-term::serialize`, `AppView::save_scrollback` | 2 | ported at `5f8899d0` |
 | `src/daemon/`, `pty-manager.ts`, `pty-daemon-client.ts`, `cli/sessions.ts` | | 3 | not started |
 | `src/bun/session-manager.ts`, `session-id-lookup.ts`, `codex-session-watcher.ts` | | 4 | not started |
 | `src/bun/hooks/` | | 4 | not started |
@@ -82,4 +82,5 @@ Places where tempest3 does not do what tempest2 does. Everything else is meant t
 | Remote slugs | Two regexes over `git remote -v` | Hand-written parser, same results for SSH and HTTPS URLs | No regex dependency yet. |
 | VCS commands | Inherit the app's environment | `PATH` is set to the login shell's path | Hooks and credential helpers resolve the same way as in a terminal. |
 | Commands | Includes Toggle Progress View (⌘3) and Toggle Developer Tools (⌘⌥I) | Both absent | The Progress view is dropped, and there is no webview to inspect. Overrides for those ids in `config.json` are ignored. |
+| Scrollback serialization | xterm.js's serialize addon | Our own serializer over the terminal grid: text plus SGR colour and style, 200 lines | Same file format and the same restore marker; cursor position and modes are not saved, as before. |
 | Keychain | `security` CLI | Same | The plan said `security-framework`; items tempest2 created are owned by the CLI, so the API would prompt for access. |

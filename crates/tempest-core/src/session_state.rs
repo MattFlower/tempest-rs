@@ -204,6 +204,11 @@ impl SessionStateStore {
         }
     }
 
+    /// The file this store reads and writes.
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
     pub fn state(&self) -> Option<&SessionState> {
         self.state.as_ref()
     }

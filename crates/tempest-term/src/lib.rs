@@ -8,6 +8,7 @@
 pub mod keys;
 pub mod mouse;
 pub mod palette;
+mod serialize;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -76,6 +77,9 @@ pub struct SpawnOptions {
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
     pub scrollback_lines: usize,
+    /// Output saved from an earlier session ([`Terminal::serialize`]), shown
+    /// above the new program's output.
+    pub restored_scrollback: Option<String>,
 }
 
 /// Things the UI needs to hear about. Output is not among them: it arrives
@@ -287,6 +291,16 @@ impl Terminal {
             &size,
             Listener(shared.clone()),
         )));
+        if let Some(saved) = options
+            .restored_scrollback
+            .filter(|saved| !saved.is_empty())
+        {
+            let mut replay: Processor = Processor::new();
+            let marker = "\r\n\x1b[90m--- previous session restored ---\x1b[0m\r\n\r\n";
+            let mut term = term.lock();
+            replay.advance(&mut *term, saved.as_bytes());
+            replay.advance(&mut *term, marker.as_bytes());
+        }
 
         {
             let term = term.clone();
@@ -449,6 +463,12 @@ impl Terminal {
 
     pub fn clear_selection(&self) {
         self.term.lock().selection = None;
+    }
+
+    /// The last `max_lines` lines as text with escape sequences, for saving
+    /// and later passing as [`SpawnOptions::restored_scrollback`].
+    pub fn serialize(&self, max_lines: usize) -> String {
+        serialize::serialize(&self.term.lock(), max_lines)
     }
 
     /// The selected text, if anything is selected.
@@ -936,6 +956,67 @@ mod tests {
             mods: keys::Mods::default(),
         };
         assert!(!terminal.report_mouse(click));
+    }
+
+    #[test]
+    fn contents_survive_serializing_and_restoring() {
+        let script = "printf 'plain \\033[1;31mbold red\\033[0m \\033[48;5;22mon green\\033[0m\\n'; \
+                      printf '\\033[38;2;1;2;3mtruecolor\\033[0m\\n'; \
+                      printf '%s\\n' 0123456789012345678901234567890123456789abc; \
+                      for i in 1 2 3 4 5 6; do echo row-$i; done; sleep 5";
+        let options = SpawnOptions {
+            command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            ..Default::default()
+        };
+        let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        wait_for(&terminal, "row-6");
+
+        let saved = terminal.serialize(200);
+        assert!(saved.starts_with("plain \x1b[0;1;31mbold"), "{saved:?}");
+        assert!(saved.contains("\x1b[0;48;5;22mon"), "{saved:?}");
+        assert!(
+            saved.contains("\x1b[0;38;2;1;2;3mtruecolor\x1b[0m\r\n"),
+            "{saved:?}"
+        );
+        // A line that wrapped at 40 columns is saved as one line.
+        assert!(
+            saved.contains("0123456789012345678901234567890123456789abc\r\n"),
+            "{saved:?}"
+        );
+        assert!(saved.ends_with("row-6"), "{saved:?}");
+        assert_eq!(terminal.serialize(2), "row-5\r\nrow-6");
+
+        // Replay it into a new terminal: same text and colours, then a marker.
+        let options = SpawnOptions {
+            command: vec!["/bin/sh".into(), "-c".into(), "echo fresh; sleep 5".into()],
+            restored_scrollback: Some(saved.clone()),
+            ..Default::default()
+        };
+        let (restored, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        wait_for(&restored, "fresh");
+        let replayed = restored.serialize(200);
+        assert!(replayed.starts_with(&saved), "{replayed:?}");
+        assert!(replayed.contains("--- previous session restored ---"));
+        assert!(replayed.ends_with("fresh"));
+        restored.scroll(ScrollAmount::Top);
+        let top = restored.snapshot();
+        let bold_red = top
+            .runs
+            .iter()
+            .find(|run| run.text == "bold")
+            .expect("the bold run");
+        assert!(bold_red.style.bold);
+        assert_eq!(bold_red.style.fg, palette::default_indexed(1));
+    }
+
+    #[test]
+    fn an_empty_terminal_serializes_to_nothing() {
+        let options = SpawnOptions {
+            command: vec!["/bin/sleep".into(), "5".into()],
+            ..Default::default()
+        };
+        let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        assert_eq!(terminal.serialize(200), "");
     }
 
     #[test]

@@ -10,6 +10,7 @@
 
 mod agents;
 mod dialogs;
+mod files;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -76,6 +77,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "reset-ratios",
     "sidebar.workspaces",
     "sidebar.attention",
+    "sidebar.files",
     "toggle-sidebar",
     "add-repo",
 ];
@@ -281,8 +283,12 @@ pub struct AppView {
     file_lists: HashMap<String, Arc<Vec<String>>>,
     /// A quit is being confirmed, so a second request changes nothing.
     quitting: bool,
-    /// The sidebar lists the agents wanting attention instead of workspaces.
-    sidebar_attention: bool,
+    /// What the sidebar shows.
+    sidebar_mode: SidebarMode,
+    /// The file tree of each workspace it has been shown for.
+    file_trees: HashMap<String, files::FileTree>,
+    /// The menu open on a file or folder, if any.
+    file_menu: Option<files::FileMenu>,
     /// A terminal whose tab was asked to come forward, on the next render.
     focus_request: Option<String>,
     /// Width of each split as last painted, to turn drag distances into ratios.
@@ -356,7 +362,9 @@ impl AppView {
             editors: HashMap::new(),
             file_lists: HashMap::new(),
             quitting: false,
-            sidebar_attention: false,
+            sidebar_mode: SidebarMode::Workspaces,
+            file_trees: HashMap::new(),
+            file_menu: None,
             focus_request: None,
             split_widths: Rc::default(),
             _tasks: vec![load_task],
@@ -605,6 +613,10 @@ impl AppView {
             session.set_selected_workspace_path(path);
         }
         self.schedule_save(cx);
+        // The file tree follows the workspace.
+        if self.sidebar_mode == SidebarMode::Files {
+            self.show_files(cx);
+        }
         self.focus_current_tab(window, cx);
         cx.notify();
     }
@@ -1222,14 +1234,21 @@ impl AppView {
             }
             "sidebar.workspaces" => {
                 self.sidebar_visible = true;
-                self.sidebar_attention = false;
+                self.sidebar_mode = SidebarMode::Workspaces;
                 cx.notify();
             }
             "sidebar.attention" => {
                 // The same command again goes back to the workspaces.
-                self.sidebar_attention = !(self.sidebar_visible && self.sidebar_attention);
+                let showing = self.sidebar_visible && self.sidebar_mode == SidebarMode::Attention;
+                self.sidebar_mode =
+                    if showing { SidebarMode::Workspaces } else { SidebarMode::Attention };
                 self.sidebar_visible = true;
                 cx.notify();
+            }
+            "sidebar.files" => {
+                self.sidebar_mode = SidebarMode::Files;
+                self.sidebar_visible = true;
+                self.show_files(cx);
             }
             "toggle-sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
@@ -1783,8 +1802,10 @@ impl AppView {
     // --- Rendering ---
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.sidebar_attention {
-            return self.render_attention_list(cx).into_any_element();
+        match self.sidebar_mode {
+            SidebarMode::Attention => return self.render_attention_list(cx).into_any_element(),
+            SidebarMode::Files => return self.render_file_tree(cx),
+            SidebarMode::Workspaces => {}
         }
         let mut list =
             div().id("sidebar-list").flex_1().overflow_y_scroll().p_2().flex().flex_col().gap_1();
@@ -2149,6 +2170,16 @@ impl AppView {
     }
 }
 
+/// What the sidebar is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarMode {
+    Workspaces,
+    /// The agents doing or wanting something.
+    Attention,
+    /// The current workspace's files.
+    Files,
+}
+
 /// A tree with one tab closed. The last tab takes its pane with it, and the
 /// last pane is replaced by a fresh one.
 fn tree_without_tab(tree: &PaneNode, pane_id: &str, tab_id: &str) -> PaneNode {
@@ -2237,6 +2268,7 @@ impl Render for AppView {
             .child(div().flex_1().h_full().overflow_hidden().child(main))
             .children(palette)
             .children(self.render_context_menu(cx))
+            .children(self.render_file_menu(cx))
             .children(self.notice.clone().map(|notice| {
                 div()
                     .id("notice")

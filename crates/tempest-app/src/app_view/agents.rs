@@ -465,7 +465,7 @@ impl AppView {
                     )
                     .child(link("attention-back", "Workspaces").on_click(cx.listener(
                         |this, _, _, cx| {
-                            this.sidebar_attention = false;
+                            this.sidebar_mode = super::SidebarMode::Workspaces;
                             cx.notify();
                         },
                     ))),

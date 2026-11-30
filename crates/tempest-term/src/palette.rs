@@ -3,13 +3,14 @@
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 
-pub const DEFAULT_FG: u32 = 0xd4d4d4;
-pub const DEFAULT_BG: u32 = 0x1e1e1e;
-pub const DEFAULT_CURSOR: u32 = 0xd4d4d4;
+// tempest2's dark terminal theme. The light theme is not ported yet.
+pub const DEFAULT_FG: u32 = 0xffffff;
+pub const DEFAULT_BG: u32 = 0x242424;
+pub const DEFAULT_CURSOR: u32 = 0xffffff;
 
 const ANSI: [u32; 16] = [
-    0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5, 0x666666,
-    0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
+    0x1d1f21, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6, 0x666666,
+    0xd54e53, 0xb9ca4a, 0xe7c547, 0x7aa6da, 0xc397d8, 0x70c0b1, 0xeaeaea,
 ];
 
 fn pack(rgb: Rgb) -> u32 {

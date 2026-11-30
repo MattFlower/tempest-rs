@@ -32,7 +32,7 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `src/bun/session-state-manager.ts` | `tempest-core::session_state` | 1 | ported at `5f8899d0` |
 | `models/pane-node.ts`, `pane-tab.ts`, `default-pane.ts` | `tempest-core::pane` | 1 | ported at `5f8899d0` |
 | `src/bun/keychain.ts` | `tempest-core::secrets` | 1 | ported at `5f8899d0` |
-| `components/layout/`, `chrome/`, `sidebar/` (repos, workspaces, activity bar) | | 2 | not started |
+| `components/layout/`, `chrome/`, `sidebar/` (repos, workspaces, activity bar) | `crates/tempest-app/src/app_view.rs` | 2 | in progress: sidebar, tabs, side-by-side splits, session restore. Not yet: dividers you can drag, drag-and-drop, context menus, new/rename/archive workspace dialogs, toolbar, view-mode bar, activity bar |
 | `commands/registry.ts`, `keybindings/`, `components/palette/` | | 2 | not started |
 | `src/bun/scrollback-store.ts`, `state/scrollback-autosave.ts` | | 2 | not started |
 | `src/daemon/`, `pty-manager.ts`, `pty-daemon-client.ts`, `cli/sessions.ts` | | 3 | not started |

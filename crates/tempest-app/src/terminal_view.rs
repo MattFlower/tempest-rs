@@ -31,7 +31,6 @@ pub struct TerminalView {
     font_size: Pixels,
     stats: Rc<RefCell<PaintStats>>,
     exit_code: Option<Option<u32>>,
-    title: SharedString,
     _events: Task<()>,
 }
 
@@ -39,17 +38,14 @@ impl TerminalView {
     pub fn new(
         terminal: Terminal,
         mut events: UnboundedReceiver<TerminalEvent>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        focus.focus(window, cx);
         let task = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 let alive = this.update(cx, |this, cx| {
                     match event {
-                        TerminalEvent::Wakeup | TerminalEvent::Bell => {}
-                        TerminalEvent::Title(title) => this.title = title.into(),
+                        TerminalEvent::Wakeup | TerminalEvent::Bell | TerminalEvent::Title(_) => {}
                         TerminalEvent::Exit(code) => this.exit_code = Some(code),
                     }
                     cx.notify();
@@ -62,13 +58,16 @@ impl TerminalView {
         Self {
             terminal,
             focus,
-            font: font("Menlo"),
-            font_size: px(13.),
+            font: font(terminal_font_family(cx)),
+            font_size: px(14.),
             stats: Rc::default(),
             exit_code: None,
-            title: SharedString::default(),
             _events: task,
         }
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     pub fn terminal(&self) -> &Terminal {
@@ -93,7 +92,6 @@ impl TerminalView {
                         self.terminal.paste(&text);
                     }
                 }
-                "q" => cx.quit(),
                 _ => return,
             }
             cx.stop_propagation();
@@ -113,6 +111,25 @@ impl TerminalView {
             cx.stop_propagation();
         }
     }
+}
+
+/// The first installed font from tempest2's terminal font list.
+fn terminal_font_family(cx: &App) -> SharedString {
+    static FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    let family = FAMILY.get_or_init(|| {
+        let installed = cx.text_system().all_font_names();
+        [
+            "MesloLGS Nerd Font",
+            "SF Mono",
+            "Menlo",
+            "Monaco",
+            "Courier New",
+        ]
+        .into_iter()
+        .find(|family| installed.iter().any(|name| name == family))
+        .unwrap_or("Menlo")
+    });
+    SharedString::from(*family)
 }
 
 fn color(rgb_value: u32) -> Hsla {
@@ -143,7 +160,7 @@ impl Render for TerminalView {
                 let cell_width = text_system
                     .em_advance(font_id, font_size)
                     .unwrap_or(font_size * 0.6);
-                let line_height = (font_size * 1.3).ceil();
+                let line_height = (font_size * 1.2).round();
 
                 let cols = (bounds.size.width / cell_width).floor().max(2.) as u16;
                 let rows = (bounds.size.height / line_height).floor().max(1.) as u16;

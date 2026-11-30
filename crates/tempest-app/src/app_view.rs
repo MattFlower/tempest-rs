@@ -1,0 +1,791 @@
+//! The main window: a sidebar of repositories and workspaces beside the
+//! selected workspace's panes.
+//!
+//! This view owns the UI's copy of the repository and workspace lists, the
+//! pane tree of every workspace opened so far, and every terminal. The
+//! [`WorkspaceManager`] is only touched from background tasks. Terminals
+//! live in a map for as long as their tab exists, so switching tabs or
+//! workspaces never restarts one; a terminal that is not rendered costs
+//! parsing only.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::{
+    AnyElement, Context, Entity, FocusHandle, IntoElement, Render, SharedString, Task, Window, div,
+    prelude::*, px, relative,
+};
+use parking_lot::Mutex;
+use tempest_core::config::{PathResolver, Paths, write_atomic};
+use tempest_core::pane::{Pane, PaneNode, PaneTab, default_workspace_tab};
+use tempest_core::session_state::SessionStateStore;
+use tempest_core::types::PaneTabKind;
+use tempest_core::workspace::{SidebarInfo, SourceRepo, Workspace, WorkspaceManager};
+use tempest_term::{SpawnOptions, TermSize, Terminal};
+
+use crate::terminal_view::TerminalView;
+use crate::{CloseTab, NewShellTab, NextTab, PreviousTab, SplitPane, theme};
+
+const SIDEBAR_REFRESH: Duration = Duration::from_secs(15);
+const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// What the background load hands back.
+struct Loaded {
+    manager: WorkspaceManager,
+    session: SessionStateStore,
+}
+
+/// On first run of a development build, start from a copy of the installed
+/// Tempest's settings and repository list, never touching the originals.
+fn seed_from_installed_tempest(paths: &Paths) {
+    if paths.root().exists() || std::env::var_os(tempest_core::config::CONFIG_DIR_ENV).is_some() {
+        return;
+    }
+    let installed = tempest_core::config::home_dir().join(".config/tempest");
+    if std::fs::create_dir_all(paths.root()).is_err() {
+        return;
+    }
+    for file in ["config.json", "repos.json", "repo-settings.json"] {
+        let _ = std::fs::copy(installed.join(file), paths.root().join(file));
+    }
+}
+
+fn load(paths: Paths) -> Loaded {
+    seed_from_installed_tempest(&paths);
+    let mut session = SessionStateStore::new(&paths);
+    session.load();
+    let manager = WorkspaceManager::load(paths, PathResolver::default(), &|id| {
+        session.is_repo_collapsed(id)
+    });
+    Loaded { manager, session }
+}
+
+pub struct AppView {
+    focus: FocusHandle,
+    manager: Option<Arc<Mutex<WorkspaceManager>>>,
+    session: Option<SessionStateStore>,
+    repos: Vec<SourceRepo>,
+    workspaces: HashMap<String, Vec<Workspace>>,
+    sidebar_info: HashMap<String, SidebarInfo>,
+    selected: Option<String>,
+    /// Pane trees by workspace path, built when a workspace is first opened.
+    trees: HashMap<String, PaneNode>,
+    /// The pane with keyboard focus, by workspace path.
+    focused_panes: HashMap<String, String>,
+    /// Terminals by terminal id.
+    terminals: HashMap<String, Entity<TerminalView>>,
+    /// A session write is already on its way.
+    save_scheduled: bool,
+    _tasks: Vec<Task<()>>,
+}
+
+impl AppView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let paths = Paths::from_env();
+
+        let load_task = cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { load(paths) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_loading(loaded, window, cx)
+            });
+        });
+
+        Self {
+            focus,
+            manager: None,
+            session: None,
+            repos: Vec::new(),
+            workspaces: HashMap::new(),
+            sidebar_info: HashMap::new(),
+            selected: None,
+            trees: HashMap::new(),
+            focused_panes: HashMap::new(),
+            terminals: HashMap::new(),
+            save_scheduled: false,
+            _tasks: vec![load_task],
+        }
+    }
+
+    fn finish_loading(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
+        let Loaded { manager, session } = loaded;
+        self.repos = manager.repos();
+        for repo in &self.repos {
+            self.workspaces
+                .insert(repo.id.clone(), manager.workspaces(&repo.id));
+        }
+        let known: Vec<String> = manager
+            .all_workspaces()
+            .into_iter()
+            .map(|ws| ws.path)
+            .collect();
+        let remembered = session
+            .state()
+            .and_then(|state| state.selected_workspace_path.clone())
+            .filter(|path| known.contains(path));
+        self.session = Some(session);
+        let manager = Arc::new(Mutex::new(manager));
+        self.manager = Some(manager.clone());
+
+        if let Some(path) = remembered.or_else(|| known.first().cloned()) {
+            self.select_workspace(&path, window, cx);
+        }
+
+        // Keep the sidebar's branch names and diff counts fresh, and notice
+        // worktrees added or removed outside Tempest.
+        let refresh = cx.spawn(async move |this, cx| {
+            loop {
+                let manager = manager.clone();
+                let (changes, infos) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let (changes, targets) = {
+                            let mut manager = manager.lock();
+                            (
+                                manager.check_for_workspace_changes(),
+                                manager.sidebar_targets(),
+                            )
+                        };
+                        let infos: Vec<(String, SidebarInfo)> = targets
+                            .into_iter()
+                            .filter_map(|target| {
+                                Some((target.workspace_path.clone(), target.info()?))
+                            })
+                            .collect();
+                        (changes, infos)
+                    })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    for (repo_id, workspaces) in changes {
+                        this.workspaces.insert(repo_id, workspaces);
+                    }
+                    this.sidebar_info.extend(infos);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(SIDEBAR_REFRESH).await;
+            }
+        });
+        self._tasks.push(refresh);
+        cx.notify();
+    }
+
+    // --- Session persistence ---
+
+    /// Write the session soon. Changes within the delay share one write.
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        if self.save_scheduled {
+            return;
+        }
+        self.save_scheduled = true;
+        // Detached: the task clears the flag itself, and must not be
+        // cancelled by anything it does to this view.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let pending = this
+                .update(cx, |this, _| {
+                    this.save_scheduled = false;
+                    this.session
+                        .as_mut()
+                        .and_then(SessionStateStore::take_pending_write)
+                })
+                .ok()
+                .flatten();
+            let Some((file, bytes)) = pending else {
+                return;
+            };
+            let written = cx
+                .background_executor()
+                .spawn(async move { write_atomic(&file, &bytes) })
+                .await;
+            if written.is_err() {
+                let _ = this.update(cx, |this, _| {
+                    if let Some(session) = &mut this.session {
+                        session.mark_dirty();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn save_tree(&mut self, workspace_path: &str, cx: &mut Context<Self>) {
+        if let (Some(session), Some(tree)) = (&mut self.session, self.trees.get(workspace_path)) {
+            session.save_pane_state(workspace_path, tree.to_state());
+        }
+        self.schedule_save(cx);
+    }
+
+    // --- Workspaces and panes ---
+
+    fn select_workspace(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.trees.contains_key(path) {
+            let saved = self
+                .session
+                .as_ref()
+                .and_then(|session| session.pane_state(path));
+            let tree = match saved {
+                Some(state) => PaneNode::from_state(state),
+                None => new_workspace_tree(),
+            };
+            self.trees.insert(path.to_owned(), tree);
+            self.save_tree(path, cx);
+        }
+        self.selected = Some(path.to_owned());
+        if let Some(session) = &mut self.session {
+            session.set_selected_workspace_path(path);
+        }
+        self.schedule_save(cx);
+        self.focus_current_tab(window, cx);
+        cx.notify();
+    }
+
+    fn current_tree(&self) -> Option<(&str, &PaneNode)> {
+        let path = self.selected.as_deref()?;
+        Some((path, self.trees.get(path)?))
+    }
+
+    /// The focused pane of the selected workspace, or its first pane.
+    fn current_pane(&self) -> Option<&Pane> {
+        let (path, tree) = self.current_tree()?;
+        self.focused_panes
+            .get(path)
+            .and_then(|id| tree.find_pane(id))
+            .or_else(|| tree.all_panes().into_iter().next())
+    }
+
+    /// Replace the selected workspace's tree and persist it.
+    fn set_tree(&mut self, tree: PaneNode, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        self.trees.insert(path.clone(), tree);
+        self.drop_closed_terminals();
+        self.save_tree(&path, cx);
+        self.focus_current_tab(window, cx);
+        cx.notify();
+    }
+
+    /// Let go of terminals whose tabs are gone, which ends their processes.
+    fn drop_closed_terminals(&mut self) {
+        let open: std::collections::HashSet<&str> = self
+            .trees
+            .values()
+            .flat_map(PaneNode::all_panes)
+            .flat_map(|pane| pane.tabs.iter())
+            .filter_map(|tab| tab.terminal_id.as_deref())
+            .collect();
+        self.terminals.retain(|id, _| open.contains(id.as_str()));
+    }
+
+    fn terminal_for(
+        &mut self,
+        tab: &PaneTab,
+        workspace_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TerminalView>> {
+        if tab.kind != PaneTabKind::Shell {
+            return None;
+        }
+        let id = tab.terminal_id.clone()?;
+        if let Some(view) = self.terminals.get(&id) {
+            return Some(view.clone());
+        }
+        let cwd = tab
+            .shell_cwd
+            .clone()
+            .unwrap_or_else(|| workspace_path.to_owned());
+        let options = SpawnOptions {
+            cwd: Some(PathBuf::from(cwd)),
+            ..Default::default()
+        };
+        let (terminal, events) = Terminal::spawn(options, TermSize::new(120, 40)).ok()?;
+        let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
+        self.terminals.insert(id, view.clone());
+        Some(view)
+    }
+
+    fn focus_current_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.selected.clone().and_then(|path| {
+            let tab = self.current_pane()?.selected_tab()?.clone();
+            self.terminal_for(&tab, &path, cx)
+        });
+        match target {
+            Some(view) => view.read(cx).focus_handle().focus(window, cx),
+            None => self.focus.focus(window, cx),
+        }
+    }
+
+    fn select_tab(
+        &mut self,
+        pane_id: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, tree)) = self.current_tree() else {
+            return;
+        };
+        let path = path.to_owned();
+        let tab_id = tab_id.to_owned();
+        let tree = tree.updating_pane(pane_id, &|pane| Pane {
+            selected_tab_id: Some(tab_id.clone()),
+            ..pane.clone()
+        });
+        self.focused_panes.insert(path, pane_id.to_owned());
+        self.set_tree(tree, window, cx);
+    }
+
+    fn add_tab(
+        &mut self,
+        pane_id: &str,
+        tab: PaneTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, tree)) = self.current_tree() else {
+            return;
+        };
+        let path = path.to_owned();
+        let tree = tree.updating_pane(pane_id, &|pane| {
+            let mut pane = pane.clone();
+            pane.selected_tab_id = Some(tab.id.clone());
+            pane.tabs.push(tab.clone());
+            pane
+        });
+        self.focused_panes.insert(path, pane_id.to_owned());
+        self.set_tree(tree, window, cx);
+    }
+
+    fn close_tab(
+        &mut self,
+        pane_id: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, tree)) = self.current_tree() else {
+            return;
+        };
+        let Some(pane) = tree.find_pane(pane_id) else {
+            return;
+        };
+        let tree = if pane.tabs.len() <= 1 {
+            // The last tab takes its pane with it; the last pane starts over.
+            tree.removing_pane(pane_id)
+                .unwrap_or_else(new_workspace_tree)
+        } else {
+            tree.updating_pane(pane_id, &|pane| {
+                let index = pane
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.id == tab_id)
+                    .unwrap_or(0);
+                let mut pane = pane.clone();
+                pane.tabs.retain(|tab| tab.id != tab_id);
+                if pane.selected_tab_id.as_deref() == Some(tab_id) {
+                    let neighbour = index.min(pane.tabs.len() - 1);
+                    pane.selected_tab_id = Some(pane.tabs[neighbour].id.clone());
+                }
+                pane
+            })
+        };
+        self.set_tree(tree, window, cx);
+    }
+
+    fn cycle_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.current_pane() else {
+            return;
+        };
+        let count = pane.tabs.len() as isize;
+        let current = pane
+            .tabs
+            .iter()
+            .position(|tab| Some(&tab.id) == pane.selected_tab_id.as_ref())
+            .unwrap_or(0) as isize;
+        let next = &pane.tabs[(current + step).rem_euclid(count.max(1)) as usize];
+        let (pane_id, tab_id) = (pane.id.clone(), next.id.clone());
+        self.select_tab(&pane_id, &tab_id, window, cx);
+    }
+
+    // --- Actions ---
+
+    fn new_shell_tab(&mut self, _: &NewShellTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
+            self.add_tab(
+                &pane_id,
+                default_workspace_tab(Some(PaneTabKind::Shell)),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn close_current_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.current_pane() else {
+            return;
+        };
+        if let Some(tab_id) = pane.selected_tab_id.clone() {
+            let pane_id = pane.id.clone();
+            self.close_tab(&pane_id, &tab_id, window, cx);
+        }
+    }
+
+    fn split_pane(&mut self, _: &SplitPane, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, tree)) = self.current_tree() else {
+            return;
+        };
+        let Some(anchor) = self.current_pane().map(|pane| pane.id.clone()) else {
+            return;
+        };
+        let path = path.to_owned();
+        let new_pane = Pane::new(Some(default_workspace_tab(Some(PaneTabKind::Shell))));
+        let tree = tree.adding_pane(&new_pane, &anchor);
+        self.focused_panes.insert(path, new_pane.id.clone());
+        self.set_tree(tree, window, cx);
+    }
+
+    fn toggle_repo(&mut self, repo_id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.repos.iter_mut().find(|repo| repo.id == repo_id) else {
+            return;
+        };
+        repo.is_expanded = !repo.is_expanded;
+        if let Some(session) = &mut self.session {
+            session.set_repo_collapsed(repo_id, !repo.is_expanded);
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    // --- Rendering ---
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div()
+            .id("sidebar-list")
+            .flex_1()
+            .overflow_y_scroll()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1();
+        if self.manager.is_none() {
+            list = list.child(div().p_2().text_color(theme::overlay()).child("Loading…"));
+        } else if self.repos.is_empty() {
+            list = list.child(
+                div()
+                    .p_2()
+                    .text_color(theme::overlay())
+                    .child("No repositories yet."),
+            );
+        }
+        for repo in &self.repos {
+            let repo_id = repo.id.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("repo-{}", repo.id)))
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(theme::subtext())
+                    .hover(|style| style.bg(theme::surface0()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_repo(&repo_id, cx)))
+                    .child(if repo.is_expanded { "▾" } else { "▸" })
+                    .child(
+                        div()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(repo.name.clone()),
+                    ),
+            );
+            if !repo.is_expanded {
+                continue;
+            }
+            for workspace in self.workspaces.get(&repo.id).into_iter().flatten() {
+                list = list.child(self.render_workspace_row(workspace, cx));
+            }
+        }
+
+        div()
+            .w(px(260.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme::crust())
+            .border_r_1()
+            .border_color(theme::surface0())
+            .child(
+                div()
+                    .px_4()
+                    .pt_8()
+                    .pb_2()
+                    .text_size(px(11.))
+                    .text_color(theme::overlay())
+                    .child("WORKSPACES"),
+            )
+            .child(list)
+    }
+
+    fn render_workspace_row(
+        &self,
+        workspace: &Workspace,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = self.selected.as_deref() == Some(workspace.path.as_str());
+        let info = self.sidebar_info.get(&workspace.path);
+        let path = workspace.path.clone();
+
+        let mut detail = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(11.))
+            .text_color(theme::overlay());
+        if let Some(branch) = info.and_then(|info| info.bookmark_name.clone()) {
+            detail = detail.child(div().truncate().child(branch));
+        }
+        if let Some(stats) = info
+            .and_then(|info| info.diff_stats)
+            .filter(|s| s.files_changed > 0)
+        {
+            detail = detail
+                .child(
+                    div()
+                        .text_color(theme::green())
+                        .child(format!("+{}", stats.additions)),
+                )
+                .child(
+                    div()
+                        .text_color(theme::red())
+                        .child(format!("-{}", stats.deletions)),
+                );
+        }
+
+        div()
+            .id(SharedString::from(format!("workspace-{}", workspace.id)))
+            .pl_5()
+            .pr_3()
+            .py_1p5()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .rounded_md()
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(if selected {
+                theme::text()
+            } else {
+                theme::subtext()
+            })
+            .when(selected, |row| row.bg(theme::surface0()))
+            .hover(|style| style.bg(theme::surface0()))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.select_workspace(&path, window, cx)),
+            )
+            .child(div().truncate().child(workspace.name.clone()))
+            .child(detail)
+    }
+
+    fn render_node(
+        &mut self,
+        node: &PaneNode,
+        workspace_path: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            PaneNode::Leaf(pane) => self
+                .render_pane(pane, workspace_path, cx)
+                .into_any_element(),
+            PaneNode::Split {
+                children, ratios, ..
+            } => {
+                let mut row = div().size_full().flex();
+                for (index, child) in children.iter().enumerate() {
+                    let ratio = ratios
+                        .get(index)
+                        .copied()
+                        .unwrap_or(1. / children.len() as f64);
+                    row = row.child(
+                        div()
+                            .h_full()
+                            .flex_basis(relative(ratio as f32))
+                            .flex_grow(1.)
+                            .flex_shrink(1.)
+                            .min_w(px(120.))
+                            .overflow_hidden()
+                            .when(index > 0, |cell| {
+                                cell.border_l_1().border_color(theme::surface0())
+                            })
+                            .child(self.render_node(child, workspace_path, cx)),
+                    );
+                }
+                row.into_any_element()
+            }
+        }
+    }
+
+    fn render_pane(
+        &mut self,
+        pane: &Pane,
+        workspace_path: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut tab_bar = div()
+            .h(px(34.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .bg(theme::base())
+            .border_b_1()
+            .border_color(theme::surface0());
+        for tab in &pane.tabs {
+            let selected = Some(&tab.id) == pane.selected_tab_id.as_ref();
+            let (pane_id, tab_id) = (pane.id.clone(), tab.id.clone());
+            let (close_pane_id, close_tab_id) = (pane.id.clone(), tab.id.clone());
+            tab_bar = tab_bar.child(
+                div()
+                    .id(SharedString::from(format!("tab-{}", tab.id)))
+                    .group("tab")
+                    .h_full()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(if selected {
+                        theme::text()
+                    } else {
+                        theme::overlay()
+                    })
+                    .when(selected, |tab| tab.bg(theme::terminal_background()))
+                    .hover(|style| style.text_color(theme::text()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_tab(&pane_id, &tab_id, window, cx)
+                    }))
+                    .child(tab.label.clone())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("close-{}", tab.id)))
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(theme::overlay())
+                            .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(&close_pane_id, &close_tab_id, window, cx)
+                            }))
+                            .child("×"),
+                    ),
+            );
+        }
+        let add_pane_id = pane.id.clone();
+        tab_bar = tab_bar.child(
+            div()
+                .id(SharedString::from(format!("add-{}", pane.id)))
+                .px_2()
+                .mx_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(theme::overlay())
+                .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let tab = default_workspace_tab(Some(PaneTabKind::Shell));
+                    this.add_tab(&add_pane_id, tab, window, cx)
+                }))
+                .child("+"),
+        );
+
+        let content: AnyElement = match pane.selected_tab() {
+            Some(tab) => match self.terminal_for(tab, workspace_path, cx) {
+                Some(terminal) => terminal.into_any_element(),
+                None => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(theme::overlay())
+                    .child(format!(
+                        "{} tabs are not available in this build yet.",
+                        tab.label
+                    ))
+                    .into_any_element(),
+            },
+            None => div().into_any_element(),
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::terminal_background())
+            .child(tab_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .pl_2()
+                    .pt_1()
+                    .child(content),
+            )
+    }
+}
+
+/// The layout of a workspace opened for the first time. Until agents are
+/// ported (Phase 4) this is a shell rather than the configured default pane.
+fn new_workspace_tree() -> PaneNode {
+    PaneNode::Leaf(Pane::new(Some(default_workspace_tab(Some(
+        PaneTabKind::Shell,
+    )))))
+}
+
+impl Render for AppView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let main: AnyElement = match self
+            .current_tree()
+            .map(|(path, tree)| (path.to_owned(), tree.clone()))
+        {
+            Some((path, tree)) => self.render_node(&tree, &path, cx),
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme::overlay())
+                .child(if self.manager.is_some() {
+                    "Select a workspace"
+                } else {
+                    ""
+                })
+                .into_any_element(),
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .bg(theme::base())
+            .text_color(theme::text())
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::new_shell_tab))
+            .on_action(cx.listener(Self::close_current_tab))
+            .on_action(cx.listener(Self::split_pane))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(1, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(-1, window, cx)),
+            )
+            .child(self.render_sidebar(cx))
+            .child(div().flex_1().h_full().overflow_hidden().child(main))
+    }
+}

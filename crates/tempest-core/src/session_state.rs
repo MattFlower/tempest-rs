@@ -511,6 +511,20 @@ impl SessionStateStore {
         Ok(())
     }
 
+    /// The bytes to write if the state changed, with where they go. Marks
+    /// the state clean; if the write then fails, call [`Self::mark_dirty`].
+    /// This lets the owner serialize cheaply and do the I/O elsewhere.
+    pub fn take_pending_write(&mut self) -> Option<(PathBuf, Vec<u8>)> {
+        let state = self.state.as_ref().filter(|_| self.dirty)?;
+        let serialized = serde_json::to_vec_pretty(state).expect("session state serializes");
+        self.dirty = false;
+        Some((self.file.clone(), serialized))
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = self.state.is_some();
+    }
+
     fn rename_corrupt_file(&self) {
         let timestamp = now_iso().replace(':', "-");
         let corrupt = self

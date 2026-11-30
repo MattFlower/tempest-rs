@@ -14,7 +14,7 @@ use std::io;
 use std::path::Path;
 
 /// Write a file by way of a temporary sibling, so a crash never leaves it half-written.
-pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

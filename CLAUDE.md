@@ -26,7 +26,7 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 ## Commands
 
 ```sh
-cargo run --release -p tempest-app                    # one shell
+cargo run --release -p tempest-app                    # the app (data in ~/.config/tempest3-dev)
 cargo run --release -p tempest-app -- --bench-echo --background 40
 cargo test --workspace
 cargo fmt --all && cargo clippy --workspace --all-targets

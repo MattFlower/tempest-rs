@@ -1401,6 +1401,76 @@ impl AppView {
         Some(LspContext { registry: self.lsp.clone()?, workspace_path })
     }
 
+    /// The strip under an editor that says what its language server is
+    /// doing, with the means to restart or stop it. Nothing when the
+    /// file's language has no server or none has been asked for.
+    fn render_lsp_status(
+        &self,
+        tab: &PaneTab,
+        workspace_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use tempest_lsp::server::Status;
+        let path = tab.editor_file_path.as_deref()?;
+        let recipe =
+            tempest_lsp::recipes::recipe_for_language(tempest_core::files::infer_language(path))?;
+        let id = format!("{workspace_path}::{}", recipe.name);
+        let state = self.lsp_states.get(&id)?;
+        let (word, color) = match state.status {
+            Status::Installing => ("installing…", theme::blue()),
+            Status::Starting => ("starting…", theme::blue()),
+            Status::Ready => ("ready", theme::green()),
+            Status::Indexing => ("indexing…", theme::blue()),
+            Status::Error => ("failed", theme::red()),
+            Status::Stopped => ("stopped", theme::overlay()),
+        };
+        let link = |element_id: &'static str, label: &'static str| {
+            div()
+                .id(element_id)
+                .cursor_pointer()
+                .text_color(theme::subtext())
+                .hover(|style| style.text_color(theme::text()))
+                .child(label)
+        };
+        let (restart_id, stop_id) = (id.clone(), id);
+        Some(
+            div()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(11.))
+                .text_color(theme::overlay())
+                .bg(theme::crust())
+                .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+                .child(format!("{} {word}", state.server_name))
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(theme::red())
+                        .children(state.last_error.clone()),
+                )
+                .child(link("lsp-restart", "Restart").on_click(cx.listener(
+                    move |this, _, _, _| {
+                        if let Some(lsp) = this.lsp.clone() {
+                            let id = restart_id.clone();
+                            std::thread::spawn(move || lsp.restart(&id));
+                        }
+                    },
+                )))
+                .child(link("lsp-stop", "Stop").on_click(cx.listener(move |this, _, _, _| {
+                    if let Some(lsp) = this.lsp.clone() {
+                        let id = stop_id.clone();
+                        std::thread::spawn(move || lsp.stop(&id));
+                    }
+                })))
+                .into_any_element(),
+        )
+    }
+
     /// Start the language server registry and follow what it reports.
     fn start_lsp(&mut self, cx: &mut Context<Self>) {
         let (notices, mut heard) = futures::channel::mpsc::unbounded();
@@ -1941,7 +2011,13 @@ impl AppView {
 
         let content: AnyElement = match pane.selected_tab() {
             Some(tab) if is_builtin_editor(tab) => match self.editors.get(&tab.id) {
-                Some(editor) => editor.clone().into_any_element(),
+                Some(editor) => div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().overflow_hidden().child(editor.clone()))
+                    .children(self.render_lsp_status(tab, workspace_path, cx))
+                    .into_any_element(),
                 None => div().into_any_element(),
             },
             Some(tab) => match self.terminal_for(tab, workspace_path, cx) {

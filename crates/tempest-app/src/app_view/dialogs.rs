@@ -488,6 +488,20 @@ impl AppView {
                 this.context_menu = None;
                 cx.notify();
             }));
+        let mute_target = menu.workspace.path.clone();
+        let mute_label = if self.is_workspace_muted(&mute_target) {
+            "Unmute Notifications"
+        } else {
+            "Mute Notifications"
+        };
+        list = list
+            .child(item("menu-mute", mute_label, false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.toggle_workspace_muted(&mute_target, cx);
+                },
+            )))
+            .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
         if is_default {
             // The repository's own directory can be neither renamed nor archived.
             list = list.child(

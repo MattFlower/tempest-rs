@@ -559,11 +559,8 @@ impl AppView {
         .detach();
     }
 
-    /// Turn every notification off, or back on.
-    pub(super) fn toggle_silence(&mut self, cx: &mut Context<Self>) {
-        let mut notifications = self.config.notifications.clone().unwrap_or_default();
-        notifications.silenced = Some(notifications.silenced != Some(true));
-        self.config.notifications = Some(notifications);
+    /// Apply changed notification settings and save them.
+    fn notifications_changed(&mut self, cx: &mut Context<Self>) {
         let effects = self.attention.config_changed(&self.notifications_config());
         self.perform(effects);
         if let Some(manager) = self.manager.clone() {
@@ -577,6 +574,33 @@ impl AppView {
                 .detach();
         }
         cx.notify();
+    }
+
+    /// Turn every notification off, or back on.
+    pub(super) fn toggle_silence(&mut self, cx: &mut Context<Self>) {
+        let mut notifications = self.config.notifications.clone().unwrap_or_default();
+        notifications.silenced = Some(notifications.silenced != Some(true));
+        self.config.notifications = Some(notifications);
+        self.notifications_changed(cx);
+    }
+
+    pub(super) fn is_workspace_muted(&self, workspace_path: &str) -> bool {
+        self.notifications_config().muted_workspace_paths.iter().any(|path| path == workspace_path)
+    }
+
+    /// Stop, or resume, notifications and badge counts for one workspace.
+    pub(super) fn toggle_workspace_muted(&mut self, workspace_path: &str, cx: &mut Context<Self>) {
+        let mut notifications = self.config.notifications.clone().unwrap_or_default();
+        let mut muted = notifications.muted_workspace_paths.take().unwrap_or_default();
+        match muted.iter().position(|path| path == workspace_path) {
+            Some(index) => {
+                muted.remove(index);
+            }
+            None => muted.push(workspace_path.to_owned()),
+        }
+        notifications.muted_workspace_paths = Some(muted);
+        self.config.notifications = Some(notifications);
+        self.notifications_changed(cx);
     }
 
     /// A terminal appeared that this window did not start: the `tempest`

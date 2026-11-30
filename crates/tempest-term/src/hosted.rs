@@ -35,6 +35,8 @@ pub struct OpenSpec {
     pub workspace: String,
     /// The tab kind: shell, claude, and so on.
     pub kind: String,
+    /// Anything else to record on the terminal when it is started.
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -189,7 +191,8 @@ impl SessionHost {
         let terminal = match existing {
             Some(terminal) => terminal,
             None => {
-                let mut labels = Self::ours();
+                let mut labels = spec.labels.clone();
+                labels.extend(Self::ours());
                 labels.insert(LABEL_TERMINAL.to_owned(), spec.terminal_id.clone());
                 labels.insert(LABEL_WORKSPACE.to_owned(), spec.workspace.clone());
                 labels.insert(LABEL_KIND.to_owned(), spec.kind.clone());
@@ -334,6 +337,7 @@ mod tests {
             env: BTreeMap::new(),
             workspace: "/ws/a".into(),
             kind: "shell".into(),
+            labels: BTreeMap::new(),
         }
     }
 

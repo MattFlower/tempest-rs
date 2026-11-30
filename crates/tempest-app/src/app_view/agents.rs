@@ -30,6 +30,26 @@ const LABEL_SEEN: &str = "tempest.seen";
 const LABEL_SESSION: &str = "tempest.session";
 const LABEL_TRANSCRIPT: &str = "tempest.transcript";
 
+/// What to record on an agent's terminal when this window starts it, so
+/// the `tempest` command line can tell what it is and what it reports.
+pub(super) fn launch_labels(
+    tab: &PaneTab,
+    kind: &str,
+    launch: &AgentCommand,
+) -> BTreeMap<String, String> {
+    if kind == "shell" || launch.command.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut recorded = BTreeMap::from([
+        (labels::LABEL.to_owned(), tab.label.clone()),
+        (labels::HOOKS.to_owned(), if launch.hooks_active { "1" } else { "0" }.to_owned()),
+    ]);
+    if let Some(reason) = &launch.hooks_disabled_reason {
+        recorded.insert(labels::HOOKS_REASON.to_owned(), reason.clone());
+    }
+    recorded
+}
+
 /// The tab for a terminal found running without one: its kind and label
 /// are on the terminal.
 pub(super) fn tab_for_stray(terminal_id: &str, terminal: &HcTerminal) -> PaneTab {

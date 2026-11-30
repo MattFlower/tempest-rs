@@ -856,6 +856,7 @@ impl AppView {
         let size = TermSize::new(120, 40);
         let (terminal, events) = match &self.host {
             Some(host) => {
+                let labels = agents::launch_labels(tab, kind, &launch);
                 let spec = OpenSpec {
                     terminal_id: id.clone(),
                     command: launch.command,
@@ -870,6 +871,7 @@ impl AppView {
                     .collect(),
                     workspace: workspace_path.to_owned(),
                     kind: kind.to_owned(),
+                    labels,
                 };
                 host.open(spec, size)
             }

@@ -13,8 +13,8 @@ use std::path::Path;
 use tempest_core::agents::{
     AGENT_ENV_SERVICE, AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust,
 };
-use tempest_core::attention::{Activity, Effect, Subject, elapsed};
-use tempest_core::config::{AppConfig, NotificationsConfig, PathResolver, Paths};
+use tempest_core::attention::{Activity, Effect, Subject, describe_busy, elapsed, is_shell_name};
+use tempest_core::config::{AppConfig, NotificationsConfig, PathResolver, Paths, SessionsOnQuit};
 use tempest_core::pane::PaneTab;
 use tempest_core::pane::default_workspace_tab;
 use tempest_core::secrets::MacKeychain;
@@ -470,6 +470,93 @@ impl AppView {
                     ))),
             )
             .child(list)
+    }
+
+    /// Quit, asking first if that would stop something that is busy.
+    ///
+    /// With sessions kept on quit (the default) nothing stops: they run on
+    /// in herdr-core. With `sessionsOnQuit: "stop"`, working agents and
+    /// running commands would be killed, so the user chooses.
+    pub(crate) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.quitting, true) {
+            return;
+        }
+        let Some(host) = self.host.clone() else {
+            // Without herdr-core the terminals live in this process and
+            // nothing reports whether they are busy.
+            cx.quit();
+            return;
+        };
+        let stopping = self.sessions_on_quit == SessionsOnQuit::Stop;
+        cx.spawn_in(window, async move |this, cx| {
+            let hosted = cx
+                .background_executor()
+                .spawn(async move { host.hosted().unwrap_or_default() })
+                .await;
+            let is_agent = |terminal: &HcTerminal| {
+                matches!(
+                    terminal.labels.get(LABEL_KIND).map(String::as_str),
+                    Some("claude" | "codex" | "pi" | "antigravity")
+                )
+            };
+            let agents = hosted
+                .values()
+                .filter(|terminal| is_agent(terminal))
+                .filter(|terminal| {
+                    terminal.status.as_ref().is_some_and(|status| status.state == "working")
+                })
+                .count();
+            let commands = hosted
+                .values()
+                .filter(|terminal| !is_agent(terminal))
+                .filter(|terminal| {
+                    terminal.foreground.as_ref().is_some_and(|program| !is_shell_name(&program.name))
+                })
+                .count();
+
+            let mut choice = if stopping { SessionsOnQuit::Stop } else { SessionsOnQuit::Keep };
+            if stopping && agents + commands > 0 {
+                let detail =
+                    format!("{}. Quitting now will stop them.", describe_busy(agents, commands));
+                let answer = cx.update(|window, cx| {
+                    window.prompt(
+                        gpui_kit::PromptLevel::Warning,
+                        "Stop sessions that are still running?",
+                        Some(&detail),
+                        &["Stop and Quit", "Keep Running and Quit", "Cancel"],
+                        cx,
+                    )
+                });
+                let answer = match answer {
+                    Ok(answer) => answer.await.ok(),
+                    // Never stop busy sessions on a question that could not be asked.
+                    Err(_) => Some(1),
+                };
+                choice = match answer {
+                    Some(0) => SessionsOnQuit::Stop,
+                    Some(1) => SessionsOnQuit::Keep,
+                    _ => {
+                        let _ = this.update(cx, |this, _| this.quitting = false);
+                        return;
+                    }
+                };
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.sessions_on_quit = choice;
+                if choice == SessionsOnQuit::Keep && !hosted.is_empty() {
+                    let count = hosted.len();
+                    native::post_notification(
+                        "Tempest",
+                        &format!(
+                            "{count} {} still running in the background. Reopen Tempest to pick up where you left off, or run `tempest sessions stop --all`.",
+                            if count == 1 { "session is" } else { "sessions are" }
+                        ),
+                    );
+                }
+                cx.quit();
+            });
+        })
+        .detach();
     }
 
     /// Turn every notification off, or back on.

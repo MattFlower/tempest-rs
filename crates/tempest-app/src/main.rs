@@ -15,10 +15,46 @@ mod terminal_view;
 mod theme;
 
 use gpui_kit::{
-    App, AppContext, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, px, size,
+    Action, App, AppContext, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions,
+    actions, px, size,
 };
+use tempest_core::commands::{COMMANDS, CommandCategory};
 
-actions!(tempest, [Quit, NewShellTab, CloseTab, SplitPane, NextTab, PreviousTab]);
+actions!(tempest, [Quit]);
+
+/// A menu item that runs one of Tempest's commands, by its id.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = tempest, no_json)]
+struct RunCommand(&'static str);
+
+/// The menu bar: the commands this build can run, grouped as the palette
+/// groups them. Shortcuts are not shown beside the items yet: they live in
+/// Tempest's own keymap, which the system menu does not read.
+fn menus() -> Vec<Menu> {
+    let group = |name: &'static str, categories: &[CommandCategory]| Menu {
+        name: name.into(),
+        items: COMMANDS
+            .iter()
+            .filter(|command| categories.contains(&command.category))
+            .filter(|command| app_view::AVAILABLE_COMMANDS.contains(&command.id))
+            .map(|command| MenuItem::action(command.label, RunCommand(command.id)))
+            .collect(),
+        disabled: false,
+    };
+    let mut app = group("Tempest", &[CommandCategory::App, CommandCategory::Palette]);
+    app.items.extend([MenuItem::separator(), MenuItem::action("Quit Tempest", Quit)]);
+    let rest = [
+        group("Tabs", &[CommandCategory::Tabs]),
+        group("Panes", &[CommandCategory::Panes]),
+        group("View", &[CommandCategory::View]),
+        group(
+            "Repository",
+            &[CommandCategory::Repo, CommandCategory::Workspace, CommandCategory::Github],
+        ),
+        group("Help", &[CommandCategory::Help]),
+    ];
+    std::iter::once(app).chain(rest.into_iter().filter(|menu| !menu.items.is_empty())).collect()
+}
 
 fn main() {
     let mut bench_mode = None;
@@ -47,20 +83,37 @@ fn main() {
 
     gpui_kit::application().run(|cx: &mut App| {
         gpui_kit::init(cx);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        // Everything else goes through Tempest's own keymap; see AppView::on_key.
+        // Everything but quitting goes through Tempest's own keymap; see AppView::on_key.
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.set_menus(menus());
 
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, |window, cx| {
+        let (window, view) = gpui_kit::open_window(options, cx, |window, cx| {
             window.set_window_title("Tempest");
             cx.new(|cx| app_view::AppView::new(window, cx))
         })
         .expect("open window");
+
+        // The view decides whether a quit needs confirming.
+        let quit_view = view.clone();
+        cx.on_action(move |_: &Quit, cx| {
+            let asked = window.update(cx, |_, window, cx| {
+                quit_view.update(cx, |view, cx| view.request_quit(window, cx));
+            });
+            if asked.is_err() {
+                cx.quit();
+            }
+        });
+        cx.on_action(move |command: &RunCommand, cx| {
+            let id = command.0;
+            let _ = window.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| view.run_command(id, window, cx));
+            });
+        });
         cx.activate(true);
     });
 }

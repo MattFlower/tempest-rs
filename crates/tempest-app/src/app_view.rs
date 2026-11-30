@@ -52,7 +52,7 @@ const SCROLLBACK_LINES: usize = 200;
 
 /// Commands this build can run. The registry lists every command so that
 /// keybindings stay stable; the rest arrive with their features.
-const AVAILABLE_COMMANDS: &[&str] = &[
+pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "palette.toggle",
     "attention.next",
     "notifications.toggle-silence",
@@ -266,6 +266,8 @@ pub struct AppView {
     progress: HashMap<String, (ProgressState, u8)>,
     /// Move keyboard focus to the current tab on the next render.
     refocus: bool,
+    /// A quit is being confirmed, so a second request changes nothing.
+    quitting: bool,
     /// The sidebar lists the agents wanting attention instead of workspaces.
     sidebar_attention: bool,
     /// A terminal whose tab was asked to come forward, on the next render.
@@ -336,6 +338,7 @@ impl AppView {
             closed_terminals: Vec::new(),
             progress: HashMap::new(),
             refocus: false,
+            quitting: false,
             sidebar_attention: false,
             focus_request: None,
             split_widths: Rc::default(),
@@ -1084,7 +1087,12 @@ impl AppView {
         }
     }
 
-    fn run_command(&mut self, command_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_command(
+        &mut self,
+        command_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match command_id {
             "palette.toggle" => self.toggle_palette(window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),

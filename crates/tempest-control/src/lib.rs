@@ -5,5 +5,6 @@
 //! This crate holds the vocabulary both sides share and the text handling
 //! around messages. It has no UI dependency.
 
+pub mod args;
 pub mod text;
 pub mod types;

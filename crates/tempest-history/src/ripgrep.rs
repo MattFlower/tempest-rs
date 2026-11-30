@@ -29,16 +29,42 @@ impl Ripgrep {
     /// The files under `dir` matching `glob` that contain `query`, whatever
     /// its case. The query is a regular expression, as ripgrep reads it.
     pub fn search(&self, query: &str, dir: &Path, glob: &str) -> Vec<String> {
+        self.search_in(query, &[dir.to_path_buf()], glob, false)
+    }
+
+    /// The same over several directories; those that do not exist are
+    /// left out. `search_zip` looks inside compressed files too.
+    pub fn search_in(
+        &self,
+        query: &str,
+        dirs: &[PathBuf],
+        glob: &str,
+        search_zip: bool,
+    ) -> Vec<String> {
         let Some(program) = &self.program else {
             return Vec::new();
         };
-        if !dir.exists() {
+        let dirs: Vec<&PathBuf> = dirs.iter().filter(|dir| dir.exists()).collect();
+        if dirs.is_empty() {
             return Vec::new();
         }
-        let output = Command::new(program)
-            .args(["--json", "-i", "--max-count", "3", "--glob", glob, "--"])
+        let mut command = Command::new(program);
+        command.args(["--json", "-i", "--max-count", "3"]);
+        if search_zip {
+            // ripgrep runs the decompressor it finds on the PATH, which an
+            // app started from the Finder does not otherwise have.
+            let own_dir = program.parent().map(|dir| dir.to_string_lossy().into_owned());
+            let path = [own_dir.as_deref(), Some(tempest_core::config::resolved_path())]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(":");
+            command.arg("--search-zip").env("PATH", path);
+        }
+        let output = command
+            .args(["--glob", glob, "--"])
             .arg(query)
-            .arg(dir)
+            .args(dirs)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output();

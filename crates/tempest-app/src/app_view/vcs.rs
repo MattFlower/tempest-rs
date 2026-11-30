@@ -52,13 +52,15 @@ impl AppView {
         self.vcs_mode.insert(path.to_owned());
         let workspace = PathBuf::from(path);
         let resolver = PathResolver::default();
+        let history = self.history.clone();
         // Coming back to a view, what it shows may be stale.
         match self.workspace_vcs(path) {
             VcsType::Git => match self.git_views.get(path) {
                 Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
                 None => {
                     let tool = Tool::new("git", self.config.git_path.clone(), resolver);
-                    let view = cx.new(|cx| GitView::new(workspace, tool, window, cx));
+                    let view =
+                        cx.new(|cx| GitView::new(workspace, tool, Some(history), window, cx));
                     cx.subscribe_in(&view, window, |this, _, event: &GitViewEvent, window, cx| {
                         let GitViewEvent::OpenFile(file) = event;
                         this.open_from_vcs(file, window, cx);
@@ -71,7 +73,7 @@ impl AppView {
                 Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
                 None => {
                     let tool = Tool::new("jj", self.config.jj_path.clone(), resolver);
-                    let view = cx.new(|cx| JjView::new(workspace, tool, window, cx));
+                    let view = cx.new(|cx| JjView::new(workspace, tool, Some(history), window, cx));
                     cx.subscribe_in(&view, window, |this, _, event: &JjViewEvent, window, cx| {
                         let JjViewEvent::OpenFile(file) = event;
                         this.open_from_vcs(file, window, cx);

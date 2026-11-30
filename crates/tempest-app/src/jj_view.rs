@@ -18,6 +18,7 @@ use tempest_core::vcs::jj_changes::{
     self, Bookmark, ChangedFile, JjChanges, Log, Revision, parse_revset_bounds,
 };
 
+use crate::ai_context_view::{self, AiContext, History};
 use crate::theme;
 use crate::vcs_view::{ShownDiff, button, file_row, lay_out, render_diff, section};
 
@@ -80,6 +81,7 @@ pub struct JjView {
     /// Count requests, so an answer to an older one is ignored.
     files_request: u64,
     diff_request: u64,
+    ai: AiContext,
 }
 
 impl EventEmitter<JjViewEvent> for JjView {}
@@ -88,6 +90,7 @@ impl JjView {
     pub fn new(
         workspace: PathBuf,
         tool: Tool,
+        history: Option<History>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -135,6 +138,7 @@ impl JjView {
             toast_count: 0,
             files_request: 0,
             diff_request: 0,
+            ai: AiContext::new(history),
         };
         // Development aids, for screenshots: TEMPEST_VCS_SCOPE=recent starts
         // on recent revisions, TEMPEST_VCS_SELECT=path chooses a changed file.
@@ -344,6 +348,12 @@ impl JjView {
     fn load_diff(&mut self, cx: &mut Context<Self>) {
         self.diff_request += 1;
         let request = self.diff_request;
+        let file = self
+            .selected_file
+            .as_ref()
+            .map(|path| self.workspace.join(path).to_string_lossy().into_owned());
+        let workspace = self.workspace.to_string_lossy().into_owned();
+        ai_context_view::load(self, cx, |view| &mut view.ai, file, workspace);
         let Some(path) = self.selected_file.clone() else {
             self.diff = None;
             return;
@@ -1054,8 +1064,21 @@ impl Render for JjView {
                     div()
                         .flex_1()
                         .h_full()
+                        .flex()
+                        .flex_col()
                         .overflow_hidden()
-                        .child(render_diff(self.diff.as_ref(), self.side_by_side)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(render_diff(self.diff.as_ref(), self.side_by_side)),
+                        )
+                        // What agents did to this file, when they did anything.
+                        .when(self.ai.has_content(), |right| {
+                            right.child(div().h(gpui_kit::relative(0.4)).flex_none().children(
+                                ai_context_view::render(&self.ai, cx, |view| &mut view.ai),
+                            ))
+                        }),
                 ),
             )
             .children(self.render_overlay(cx))
@@ -1119,7 +1142,7 @@ mod tests {
 
         let tool = Tool::new("jj", None, resolver);
         let (view, cx) =
-            cx.add_window_view(|window, cx| JjView::new(root.clone(), tool, window, cx));
+            cx.add_window_view(|window, cx| JjView::new(root.clone(), tool, None, window, cx));
         cx.run_until_parked();
 
         // There is no trunk here, so the default range is the whole history.

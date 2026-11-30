@@ -297,6 +297,8 @@ pub struct AppView {
     vcs_mode: HashSet<String>,
     git_views: HashMap<String, Entity<crate::vcs_view::GitView>>,
     jj_views: HashMap<String, Entity<crate::jj_view::JjView>>,
+    /// Every agent's past sessions, for AI Context and the history viewer.
+    history: crate::ai_context_view::History,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
     /// The file tree of each workspace it has been shown for.
@@ -318,6 +320,7 @@ impl AppView {
         cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
         let paths = Paths::from_env();
         let load_paths = paths.clone();
+        let history = crate::ai_context_view::open_history(&paths);
 
         let load_task = cx.spawn_in(window, async move |this, cx| {
             let loaded = cx.background_executor().spawn(async move { load(load_paths) }).await;
@@ -381,6 +384,7 @@ impl AppView {
             vcs_mode: HashSet::new(),
             git_views: HashMap::new(),
             jj_views: HashMap::new(),
+            history,
             sidebar_mode: SidebarMode::Workspaces,
             file_trees: HashMap::new(),
             file_menu: None,

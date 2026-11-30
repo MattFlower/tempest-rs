@@ -7,6 +7,7 @@
 //! tempest-app --background N
 //! ```
 
+mod ai_context_view;
 mod app_view;
 mod bench;
 mod editor_view;

@@ -22,6 +22,7 @@ use tempest_core::vcs::git_changes::{
     BranchList, ChangeType, CommitEntry, FileDiff, GitChanges, ScopedFile, Status,
 };
 
+use crate::ai_context_view::{self, AiContext, History};
 use crate::theme;
 
 const LEFT_WIDTH: f32 = 300.;
@@ -105,6 +106,7 @@ pub struct GitView {
     picker: Option<(BranchOp, BranchList)>,
     /// Counts diff requests, so an answer to an older one is ignored.
     diff_request: u64,
+    ai: AiContext,
 }
 
 impl EventEmitter<GitViewEvent> for GitView {}
@@ -137,6 +139,7 @@ impl GitView {
     pub fn new(
         workspace: PathBuf,
         tool: Tool,
+        history: Option<History>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -163,12 +166,14 @@ impl GitView {
             toast_count: 0,
             picker: None,
             diff_request: 0,
+            ai: AiContext::new(history),
         };
         // Development aids, for screenshots: TEMPEST_VCS_SELECT=path chooses
         // a changed file, TEMPEST_VCS_SPLIT=1 shows the diff in two columns,
         // TEMPEST_VCS_SCOPE=commit|trunk starts in another scope.
         if let Ok(path) = std::env::var("TEMPEST_VCS_SELECT") {
-            view.selected = Some((path, false));
+            view.selected = Some((path.clone(), false));
+            view.scoped_selected = Some(path);
         }
         view.side_by_side = std::env::var_os("TEMPEST_VCS_SPLIT").is_some();
         view.scope = match std::env::var("TEMPEST_VCS_SCOPE").as_deref() {
@@ -320,6 +325,12 @@ impl GitView {
             DiffScope::CurrentChange => self.selected.clone(),
             _ => self.scoped_selected.clone().map(|path| (path, false)),
         };
+        // What agents did to the file is shown under its diff.
+        let file = target
+            .as_ref()
+            .map(|(path, _)| self.workspace.join(path).to_string_lossy().into_owned());
+        let workspace = self.workspace.to_string_lossy().into_owned();
+        ai_context_view::load(self, cx, |view| &mut view.ai, file, workspace);
         let Some((path, staged)) = target else {
             self.diff = None;
             return;
@@ -988,7 +999,7 @@ fn row_colors(kind: RowKind) -> (Option<Hsla>, &'static str) {
     }
 }
 
-fn unified_row(row: &Row) -> gpui_kit::Div {
+pub(crate) fn unified_row(row: &Row) -> gpui_kit::Div {
     let (background, mark) = row_colors(row.kind);
     let line = div().w_full().h(px(ROW_HEIGHT)).flex().items_center().text_size(px(12.));
     if row.kind == RowKind::Gap {
@@ -1059,8 +1070,21 @@ impl Render for GitView {
                     div()
                         .flex_1()
                         .h_full()
+                        .flex()
+                        .flex_col()
                         .overflow_hidden()
-                        .child(render_diff(self.diff.as_ref(), self.side_by_side)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .child(render_diff(self.diff.as_ref(), self.side_by_side)),
+                        )
+                        // What agents did to this file, when they did anything.
+                        .when(self.ai.has_content(), |right| {
+                            right.child(div().h(gpui_kit::relative(0.4)).flex_none().children(
+                                ai_context_view::render(&self.ai, cx, |view| &mut view.ai),
+                            ))
+                        }),
                 ),
             )
             .children(self.render_picker(cx))
@@ -1116,7 +1140,7 @@ mod tests {
 
         let tool = Tool::new("git", None, tempest_core::config::PathResolver::default());
         let (view, cx) =
-            cx.add_window_view(|window, cx| GitView::new(root.clone(), tool, window, cx));
+            cx.add_window_view(|window, cx| GitView::new(root.clone(), tool, None, window, cx));
         cx.run_until_parked();
         let files = |view: &Entity<GitView>, cx: &mut gpui_kit::VisualTestContext| {
             view.read_with(cx, |view, _| {

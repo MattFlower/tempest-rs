@@ -54,10 +54,9 @@ impl CachedSession {
 }
 
 /// A workspace path as Claude Code names its directory under
-/// `~/.claude/projects`: every character that is not a letter or a digit
-/// becomes a dash.
+/// `~/.claude/projects`.
 pub fn encode_workspace_path(workspace_path: &str) -> String {
-    workspace_path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    tempest_core::agents::claude_project_dir_name(workspace_path)
 }
 
 /// A file's modification time in milliseconds, and its size.

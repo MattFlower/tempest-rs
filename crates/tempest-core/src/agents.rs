@@ -151,6 +151,12 @@ fn write_settings_file(paths: &Paths, settings: &Value) -> std::io::Result<PathB
     Ok(path)
 }
 
+/// The name of a workspace's directory under `~/.claude/projects`: its
+/// path with every character that is not a letter or a digit as a dash.
+pub fn claude_project_dir_name(workspace_path: &str) -> String {
+    workspace_path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
 /// Whether Claude still has a session, so `--resume` will not fail.
 pub fn claude_session_exists(session_id: &str, workspace_path: &str) -> bool {
     claude_session_exists_in(&home_dir().join(".claude/projects"), session_id, workspace_path)
@@ -158,8 +164,7 @@ pub fn claude_session_exists(session_id: &str, workspace_path: &str) -> bool {
 
 fn claude_session_exists_in(projects: &Path, session_id: &str, workspace_path: &str) -> bool {
     let file = format!("{session_id}.jsonl");
-    // Claude names a project's directory after its path, with `/` as `-`.
-    if projects.join(workspace_path.replace('/', "-")).join(&file).is_file() {
+    if projects.join(claude_project_dir_name(workspace_path)).join(&file).is_file() {
         return true;
     }
     // The workspace may have been renamed since; look in every project.

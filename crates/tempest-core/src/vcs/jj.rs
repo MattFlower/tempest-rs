@@ -1,0 +1,276 @@
+//! Jujutsu: workspaces are jj workspaces.
+
+use std::path::{Path, PathBuf};
+
+use super::{
+    BranchHealth, DiffStats, Tool, VcsError, VcsProvider, WorkspaceEntry, parse_diff_stat_summary,
+};
+use crate::types::VcsType;
+
+pub struct JjProvider {
+    repo_path: PathBuf,
+    jj: Tool,
+}
+
+impl JjProvider {
+    pub fn new(repo_path: &Path, jj: Tool) -> Self {
+        Self {
+            repo_path: repo_path.to_owned(),
+            jj,
+        }
+    }
+}
+
+fn path_str(path: &Path) -> &str {
+    path.to_str().unwrap_or_default()
+}
+
+fn io_error(action: &str, path: &Path, error: std::io::Error) -> VcsError {
+    VcsError::new(format!("Failed to {action} {}: {error}", path.display()))
+}
+
+impl VcsProvider for JjProvider {
+    fn vcs_type(&self) -> VcsType {
+        VcsType::Jj
+    }
+
+    fn repo_path(&self) -> &Path {
+        &self.repo_path
+    }
+
+    fn create_workspace(
+        &self,
+        name: &str,
+        at_path: &Path,
+        branch: Option<&str>,
+        use_existing_branch: bool,
+    ) -> Result<(), VcsError> {
+        self.jj.run(
+            &["workspace", "add", path_str(at_path), "--name", name],
+            &self.repo_path,
+        )?;
+        if let Some(branch) = branch.filter(|_| use_existing_branch) {
+            self.jj.run(&["git", "import"], at_path)?;
+            self.jj.run(&["new", branch], at_path)?;
+        }
+        Ok(())
+    }
+
+    fn list_workspaces(&self, workspace_root: &Path) -> Result<Vec<WorkspaceEntry>, VcsError> {
+        let output = self.jj.run(&["workspace", "list"], &self.repo_path)?;
+        Ok(output
+            .lines()
+            .map(parse_workspace_name)
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                // jj does not record where a workspace lives. The default one
+                // is the repository; the rest are where Tempest puts them.
+                let path = if name == "default" {
+                    self.repo_path.clone()
+                } else {
+                    workspace_root.join(&name)
+                };
+                WorkspaceEntry { name, path }
+            })
+            .collect())
+    }
+
+    fn archive_workspace(&self, name: &str, path: &Path) -> Result<(), VcsError> {
+        self.jj
+            .run(&["workspace", "forget", name], &self.repo_path)?;
+        if path.exists() {
+            std::fs::remove_dir_all(path).map_err(|error| io_error("remove", path, error))?;
+        }
+        Ok(())
+    }
+
+    fn rename_workspace(
+        &self,
+        path: &Path,
+        new_name: &str,
+        new_path: &Path,
+    ) -> Result<(), VcsError> {
+        self.jj.run(&["workspace", "rename", new_name], path)?;
+        if path != new_path {
+            std::fs::rename(path, new_path).map_err(|error| io_error("move", path, error))?;
+        }
+        Ok(())
+    }
+
+    fn bookmark_name(&self, workspace_path: &Path) -> Result<Option<String>, VcsError> {
+        let output = self.jj.run(
+            &["log", "-r", "@", "--no-graph", "-T", "bookmarks"],
+            workspace_path,
+        )?;
+        // Several bookmarks are separated by spaces; take the first.
+        Ok(output.split_whitespace().next().map(str::to_owned))
+    }
+
+    fn diff_stats(&self, workspace_path: &Path) -> Result<DiffStats, VcsError> {
+        self.jj
+            .run(
+                &["diff", "--stat", "--from", "roots(trunk()..@)-"],
+                workspace_path,
+            )
+            .map(|output| parse_diff_stat_summary(&output))
+    }
+
+    fn branch_health(&self, workspace_path: &Path) -> Option<BranchHealth> {
+        let log = |revset: &str, template: &str| {
+            self.jj
+                .run(
+                    &["log", "-r", revset, "--no-graph", "-T", template],
+                    workspace_path,
+                )
+                .ok()
+        };
+        if log("@", r#"if(conflict, "true", "false")"#)?.trim() == "true" {
+            return Some(BranchHealth::HasConflicts);
+        }
+        // Empty means trunk is not an ancestor of the working copy.
+        if log("trunk() & ::@", "change_id.short(8)")?
+            .trim()
+            .is_empty()
+        {
+            return Some(BranchHealth::NeedsRebase);
+        }
+        Some(BranchHealth::Ok)
+    }
+
+    fn list_branches(&self) -> Result<Vec<String>, VcsError> {
+        let output = self.jj.run(
+            &["bookmark", "list", "--template", r#"name ++ "\n""#],
+            &self.repo_path,
+        )?;
+        let mut names: Vec<String> = output
+            .lines()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        Ok(names)
+    }
+
+    fn is_branch_pushed(&self, branch: &str) -> bool {
+        self.jj
+            .run(
+                &["bookmark", "list", "--tracked", "-T", r#"name ++ "\n""#],
+                &self.repo_path,
+            )
+            .is_ok_and(|output| output.lines().any(|line| line.trim() == branch))
+    }
+}
+
+/// The workspace name from one line of `jj workspace list`
+/// (`name: <change-id> <description>`). jj double-quotes names with spaces
+/// or special characters and backslash-escapes quotes and backslashes inside.
+pub fn parse_workspace_name(line: &str) -> String {
+    let line = line.trim_start();
+    let Some(quoted) = line.strip_prefix('"') else {
+        return line
+            .split_once(':')
+            .map(|(name, _)| name.trim().to_owned())
+            .unwrap_or_default();
+    };
+    let mut name = String::new();
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return name,
+            '\\' => match chars.next() {
+                Some(escaped) => name.push(escaped),
+                None => name.push('\\'),
+            },
+            other => name.push(other),
+        }
+    }
+    // The closing quote never came.
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::*;
+    use super::*;
+
+    #[test]
+    fn workspace_names() {
+        assert_eq!(
+            parse_workspace_name("default: qpvuntsm 1a2b3c4d (empty) (no description set)"),
+            "default"
+        );
+        assert_eq!(parse_workspace_name("  feature-x: abc def"), "feature-x");
+        assert_eq!(
+            parse_workspace_name(r#""with space": abc def"#),
+            "with space"
+        );
+        assert_eq!(
+            parse_workspace_name(r#""quote \" and \\ slash": abc"#),
+            r#"quote " and \ slash"#
+        );
+        assert_eq!(parse_workspace_name(r#""unterminated"#), "");
+        assert_eq!(parse_workspace_name("no colon here"), "");
+        assert_eq!(parse_workspace_name(""), "");
+    }
+
+    #[test]
+    fn workspace_lifecycle() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let (_guard, root) = scratch();
+        let repo = root.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "jj --quiet git init . && echo one > file.txt && jj --quiet describe -m first && jj --quiet bookmark create main -r @ && jj --quiet new",
+        );
+        let jj = JjProvider::new(&repo, tool("jj"));
+        let workspaces = root.join("workspaces");
+        std::fs::create_dir_all(&workspaces).unwrap();
+
+        assert_eq!(jj.list_branches().unwrap(), ["main"]);
+        let feature = workspaces.join("feature");
+        jj.create_workspace("feature", &feature, Some("main"), true)
+            .unwrap();
+        assert!(feature.join("file.txt").exists(), "started from main");
+
+        let entries = jj.list_workspaces(&workspaces).unwrap();
+        let summary: Vec<(&str, &Path)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.path.as_path()))
+            .collect();
+        assert_eq!(
+            summary,
+            [("default", repo.as_path()), ("feature", feature.as_path())]
+        );
+
+        assert_eq!(jj.bookmark_name(&feature).unwrap(), None);
+        sh(
+            &feature,
+            "echo two >> file.txt && jj --quiet bookmark create topic -r @",
+        );
+        assert_eq!(
+            jj.bookmark_name(&feature).unwrap().as_deref(),
+            Some("topic")
+        );
+        assert!(!jj.is_branch_pushed("topic"));
+
+        let renamed = workspaces.join("renamed");
+        jj.rename_workspace(&feature, "renamed", &renamed).unwrap();
+        let names: Vec<String> = jj
+            .list_workspaces(&workspaces)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["default", "renamed"]);
+        assert!(renamed.join("file.txt").exists() && !feature.exists());
+
+        jj.archive_workspace("renamed", &renamed).unwrap();
+        assert!(!renamed.exists());
+        assert_eq!(jj.list_workspaces(&workspaces).unwrap().len(), 1);
+    }
+}

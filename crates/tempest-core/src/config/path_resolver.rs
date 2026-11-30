@@ -75,6 +75,11 @@ impl PathResolver {
         }
     }
 
+    /// The `PATH` this resolver searches, for handing to child processes.
+    pub fn search_path(&self) -> &str {
+        &self.search_path
+    }
+
     /// The path to `binary`: the configured path if one is given (it must be
     /// executable), otherwise the first match on the search path.
     pub fn resolve(&self, binary: &str, configured: Option<&str>) -> Result<PathBuf, ResolveError> {

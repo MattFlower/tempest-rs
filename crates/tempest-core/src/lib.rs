@@ -7,3 +7,4 @@ pub mod secrets;
 pub mod session_state;
 pub mod types;
 pub mod vcs;
+pub mod workspace;

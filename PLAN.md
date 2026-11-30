@@ -1,6 +1,30 @@
 # Tempest 3 implementation plan
 
-Rewrite of Tempest in Rust + GPUI. Status: **approved 2026-11-30; Phase 0 done, Phase 1 next.**
+<!--toc:start-->
+- [Tempest 3 implementation plan](#tempest-3-implementation-plan)
+  - [1. What changes and what doesn't](#1-what-changes-and-what-doesnt)
+  - [2. Decisions (answered 2026-11-30)](#2-decisions-answered-2026-11-30)
+  - [3. Architecture](#3-architecture)
+    - [Technology mapping](#technology-mapping)
+  - [4. Phases](#4-phases)
+    - [Phase 0: spikes and foundations (M)](#phase-0-spikes-and-foundations-m)
+    - [Phase 1: core domain, headless (M)](#phase-1-core-domain-headless-m)
+    - [Phase 2: the shell app, with terminals (L)](#phase-2-the-shell-app-with-terminals-l)
+    - [Phase 3: live sessions (M)](#phase-3-live-sessions-m)
+    - [Phase 4: coding agents (XL)](#phase-4-coding-agents-xl)
+    - [Phase 5: editor, LSP, formatters (L)](#phase-5-editor-lsp-formatters-l)
+    - [Phase 6: everyday workspace tools (L)](#phase-6-everyday-workspace-tools-l)
+    - [Phase 7: browser and viewers (M)](#phase-7-browser-and-viewers-m)
+    - [Phase 8: VCS (L)](#phase-8-vcs-l)
+    - [Phase 9: history, PRs, the rest (L)](#phase-9-history-prs-the-rest-l)
+    - [Phase 10: packaging and cutover (M)](#phase-10-packaging-and-cutover-m)
+  - [5. Staying in sync with tempest2](#5-staying-in-sync-with-tempest2)
+  - [6. Testing and performance](#6-testing-and-performance)
+  - [7. Risks](#7-risks)
+  - [8. Not planned](#8-not-planned)
+<!--toc:end-->
+
+Rewrite of Tempest in Rust + GPUI. Status: **approved 2026-11-30; Phases 0 and 1 done, Phase 2 next.**
 
 Baseline surveyed: tempest2 at git `e8a9b15c` (Release 0.26.0, 2026-11-30); the live sync pointer is in `PORTING.md`, about 109k lines of TypeScript, about 80 test files.
 
@@ -121,6 +145,8 @@ Port from `src/bun/config`, `workspace-manager.ts`, `vcs/detector.ts`, `session-
 - Pane tree model and session-state persistence.
 
 Exit: ported tests pass; a debug CLI can list repos and create a workspace against a scratch config dir.
+
+**Done 2026-11-30.** `tempest-core` holds config, repo settings, the pane tree, session state, secrets, the Git and Jujutsu workspace providers and the workspace manager. `cargo run -p tempest-core --example inspect` prints what it reads from a data directory; run against a copy of the live tempest2 directory it listed every repository, workspace and saved tab. Script detection for the Run pane moved to Phase 6 with the rest of that feature.
 
 ### Phase 2: the shell app, with terminals (L)
 

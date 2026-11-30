@@ -1,0 +1,319 @@
+//! Version control: detecting which system manages a repository, and the
+//! workspace-level operations Tempest needs from it (worktrees for Git,
+//! workspaces for Jujutsu). Both are driven through their command lines.
+//!
+//! Every call here runs a subprocess and blocks; keep them off the main thread.
+
+mod git;
+mod jj;
+
+pub use git::{GitProvider, parse_worktree_list};
+pub use jj::{JjProvider, parse_workspace_name};
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{AppConfig, PathResolver};
+use crate::types::VcsType;
+
+/// A failed VCS or workspace operation, with a message fit to show the user.
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+#[error("{0}")]
+pub struct VcsError(pub String);
+
+impl VcsError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("Not a repository: {0}")]
+pub struct NotARepository(pub String);
+
+/// Which VCS manages a directory. Jujutsu wins when both are present, as in
+/// a colocated repository.
+pub fn detect_vcs_type(repo_path: &Path) -> Result<VcsType, NotARepository> {
+    if repo_path.join(".jj").exists() {
+        Ok(VcsType::Jj)
+    } else if repo_path.join(".git").exists() {
+        Ok(VcsType::Git)
+    } else {
+        Err(NotARepository(repo_path.to_string_lossy().into_owned()))
+    }
+}
+
+/// The provider for a repository, using the binaries named in the config.
+pub fn detect_vcs(
+    repo_path: &Path,
+    config: &AppConfig,
+    resolver: &PathResolver,
+) -> Result<Box<dyn VcsProvider>, VcsError> {
+    let tool = |binary: &str, configured: &Option<String>| Tool {
+        binary: binary.to_owned(),
+        configured: configured.clone(),
+        resolver: resolver.clone(),
+    };
+    match detect_vcs_type(repo_path).map_err(|error| VcsError::new(error.to_string()))? {
+        VcsType::Jj => Ok(Box::new(JjProvider::new(
+            repo_path,
+            tool("jj", &config.jj_path),
+        ))),
+        VcsType::Git => Ok(Box::new(GitProvider::new(
+            repo_path,
+            tool("git", &config.git_path),
+        ))),
+    }
+}
+
+/// A workspace as the VCS reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceEntry {
+    pub name: String,
+    /// The root of the worktree or workspace.
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffStats {
+    pub additions: u32,
+    pub deletions: u32,
+    pub files_changed: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BranchHealth {
+    Ok,
+    NeedsRebase,
+    HasConflicts,
+}
+
+/// What Tempest asks of a version control system for one repository.
+pub trait VcsProvider: Send + Sync {
+    fn vcs_type(&self) -> VcsType;
+    fn repo_path(&self) -> &Path;
+
+    /// Create a workspace at `at_path`. With `use_existing_branch` the
+    /// workspace starts on `branch`; otherwise Git creates a new branch
+    /// named `branch` (or `name`).
+    fn create_workspace(
+        &self,
+        name: &str,
+        at_path: &Path,
+        branch: Option<&str>,
+        use_existing_branch: bool,
+    ) -> Result<(), VcsError>;
+
+    /// Every workspace the VCS knows. `workspace_root` is where Tempest
+    /// keeps this repository's workspaces; Jujutsu needs it because it does
+    /// not record workspace paths.
+    fn list_workspaces(&self, workspace_root: &Path) -> Result<Vec<WorkspaceEntry>, VcsError>;
+
+    fn archive_workspace(&self, name: &str, path: &Path) -> Result<(), VcsError>;
+
+    fn rename_workspace(
+        &self,
+        path: &Path,
+        new_name: &str,
+        new_path: &Path,
+    ) -> Result<(), VcsError>;
+
+    /// The branch (Git) or first bookmark (Jujutsu) a workspace is on.
+    fn bookmark_name(&self, workspace_path: &Path) -> Result<Option<String>, VcsError>;
+
+    /// Changes relative to the trunk.
+    fn diff_stats(&self, workspace_path: &Path) -> Result<DiffStats, VcsError>;
+
+    /// `None` when it cannot be determined.
+    fn branch_health(&self, workspace_path: &Path) -> Option<BranchHealth>;
+
+    /// Branches a new workspace could start from, sorted.
+    fn list_branches(&self) -> Result<Vec<String>, VcsError>;
+
+    /// Whether `branch` exists on the remote, so a link to it would resolve.
+    fn is_branch_pushed(&self, branch: &str) -> bool;
+}
+
+/// A command-line tool: how to find it and how to run it.
+#[derive(Clone, Debug)]
+pub struct Tool {
+    binary: String,
+    configured: Option<String>,
+    resolver: PathResolver,
+}
+
+/// The result of a command that ran to completion.
+pub(crate) struct Output {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Tool {
+    pub fn new(binary: &str, configured: Option<String>, resolver: PathResolver) -> Self {
+        Self {
+            binary: binary.to_owned(),
+            configured,
+            resolver,
+        }
+    }
+
+    /// Run to completion, whatever the exit status.
+    pub(crate) fn output(&self, args: &[&str], cwd: &Path) -> Result<Output, VcsError> {
+        let program = self
+            .resolver
+            .resolve(&self.binary, self.configured.as_deref())
+            .map_err(|error| VcsError::new(error.to_string()))?;
+        let output = Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .env("PATH", self.resolver.search_path())
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| {
+                VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+            })?;
+        Ok(Output {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    /// Run and return stdout; a non-zero exit is an error carrying stderr.
+    pub(crate) fn run(&self, args: &[&str], cwd: &Path) -> Result<String, VcsError> {
+        let output = self.output(args, cwd)?;
+        if output.code != 0 {
+            return Err(VcsError::new(format!(
+                "{} {} failed (exit {}): {}",
+                self.binary,
+                args.join(" "),
+                output.code,
+                output.stderr
+            )));
+        }
+        Ok(output.stdout)
+    }
+}
+
+/// Read the totals from the last line of `diff --stat` output, e.g.
+/// ` 3 files changed, 10 insertions(+), 2 deletions(-)`.
+pub fn parse_diff_stat_summary(output: &str) -> DiffStats {
+    let last_line = output.trim().lines().last().unwrap_or("");
+    let number_before = |word: &str| -> u32 {
+        last_line
+            .find(word)
+            .and_then(|index| last_line[..index].split_whitespace().last())
+            .and_then(|number| number.parse().ok())
+            .unwrap_or(0)
+    };
+    DiffStats {
+        additions: number_before(" insertion"),
+        deletions: number_before(" deletion"),
+        files_changed: number_before(" file"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// A resolver that searches the test process's own `PATH`.
+    pub fn resolver() -> PathResolver {
+        PathResolver::with_search_path(std::env::var("PATH").unwrap_or_default())
+    }
+
+    pub fn tool(binary: &str) -> Tool {
+        Tool::new(binary, None, resolver())
+    }
+
+    pub fn has(binary: &str) -> bool {
+        resolver().resolve(binary, None).is_ok()
+    }
+
+    /// Run a setup command, panicking with its output if it fails.
+    pub fn sh(cwd: &Path, script: &str) {
+        let output = Command::new("/bin/sh")
+            .args(["-c", script])
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.test")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.test")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("JJ_USER", "Test")
+            .env("JJ_EMAIL", "test@example.test")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{script}\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A temporary directory with symlinks resolved, since Git reports real paths.
+    pub fn scratch() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        (dir, real)
+    }
+
+    /// A Git repository on `main` with one commit.
+    pub fn git_repo(parent: &Path, name: &str) -> PathBuf {
+        let repo = parent.join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "git init -q -b main && echo one > file.txt && git add . && git commit -q -m first",
+        );
+        repo
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jj_is_preferred_over_git() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(detect_vcs_type(dir.path()).is_err());
+        // A worktree has a `.git` file rather than a directory.
+        std::fs::write(dir.path().join(".git"), "gitdir: elsewhere").unwrap();
+        assert_eq!(detect_vcs_type(dir.path()), Ok(VcsType::Git));
+        std::fs::create_dir(dir.path().join(".jj")).unwrap();
+        assert_eq!(detect_vcs_type(dir.path()), Ok(VcsType::Jj));
+    }
+
+    #[test]
+    fn diff_stat_totals() {
+        let output = " a.rs | 4 ++--\n b.rs | 9 +++++++++\n 2 files changed, 11 insertions(+), 2 deletions(-)\n";
+        assert_eq!(
+            parse_diff_stat_summary(output),
+            DiffStats {
+                additions: 11,
+                deletions: 2,
+                files_changed: 2
+            }
+        );
+        assert_eq!(
+            parse_diff_stat_summary(" 1 file changed, 1 insertion(+)"),
+            DiffStats {
+                additions: 1,
+                deletions: 0,
+                files_changed: 1
+            }
+        );
+        assert_eq!(parse_diff_stat_summary(""), DiffStats::default());
+        assert_eq!(
+            parse_diff_stat_summary("0 files changed, 0 insertions(+), 0 deletions(-)"),
+            DiffStats::default()
+        );
+    }
+}

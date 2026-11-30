@@ -26,8 +26,9 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `components/terminal/TerminalPane.tsx`, `TerminalSearchBar.tsx` | `crates/tempest-app/src/terminal_view.rs` | 0, 2 | in progress (spike) |
 | `src/bun/config/` (app-config, repo-settings, paths, path-resolver) | `tempest-core::config` | 1 | ported at `5f8899d0` |
 | `src/bun/config/migrate.ts` (Swift-era migration) | | | dropped |
-| `src/bun/vcs/detector.ts` | `tempest-core::vcs` | 1 | ported at `5f8899d0` (type detection only) |
-| `src/bun/workspace-manager.ts` | | 1 | not started |
+| `src/bun/vcs/detector.ts`, `types.ts`, `git-provider.ts`, `jj-provider.ts`, `shared.ts` (diff stats) | `tempest-core::vcs` | 1 | ported at `5f8899d0` |
+| `src/bun/workspace-manager.ts` (repos, workspaces, settings, remotes, sidebar info) | `tempest-core::workspace` | 1 | ported at `5f8899d0` |
+| `src/bun/workspace-manager.ts` (custom, package, Maven and Gradle scripts) | | 6 | not started |
 | `src/bun/session-state-manager.ts` | `tempest-core::session_state` | 1 | ported at `5f8899d0` |
 | `models/pane-node.ts`, `pane-tab.ts`, `default-pane.ts` | `tempest-core::pane` | 1 | ported at `5f8899d0` |
 | `src/bun/keychain.ts` | `tempest-core::secrets` | 1 | ported at `5f8899d0` |
@@ -50,7 +51,7 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `components/footer/`, `usage/`, `src/bun/usage/` | | 6 | not started |
 | `components/browser/`, `src/bun/browser/` | | 7 | not started |
 | `components/markdown/`, `src/bun/markdown/`, `mcp/mermaid-html-builder.ts`, `components/image/` | | 7 | not started |
-| `src/bun/vcs/`, `components/vcs/` | | 8 | not started |
+| `src/bun/vcs/git-commit-provider.ts`, `jj-commit-provider.ts`, `shared.ts` (language map), `components/vcs/` | | 8 | not started |
 | `src/bun/ai-context/`, `components/ai-context/` | | 8 | not started |
 | `src/bun/session-insights/`, `components/session-panel/` | | 8 | not started |
 | `src/bun/history/`, `components/history/` | | 9 | not started |
@@ -73,4 +74,9 @@ Places where tempest3 does not do what tempest2 does. Everything else is meant t
 | `session-state.json` | One unreadable workspace or tab fails the load | Unreadable workspaces and tabs are skipped; unknown top-level keys kept | Robustness across versions. |
 | Removing a pane | Every split on the path gets even ratios | Only the split that lost a child is evened out | Keeps the user's sizes elsewhere. |
 | Session-state flush | Async, with in-flight tracking | Synchronous, atomic rename | No overlapping writes to serialize; the caller runs it off the main thread. |
+| Workspace manager | Pushes changes through callbacks and owns the 15 s sidebar timer and its cache | Methods return what changed; the UI owns timing and its own copy of the lists; sidebar details are gathered from `sidebar_targets()` without the manager's lock | No RPC layer to push through, and nothing slow may hold up the UI. |
+| `Workspace` | Carries a `status` field, always `idle` here | No status field | Activity belongs to the attention state, ported in Phase 4. |
+| Git branch list | Short ref names; `origin/HEAD` shows up as a branch called `origin` on current Git | Full ref names, with `HEAD` pointers skipped | Fixes a stray entry. Branches on remotes other than origin keep the remote's name. |
+| Remote slugs | Two regexes over `git remote -v` | Hand-written parser, same results for SSH and HTTPS URLs | No regex dependency yet. |
+| VCS commands | Inherit the app's environment | `PATH` is set to the login shell's path | Hooks and credential helpers resolve the same way as in a terminal. |
 | Keychain | `security` CLI | Same | The plan said `security-framework`; items tempest2 created are owned by the CLI, so the API would prompt for access. |

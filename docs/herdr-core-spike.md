@@ -112,3 +112,9 @@ Things the API docs do not make obvious, found while writing `tempest-hc`:
   session's environment, and an agent launched in it then believes it is a
   child session ("Transcript saving is off"). That is an artifact of
   testing from within Claude Code, not of normal use.
+- Codex 0.172, Antigravity 1.5.20 and Pi 1.3.0 were each launched from the
+  app. Codex accepted the hooks with the trust hashes its own probe
+  reported; Antigravity took them from the injected directory; Pi's
+  extension reported the session file. All three showed `idle` at start.
+- Only the tab on screen starts its program: a tab opened behind another
+  starts when it is first shown.

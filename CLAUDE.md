@@ -10,6 +10,7 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 - `crates/tempest-core`: config, pane tree, session state, secrets, VCS detection. No UI dependency.
 - `crates/tempest-proto`, `crates/tempest-ptyd`: our own session daemon. **Parked**: herdr-core (`hc`) hosts sessions instead; see `docs/herdr-core-spike.md`. To be deleted at M2.
 - `crates/tempest-hc`: client for herdr-core (`hc`), which hosts terminals so they outlive the app. Its tests start a scratch core and are skipped without `hc`.
+- `crates/tempest-control`: agent control (what the `tempest` CLI and MCP tools ask of the app): shared types and message text. No UI dependency.
 - `crates/tempest-hook`: the helper agents run from their hooks; reports status to herdr-core. The app looks for it beside its own executable, so build the whole workspace (`cargo build --release`), not just the app.
 - `crates/tempest-term`: PTY, terminal emulator, paint-ready snapshots. No UI dependency.
 - `crates/tempest-app`: the GPUI application. `examples/` holds the Phase 0 spikes.

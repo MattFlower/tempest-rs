@@ -1,0 +1,9 @@
+//! Agent control: what the `tempest` command line and the MCP tools ask of
+//! the app, such as launching an agent in a tab, sending it a message,
+//! reading its output and waiting for it.
+//!
+//! This crate holds the vocabulary both sides share and the text handling
+//! around messages. It has no UI dependency.
+
+pub mod text;
+pub mod types;

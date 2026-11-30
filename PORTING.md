@@ -45,7 +45,7 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `src/bun/hooks/` | `crates/tempest-hook`, `tempest-core::agents` | 4 | in progress. Done: the hook helper (reports to herdr-core instead of a socket), Claude hook settings, Codex hooks with the trust probe, Antigravity's injected directory, the Pi extension. Not yet: `tempest-channel`, MCP configuration for each agent |
 | `src/bun/attention/`, `native/macos-attention.m`, `sidebar/AttentionView.tsx` | `tempest-core::attention`, `app_view/agents.rs`, `tempest-app/src/native.rs` | 4 | in progress. Done: activity dots on tabs and workspaces, with what the user has seen kept in herdr-core; notification policy (debounce, short turns, silence, mute, sound cooldown); Dock badge; sound; OSC 9/99 notifications; next-waiting-agent; toggle silence. Notifications go through `osascript` until the app is bundled (Phase 10), so they cannot be withdrawn or clicked through. Not yet: the Attention sidebar, per-workspace mute in the UI |
 | `src/bun/mcp/` | | 4 | not started |
-| `src/bun/control/`, `src/cli/`, `terminal/AgentInboxBanner.tsx` | | 4 | not started |
+| `src/bun/control/`, `src/cli/`, `terminal/AgentInboxBanner.tsx` | `crates/tempest-control` | 4 | in progress. Done: the request and result types (same JSON as tempest2), exit codes, activity capabilities per agent, message headers, message cleaning, ANSI stripping and line tailing. Not yet: the service (launch, send with safe queueing, read, wait, inbox), its socket, the `tempest` command line, the inbox banner |
 | `components/editor/`, `src/bun/editor/` | | 5 | not started |
 | `src/bun/lsp/`, `components/editor/lsp/` | | 5 | not started |
 | `src/bun/formatters/` | | 5 | not started |

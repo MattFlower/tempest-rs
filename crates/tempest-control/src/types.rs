@@ -1,0 +1,608 @@
+//! The requests, results and errors of agent control. Field names on the
+//! wire are camelCase, as in Tempest 2, so `--json` output is unchanged.
+
+use serde::{Deserialize, Serialize};
+
+/// The coding agents Tempest can run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentKind {
+    Claude,
+    Codex,
+    Pi,
+    Antigravity,
+}
+
+impl AgentKind {
+    pub const ALL: [AgentKind; 4] =
+        [AgentKind::Claude, AgentKind::Codex, AgentKind::Pi, AgentKind::Antigravity];
+
+    pub fn parse(text: &str) -> Option<AgentKind> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == text)
+    }
+
+    /// The name used on the command line, in labels and on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+            AgentKind::Pi => "pi",
+            AgentKind::Antigravity => "antigravity",
+        }
+    }
+
+    /// What a new tab for this agent is called.
+    pub fn default_label(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "Claude",
+            AgentKind::Codex => "Codex",
+            AgentKind::Pi => "Pi",
+            AgentKind::Antigravity => "Antigravity",
+        }
+    }
+}
+
+impl std::fmt::Display for AgentKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What an agent is doing, as far as Tempest can tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityLabel {
+    Working,
+    NeedsInput,
+    Idle,
+    Unknown,
+}
+
+/// Which activity states Tempest can observe for an agent. They differ by
+/// agent, and a caller that waits for a state the agent never reports
+/// should be told so instead of waiting for nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityCapabilities {
+    pub working: bool,
+    pub idle: bool,
+    pub needs_input: bool,
+    /// Why activity cannot be observed for this agent or session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What is only partly covered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limitations: Option<Vec<String>>,
+}
+
+impl ActivityCapabilities {
+    /// What can be observed for an agent. `hooks_active` is `Some(false)`
+    /// when the session is known to have started without Tempest's hooks.
+    pub fn of(
+        kind: AgentKind,
+        hooks_active: Option<bool>,
+        hooks_disabled_reason: Option<&str>,
+    ) -> ActivityCapabilities {
+        let none = |default_reason: &str| ActivityCapabilities {
+            reason: Some(hooks_disabled_reason.unwrap_or(default_reason).to_owned()),
+            ..Default::default()
+        };
+        let all = ActivityCapabilities {
+            working: true,
+            idle: true,
+            needs_input: true,
+            ..Default::default()
+        };
+        match kind {
+            AgentKind::Claude if hooks_active == Some(false) => {
+                none("Claude hooks were not enabled for this session")
+            }
+            AgentKind::Claude => all,
+            AgentKind::Codex if hooks_active == Some(false) => none(
+                "Codex launched without Tempest hooks (older Codex CLI, hook probe failed, or codexArgs overrides hooks)",
+            ),
+            AgentKind::Codex => all,
+            AgentKind::Antigravity if hooks_active == Some(false) => none(
+                "Antigravity launched without Tempest hooks (injected directory did not sort after workspace path)",
+            ),
+            AgentKind::Antigravity => ActivityCapabilities {
+                needs_input: false,
+                limitations: Some(vec![
+                    "Antigravity (agy) has no permission-prompt hook; pending approvals appear as working"
+                        .to_owned(),
+                ]),
+                ..all
+            },
+            AgentKind::Pi => ActivityCapabilities {
+                reason: Some(
+                    "Pi does not emit turn-completion or permission hooks (Tempest only receives session_start for resume)"
+                        .to_owned(),
+                ),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// How `tempest agent wait` ends, as a process exit code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitCode {
+    Idle = 0,
+    Error = 1,
+    NeedsInput = 2,
+    Exited = 3,
+    Unsupported = 4,
+    Message = 5,
+    Timeout = 124,
+}
+
+impl Serialize for ExitCode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(*self as u8)
+    }
+}
+
+impl<'de> Deserialize<'de> for ExitCode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match u8::deserialize(deserializer)? {
+            0 => ExitCode::Idle,
+            2 => ExitCode::NeedsInput,
+            3 => ExitCode::Exited,
+            4 => ExitCode::Unsupported,
+            5 => ExitCode::Message,
+            124 => ExitCode::Timeout,
+            _ => ExitCode::Error,
+        })
+    }
+}
+
+/// A request that could not be carried out. `status` follows HTTP's
+/// numbering (404 not found, 403 not an agent, 400 bad request), which
+/// Tempest 2's `--json` errors exposed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{message}")]
+#[serde(rename_all = "camelCase")]
+pub struct ControlError {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+    pub exit_code: ExitCode,
+}
+
+impl ControlError {
+    pub fn new(status: u16, code: &str, message: impl Into<String>) -> Self {
+        Self { status, code: code.to_owned(), message: message.into(), exit_code: ExitCode::Error }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(400, "bad_request", message)
+    }
+
+    pub fn not_found(code: &str, message: impl Into<String>) -> Self {
+        Self::new(404, code, message)
+    }
+
+    pub fn not_running() -> Self {
+        Self::new(
+            503,
+            "tempest_not_running",
+            "Could not connect to Tempest control API (is Tempest running?).",
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoInfo {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub vcs_type: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceInfo {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub repo_id: String,
+    pub repo_name: String,
+    pub repo_path: String,
+    /// The most urgent activity among its agents, or "none".
+    pub activity_state: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInfo {
+    pub id: String,
+    pub kind: AgentKind,
+    pub label: String,
+    pub workspace_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub activity_state: ActivityLabel,
+    pub activity_capabilities: ActivityCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sender_agent_id: Option<String>,
+    pub queued_message_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_typing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LaunchAgentParams {
+    pub agent: Option<AgentKind>,
+    pub prompt: Option<String>,
+    /// A workspace id, name or path; the caller's own when absent.
+    pub workspace: Option<String>,
+    pub cwd_fallback: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub plan_mode: bool,
+    pub label: Option<String>,
+    pub focus: bool,
+    /// The sending agent, for the header on the prompt.
+    pub from_agent_id: Option<String>,
+    pub no_header: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchAgentResult {
+    pub id: String,
+    pub kind: AgentKind,
+    pub label: String,
+    pub workspace_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
+    pub activity_capabilities: ActivityCapabilities,
+    pub header_attached: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CreateWorkspaceParams {
+    pub name: String,
+    pub repo: Option<String>,
+    pub caller_workspace: Option<String>,
+    pub cwd_fallback: Option<String>,
+    pub branch: Option<String>,
+    pub use_existing_branch: bool,
+    pub agent: Option<AgentKind>,
+    pub prompt: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub plan_mode: bool,
+    pub label: Option<String>,
+    pub focus: bool,
+    pub from_agent_id: Option<String>,
+    pub no_header: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorkspaceResult {
+    pub workspace: WorkspaceInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare_script_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<LaunchAgentResult>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SendMessageParams {
+    pub target_id: String,
+    pub message: String,
+    pub from_agent_id: Option<String>,
+    pub no_header: bool,
+    /// Write the text exactly: no header, no cleaning.
+    pub raw: bool,
+    /// Write at once, even into a busy agent or a permission prompt.
+    pub now: bool,
+    /// Press Enter after the text. `None` means yes.
+    pub enter: Option<bool>,
+}
+
+/// How a message reached, or will reach, its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    Immediate,
+    Queued,
+    WokeWaiter,
+    Held,
+    Manual,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessageResult {
+    pub target_id: String,
+    pub delivered: Delivery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_length: Option<usize>,
+    pub header_attached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadOutputResult {
+    pub id: String,
+    pub kind: AgentKind,
+    pub running: bool,
+    /// Where the text came from. Tempest 3 always reads the session
+    /// daemon's screen, reported as "xterm" for compatibility.
+    pub source: String,
+    pub lines: Vec<String>,
+    pub text: String,
+}
+
+/// What `agent wait` waits for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitTarget {
+    #[default]
+    Any,
+    Idle,
+    NeedsInput,
+    Exit,
+    Message,
+}
+
+impl WaitTarget {
+    /// Parse the command line's spelling, which uses a hyphen.
+    pub fn parse(text: &str) -> Option<WaitTarget> {
+        Some(match text {
+            "any" => WaitTarget::Any,
+            "idle" => WaitTarget::Idle,
+            "needs-input" | "needs_input" => WaitTarget::NeedsInput,
+            "exit" => WaitTarget::Exit,
+            "message" => WaitTarget::Message,
+            _ => return None,
+        })
+    }
+}
+
+/// A message from another agent, as handed to a waiting caller.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingMessage {
+    pub from_agent_id: String,
+    pub from_kind: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_workspace_name: Option<String>,
+    pub text: String,
+    pub received_at: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxStatus {
+    Queued,
+    Held,
+    Delivered,
+    Dismissed,
+    Failed,
+}
+
+/// A message kept in an agent's inbox, so one lost in the terminal can
+/// still be read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxMessage {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_kind: Option<AgentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_workspace_name: Option<String>,
+    pub text: String,
+    pub received_at: String,
+    pub status: InboxStatus,
+    pub delivery_method: Delivery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMessagesResult {
+    pub id: String,
+    pub kind: AgentKind,
+    pub running: bool,
+    pub queued_message_count: usize,
+    pub user_typing: bool,
+    pub messages: Vec<InboxMessage>,
+}
+
+/// How a wait ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitStatus {
+    Idle,
+    NeedsInput,
+    Exited,
+    Unsupported,
+    Message,
+    /// The slice ended with nothing to report; the client asks again.
+    Pending,
+    Timeout,
+}
+
+impl WaitStatus {
+    pub fn exit_code(self) -> ExitCode {
+        match self {
+            WaitStatus::Idle => ExitCode::Idle,
+            WaitStatus::NeedsInput => ExitCode::NeedsInput,
+            WaitStatus::Exited => ExitCode::Exited,
+            WaitStatus::Unsupported => ExitCode::Unsupported,
+            WaitStatus::Message => ExitCode::Message,
+            WaitStatus::Pending | WaitStatus::Timeout => ExitCode::Timeout,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitResult {
+    pub id: String,
+    pub kind: AgentKind,
+    pub status: WaitStatus,
+    pub exit_code: ExitCode,
+    pub activity_state: ActivityLabel,
+    pub activity_capabilities: ActivityCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<IncomingMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limitations: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhoamiResult {
+    /// `null` when the caller is not an agent tab.
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<AgentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sender_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_state: Option<ActivityLabel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_capabilities: Option<ActivityCapabilities>,
+}
+
+/// Where a running Tempest listens, as written to the discovery file that
+/// `TEMPEST_CONTROL_INFO` points at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryInfo {
+    pub socket_path: String,
+    pub token: String,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub started_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn what_can_be_observed_differs_by_agent() {
+        let claude = ActivityCapabilities::of(AgentKind::Claude, None, None);
+        assert!(claude.working && claude.idle && claude.needs_input && claude.reason.is_none());
+
+        let hookless = ActivityCapabilities::of(AgentKind::Codex, Some(false), None);
+        assert!(!hookless.working && !hookless.idle && !hookless.needs_input);
+        assert!(hookless.reason.unwrap().starts_with("Codex launched without Tempest hooks"));
+        let told = ActivityCapabilities::of(
+            AgentKind::Codex,
+            Some(false),
+            Some("codexArgs overrides Codex hooks"),
+        );
+        assert_eq!(told.reason.as_deref(), Some("codexArgs overrides Codex hooks"));
+
+        let agy = ActivityCapabilities::of(AgentKind::Antigravity, Some(true), None);
+        assert!(agy.working && agy.idle && !agy.needs_input);
+        assert_eq!(agy.limitations.unwrap().len(), 1);
+
+        // Pi reports nothing, hooks or no.
+        let pi = ActivityCapabilities::of(AgentKind::Pi, Some(true), None);
+        assert!(!pi.working && !pi.idle && !pi.needs_input && pi.reason.is_some());
+    }
+
+    #[test]
+    fn wire_names_match_tempest_2() {
+        let result = WaitResult {
+            id: "a1".into(),
+            kind: AgentKind::Antigravity,
+            status: WaitStatus::NeedsInput,
+            exit_code: WaitStatus::NeedsInput.exit_code(),
+            activity_state: ActivityLabel::NeedsInput,
+            activity_capabilities: ActivityCapabilities::of(AgentKind::Claude, None, None),
+            process_exit_code: None,
+            message: None,
+            reason: None,
+            limitations: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            json!({
+                "id": "a1",
+                "kind": "antigravity",
+                "status": "needs_input",
+                "exitCode": 2,
+                "activityState": "needs_input",
+                "activityCapabilities": { "working": true, "idle": true, "needsInput": true },
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<WaitResult>(serde_json::to_value(&result).unwrap()).unwrap(),
+            result
+        );
+
+        assert_eq!(serde_json::to_value(Delivery::WokeWaiter).unwrap(), json!("woke_waiter"));
+        assert_eq!(
+            serde_json::to_value(WhoamiResult::default()).unwrap(),
+            json!({ "agentId": null })
+        );
+        let send: SendMessageParams =
+            serde_json::from_value(json!({ "targetId": "t", "message": "hi" })).unwrap();
+        assert!(!send.raw && !send.now && send.enter.is_none());
+    }
+
+    #[test]
+    fn exit_codes() {
+        assert_eq!(WaitStatus::Timeout.exit_code() as u8, 124);
+        assert_eq!(WaitStatus::Message.exit_code() as u8, 5);
+        assert_eq!(serde_json::from_value::<ExitCode>(json!(124)).unwrap(), ExitCode::Timeout);
+        assert_eq!(serde_json::from_value::<ExitCode>(json!(77)).unwrap(), ExitCode::Error);
+        assert_eq!(WaitTarget::parse("needs-input"), Some(WaitTarget::NeedsInput));
+        assert_eq!(WaitTarget::parse("soon"), None);
+        assert_eq!(AgentKind::parse("pi"), Some(AgentKind::Pi));
+        assert_eq!(AgentKind::parse("shell"), None);
+    }
+}

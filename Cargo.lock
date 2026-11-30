@@ -7283,6 +7283,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempest-history"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "tempest-hook"
 version = "0.0.1"
 dependencies = [

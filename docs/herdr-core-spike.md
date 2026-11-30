@@ -80,3 +80,21 @@ and no viewer attached:
 - **Which session.** Development uses its own `HC_SESSION`. Whether released
   builds share the default session (so `hc ls`, the herdr TUI and phone
   clients see Tempest's agents) is a decision for cutover.
+
+## Notes for whoever touches the client
+
+Things the API docs do not make obvious, found while writing `tempest-hc`:
+
+- In framed mode events arrive on their own channel, as a stream of JSON
+  messages one per line. One frame can hold several (a status change and
+  the turn it ended arrive together) and a message may be split across
+  frames. Parse lines, not frames.
+- The sink for an attach, and the channel number for a subscription, must
+  be registered when the reply is decoded, on the reader thread. Stream
+  frames can follow the reply in the same read.
+- `terminal.kill` on a terminal started with `rm` can answer `not_found`,
+  because the record is removed before the reply is built. The kill worked.
+- The first paint begins with a cancel and a soft reset, so whatever the
+  viewer's emulator held before is replaced.
+- Tests start their own core under a scratch `XDG_STATE_HOME` in `/tmp`
+  (socket paths must be short) and stop it at the end.

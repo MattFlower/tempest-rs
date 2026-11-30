@@ -245,6 +245,12 @@ fn status_reported_from_inside_a_terminal_arrives_as_events() {
     let blocked = next("status");
     assert_eq!(blocked.data["status"]["state"], "blocked");
     assert_eq!(blocked.data["status"]["kind"], "permission");
+    // Leaving "working" ended a turn; that arrives in the same frame.
+    let turn = next("turn");
+    assert_eq!(
+        (turn.data["turn"].clone(), turn.data["state"].clone()),
+        (1.into(), "blocked".into())
+    );
 
     // The core remembers it for whoever asks later, with the turn counted.
     let now = client.get(&terminal.address).unwrap();

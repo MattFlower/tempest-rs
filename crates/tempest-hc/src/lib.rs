@@ -170,6 +170,9 @@ enum Pending {
     /// An attach, whose sink must be in place before the reply is handed
     /// back, because stream frames may follow it in the same read.
     Attach(mpsc::Sender<Result<Value, HcError>>, Box<dyn AttachSink>),
+    /// A subscription, whose event channel must be known before the reply
+    /// is handed back, for the same reason.
+    Subscribe(mpsc::Sender<Result<Value, HcError>>),
 }
 
 struct Inner {
@@ -177,6 +180,8 @@ struct Inner {
     pending: Mutex<HashMap<u64, Pending>>,
     streams: Mutex<HashMap<u32, Box<dyn AttachSink>>>,
     events: Mutex<Option<EventHandler>>,
+    /// The channel event notifications arrive on, once subscribed.
+    events_channel: AtomicU64,
     next_id: AtomicU64,
     closed: AtomicBool,
 }
@@ -192,7 +197,9 @@ impl Inner {
         for (_, pending) in self.pending.lock().drain() {
             match pending {
                 Pending::Call(reply) => drop(reply.send(Err(HcError::Disconnected))),
-                Pending::Attach(reply, _) => drop(reply.send(Err(HcError::Disconnected))),
+                Pending::Attach(reply, _) | Pending::Subscribe(reply) => {
+                    drop(reply.send(Err(HcError::Disconnected)))
+                }
             }
         }
         for (_, mut sink) in self.streams.lock().drain() {
@@ -227,6 +234,13 @@ impl Inner {
                     }
                     let _ = reply.send(result);
                 }
+                Pending::Subscribe(reply) => {
+                    if let Some(channel) = result.as_ref().ok().and_then(|r| r["channel"].as_u64())
+                    {
+                        self.events_channel.store(channel, Ordering::Release);
+                    }
+                    let _ = reply.send(result);
+                }
             }
             return;
         }
@@ -249,6 +263,7 @@ impl Inner {
     }
 
     fn read_loop(&self, mut reader: BufReader<UnixStream>) {
+        let mut events: Vec<u8> = Vec::new();
         while let Some(frame) = wire::read_frame(&mut reader) {
             match (frame.channel, frame.kind) {
                 (0, DATA) => {
@@ -257,7 +272,18 @@ impl Inner {
                     }
                 }
                 (channel, DATA) => {
-                    if let Some(sink) = self.streams.lock().get_mut(&channel) {
+                    if channel as u64 == self.events_channel.load(Ordering::Acquire) {
+                        // In framed mode, events have a channel of their own:
+                        // a stream of JSON messages, one per line. A frame may
+                        // hold several, or end part-way through one.
+                        events.extend_from_slice(&frame.payload);
+                        while let Some(end) = events.iter().position(|&byte| byte == b'\n') {
+                            let line: Vec<u8> = events.drain(..=end).collect();
+                            if let Ok(message) = serde_json::from_slice(&line) {
+                                self.handle_message(message);
+                            }
+                        }
+                    } else if let Some(sink) = self.streams.lock().get_mut(&channel) {
                         sink.data(&frame.payload);
                     }
                     // Tell the core these bytes are consumed, so it keeps sending.
@@ -369,6 +395,7 @@ impl HcClient {
             pending: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             events: Mutex::new(None),
+            events_channel: AtomicU64::new(u64::MAX),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
         });
@@ -457,7 +484,12 @@ impl HcClient {
 
     /// End a terminal's program.
     pub fn kill(&self, terminal: &str) -> Result<(), HcError> {
-        self.call("terminal.kill", json!({ "terminal": terminal })).map(drop)
+        // A terminal that is already gone counts as done: ours are removed
+        // the moment they exit, which can beat the reply.
+        match self.call("terminal.kill", json!({ "terminal": terminal })) {
+            Err(error) if error.kind() != Some("not_found") => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// Set labels; an empty value removes one.
@@ -497,7 +529,8 @@ impl HcClient {
         handler: impl FnMut(HcNotice) + Send + 'static,
     ) -> Result<Vec<HcTerminal>, HcError> {
         *self.inner.events.lock() = Some(Box::new(handler));
-        let result = self.call("events.subscribe", json!({ "labels": labels }))?;
+        let result =
+            self.start_call("events.subscribe", json!({ "labels": labels }), Pending::Subscribe)?;
         let terminals =
             result.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
         Ok(terminals.into_iter().filter_map(|terminal| Self::terminal(terminal).ok()).collect())

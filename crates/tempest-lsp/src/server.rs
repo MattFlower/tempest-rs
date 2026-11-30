@@ -1,0 +1,543 @@
+//! One running language server: the process, the handshake, and requests
+//! and notifications over its standard input and output.
+//!
+//! Everything here blocks or runs on its own threads, so call it from a
+//! background executor, never from the UI thread.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::jsonrpc::{self, Decoder, Kind};
+
+/// Where a server is in its life. The names are the ones the UI shows and
+/// Tempest 2 used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Being downloaded or built; no process yet.
+    Installing,
+    /// Spawned, waiting for the answer to `initialize`.
+    Starting,
+    Ready,
+    /// Ready, and busy indexing the project.
+    Indexing,
+    /// Crashed, or failed to install or initialize. Can be retried.
+    Error,
+    /// Stopped on purpose.
+    Stopped,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Installing => "installing",
+            Status::Starting => "starting",
+            Status::Ready => "ready",
+            Status::Indexing => "indexing",
+            Status::Error => "error",
+            Status::Stopped => "stopped",
+        }
+    }
+}
+
+/// What to run and what to tell it about the project.
+#[derive(Clone, Debug, Default)]
+pub struct SpawnConfig {
+    /// The recipe's name, for messages: "rust-analyzer".
+    pub name: String,
+    /// Program and arguments.
+    pub command: Vec<String>,
+    /// The workspace, as a `file://` URI.
+    pub root_uri: String,
+    /// The last component of the workspace's path.
+    pub workspace_folder_name: String,
+    /// The language this process serves.
+    pub language_id: String,
+    pub env: BTreeMap<String, String>,
+    /// The `PATH` to give the server, so it finds the user's toolchains.
+    pub search_path: Option<String>,
+}
+
+/// What a server tells its owner. Called on the server's reader threads,
+/// so each must return quickly.
+pub trait Events: Send + Sync + 'static {
+    fn status(&self, status: Status, error: Option<String>);
+    /// `textDocument/publishDiagnostics`: the document and its diagnostics,
+    /// as the server sent them.
+    fn diagnostics(&self, uri: String, diagnostics: Value);
+    /// A line the server logged.
+    fn log(&self, _line: &str) {}
+}
+
+/// Why a request got no result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestError {
+    /// The server is not running, or stopped before answering.
+    NotRunning(String),
+    /// The server answered with an error.
+    Refused {
+        code: i64,
+        message: String,
+    },
+    TimedOut,
+    Cancelled,
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RequestError::NotRunning(why) => f.write_str(why),
+            RequestError::Refused { code, message } => write!(f, "{code}: {message}"),
+            RequestError::TimedOut => f.write_str("the language server did not answer in time"),
+            RequestError::Cancelled => f.write_str("cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {}
+
+type Answer = Result<Value, RequestError>;
+
+/// How many log lines are kept for the status popover.
+const LOG_LIMIT: usize = 200;
+/// A server that cannot answer `initialize` in this long is not coming up.
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct Inner {
+    name: String,
+    events: Box<dyn Events>,
+    stdin: Mutex<Option<ChildStdin>>,
+    child: Mutex<Option<Child>>,
+    pid: Option<u32>,
+    next_id: AtomicI64,
+    pending: Mutex<HashMap<i64, mpsc::Sender<Answer>>>,
+    capabilities: Mutex<Option<Value>>,
+    status: Mutex<Status>,
+    log: Mutex<VecDeque<String>>,
+}
+
+impl Inner {
+    fn set_status(&self, status: Status, error: Option<String>) {
+        {
+            let mut current = self.status.lock().unwrap();
+            if *current == status {
+                return;
+            }
+            *current = status;
+        }
+        self.events.status(status, error);
+    }
+
+    fn append_log(&self, line: &str) {
+        {
+            let mut log = self.log.lock().unwrap();
+            log.push_back(line.to_owned());
+            while log.len() > LOG_LIMIT {
+                log.pop_front();
+            }
+        }
+        self.events.log(line);
+    }
+
+    fn write(&self, message: &Value) -> Result<(), RequestError> {
+        let mut stdin = self.stdin.lock().unwrap();
+        let Some(pipe) = stdin.as_mut() else {
+            return Err(RequestError::NotRunning("Server not started".into()));
+        };
+        pipe.write_all(&jsonrpc::encode(message)).and_then(|()| pipe.flush()).map_err(|error| {
+            RequestError::NotRunning(format!("{} is not running: {error}", self.name))
+        })
+    }
+
+    fn dispatch(&self, message: Value) {
+        match jsonrpc::kind(&message) {
+            Kind::Response => {
+                let Some(id) = message["id"].as_i64() else {
+                    return;
+                };
+                let Some(waiter) = self.pending.lock().unwrap().remove(&id) else {
+                    return;
+                };
+                let answer = match message.get("error").filter(|error| !error.is_null()) {
+                    Some(error) => Err(RequestError::Refused {
+                        code: error["code"].as_i64().unwrap_or(0),
+                        message: error["message"].as_str().unwrap_or_default().to_owned(),
+                    }),
+                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                let _ = waiter.send(answer);
+            }
+            Kind::Notification => self.notification(&message),
+            // The server asks something of the client. Nothing here needs a
+            // real answer, but a server left without one can wait for ever.
+            Kind::Request => {
+                let result = match message["method"].as_str() {
+                    // One (empty) setting per item asked about.
+                    Some("workspace/configuration") => {
+                        let asked = message["params"]["items"].as_array().map_or(0, Vec::len);
+                        Value::Array(vec![Value::Null; asked])
+                    }
+                    _ => Value::Null,
+                };
+                let _ =
+                    self.write(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": result }));
+            }
+            Kind::Other => {}
+        }
+    }
+
+    fn notification(&self, message: &Value) {
+        let params = &message["params"];
+        match message["method"].as_str().unwrap_or_default() {
+            "textDocument/publishDiagnostics" => {
+                if let Some(uri) = params["uri"].as_str() {
+                    let diagnostics = match &params["diagnostics"] {
+                        Value::Array(list) => Value::Array(list.clone()),
+                        _ => Value::Array(Vec::new()),
+                    };
+                    self.events.diagnostics(uri.to_owned(), diagnostics);
+                }
+            }
+            method @ ("window/logMessage" | "window/showMessage") => {
+                if let Some(text) = params["message"].as_str() {
+                    self.append_log(&format!("[{method}] {text}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The process is gone: nobody waiting will get an answer.
+    fn exited(&self, code: Option<i32>) {
+        *self.stdin.lock().unwrap() = None;
+        let code = code.map_or("unknown".to_owned(), |code| code.to_string());
+        let waiting: Vec<_> = self.pending.lock().unwrap().drain().collect();
+        for (_, waiter) in waiting {
+            let _ = waiter
+                .send(Err(RequestError::NotRunning(format!("Server exited with code {code}"))));
+        }
+        if *self.status.lock().unwrap() != Status::Stopped {
+            self.set_status(
+                Status::Error,
+                Some(format!("Server exited unexpectedly (code {code})")),
+            );
+        }
+    }
+}
+
+/// A request that has been sent and not yet answered.
+pub struct Request {
+    inner: Arc<Inner>,
+    id: i64,
+    answer: mpsc::Receiver<Answer>,
+}
+
+impl Request {
+    /// Wait for the answer. One that does not come in time is cancelled.
+    pub fn wait(self, timeout: Duration) -> Answer {
+        match self.answer.recv_timeout(timeout) {
+            Ok(answer) => answer,
+            Err(RecvTimeoutError::Timeout) => {
+                self.cancel();
+                Err(RequestError::TimedOut)
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(RequestError::Cancelled),
+        }
+    }
+
+    /// Give up on the answer and tell the server to stop working on it.
+    /// Worth doing for completions, which are asked for on every keystroke.
+    pub fn cancel(&self) {
+        if self.inner.pending.lock().unwrap().remove(&self.id).is_some() {
+            let _ = self.inner.write(
+                &json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": self.id } }),
+            );
+        }
+    }
+}
+
+/// A handle to a running server. Clones share the one process.
+#[derive(Clone)]
+pub struct ServerProcess {
+    inner: Arc<Inner>,
+}
+
+impl ServerProcess {
+    /// Spawn the server and run the `initialize` handshake. Returns once the
+    /// server is ready for documents.
+    pub fn start(config: SpawnConfig, events: Box<dyn Events>) -> Result<ServerProcess, String> {
+        let name = config.name.clone();
+        let fail = |events: &dyn Events, message: String| {
+            events.status(Status::Error, Some(message.clone()));
+            Err(message)
+        };
+        events.status(Status::Starting, None);
+        let Some((program, arguments)) = config.command.split_first() else {
+            return fail(events.as_ref(), format!("Failed to spawn {name}: no command"));
+        };
+        let mut command = Command::new(program);
+        command
+            .args(arguments)
+            .envs(&config.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(search_path) = &config.search_path {
+            command.env("PATH", search_path);
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return fail(events.as_ref(), format!("Failed to spawn {name}: {error}")),
+        };
+        let (stdin, stdout, stderr) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let inner = Arc::new(Inner {
+            name: name.clone(),
+            events,
+            stdin: Mutex::new(stdin),
+            pid: Some(child.id()),
+            child: Mutex::new(Some(child)),
+            next_id: AtomicI64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            capabilities: Mutex::new(None),
+            status: Mutex::new(Status::Starting),
+            log: Mutex::new(VecDeque::new()),
+        });
+
+        if let Some(stderr) = stderr {
+            let inner = inner.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let line = line.trim_end();
+                    if !line.is_empty() {
+                        inner.append_log(line);
+                    }
+                }
+            });
+        }
+        if let Some(mut stdout) = stdout {
+            let inner = inner.clone();
+            std::thread::spawn(move || {
+                let mut decoder = Decoder::new();
+                let mut chunk = [0u8; 64 * 1024];
+                loop {
+                    match stdout.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            for message in decoder.push(&chunk[..read]) {
+                                inner.dispatch(message);
+                            }
+                        }
+                        Err(error) => {
+                            inner.append_log(&format!("stdout read error: {error}"));
+                            break;
+                        }
+                    }
+                }
+                // Output closed: the process is finishing. Reap it.
+                let child = inner.child.lock().unwrap().take();
+                let code =
+                    child.and_then(|mut child| child.wait().ok()).and_then(|status| status.code());
+                inner.exited(code);
+            });
+        }
+
+        let server = ServerProcess { inner };
+        let initialize = json!({
+            "processId": std::process::id(),
+            "clientInfo": { "name": "tempest", "version": "1.0" },
+            "locale": "en",
+            "rootUri": config.root_uri,
+            "capabilities": client_capabilities(),
+            "workspaceFolders": [{ "uri": config.root_uri, "name": config.workspace_folder_name }],
+            "initializationOptions": initialization_options(),
+        });
+        match server
+            .request("initialize", initialize)
+            .and_then(|request| request.wait(INITIALIZE_TIMEOUT))
+        {
+            Ok(result) => {
+                let capabilities = result.get("capabilities").cloned().unwrap_or_else(|| json!({}));
+                *server.inner.capabilities.lock().unwrap() = Some(capabilities);
+                server.notify("initialized", json!({}));
+                server.inner.set_status(Status::Ready, None);
+                Ok(server)
+            }
+            Err(error) => {
+                let message = format!("{name} failed to initialize: {error}");
+                server.kill();
+                server.inner.set_status(Status::Error, Some(message.clone()));
+                Err(message)
+            }
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        *self.inner.status.lock().unwrap()
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.inner.pid
+    }
+
+    /// What the server said it can do, from its answer to `initialize`.
+    pub fn capabilities(&self) -> Option<Value> {
+        self.inner.capabilities.lock().unwrap().clone()
+    }
+
+    pub fn log_lines(&self) -> Vec<String> {
+        self.inner.log.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Send a request. The answer is collected with [`Request::wait`].
+    pub fn request(&self, method: &str, params: Value) -> Result<Request, RequestError> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, answer) = mpsc::channel();
+        self.inner.pending.lock().unwrap().insert(id, sender);
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        if let Err(error) = self.inner.write(&message) {
+            self.inner.pending.lock().unwrap().remove(&id);
+            return Err(error);
+        }
+        Ok(Request { inner: self.inner.clone(), id, answer })
+    }
+
+    /// Send a request and wait for its answer.
+    pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Answer {
+        self.request(method, params)?.wait(timeout)
+    }
+
+    pub fn notify(&self, method: &str, params: Value) {
+        let _ = self.inner.write(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+    }
+
+    fn kill(&self) {
+        if let Some(child) = self.inner.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Shut the server down as the protocol asks: `shutdown`, then `exit`.
+    /// One that does not go is killed.
+    pub fn stop(&self) {
+        // First, so the exit that follows is not taken for a crash.
+        self.inner.set_status(Status::Stopped, None);
+        let _ = self.call("shutdown", Value::Null, Duration::from_millis(1500));
+        self.notify("exit", Value::Null);
+        let server = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            server.kill();
+        });
+    }
+}
+
+/// What the client can do. Beyond listing features, this shapes answers:
+/// hierarchical document symbols, rename preparation, snippet completions.
+/// Features Tempest does not use are left out, so servers do not compute
+/// what would be thrown away.
+fn client_capabilities() -> Value {
+    json!({
+        "textDocument": {
+            "synchronization": {
+                "dynamicRegistration": false, "willSave": false, "willSaveWaitUntil": false, "didSave": false,
+            },
+            "hover": { "dynamicRegistration": false, "contentFormat": ["markdown", "plaintext"] },
+            "definition": { "dynamicRegistration": false, "linkSupport": false },
+            "publishDiagnostics": { "relatedInformation": true, "versionSupport": false },
+            "completion": {
+                "dynamicRegistration": false,
+                "contextSupport": true,
+                "completionItem": {
+                    "snippetSupport": true,
+                    "commitCharactersSupport": false,
+                    "documentationFormat": ["markdown", "plaintext"],
+                    "deprecatedSupport": true,
+                    "insertReplaceSupport": false,
+                    "resolveSupport": { "properties": ["documentation", "detail"] },
+                    "insertTextModeSupport": { "valueSet": [1] },
+                },
+            },
+            "references": { "dynamicRegistration": false },
+            "documentSymbol": {
+                "dynamicRegistration": false,
+                "hierarchicalDocumentSymbolSupport": true,
+                "symbolKind": { "valueSet": (1..=26).collect::<Vec<u8>>() },
+            },
+            "rename": {
+                "dynamicRegistration": false,
+                "prepareSupport": true,
+                "prepareSupportDefaultBehavior": 1,
+                "honorsChangeAnnotations": false,
+            },
+            "signatureHelp": {
+                "dynamicRegistration": false,
+                "signatureInformation": {
+                    "documentationFormat": ["markdown", "plaintext"],
+                    "parameterInformation": { "labelOffsetSupport": true },
+                    "activeParameterSupport": true,
+                },
+                "contextSupport": true,
+            },
+            "inlayHint": { "dynamicRegistration": false, "resolveSupport": { "properties": [] } },
+            "codeAction": {
+                "dynamicRegistration": false,
+                "codeActionLiteralSupport": {
+                    "codeActionKind": {
+                        "valueSet": [
+                            "", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                            "refactor.rewrite", "source", "source.organizeImports", "source.fixAll",
+                        ],
+                    },
+                },
+                "isPreferredSupport": true,
+                "disabledSupport": false,
+                "dataSupport": false,
+                "resolveSupport": { "properties": [] },
+                "honorsChangeAnnotations": false,
+            },
+            "executeCommand": { "dynamicRegistration": false },
+            "formatting": { "dynamicRegistration": false },
+            "rangeFormatting": { "dynamicRegistration": false },
+        },
+        "workspace": {
+            "workspaceFolders": true,
+            "configuration": false,
+            "workspaceEdit": {
+                "documentChanges": true,
+                "resourceOperations": ["create", "rename", "delete"],
+                "failureHandling": "abort",
+            },
+        },
+    })
+}
+
+/// Options for the TypeScript server; others ignore what they do not know.
+fn initialization_options() -> Value {
+    json!({
+        "hostInfo": "tempest",
+        "disableAutomaticTypingAcquisition": true,
+        "tsserver": { "useSyntaxServer": "never" },
+        "preferences": {
+            "providePrefixAndSuffixTextForRename": true,
+            "allowRenameOfImportPath": true,
+            "includeCompletionsForModuleExports": true,
+            "includeCompletionsWithInsertText": true,
+            "includeAutomaticOptionalChainCompletions": true,
+            "includeCompletionsWithSnippetText": true,
+            "includeInlayParameterNameHints": "literals",
+            "includeInlayParameterNameHintsWhenArgumentMatchesName": false,
+            "includeInlayFunctionParameterTypeHints": true,
+            "includeInlayVariableTypeHints": false,
+            "includeInlayPropertyDeclarationTypeHints": false,
+            "includeInlayFunctionLikeReturnTypeHints": true,
+            "includeInlayEnumMemberValueHints": true,
+        },
+    })
+}

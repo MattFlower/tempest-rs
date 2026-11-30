@@ -58,7 +58,7 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `components/footer/`, `usage/`, `src/bun/usage/` | | 6 | not started |
 | `components/browser/`, `src/bun/browser/` | | 7 | not started |
 | `components/markdown/`, `src/bun/markdown/`, `mcp/mermaid-html-builder.ts`, `components/image/` | | 7 | not started |
-| `src/bun/vcs/git-commit-provider.ts`, `jj-commit-provider.ts`, `shared.ts` (language map), `components/vcs/` | | 8 | not started |
+| `src/bun/vcs/git-commit-provider.ts`, `jj-commit-provider.ts`, `shared.ts` (language map), `components/vcs/` | `tempest-core::vcs::git_changes` | 8 | in progress. Done: the Git backend (status, stage/unstage, revert, commit/amend, push, file diffs, recent commits, the since-trunk and single-commit scopes, branches and remotes, pull/fetch/merge/rebase), tested against real repositories. Languages come from `tempest-core::files`. Not yet: the jj backend, and the views |
 | `src/bun/ai-context/`, `components/ai-context/` | | 8 | not started |
 | `src/bun/session-insights/`, `components/session-panel/` | | 8 | not started |
 | `src/bun/history/`, `components/history/` | | 9 | not started |

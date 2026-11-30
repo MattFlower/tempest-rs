@@ -1,0 +1,810 @@
+//! Git, for the VCS view: what has changed, staging and committing it,
+//! looking at earlier commits, and moving work between branches.
+//!
+//! Every function runs `git` and blocks.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use super::{Tool, VcsError};
+use crate::files::infer_language;
+use crate::pane::DiffScope;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeType {
+    Added,
+    Deleted,
+    Modified,
+    Renamed,
+    Copied,
+    Untracked,
+}
+
+/// One change to one file. A file changed both in the index and in the
+/// working tree appears twice, once staged and once not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEntry {
+    pub path: String,
+    /// Where a renamed file came from.
+    pub old_path: Option<String>,
+    pub change_type: ChangeType,
+    pub staged: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    pub branch: String,
+    pub files: Vec<FileEntry>,
+    /// Commits here that the upstream lacks, and the reverse.
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+/// The two sides of a file's diff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileDiff {
+    pub original_content: String,
+    pub modified_content: String,
+    pub file_path: String,
+    pub language: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitEntry {
+    /// The abbreviated hash.
+    pub hash: String,
+    pub full_hash: String,
+    pub message: String,
+    pub author: String,
+    /// As git words it: "3 hours ago".
+    pub date: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchInfo {
+    pub name: String,
+    pub is_remote: bool,
+    pub remote: Option<String>,
+    pub is_current: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchList {
+    pub branches: Vec<BranchInfo>,
+    /// `None` with a detached HEAD.
+    pub current: Option<String>,
+    pub remotes: Vec<String>,
+}
+
+fn change_type(status: char) -> ChangeType {
+    match status {
+        'A' => ChangeType::Added,
+        'D' => ChangeType::Deleted,
+        'R' => ChangeType::Renamed,
+        'C' => ChangeType::Copied,
+        _ => ChangeType::Modified,
+    }
+}
+
+/// The path that follows `fields` space-separated fields. Paths may hold
+/// spaces themselves, so the line cannot simply be split.
+fn after_fields(line: &str, fields: usize) -> &str {
+    line.splitn(fields + 1, ' ').nth(fields).unwrap_or_default()
+}
+
+/// Read `git status --porcelain=v2 --branch`.
+pub fn parse_status(output: &str) -> Status {
+    let mut status = Status::default();
+    let entry =
+        |path: &str, old_path: Option<&str>, change_type: ChangeType, staged: bool| FileEntry {
+            path: path.to_owned(),
+            old_path: old_path.map(str::to_owned),
+            change_type,
+            staged,
+        };
+    for line in output.lines().filter(|line| !line.is_empty()) {
+        if let Some(head) = line.strip_prefix("# branch.head ") {
+            status.branch = head.to_owned();
+        } else if let Some(counts) = line.strip_prefix("# branch.ab ") {
+            // "+2 -1"
+            let mut counts = counts.split(' ');
+            let number = |text: Option<&str>| {
+                text.and_then(|text| text.get(1..))
+                    .and_then(|digits| digits.parse().ok())
+                    .unwrap_or(0)
+            };
+            status.ahead = number(counts.next());
+            status.behind = number(counts.next());
+        } else if line.starts_with("# ") {
+            continue;
+        } else if line.starts_with("1 ") || line.starts_with("2 ") {
+            // 1 XY sub mH mI mW hH hI path
+            // 2 XY sub mH mI mW hH hI X<score> path<TAB>origPath
+            let renamed = line.starts_with("2 ");
+            let (entry_part, old_path) = match line.split_once('\t') {
+                Some((before, after)) if renamed => (before, Some(after)),
+                _ => (line, None),
+            };
+            let mut flags = entry_part.split(' ').nth(1).unwrap_or("..").chars();
+            let (index, worktree) = (flags.next().unwrap_or('.'), flags.next().unwrap_or('.'));
+            let path = after_fields(entry_part, if renamed { 9 } else { 8 });
+            for (flag, staged) in [(index, true), (worktree, false)] {
+                if flag != '.' && flag != '?' {
+                    let kind = if renamed { ChangeType::Renamed } else { change_type(flag) };
+                    status.files.push(entry(path, old_path, kind, staged));
+                }
+            }
+        } else if line.starts_with("u ") {
+            // Unmerged: u XY sub m1 m2 m3 hH hI hW path
+            status.files.push(entry(after_fields(line, 10), None, ChangeType::Modified, false));
+        } else if let Some(path) = line.strip_prefix("? ") {
+            status.files.push(entry(path, None, ChangeType::Untracked, false));
+        }
+    }
+    status
+}
+
+/// A file changed between two commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub change_type: ChangeType,
+}
+
+/// Read `--name-status` output: `M\tpath`, `R100\told\tnew`.
+pub fn parse_name_status(output: &str) -> Vec<ScopedFile> {
+    output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let (code, first) = (parts.next()?, parts.next()?);
+            let flag = code.chars().next().unwrap_or('M');
+            Some(if matches!(flag, 'R' | 'C') {
+                ScopedFile {
+                    path: parts.next().unwrap_or(first).to_owned(),
+                    old_path: Some(first.to_owned()),
+                    change_type: change_type(flag),
+                }
+            } else {
+                ScopedFile {
+                    path: first.to_owned(),
+                    old_path: None,
+                    change_type: change_type(flag),
+                }
+            })
+        })
+        .collect()
+}
+
+/// The result of an operation that reports rather than fails: a pull, a
+/// merge, a rebase. `Err` carries what git said went wrong.
+pub type OpResult = Result<String, String>;
+
+/// Git for one working copy.
+pub struct GitChanges<'a> {
+    tool: &'a Tool,
+    workspace: &'a Path,
+}
+
+impl<'a> GitChanges<'a> {
+    pub fn new(tool: &'a Tool, workspace: &'a Path) -> Self {
+        Self { tool, workspace }
+    }
+
+    fn output(&self, args: &[&str]) -> Result<super::Output, VcsError> {
+        let mut full = vec!["-c", "color.ui=never"];
+        full.extend_from_slice(args);
+        self.tool.output(&full, self.workspace)
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, VcsError> {
+        let output = self.output(args)?;
+        if output.code != 0 {
+            return Err(VcsError::new(format!(
+                "git {} failed (exit {}): {}",
+                args.join(" "),
+                output.code,
+                output.stderr
+            )));
+        }
+        Ok(output.stdout)
+    }
+
+    /// Run something whose failure is a message for the user, not an error.
+    fn op(&self, args: &[&str], fallback: &str, both_streams: bool) -> OpResult {
+        let output = self.output(args).map_err(|error| error.0)?;
+        let (stdout, stderr) = (output.stdout.trim(), output.stderr.trim());
+        if output.code != 0 {
+            let said = [stderr, stdout].into_iter().find(|text| !text.is_empty());
+            return Err(said.unwrap_or(fallback).to_owned());
+        }
+        Ok(if both_streams {
+            format!("{}{}", output.stdout, output.stderr).trim().to_owned()
+        } else {
+            stdout.to_owned()
+        })
+    }
+
+    pub fn status(&self) -> Result<Status, VcsError> {
+        self.run(&["status", "--porcelain=v2", "--branch", "--untracked-files=all"])
+            .map(|out| parse_status(&out))
+    }
+
+    fn with_paths(&self, args: &[&str], paths: &[String]) -> Result<(), VcsError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut full: Vec<&str> = args.to_vec();
+        full.push("--");
+        full.extend(paths.iter().map(String::as_str));
+        self.run(&full).map(|_| ())
+    }
+
+    pub fn stage(&self, paths: &[String]) -> Result<(), VcsError> {
+        self.with_paths(&["add"], paths)
+    }
+
+    pub fn unstage(&self, paths: &[String]) -> Result<(), VcsError> {
+        self.with_paths(&["restore", "--staged"], paths)
+    }
+
+    pub fn stage_all(&self) -> Result<(), VcsError> {
+        self.run(&["add", "-A"]).map(|_| ())
+    }
+
+    pub fn unstage_all(&self) -> Result<(), VcsError> {
+        self.run(&["reset", "HEAD"]).map(|_| ())
+    }
+
+    /// Throw away the changes to these files: staged ones are unstaged,
+    /// tracked ones go back to the last commit, new ones are deleted.
+    pub fn revert(&self, paths: &[String]) -> Result<(), VcsError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let status = self.status()?;
+        let mut by_path: BTreeMap<&str, Vec<&FileEntry>> = BTreeMap::new();
+        for file in &status.files {
+            by_path.entry(file.path.as_str()).or_default().push(file);
+        }
+        let (mut staged, mut tracked, mut untracked) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for path in paths {
+            let Some(entries) = by_path.get(path.as_str()) else {
+                continue;
+            };
+            if entries.iter().any(|entry| entry.staged) {
+                staged.insert(path.clone());
+            }
+            if entries.iter().any(|entry| entry.change_type != ChangeType::Untracked) {
+                tracked.insert(path.clone());
+            } else {
+                untracked.insert(path.clone());
+            }
+        }
+        let list = |set: BTreeSet<String>| set.into_iter().collect::<Vec<_>>();
+        self.with_paths(&["restore", "--staged"], &list(staged))?;
+        // A file added and never committed has nothing to go back to.
+        let (committed, added): (Vec<String>, Vec<String>) =
+            list(tracked).into_iter().partition(|path| {
+                self.output(&["cat-file", "-e", &format!("HEAD:{path}")])
+                    .is_ok_and(|out| out.code == 0)
+            });
+        self.with_paths(&["checkout", "HEAD"], &committed)?;
+        for path in untracked.iter().chain(&added) {
+            let _ = std::fs::remove_file(self.workspace.join(path));
+        }
+        Ok(())
+    }
+
+    /// Commit what is staged. Returns the new commit's abbreviated hash.
+    pub fn commit(&self, message: &str, amend: bool) -> Result<Option<String>, String> {
+        let mut args = vec!["commit", "-m", message];
+        if amend {
+            args.push("--amend");
+        }
+        let output = self.output(&args).map_err(|error| error.0)?;
+        if output.code != 0 {
+            let said = [output.stderr.trim(), output.stdout.trim()]
+                .into_iter()
+                .find(|text| !text.is_empty());
+            return Err(said.unwrap_or("Commit failed").to_owned());
+        }
+        // "[main 1a2b3c4] message" or "[main (root-commit) 1a2b3c4] message"
+        let hash = output.stdout.lines().next().and_then(|line| {
+            let inside = line.strip_prefix('[')?.split(']').next()?;
+            let hash = inside.rsplit(' ').next()?;
+            hash.chars().all(|c| c.is_ascii_hexdigit()).then(|| hash.to_owned())
+        });
+        Ok(hash)
+    }
+
+    /// Push the current branch, setting its upstream if it has none.
+    pub fn push(&self) -> OpResult {
+        let first = self.op(&["push"], "Push failed", true);
+        if first.is_ok() {
+            return first;
+        }
+        let branch = self.run(&["rev-parse", "--abbrev-ref", "HEAD"]).map_err(|error| error.0)?;
+        self.op(&["push", "--set-upstream", "origin", branch.trim()], "Push failed", true)
+            .map_err(|second| if second == "Push failed" { first.unwrap_err() } else { second })
+    }
+
+    fn show(&self, spec: &str) -> String {
+        self.run(&["show", spec]).unwrap_or_default()
+    }
+
+    fn diff_of(&self, file_path: &str, original: String, modified: String) -> FileDiff {
+        FileDiff {
+            original_content: original,
+            modified_content: modified,
+            file_path: file_path.to_owned(),
+            language: infer_language(file_path),
+        }
+    }
+
+    /// A file's two sides: for a staged change, the last commit against
+    /// the index; otherwise the index (or last commit) against the file.
+    pub fn file_diff(&self, file_path: &str, staged: bool) -> FileDiff {
+        if staged {
+            let (original, modified) =
+                (self.show(&format!("HEAD:{file_path}")), self.show(&format!(":{file_path}")));
+            return self.diff_of(file_path, original, modified);
+        }
+        let modified = std::fs::read_to_string(self.workspace.join(file_path)).unwrap_or_default();
+        let original = self
+            .run(&["show", &format!(":{file_path}")])
+            .or_else(|_| self.run(&["show", &format!("HEAD:{file_path}")]))
+            .unwrap_or_default();
+        self.diff_of(file_path, original, modified)
+    }
+
+    /// The most recent commits, newest first, and the current branch.
+    pub fn recent_commits(&self, count: usize) -> Result<(Vec<CommitEntry>, String), VcsError> {
+        let log = self.run(&[
+            "log",
+            "--pretty=format:%h%x00%H%x00%s%x00%an%x00%ar",
+            "-n",
+            &count.to_string(),
+        ])?;
+        let commits = log
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split('\0').map(str::to_owned);
+                Some(CommitEntry {
+                    hash: parts.next()?,
+                    full_hash: parts.next()?,
+                    message: parts.next()?,
+                    author: parts.next()?,
+                    date: parts.next()?,
+                })
+            })
+            .collect();
+        let branch = self.run(&["rev-parse", "--abbrev-ref", "HEAD"])?;
+        Ok((commits, branch.trim().to_owned()))
+    }
+
+    /// `main` if there is such a branch, else `master`.
+    fn base_branch(&self) -> &'static str {
+        match self.output(&["rev-parse", "--verify", "main"]) {
+            Ok(output) if output.code == 0 => "main",
+            _ => "master",
+        }
+    }
+
+    fn merge_base(&self, base: &str) -> Result<String, VcsError> {
+        self.run(&["merge-base", "HEAD", base]).map(|out| out.trim().to_owned())
+    }
+
+    /// The files changed in a scope, and a line describing it. The
+    /// working copy's own changes come from [`GitChanges::status`].
+    pub fn scoped_files(
+        &self,
+        scope: DiffScope,
+        commit: Option<&str>,
+    ) -> Result<(Vec<ScopedFile>, String), VcsError> {
+        match (scope, commit) {
+            (DiffScope::SingleCommit, Some(commit)) => {
+                let files =
+                    self.run(&["diff-tree", "--no-commit-id", "-r", "--name-status", commit])?;
+                let summary = self.run(&["log", "--format=%h — %s", "-n", "1", commit])?;
+                Ok((parse_name_status(&files), summary.trim().to_owned()))
+            }
+            (DiffScope::SinceTrunk, _) => {
+                let base = self.base_branch();
+                let range = format!("{}..HEAD", self.merge_base(base)?);
+                let files = self.run(&["diff", "--name-status", &range])?;
+                let count: u32 =
+                    self.run(&["rev-list", "--count", &range])?.trim().parse().unwrap_or(0);
+                let plural = if count == 1 { "" } else { "s" };
+                Ok((parse_name_status(&files), format!("{count} commit{plural} since {base}")))
+            }
+            _ => Ok((Vec::new(), String::new())),
+        }
+    }
+
+    /// A file's two sides within a scope.
+    pub fn scoped_file_diff(
+        &self,
+        scope: DiffScope,
+        file_path: &str,
+        commit: Option<&str>,
+    ) -> FileDiff {
+        let (original, modified) = match (scope, commit) {
+            (DiffScope::SingleCommit, Some(commit)) => (
+                self.show(&format!("{commit}~1:{file_path}")),
+                self.show(&format!("{commit}:{file_path}")),
+            ),
+            (DiffScope::SinceTrunk, _) => match self.merge_base(self.base_branch()) {
+                Ok(base) => (
+                    self.show(&format!("{base}:{file_path}")),
+                    self.show(&format!("HEAD:{file_path}")),
+                ),
+                Err(_) => (String::new(), String::new()),
+            },
+            _ => (String::new(), String::new()),
+        };
+        self.diff_of(file_path, original, modified)
+    }
+
+    /// Local branches, then remote ones, each by name.
+    pub fn branches(&self) -> Result<BranchList, VcsError> {
+        let remotes: Vec<String> = self
+            .run(&["remote"])?
+            .lines()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let current = match self.output(&["rev-parse", "--abbrev-ref", "HEAD"]) {
+            Ok(output) if output.code == 0 && output.stdout.trim() != "HEAD" => {
+                Some(output.stdout.trim().to_owned())
+            }
+            _ => None,
+        };
+        // Full names, so a branch called like a remote is not taken for one.
+        let refs =
+            self.run(&["for-each-ref", "--format=%(refname)", "refs/heads/", "refs/remotes/"])?;
+        let mut branches: Vec<BranchInfo> = refs
+            .lines()
+            .filter_map(|full| {
+                if let Some(name) = full.trim().strip_prefix("refs/heads/") {
+                    return Some(BranchInfo {
+                        name: name.to_owned(),
+                        is_remote: false,
+                        remote: None,
+                        is_current: current.as_deref() == Some(name),
+                    });
+                }
+                let name = full.trim().strip_prefix("refs/remotes/")?;
+                if name.ends_with("/HEAD") {
+                    return None;
+                }
+                let remote =
+                    remotes.iter().find(|remote| name.starts_with(&format!("{remote}/")))?;
+                Some(BranchInfo {
+                    name: name.to_owned(),
+                    is_remote: true,
+                    remote: Some(remote.clone()),
+                    is_current: false,
+                })
+            })
+            .collect();
+        branches.sort_by(|a, b| (a.is_remote, &a.name).cmp(&(b.is_remote, &b.name)));
+        Ok(BranchList { branches, current, remotes })
+    }
+
+    pub fn pull(&self) -> OpResult {
+        self.op(&["pull"], "Pull failed", false)
+    }
+
+    pub fn fetch_all(&self) -> OpResult {
+        self.op(&["fetch", "--all", "--prune"], "Fetch failed", true)
+    }
+
+    pub fn push_branch(&self, branch: &str, remote: &str) -> OpResult {
+        self.op(&["push", "--set-upstream", remote, branch], "Push failed", true)
+    }
+
+    pub fn merge(&self, branch: &str) -> OpResult {
+        self.op(&["merge", "--no-edit", branch], "Merge failed", false)
+    }
+
+    pub fn rebase_onto(&self, branch: &str) -> OpResult {
+        self.op(&["rebase", branch], "Rebase failed", false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PathResolver;
+    use std::process::Command;
+
+    struct Repo {
+        dir: tempfile::TempDir,
+        tool: Tool,
+    }
+
+    impl Repo {
+        fn new() -> Repo {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = Repo { dir, tool: Tool::new("git", None, PathResolver::default()) };
+            repo.git(&["init", "-q", "-b", "main"]);
+            repo.git(&["config", "user.name", "Tester"]);
+            repo.git(&["config", "user.email", "t@example.com"]);
+            repo.git(&["config", "commit.gpgsign", "false"]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let done =
+                Command::new("git").args(args).current_dir(self.dir.path()).output().unwrap();
+            assert!(
+                done.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+            String::from_utf8_lossy(&done.stdout).into_owned()
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        fn commit_all(&self, message: &str) {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", message]);
+        }
+
+        fn changes(&self) -> GitChanges<'_> {
+            GitChanges::new(&self.tool, self.dir.path())
+        }
+    }
+
+    fn paths(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn status_lines_are_parsed() {
+        let output = "# branch.oid abc\n# branch.head feature/x\n# branch.upstream origin/feature/x\n# branch.ab +2 -1\n\
+1 M. N... 100644 100644 100644 aaa bbb staged.rs\n\
+1 .M N... 100644 100644 100644 aaa bbb dir with space/unstaged file.rs\n\
+1 MM N... 100644 100644 100644 aaa bbb both.rs\n\
+1 A. N... 000000 100644 100644 000 bbb added.rs\n\
+1 .D N... 100644 100644 000000 aaa aaa deleted.rs\n\
+2 R. N... 100644 100644 100644 aaa bbb R100 new name.rs\told name.rs\n\
+u UU N... 100644 100644 100644 100644 aaa bbb ccc conflicted.rs\n\
+? untracked file.txt\n";
+        let status = parse_status(output);
+        assert_eq!((status.branch.as_str(), status.ahead, status.behind), ("feature/x", 2, 1));
+        let shown: Vec<String> = status
+            .files
+            .iter()
+            .map(|file| {
+                format!(
+                    "{}{:?} {}",
+                    if file.staged { "+" } else { " " },
+                    file.change_type,
+                    file.path
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "+Modified staged.rs",
+                " Modified dir with space/unstaged file.rs",
+                "+Modified both.rs",
+                " Modified both.rs",
+                "+Added added.rs",
+                " Deleted deleted.rs",
+                "+Renamed new name.rs",
+                " Modified conflicted.rs",
+                " Untracked untracked file.txt",
+            ]
+        );
+        assert_eq!(status.files[6].old_path.as_deref(), Some("old name.rs"));
+        assert_eq!(parse_status(""), Status::default());
+    }
+
+    #[test]
+    fn name_status_lines_are_parsed() {
+        let files = parse_name_status(
+            "M\tsrc/a.rs\nA\tnew file.rs\nD\tgone.rs\nR087\told.rs\tnew.rs\nC100\tbase.rs\tcopy.rs\n\n",
+        );
+        let shown: Vec<String> =
+            files.iter().map(|file| format!("{:?} {}", file.change_type, file.path)).collect();
+        assert_eq!(
+            shown,
+            [
+                "Modified src/a.rs",
+                "Added new file.rs",
+                "Deleted gone.rs",
+                "Renamed new.rs",
+                "Copied copy.rs"
+            ]
+        );
+        assert_eq!(files[3].old_path.as_deref(), Some("old.rs"));
+    }
+
+    #[test]
+    fn staging_committing_and_reverting() {
+        let repo = Repo::new();
+        repo.write("a.txt", "one\n");
+        repo.write("b.txt", "two\n");
+        repo.commit_all("first");
+        let changes = repo.changes();
+
+        repo.write("a.txt", "one changed\n");
+        repo.write("new file.txt", "new\n");
+        let status = changes.status().unwrap();
+        assert_eq!(status.branch, "main");
+        assert_eq!(status.files.len(), 2);
+        assert!(status.files.iter().all(|file| !file.staged));
+
+        changes.stage(&paths(&["a.txt"])).unwrap();
+        let staged: Vec<_> =
+            changes.status().unwrap().files.into_iter().filter(|file| file.staged).collect();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].path, "a.txt");
+        // The two sides of the staged change, and of the untracked file.
+        let diff = changes.file_diff("a.txt", true);
+        assert_eq!(
+            (diff.original_content.as_str(), diff.modified_content.as_str()),
+            ("one\n", "one changed\n")
+        );
+        assert_eq!(diff.language, "plaintext");
+        let untracked = changes.file_diff("new file.txt", false);
+        assert_eq!(
+            (untracked.original_content.as_str(), untracked.modified_content.as_str()),
+            ("", "new\n")
+        );
+
+        changes.unstage(&paths(&["a.txt"])).unwrap();
+        assert!(changes.status().unwrap().files.iter().all(|file| !file.staged));
+        changes.stage_all().unwrap();
+        assert!(changes.status().unwrap().files.iter().all(|file| file.staged));
+        changes.unstage_all().unwrap();
+        changes.stage(&[]).unwrap();
+
+        // Nothing staged: git's own message comes back.
+        assert!(changes.commit("empty", false).unwrap_err().contains("no changes added to commit"));
+        changes.stage(&paths(&["a.txt"])).unwrap();
+        let hash = changes.commit("second", false).unwrap().unwrap();
+        assert!(repo.git(&["rev-parse", "HEAD"]).starts_with(&hash));
+        changes.commit("second, reworded", true).unwrap();
+        let (commits, branch) = changes.recent_commits(10).unwrap();
+        assert_eq!(branch, "main");
+        let messages: Vec<&str> = commits.iter().map(|commit| commit.message.as_str()).collect();
+        assert_eq!(messages, ["second, reworded", "first"]);
+        assert_eq!(commits[0].author, "Tester");
+        assert!(commits[0].full_hash.starts_with(&commits[0].hash));
+
+        // Revert: a changed file, a staged new file, and an untracked one.
+        repo.write("b.txt", "two changed\n");
+        repo.write("staged new.txt", "x\n");
+        changes.stage(&paths(&["staged new.txt", "b.txt"])).unwrap();
+        changes
+            .revert(&paths(&["b.txt", "staged new.txt", "new file.txt", "not changed.txt"]))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(repo.dir.path().join("b.txt")).unwrap(), "two\n");
+        assert!(!repo.dir.path().join("staged new.txt").exists());
+        assert!(!repo.dir.path().join("new file.txt").exists());
+        assert!(changes.status().unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn scopes_show_a_commit_or_everything_since_trunk() {
+        let repo = Repo::new();
+        repo.write("a.txt", "one\n");
+        repo.write("old.txt", "x\ny\nz\n");
+        repo.commit_all("base");
+        repo.git(&["checkout", "-q", "-b", "feature"]);
+        repo.write("a.txt", "one\ntwo\n");
+        repo.commit_all("add a line");
+        repo.git(&["mv", "old.txt", "renamed.txt"]);
+        repo.write("added.txt", "new\n");
+        repo.commit_all("rename and add");
+        let changes = repo.changes();
+
+        let (files, summary) = changes.scoped_files(DiffScope::SinceTrunk, None).unwrap();
+        assert_eq!(summary, "2 commits since main");
+        let mut shown: Vec<String> =
+            files.iter().map(|file| format!("{:?} {}", file.change_type, file.path)).collect();
+        shown.sort();
+        assert_eq!(shown, ["Added added.txt", "Modified a.txt", "Renamed renamed.txt"]);
+        let diff = changes.scoped_file_diff(DiffScope::SinceTrunk, "a.txt", None);
+        assert_eq!(
+            (diff.original_content.as_str(), diff.modified_content.as_str()),
+            ("one\n", "one\ntwo\n")
+        );
+
+        let (commits, _) = changes.recent_commits(5).unwrap();
+        let middle = &commits[1].hash;
+        let (files, summary) = changes.scoped_files(DiffScope::SingleCommit, Some(middle)).unwrap();
+        assert_eq!(summary, format!("{middle} — add a line"));
+        assert_eq!(files.len(), 1);
+        let diff = changes.scoped_file_diff(DiffScope::SingleCommit, "a.txt", Some(middle));
+        assert_eq!(
+            (diff.original_content.as_str(), diff.modified_content.as_str()),
+            ("one\n", "one\ntwo\n")
+        );
+        // A file the commit added has no earlier side.
+        let added =
+            changes.scoped_file_diff(DiffScope::SingleCommit, "added.txt", Some(&commits[0].hash));
+        assert_eq!(
+            (added.original_content.as_str(), added.modified_content.as_str()),
+            ("", "new\n")
+        );
+        assert_eq!(
+            changes.scoped_files(DiffScope::CurrentChange, None).unwrap(),
+            (vec![], String::new())
+        );
+    }
+
+    #[test]
+    fn branches_remotes_merging_and_rebasing() {
+        let origin = Repo::new();
+        origin.write("a.txt", "one\n");
+        origin.commit_all("base");
+        let repo = Repo::new();
+        repo.git(&["remote", "add", "origin", &origin.dir.path().to_string_lossy()]);
+        let changes = repo.changes();
+        assert!(changes.fetch_all().is_ok());
+        repo.git(&["checkout", "-q", "-b", "main", "origin/main"]);
+        repo.git(&["checkout", "-q", "-b", "feature"]);
+        repo.write("b.txt", "feature\n");
+        repo.commit_all("feature work");
+
+        let listed = changes.branches().unwrap();
+        assert_eq!(listed.current.as_deref(), Some("feature"));
+        assert_eq!(listed.remotes, ["origin"]);
+        let shown: Vec<String> = listed
+            .branches
+            .iter()
+            .map(|branch| {
+                format!(
+                    "{}{}{}",
+                    branch.name,
+                    if branch.is_remote { " (remote)" } else { "" },
+                    if branch.is_current { " *" } else { "" }
+                )
+            })
+            .collect();
+        assert_eq!(shown, ["feature *", "main", "origin/main (remote)"]);
+
+        // Upstream moves on; the feature branch is rebased onto it, then merged.
+        origin.write("a.txt", "one\nupstream\n");
+        origin.commit_all("upstream work");
+        changes.fetch_all().unwrap();
+        changes.rebase_onto("origin/main").unwrap();
+        assert!(repo.dir.path().join("b.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(repo.dir.path().join("a.txt")).unwrap(),
+            "one\nupstream\n"
+        );
+        repo.git(&["checkout", "-q", "main"]);
+        changes.pull().unwrap();
+        changes.merge("feature").unwrap();
+        assert!(repo.dir.path().join("b.txt").exists());
+
+        // Pushing a branch with no upstream sets one.
+        repo.git(&["checkout", "-q", "-b", "to-push"]);
+        changes.push().unwrap();
+        assert!(origin.git(&["branch", "--list", "to-push"]).contains("to-push"));
+        changes.push_branch("feature", "origin").unwrap();
+
+        // Failures come back as git's own words.
+        assert!(changes.merge("no-such-branch").unwrap_err().contains("no-such-branch"));
+        assert!(changes.rebase_onto("no-such-branch").is_err());
+        // A detached HEAD has no current branch.
+        repo.git(&["checkout", "-q", "--detach"]);
+        assert_eq!(changes.branches().unwrap().current, None);
+    }
+}

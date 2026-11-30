@@ -5,6 +5,7 @@
 //! Every call here runs a subprocess and blocks; keep them off the main thread.
 
 mod git;
+pub mod git_changes;
 mod jj;
 
 pub use git::{GitProvider, parse_worktree_list};

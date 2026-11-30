@@ -106,20 +106,31 @@ fn main() {
         })
         .expect("open window");
 
+        // A menu item's action reaches these while the window is being
+        // updated, when the window cannot be updated again: the work waits
+        // for that update to end.
         // The view decides whether a quit needs confirming.
         let quit_view = view.clone();
         cx.on_action(move |_: &Quit, cx| {
-            let asked = window.update(cx, |_, window, cx| {
-                quit_view.update(cx, |view, cx| view.request_quit(window, cx));
+            let quit_view = quit_view.clone();
+            cx.defer(move |cx| {
+                let asked = window.update(cx, |_, window, cx| {
+                    quit_view.update(cx, |view, cx| view.request_quit(window, cx));
+                });
+                if asked.is_err() {
+                    cx.quit();
+                }
             });
-            if asked.is_err() {
-                cx.quit();
-            }
         });
         cx.on_action(move |command: &RunCommand, cx| {
-            let id = command.0;
-            let _ = window.update(cx, |_, window, cx| {
-                view.update(cx, |view, cx| view.run_command(id, window, cx));
+            let (id, view) = (command.0, view.clone());
+            cx.defer(move |cx| {
+                let ran = window.update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| view.run_command(id, window, cx));
+                });
+                if let Err(error) = ran {
+                    eprintln!("could not run {id} from the menu: {error}");
+                }
             });
         });
         // Smoke tests run the app beside whatever the user is doing, and must

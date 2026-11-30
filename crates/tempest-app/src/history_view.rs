@@ -58,6 +58,8 @@ pub struct HistoryView {
     /// Count requests, so an answer to an older one is ignored.
     sessions_request: u64,
     messages_request: u64,
+    /// Look on disk for new and changed sessions before the next listing.
+    rescan: bool,
 }
 
 impl EventEmitter<HistoryViewEvent> for HistoryView {}
@@ -98,7 +100,11 @@ impl HistoryView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(REFRESH).await;
-                if this.update(cx, |this, cx| this.load_sessions(false, cx)).is_err() {
+                let reloaded = this.update(cx, |this, cx| {
+                    this.rescan = true;
+                    this.load_sessions(false, cx)
+                });
+                if reloaded.is_err() {
                     break;
                 }
             }
@@ -118,6 +124,7 @@ impl HistoryView {
             message_list: ListState::new(0, ListAlignment::Top, px(600.)),
             sessions_request: 0,
             messages_request: 0,
+            rescan: false,
         };
         view.load_sessions(false, cx);
         view
@@ -142,6 +149,7 @@ impl HistoryView {
         let (history, provider, scope) = (self.history.clone(), self.provider, self.scope);
         let workspace = self.workspace.clone().filter(|_| scope == Scope::Project);
         let query = self.search.read(cx).value().trim().to_owned();
+        let rescan = std::mem::take(&mut self.rescan);
         self.loading = true;
         cx.spawn(async move |this, cx| {
             if debounce {
@@ -156,6 +164,9 @@ impl HistoryView {
                 .spawn(async move {
                     let mut history = history.lock();
                     let provider = history.provider(provider)?;
+                    if rescan {
+                        provider.refresh();
+                    }
                     let sessions = if query.is_empty() {
                         provider.sessions(scope, workspace.as_deref())
                     } else {

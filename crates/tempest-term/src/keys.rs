@@ -45,6 +45,50 @@ fn csi_tilde(number: u8, mods: Mods) -> Vec<u8> {
     }
 }
 
+/// Encode a key press the way the kitty keyboard protocol's "disambiguate
+/// escape codes" mode asks, for programs that enabled it. This is how a
+/// program tells Shift+Enter from Enter, or Ctrl+I from Tab. Returns `None`
+/// for keys that mode leaves in their legacy form (plain text, arrows,
+/// function keys), which then go through [`encode`].
+///
+/// The protocol's other modes (event types, alternate keys, all keys as
+/// escape codes, associated text) are not implemented.
+pub fn encode_disambiguated(key: Key<'_>) -> Option<Vec<u8>> {
+    let Key {
+        key: name, mods, ..
+    } = key;
+    if mods.platform {
+        return None;
+    }
+    let modified = mods.control || mods.alt || mods.shift;
+    let code = match name {
+        // Escape is always reported, so it cannot be mistaken for the start
+        // of a sequence.
+        "escape" => 27,
+        "enter" if modified => 13,
+        "tab" if modified => 9,
+        "backspace" if modified => 127,
+        "space" if mods.control || mods.alt => 32,
+        _ => {
+            let mut chars = name.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else {
+                return None;
+            };
+            // Printable keys are reported only with Ctrl or Alt; Shift alone types text.
+            if !(mods.control || mods.alt) {
+                return None;
+            }
+            c.to_lowercase().next()? as u32
+        }
+    };
+    let param = modifier_param(mods);
+    Some(if param > 1 {
+        format!("\x1b[{code};{param}u").into_bytes()
+    } else {
+        format!("\x1b[{code}u").into_bytes()
+    })
+}
+
 /// Encode a key press, or `None` if the terminal should not consume it
 /// (for example a Cmd shortcut).
 pub fn encode(key: Key<'_>, app_cursor: bool) -> Option<Vec<u8>> {
@@ -189,6 +233,62 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(press("right", None, ctrl), Some(b"\x1b[1;5C".to_vec()));
+    }
+
+    #[test]
+    fn disambiguated_keys() {
+        let kitty = |key: &str, text: Option<&str>, mods: Mods| {
+            encode_disambiguated(Key { key, text, mods })
+                .map(|bytes| String::from_utf8(bytes).unwrap())
+        };
+        let none = Mods::default();
+        let shift = Mods {
+            shift: true,
+            ..none
+        };
+        let ctrl = Mods {
+            control: true,
+            ..none
+        };
+        let alt = Mods { alt: true, ..none };
+        let ctrl_shift = Mods {
+            control: true,
+            shift: true,
+            ..none
+        };
+
+        assert_eq!(kitty("enter", None, shift).as_deref(), Some("\x1b[13;2u"));
+        assert_eq!(kitty("enter", None, none), None);
+        assert_eq!(kitty("escape", None, none).as_deref(), Some("\x1b[27u"));
+        assert_eq!(kitty("tab", None, ctrl).as_deref(), Some("\x1b[9;5u"));
+        assert_eq!(
+            kitty("backspace", None, alt).as_deref(),
+            Some("\x1b[127;3u")
+        );
+        assert_eq!(kitty("c", None, ctrl).as_deref(), Some("\x1b[99;5u"));
+        assert_eq!(kitty("i", None, ctrl).as_deref(), Some("\x1b[105;5u"));
+        assert_eq!(
+            kitty("A", Some("A"), ctrl_shift).as_deref(),
+            Some("\x1b[97;6u")
+        );
+        assert_eq!(kitty("space", None, ctrl).as_deref(), Some("\x1b[32;5u"));
+        // Left in their legacy form.
+        assert_eq!(kitty("a", Some("a"), none), None);
+        assert_eq!(kitty("a", Some("A"), shift), None);
+        assert_eq!(kitty("space", Some(" "), shift), None);
+        assert_eq!(kitty("up", None, ctrl), None);
+        assert_eq!(kitty("f5", None, none), None);
+        assert_eq!(
+            kitty(
+                "c",
+                None,
+                Mods {
+                    platform: true,
+                    ..none
+                }
+            ),
+            None
+        );
     }
 
     #[test]

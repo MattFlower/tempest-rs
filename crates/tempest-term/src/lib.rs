@@ -297,6 +297,8 @@ impl Terminal {
             } else {
                 options.scrollback_lines
             },
+            // Honour programs that turn the kitty keyboard protocol on.
+            kitty_keyboard: true,
             ..Config::default()
         };
         let term = Arc::new(FairMutex::new(Term::new(
@@ -411,8 +413,14 @@ impl Terminal {
 
     /// Encode and send a key press. Returns false if the key is not for the terminal.
     pub fn send_key(&self, key: keys::Key<'_>) -> bool {
-        let app_cursor = self.term.lock().mode().contains(TermMode::APP_CURSOR);
-        match keys::encode(key, app_cursor) {
+        let mode = *self.term.lock().mode();
+        let disambiguated = mode
+            .contains(TermMode::DISAMBIGUATE_ESC_CODES)
+            .then(|| keys::encode_disambiguated(key))
+            .flatten();
+        let encoded =
+            disambiguated.or_else(|| keys::encode(key, mode.contains(TermMode::APP_CURSOR)));
+        match encoded {
             Some(bytes) => {
                 self.write(&bytes);
                 true
@@ -1069,6 +1077,46 @@ mod tests {
         let started = Instant::now();
         wait_for(&terminal, "held-back");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn shift_enter_is_distinct_once_a_program_asks() {
+        // `cat -v` shows the bytes it receives; the escape turns the protocol on.
+        let options = SpawnOptions {
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '\\033[>1u'; stty -echo; cat -v".into(),
+            ],
+            ..Default::default()
+        };
+        let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        let shift = keys::Mods {
+            shift: true,
+            ..Default::default()
+        };
+        // Wait for the mode to take effect, then press Shift+Enter and Enter.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !terminal
+            .term
+            .lock()
+            .mode()
+            .contains(TermMode::DISAMBIGUATE_ESC_CODES)
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        terminal.send_key(keys::Key {
+            key: "enter",
+            text: None,
+            mods: shift,
+        });
+        terminal.send_key(keys::Key {
+            key: "enter",
+            text: None,
+            mods: Default::default(),
+        });
+        wait_for(&terminal, "^[[13;2u");
     }
 
     #[test]

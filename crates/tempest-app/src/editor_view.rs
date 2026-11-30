@@ -1,7 +1,7 @@
 //! The built-in editor: one file in a tab, for looking at code and making
 //! small changes. Reading and writing the file happen off the main thread.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
@@ -10,8 +10,10 @@ use gpui_kit::{
     Context, Entity, EventEmitter, FocusHandle, IntoElement, KeyDownEvent, Render, Subscription,
     Task, Window, div, prelude::*, px,
 };
-use tempest_core::config::write_atomic;
+use tempest_core::config::{AppConfig, PathResolver, RepoSettings, write_atomic};
+use tempest_core::editorconfig;
 use tempest_core::files::{infer_language, is_text};
+use tempest_core::formatters::{self, FormatContext, FormatResult, Formatters};
 
 use serde_json::Value;
 
@@ -20,6 +22,18 @@ use crate::theme;
 
 /// Files larger than this are not opened: the editor holds the whole text.
 const MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// What the editor needs to know to format a file as its project wants.
+#[derive(Clone)]
+pub struct FormatSettings {
+    pub config: AppConfig,
+    /// The repository's own settings, which go over the global ones.
+    pub repo: Option<RepoSettings>,
+    pub workspace_path: String,
+}
+
+/// How long a format asked for outright may take.
+const FORMAT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub enum EditorViewEvent {
     /// The file gained or lost unsaved changes.
@@ -38,8 +52,10 @@ pub struct EditorView {
     path: PathBuf,
     content: Content,
     dirty: bool,
-    /// Why the last save failed, shown until the next one works.
-    save_error: Option<String>,
+    /// Why the last save or format failed, shown until the next one works.
+    notice: Option<String>,
+    /// The settings that decide how the file is formatted.
+    format: Option<FormatSettings>,
     /// When the file was last written, as of our last read or save of it.
     disk: Option<SystemTime>,
     /// The file changed on disk while there were unsaved changes here.
@@ -100,6 +116,7 @@ impl EditorView {
         path: PathBuf,
         line: Option<u32>,
         lsp: Option<LspContext>,
+        format: Option<FormatSettings>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -135,7 +152,8 @@ impl EditorView {
             path,
             content: Content::Loading,
             dirty: false,
-            save_error: None,
+            notice: None,
+            format,
             disk: None,
             changed_on_disk: false,
             lsp,
@@ -342,34 +360,126 @@ impl EditorView {
         }
     }
 
-    /// Write the text back to its file. Resolves to whether it was written.
-    pub fn save(&mut self, cx: &mut Context<Self>) -> Task<bool> {
+    /// Tidy and format `text` as the settings ask, off the main thread.
+    /// Returns the text to keep and, if a formatter failed, why.
+    fn prepared(
+        text: String,
+        path: &Path,
+        settings: Option<&FormatSettings>,
+        on_save: bool,
+    ) -> (String, Option<String>) {
+        let Some(settings) = settings else {
+            return (text, None);
+        };
+        let file = path.to_string_lossy();
+        let language = infer_language(&file);
+        let workspace = Path::new(&settings.workspace_path);
+        let resolved = formatters::resolve_for_file(
+            &settings.config,
+            settings.repo.as_ref(),
+            language,
+            path,
+            Some(workspace),
+        );
+        let mut text = text;
+        if on_save {
+            text = formatters::tidy_whitespace(
+                &text,
+                resolved.trim_trailing_whitespace,
+                resolved.insert_final_newline,
+            );
+            if !resolved.format_on_save {
+                return (text, None);
+            }
+        }
+        let style = editorconfig::resolve(path, Some(workspace));
+        let context = FormatContext {
+            file_path: &file,
+            workspace_path: Some(&settings.workspace_path),
+            language_id: language,
+            content: &text,
+            tab_size: style.indent_size.or(style.tab_width).unwrap_or(4),
+            insert_spaces: style.indent_style != Some(editorconfig::IndentStyle::Tab),
+        };
+        // A save is held up only as long as the settings allow; asking for
+        // a format outright can take longer.
+        let timeout = if on_save { resolved.timeout } else { FORMAT_TIMEOUT };
+        let search_path = PathResolver::default().search_path().to_owned();
+        let outcome = Formatters::new(search_path).format(
+            &context,
+            resolved.forced_provider.as_deref(),
+            timeout,
+        );
+        match outcome.result {
+            FormatResult::FullText(formatted) => (formatted, None),
+            FormatResult::Noop => (text, None),
+            // On save, having no formatter for a language is not worth a message.
+            FormatResult::Error(_) if on_save && outcome.formatter.is_none() => (text, None),
+            FormatResult::Error(message) => (text, Some(message)),
+        }
+    }
+
+    /// Put `text` in the editor if it differs, keeping the cursor's place.
+    fn replace_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Content::Ready(state) = &self.content else {
+            return;
+        };
+        if let Some(sync) = &self.sync {
+            sync.replaced(text);
+        }
+        state.update(cx, |state, cx| {
+            if state.value().as_ref() == text {
+                return;
+            }
+            let cursor = state.cursor_position();
+            let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
+            state.set_value(text.to_owned(), window, cx);
+            if focused {
+                state.set_cursor_position(cursor, window, cx);
+            }
+        });
+    }
+
+    /// Write the text back to its file, tidied and formatted first if the
+    /// settings say so. Resolves to whether it was written.
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
         let Content::Ready(state) = &self.content else {
             return Task::ready(false);
         };
-        let text = state.read(cx).value().to_string();
+        let original = state.read(cx).value().to_string();
         let path = self.path.clone();
-        cx.spawn(async move |this, cx| {
-            let written = cx
+        let settings = self.format.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let before = original.clone();
+            let (text, note, written) = cx
                 .background_executor()
-                .spawn(
-                    async move { write_atomic(&path, text.as_bytes()).map(|()| modified(&path)) },
-                )
+                .spawn(async move {
+                    let (text, note) = Self::prepared(original, &path, settings.as_ref(), true);
+                    let written = write_atomic(&path, text.as_bytes()).map(|()| modified(&path));
+                    (text, note, written)
+                })
                 .await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 let saved = match written {
                     Ok(written) => {
-                        this.save_error = None;
+                        this.notice = note;
                         // The write is ours, not a change made elsewhere.
                         this.disk = written;
                         this.changed_on_disk = false;
-                        // Anything typed while the write ran marks it dirty again.
-                        this.dirty = false;
+                        // What was typed while the save ran stays, and stays unsaved.
+                        let current = match &this.content {
+                            Content::Ready(state) => state.read(cx).value().to_string(),
+                            _ => String::new(),
+                        };
+                        if current == before {
+                            this.replace_text(&text, window, cx);
+                            this.dirty = false;
+                        }
                         cx.emit(EditorViewEvent::DirtyChanged);
                         true
                     }
                     Err(error) => {
-                        this.save_error = Some(format!("Could not save: {error}"));
+                        this.notice = Some(format!("Could not save: {error}"));
                         false
                     }
                 };
@@ -380,16 +490,50 @@ impl EditorView {
         })
     }
 
+    /// Format the text with the project's formatter, without saving.
+    pub fn format_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Content::Ready(state) = &self.content else {
+            return;
+        };
+        let original = state.read(cx).value().to_string();
+        let path = self.path.clone();
+        let settings = self.format.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let before = original.clone();
+            let (text, note) = cx
+                .background_executor()
+                .spawn(async move { Self::prepared(original, &path, settings.as_ref(), false) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.notice = note;
+                let unchanged = matches!(&this.content, Content::Ready(state) if state.read(cx).value().as_ref() == before);
+                if unchanged && text != before {
+                    this.replace_text(&text, window, cx);
+                    if !std::mem::replace(&mut this.dirty, true) {
+                        cx.emit(EditorViewEvent::DirtyChanged);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The file's name, for messages about it.
     pub fn file_name(&self) -> String {
         self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         if keystroke.key == "s" && modifiers.platform && !modifiers.shift && !modifiers.alt {
-            self.save(cx).detach();
+            self.save(window, cx).detach();
+            cx.stop_propagation();
+        }
+        // Shift+Option+F formats, as in most editors.
+        if keystroke.key == "f" && modifiers.shift && modifiers.alt && !modifiers.platform {
+            self.format_document(window, cx);
             cx.stop_propagation();
         }
     }
@@ -457,7 +601,7 @@ impl Render for EditorView {
                     )))
             }))
             .child(div().flex_1().overflow_hidden().child(body))
-            .children(self.save_error.clone().map(|error| {
+            .children(self.notice.clone().map(|error| {
                 div()
                     .px_3()
                     .py_1()
@@ -483,6 +627,63 @@ mod tests {
         assert_eq!(highlighter_language("Cargo.toml"), "toml");
         assert_eq!(highlighter_language("setup.ini"), "ini");
         assert_eq!(highlighter_language("LICENSE"), "text");
+    }
+
+    #[test]
+    fn saving_tidies_and_formats_as_the_settings_ask() {
+        use tempest_core::config::{EditorSaveActionsConfig, FormattingConfig};
+
+        let dir = std::env::temp_dir().join(format!("tempest-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.rs");
+        let untidy = "fn  a( ){ }   \n\n\n".to_owned();
+        let settings = |format_on_save: bool| FormatSettings {
+            config: AppConfig {
+                editor_save_actions: Some(EditorSaveActionsConfig {
+                    trim_trailing_whitespace: Some(true),
+                    insert_final_newline: Some(true),
+                }),
+                formatting: Some(FormattingConfig {
+                    format_on_save: Some(format_on_save),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            repo: None,
+            workspace_path: dir.to_string_lossy().into_owned(),
+        };
+
+        // No settings: the text is written as it is.
+        assert_eq!(EditorView::prepared(untidy.clone(), &file, None, true), (untidy.clone(), None));
+        // Whitespace only.
+        let (text, note) =
+            EditorView::prepared(untidy.clone(), &file, Some(&settings(false)), true);
+        assert_eq!((text.as_str(), note), ("fn  a( ){ }\n", None));
+        // Formatting too, where rustfmt is installed.
+        let has_rustfmt = PathResolver::default().resolve("rustfmt", None).is_ok();
+        if has_rustfmt {
+            let (text, note) =
+                EditorView::prepared(untidy.clone(), &file, Some(&settings(true)), true);
+            assert_eq!((text.as_str(), note), ("fn a() {}\n", None));
+            // Asked for outright, a format ignores the save actions.
+            let (text, _) =
+                EditorView::prepared("fn  b( ){ }".into(), &file, Some(&settings(false)), false);
+            assert_eq!(text, "fn b() {}\n");
+            // Code that does not parse is left alone, and the reason given.
+            let (text, note) =
+                EditorView::prepared("fn {".into(), &file, Some(&settings(true)), true);
+            assert_eq!(text, "fn {\n");
+            assert!(note.unwrap().starts_with("rustfmt failed: "));
+        }
+        // A language with no formatter saves quietly, but says so when asked.
+        let plain = dir.join("notes.txt");
+        assert_eq!(
+            EditorView::prepared("x".into(), &plain, Some(&settings(true)), true),
+            ("x\n".into(), None)
+        );
+        let (_, note) = EditorView::prepared("x".into(), &plain, Some(&settings(true)), false);
+        assert_eq!(note.as_deref(), Some("No formatter available for plaintext."));
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

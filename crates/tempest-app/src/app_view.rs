@@ -40,7 +40,7 @@ use tempest_term::hosted::{self, OpenSpec, SessionHost};
 use tempest_term::osc::ProgressState;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
 
-use crate::editor_view::{EditorView, EditorViewEvent};
+use crate::editor_view::{EditorView, EditorViewEvent, FormatSettings};
 use crate::lsp::{LspContext, LspNotice};
 use crate::palette::Palette;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
@@ -1086,7 +1086,12 @@ impl AppView {
             let (pane_id, tab_id) = (pane_id.to_owned(), tab_id.to_owned());
             cx.spawn_in(window, async move |this, cx| {
                 let close = match answer.await {
-                    Ok(0) => editor.update(cx, |editor, cx| editor.save(cx)).await,
+                    Ok(0) => {
+                        match editor.update_in(cx, |editor, window, cx| editor.save(window, cx)) {
+                            Ok(saving) => saving.await,
+                            Err(_) => false,
+                        }
+                    }
                     Ok(1) => true,
                     _ => false,
                 };
@@ -1471,6 +1476,20 @@ impl AppView {
         )
     }
 
+    /// The formatting settings for files of the current workspace.
+    fn format_settings(&self) -> Option<FormatSettings> {
+        let workspace_path = self.selected.clone()?;
+        let repo = self
+            .workspaces
+            .values()
+            .flatten()
+            .find(|workspace| workspace.path == workspace_path)
+            .and_then(|workspace| {
+                Some(self.manager.as_ref()?.lock().repo_settings(&workspace.repo_path))
+            });
+        Some(FormatSettings { config: self.config.clone(), repo, workspace_path })
+    }
+
     /// Start the language server registry and follow what it reports.
     fn start_lsp(&mut self, cx: &mut Context<Self>) {
         let (notices, mut heard) = futures::channel::mpsc::unbounded();
@@ -1545,7 +1564,9 @@ impl AppView {
             };
             let line = tab.editor_line_number;
             let lsp = self.lsp_context();
-            let editor = cx.new(|cx| EditorView::new(PathBuf::from(path), line, lsp, window, cx));
+            let format = self.format_settings();
+            let editor =
+                cx.new(|cx| EditorView::new(PathBuf::from(path), line, lsp, format, window, cx));
             cx.subscribe_in(&editor, window, |this, _, event: &EditorViewEvent, window, cx| {
                 match event {
                     // The tab's label shows whether there are unsaved changes.

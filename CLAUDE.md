@@ -9,6 +9,7 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 
 - `crates/tempest-core`: config, pane tree, session state, secrets, VCS detection. No UI dependency.
 - `crates/tempest-proto`, `crates/tempest-ptyd`: our own session daemon. **Parked**: herdr-core (`hc`) hosts sessions instead; see `docs/herdr-core-spike.md`. To be deleted at M2.
+- `crates/tempest-hc`: client for herdr-core (`hc`), which hosts terminals so they outlive the app. Its tests start a scratch core and are skipped without `hc`.
 - `crates/tempest-term`: PTY, terminal emulator, paint-ready snapshots. No UI dependency.
 - `crates/tempest-app`: the GPUI application. `examples/` holds the Phase 0 spikes.
 - `docs/phase0-spikes.md`: benchmark results and the technology decisions they led to.
@@ -18,7 +19,8 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 1. The main thread only paints and dispatches. I/O goes to background executors.
 2. Terminal output never reaches the main thread until paint: reader thread →
    emulator behind a lock → one coalesced wake-up → snapshot during paint.
-   A terminal that is not painted must cost parsing only.
+   A hosted terminal that is not on screen has no emulator at all: its view
+   is dropped, and herdr-core repaints it when it is shown again.
 3. Logic crates do not depend on GPUI, so tempest2's tests can be ported and run headless.
 4. External contracts match tempest2: `tempest` CLI, MCP tools, `TEMPEST_*`
    variables, hook payloads, config files on disk.
@@ -27,7 +29,8 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 ## Commands
 
 ```sh
-cargo run --release -p tempest-app                    # the app (data in ~/.config/tempest3-dev)
+cargo run --release -p tempest-app                    # the app (data in ~/.config/tempest3-dev, terminals in hc session tempest3-dev)
+TEMPEST_NO_DAEMON=1 cargo run --release -p tempest-app  # without herdr-core: terminals end with the app
 cargo run --release -p tempest-app -- --bench-echo --background 40
 cargo test --workspace
 cargo fmt --all && cargo clippy --workspace --all-targets

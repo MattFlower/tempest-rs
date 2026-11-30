@@ -10,6 +10,7 @@ futures = "0.3.34"
 gpui-kit = { version = "=0.12.0", features = ["tree-sitter-rust", "tree-sitter-typescript"] }
 parking_lot = "0.13.0"
 tempest-core = { version = "0.0.1", path = "../tempest-core" }
+tempest-hc = { version = "0.0.1", path = "../tempest-hc" }
 tempest-term = { version = "0.0.1", path = "../tempest-term" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

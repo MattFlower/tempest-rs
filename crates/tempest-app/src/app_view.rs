@@ -11,7 +11,7 @@
 mod dialogs;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -25,12 +25,14 @@ use gpui_kit::{
 };
 use parking_lot::Mutex;
 use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome, KeybindingOverrides, Keymap};
-use tempest_core::config::{PathResolver, Paths, write_atomic};
+use tempest_core::config::{PathResolver, Paths, SessionsOnQuit, write_atomic};
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_workspace_tab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::SessionStateStore;
 use tempest_core::types::PaneTabKind;
 use tempest_core::workspace::{SidebarInfo, SourceRepo, Workspace, WorkspaceManager};
+use tempest_hc::HcTerminal;
+use tempest_term::hosted::{self, OpenSpec, SessionHost};
 use tempest_term::osc::ProgressState;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
 
@@ -118,6 +120,8 @@ struct Loaded {
     scrollback_store: ScrollbackStore,
     /// Saved terminal contents by the terminal id they were saved under.
     scrollback: HashMap<String, ScrollbackRecord>,
+    host: Option<SessionHost>,
+    running: BTreeMap<String, HcTerminal>,
 }
 
 /// On first run of a development build, start from a copy of the installed
@@ -147,7 +151,33 @@ fn load(paths: Paths) -> Loaded {
     let ids = session.terminal_ids();
     let scrollback = scrollback_store.read_many(ids.iter().map(String::as_str));
     scrollback_store.gc(&ids.into_iter().collect());
-    Loaded { manager, session, scrollback_store, scrollback }
+
+    let host = connect_session_host();
+    // What is still running from last time, by the terminal id its tab uses.
+    let running = host.as_ref().and_then(|host| host.hosted().ok()).unwrap_or_default();
+    Loaded { manager, session, scrollback_store, scrollback, host, running }
+}
+
+/// The herdr-core session development builds keep their terminals in.
+/// Whether released builds share the default session is decided at cutover.
+const HC_SESSION: &str = "tempest3-dev";
+
+/// Connect to herdr-core, which hosts terminals so they outlive the app.
+/// `None` (terminals then live in this process and end with it) when `hc`
+/// is not installed, cannot be reached, or `TEMPEST_NO_DAEMON=1`.
+fn connect_session_host() -> Option<SessionHost> {
+    if std::env::var("TEMPEST_NO_DAEMON").is_ok_and(|value| value == "1") {
+        return None;
+    }
+    let hc = PathResolver::default().resolve("hc", None).ok()?;
+    let session = std::env::var("TEMPEST_HC_SESSION").unwrap_or_else(|_| HC_SESSION.to_owned());
+    match SessionHost::connect(&session, &hc) {
+        Ok(host) => Some(host),
+        Err(error) => {
+            eprintln!("[tempest] {error}; terminals will not outlive the app");
+            None
+        }
+    }
 }
 
 /// The data directory a session store lives in.
@@ -162,6 +192,13 @@ pub struct AppView {
     scrollback_store: Option<ScrollbackStore>,
     /// Contents saved by the last run, waiting for their tabs to be opened.
     saved_scrollback: HashMap<String, ScrollbackRecord>,
+    /// herdr-core, when terminals are hosted there.
+    host: Option<SessionHost>,
+    /// Terminals found running at launch that no tab has claimed yet.
+    running: BTreeMap<String, HcTerminal>,
+    /// Every terminal id a tab in an opened workspace refers to.
+    tab_terminals: HashSet<String>,
+    sessions_on_quit: SessionsOnQuit,
     repos: Vec<SourceRepo>,
     workspaces: HashMap<String, Vec<Workspace>>,
     sidebar_info: HashMap<String, SidebarInfo>,
@@ -215,6 +252,10 @@ impl AppView {
             session: None,
             scrollback_store: None,
             saved_scrollback: HashMap::new(),
+            host: None,
+            running: BTreeMap::new(),
+            tab_terminals: HashSet::new(),
+            sessions_on_quit: SessionsOnQuit::Keep,
             repos: Vec::new(),
             workspaces: HashMap::new(),
             sidebar_info: HashMap::new(),
@@ -242,7 +283,10 @@ impl AppView {
     }
 
     fn finish_loading(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
-        let Loaded { manager, session, scrollback_store, scrollback } = loaded;
+        let Loaded { manager, session, scrollback_store, scrollback, host, running } = loaded;
+        self.host = host;
+        self.running = running;
+        self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.scrollback_store = Some(scrollback_store);
         self.saved_scrollback = scrollback;
         self.keybinding_overrides = manager.config().keybindings.clone();
@@ -314,12 +358,17 @@ impl AppView {
         cx.on_app_quit(|this, cx| {
             let session = this.session.as_mut().and_then(SessionStateStore::take_pending_write);
             let scrollback = this.scrollback_job(cx);
+            // With "keep", hosted terminals simply run on in herdr-core.
+            let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
             cx.background_executor().spawn(async move {
                 if let Some((file, bytes)) = session {
                     let _ = write_atomic(&file, &bytes);
                 }
                 if let Some(job) = scrollback {
                     job();
+                }
+                if let Some(host) = stop.flatten() {
+                    let _ = host.close_all();
                 }
             })
         })
@@ -420,6 +469,12 @@ impl AppView {
                         let Some(old_id) = &tab.terminal_id else {
                             return;
                         };
+                        // Still running in herdr-core: the tab keeps its
+                        // terminal and attaches to the same process.
+                        if self.running.remove(old_id).is_some() {
+                            tab.live = Some(true);
+                            return;
+                        }
                         if let Some(record) = self.saved_scrollback.remove(old_id) {
                             tab.scrollback_content = Some(record.scrollback);
                             tab.shell_cwd = tab.shell_cwd.take().or(record.cwd);
@@ -432,7 +487,9 @@ impl AppView {
                 }
                 None => new_workspace_tree(),
             };
+            let tree = self.adopt_running_terminals(tree, path);
             self.trees.insert(path.to_owned(), tree);
+            self.drop_closed_terminals();
             self.save_tree(path, cx);
             self.save_scrollback(cx);
         }
@@ -480,10 +537,76 @@ impl AppView {
             .flat_map(|pane| pane.tabs.iter())
             .filter_map(|tab| tab.terminal_id.as_deref())
             .collect();
-        let closed: Vec<String> =
-            self.terminals.keys().filter(|id| !open.contains(id.as_str())).cloned().collect();
-        self.terminals.retain(|id, _| open.contains(id.as_str()));
+        let open: HashSet<String> = open.into_iter().map(str::to_owned).collect();
+        let closed: Vec<String> = self.tab_terminals.difference(&open).cloned().collect();
+        self.terminals.retain(|id, _| open.contains(id));
+        self.tab_terminals = open;
+        if closed.is_empty() {
+            return;
+        }
+        // A hosted terminal outlives its view, so closing its tab has to
+        // end it explicitly. Off this thread: it is a round trip to the core.
+        if let Some(host) = self.host.clone() {
+            let ids = closed.clone();
+            std::thread::spawn(move || {
+                for id in ids {
+                    let _ = host.close(&id);
+                }
+            });
+        }
         self.closed_terminals.extend(closed);
+    }
+
+    /// Give a tab to any terminal still running for this workspace that no
+    /// saved tab refers to, so nothing runs out of sight.
+    fn adopt_running_terminals(&mut self, tree: PaneNode, workspace_path: &str) -> PaneNode {
+        let strays: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, terminal)| {
+                terminal.labels.get(hosted::LABEL_WORKSPACE).map(String::as_str)
+                    == Some(workspace_path)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let Some(pane_id) = tree.all_panes().first().map(|pane| pane.id.clone()) else {
+            return tree;
+        };
+        strays.into_iter().fold(tree, |tree, id| {
+            self.running.remove(&id);
+            let mut tab = default_workspace_tab(Some(PaneTabKind::Shell));
+            tab.terminal_id = Some(id);
+            tab.reattach = true;
+            tree.updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                pane.tabs.push(tab.clone());
+                pane
+            })
+        })
+    }
+
+    /// Hosted terminals that are not on screen need no emulator here: the
+    /// core keeps their screens and repaints on attach. Let their views go.
+    fn release_hidden_terminals(&mut self) {
+        if self.host.is_none() {
+            return;
+        }
+        let visible: HashSet<&str> = match self.current_tree() {
+            Some((path, tree)) => {
+                let maximized = self.maximized_panes.get(path).and_then(|id| tree.find_pane(id));
+                let panes = maximized.map(|pane| vec![pane]).unwrap_or_else(|| tree.all_panes());
+                panes
+                    .into_iter()
+                    .filter_map(|pane| pane.selected_tab()?.terminal_id.as_deref())
+                    .collect()
+            }
+            None => HashSet::new(),
+        };
+        let hidden: Vec<String> =
+            self.terminals.keys().filter(|id| !visible.contains(id.as_str())).cloned().collect();
+        for id in hidden {
+            self.terminals.remove(&id);
+        }
     }
 
     // --- Scrollback persistence ---
@@ -504,6 +627,11 @@ impl AppView {
 
     /// What to write for every open terminal, gathered without doing any I/O.
     fn scrollback_job(&mut self, cx: &mut Context<Self>) -> Option<impl FnOnce() + Send + use<>> {
+        if self.host.is_some() {
+            // The core keeps every terminal's screen and history itself.
+            self.closed_terminals.clear();
+            return None;
+        }
         let store = self.scrollback_store.clone()?;
         let closed = std::mem::take(&mut self.closed_terminals);
         // A tab not yet shown has no terminal; keep what it was restored with.
@@ -559,12 +687,33 @@ impl AppView {
             return Some(view.clone());
         }
         let cwd = tab.shell_cwd.clone().unwrap_or_else(|| workspace_path.to_owned());
-        let options = SpawnOptions {
-            cwd: Some(PathBuf::from(cwd)),
-            restored_scrollback: tab.scrollback_content.clone(),
-            ..Default::default()
+        let size = TermSize::new(120, 40);
+        let (terminal, events) = match &self.host {
+            Some(host) => {
+                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+                let spec = OpenSpec {
+                    terminal_id: id.clone(),
+                    command: vec![shell, "-l".into()],
+                    cwd: Some(cwd),
+                    env: BTreeMap::from([
+                        ("TERM".to_owned(), "xterm-256color".to_owned()),
+                        ("COLORTERM".to_owned(), "truecolor".to_owned()),
+                        ("TERM_PROGRAM".to_owned(), "Tempest".to_owned()),
+                    ]),
+                    workspace: workspace_path.to_owned(),
+                    kind: "shell".to_owned(),
+                };
+                host.open(spec, size)
+            }
+            None => {
+                let options = SpawnOptions {
+                    cwd: Some(PathBuf::from(cwd)),
+                    restored_scrollback: tab.scrollback_content.clone(),
+                    ..Default::default()
+                };
+                Terminal::spawn(options, size).ok()?
+            }
         };
-        let (terminal, events) = Terminal::spawn(options, TermSize::new(120, 40)).ok()?;
         let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
         let terminal_id = id.clone();
         cx.subscribe(&view, move |this, _, event: &TerminalViewEvent, cx| {
@@ -1328,6 +1477,7 @@ impl Render for AppView {
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }
+        self.release_hidden_terminals();
         let current = self.current_tree().map(|(path, tree)| (path.to_owned(), tree.clone()));
         let main: AnyElement = match current {
             Some((path, tree)) => {

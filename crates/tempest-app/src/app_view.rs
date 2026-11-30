@@ -8,6 +8,8 @@
 //! workspaces never restarts one; a terminal that is not rendered costs
 //! parsing only.
 
+mod dialogs;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -150,6 +152,10 @@ pub struct AppView {
     /// The pane shown alone, by workspace path.
     maximized_panes: HashMap<String, String>,
     divider_drag: Option<DividerDrag>,
+    dialog: Option<dialogs::DialogState>,
+    context_menu: Option<dialogs::ContextMenu>,
+    /// A message to show until dismissed, such as a failed prepare script.
+    notice: Option<String>,
     /// Width of each split as last painted, to turn drag distances into ratios.
     split_widths: Rc<RefCell<HashMap<String, Pixels>>>,
     _tasks: Vec<Task<()>>,
@@ -190,6 +196,9 @@ impl AppView {
             sidebar_visible: true,
             maximized_panes: HashMap::new(),
             divider_drag: None,
+            dialog: None,
+            context_menu: None,
+            notice: None,
             split_widths: Rc::default(),
             _tasks: vec![load_task],
         }
@@ -265,7 +274,14 @@ impl AppView {
         // state for screenshots and smoke tests.
         if let Ok(commands) = std::env::var("TEMPEST_RUN_COMMANDS") {
             for command_id in commands.split(',').filter(|id| !id.is_empty()) {
-                self.run_command(command_id, window, cx);
+                match command_id {
+                    "debug.new-workspace" => {
+                        if let Some(repo_id) = self.repos.first().map(|repo| repo.id.clone()) {
+                            self.open_new_workspace(&repo_id, window, cx);
+                        }
+                    }
+                    _ => self.run_command(command_id, window, cx),
+                }
             }
         }
         cx.notify();
@@ -502,6 +518,16 @@ impl AppView {
     /// Every key press passes through here before anything inside the
     /// window sees it, so Tempest's shortcuts win over a focused terminal.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            // A dialog takes the keyboard; only its own keys do anything.
+            match event.keystroke.key.as_str() {
+                "escape" => self.close_dialog(window, cx),
+                "enter" => self.submit_dialog(window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.palette.is_some() && self.palette_key(event, window, cx) {
             cx.stop_propagation();
             return;
@@ -830,9 +856,24 @@ impl AppView {
                     .child(if repo.is_expanded { "▾" } else { "▸" })
                     .child(
                         div()
+                            .flex_1()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child(repo.name.clone()),
-                    ),
+                    )
+                    .child({
+                        let repo_id = repo.id.clone();
+                        div()
+                            .id(SharedString::from(format!("new-workspace-{}", repo.id)))
+                            .px_1p5()
+                            .rounded_sm()
+                            .text_color(theme::overlay())
+                            .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_new_workspace(&repo_id, window, cx);
+                            }))
+                            .child("+")
+                    }),
             );
             if !repo.is_expanded {
                 continue;
@@ -919,6 +960,16 @@ impl AppView {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.select_workspace(&path, window, cx)),
             )
+            .on_mouse_down(MouseButton::Right, {
+                let workspace = workspace.clone();
+                cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                    this.context_menu = Some(dialogs::ContextMenu {
+                        position: event.position,
+                        workspace: workspace.clone(),
+                    });
+                    cx.notify();
+                })
+            })
             .child(div().truncate().child(workspace.name.clone()))
             .child(detail)
     }
@@ -1155,6 +1206,7 @@ impl Render for AppView {
         });
 
         div()
+            .relative()
             .size_full()
             .flex()
             .bg(theme::base())
@@ -1171,5 +1223,27 @@ impl Render for AppView {
             })
             .child(div().flex_1().h_full().overflow_hidden().child(main))
             .children(palette)
+            .children(self.render_context_menu(cx))
+            .children(self.notice.clone().map(|notice| {
+                div()
+                    .id("notice")
+                    .absolute()
+                    .bottom_4()
+                    .right_4()
+                    .max_w(px(480.))
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme::red())
+                    .bg(theme::surface0())
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notice = None;
+                        cx.notify();
+                    }))
+                    .child(notice)
+            }))
+            .children(self.render_dialog(cx))
     }
 }

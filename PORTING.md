@@ -32,7 +32,7 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `src/bun/session-state-manager.ts` | `tempest-core::session_state` | 1 | ported at `5f8899d0` |
 | `models/pane-node.ts`, `pane-tab.ts`, `default-pane.ts` | `tempest-core::pane` | 1 | ported at `5f8899d0` |
 | `src/bun/keychain.ts` | `tempest-core::secrets` | 1 | ported at `5f8899d0` |
-| `components/layout/`, `chrome/`, `sidebar/` (repos, workspaces, activity bar) | `crates/tempest-app/src/app_view.rs` | 2 | in progress: sidebar, tabs, splits with draggable dividers, maximize, session restore. Not yet: drag-and-drop, context menus, new/rename/archive workspace dialogs, toolbar, view-mode bar, activity bar |
+| `components/layout/`, `chrome/`, `sidebar/` (repos, workspaces, activity bar) | `crates/tempest-app/src/app_view.rs` | 2 | in progress: sidebar, tabs, splits with draggable dividers, maximize, session restore. new/rename/archive workspace dialogs, workspace context menu. Not yet: drag-and-drop tabs, branch search in the new-workspace dialog, hide/mute/refresh menu items, repository menu, toolbar, view-mode bar, activity bar |
 | `commands/registry.ts`, `keybindings/keystroke.ts`, `keybindings/dispatcher.ts`, `palette/fuzzy-match.ts` | `tempest-core::{commands, keystroke, fuzzy}`, `AppView::on_key` | 2 | ported at `5f8899d0`. Commands run only once their feature exists; see `AVAILABLE_COMMANDS` |
 | `components/palette/CommandPalette.tsx` | `crates/tempest-app/src/palette.rs` | 2 | in progress: command mode. Not yet: file mode, open-in-pane with ←/→, match highlighting, mouse |
 | `components/palette/RecentFilesPalette.tsx`, `CreateClaudeSettingsDialog.tsx` | | 5 | not started |

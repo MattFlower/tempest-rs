@@ -1,0 +1,478 @@
+//! The language servers that are running: one per workspace and recipe,
+//! started the first time a file of its language is opened.
+//!
+//! Opening a document returns at once. Installing and starting the server
+//! happen on a thread of their own, and the documents opened meanwhile are
+//! replayed to it when it is ready, with whatever text they have by then.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::documents::DocumentStore;
+use crate::install::Installer;
+use crate::recipes::{Installer as Spec, Recipe};
+use crate::server::{Events, RequestError, ServerProcess, SpawnConfig, Status};
+
+/// What the UI shows about one server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerState {
+    /// `<workspace path>::<recipe name>`.
+    pub id: String,
+    pub workspace_path: String,
+    /// The language that first asked for this server.
+    pub language_id: String,
+    pub server_name: String,
+    pub status: Status,
+    pub pid: Option<u32>,
+    pub last_error: Option<String>,
+    pub restart_count: u32,
+}
+
+/// What the registry tells its owner. Called from background threads.
+pub trait RegistryEvents: Send + Sync + 'static {
+    fn state(&self, state: ServerState);
+    fn diagnostics(&self, uri: String, diagnostics: Value);
+}
+
+struct Entry {
+    workspace_path: String,
+    language_id: String,
+    recipe: &'static Recipe,
+    /// `None` while the binary is being installed.
+    process: Option<ServerProcess>,
+    documents: DocumentStore,
+    status: Status,
+    last_error: Option<String>,
+    restart_count: u32,
+    /// Raised by stop and restart, so work begun for an earlier life of
+    /// the entry can tell it has been overtaken and must change nothing.
+    generation: u64,
+}
+
+struct Inner {
+    recipes: &'static [Recipe],
+    installer: Installer,
+    search_path: String,
+    events: Box<dyn RegistryEvents>,
+    servers: Mutex<BTreeMap<String, Entry>>,
+    /// What was last announced for each server, so nothing is said twice.
+    announced: Mutex<BTreeMap<String, ServerState>>,
+}
+
+fn entry_id(workspace_path: &str, recipe: &Recipe) -> String {
+    format!("{workspace_path}::{}", recipe.name)
+}
+
+fn state_of(id: &str, entry: &Entry) -> ServerState {
+    ServerState {
+        id: id.to_owned(),
+        workspace_path: entry.workspace_path.clone(),
+        language_id: entry.language_id.clone(),
+        server_name: entry.recipe.name.to_owned(),
+        status: entry.status,
+        pid: entry.process.as_ref().and_then(ServerProcess::pid),
+        last_error: entry.last_error.clone(),
+        restart_count: entry.restart_count,
+    }
+}
+
+fn first_status(recipe: &Recipe) -> Status {
+    // A server already on the machine has nothing to install.
+    if matches!(recipe.installer, Spec::System { .. }) {
+        Status::Starting
+    } else {
+        Status::Installing
+    }
+}
+
+/// A server's status changes and diagnostics, passed on only while the
+/// process they come from is still the entry's current one.
+struct Forward {
+    inner: Arc<Inner>,
+    id: String,
+    generation: u64,
+}
+
+impl Events for Forward {
+    fn status(&self, status: Status, error: Option<String>) {
+        let state = {
+            let mut servers = self.inner.servers.lock().unwrap();
+            let Some(entry) = servers.get_mut(&self.id).filter(|e| e.generation == self.generation)
+            else {
+                return;
+            };
+            entry.status = status;
+            if error.is_some() {
+                entry.last_error = error;
+            }
+            if status == Status::Ready {
+                entry.last_error = None;
+            }
+            state_of(&self.id, entry)
+        };
+        self.inner.announce(state);
+    }
+
+    fn diagnostics(&self, uri: String, diagnostics: Value) {
+        self.inner.events.diagnostics(uri, diagnostics);
+    }
+}
+
+impl Inner {
+    /// Tell the owner a server's state, unless it already knows.
+    fn announce(&self, state: ServerState) {
+        {
+            let mut announced = self.announced.lock().unwrap();
+            if announced.get(&state.id) == Some(&state) {
+                return;
+            }
+            if state.status == Status::Stopped {
+                announced.remove(&state.id);
+            } else {
+                announced.insert(state.id.clone(), state.clone());
+            }
+        }
+        self.events.state(state);
+    }
+
+    /// Change an entry, if this is still its current life, and announce it.
+    fn update(&self, id: &str, generation: u64, change: impl FnOnce(&mut Entry)) -> bool {
+        let state = {
+            let mut servers = self.servers.lock().unwrap();
+            let Some(entry) = servers.get_mut(id).filter(|entry| entry.generation == generation)
+            else {
+                return false;
+            };
+            change(entry);
+            state_of(id, entry)
+        };
+        self.announce(state);
+        true
+    }
+
+    /// Install if need be, start, shake hands, and replay the open documents.
+    fn install_and_start(self: Arc<Self>, id: String, generation: u64) {
+        let Some((recipe, workspace_path, language_id)) = ({
+            let servers = self.servers.lock().unwrap();
+            servers.get(&id).filter(|entry| entry.generation == generation).map(|entry| {
+                (entry.recipe, entry.workspace_path.clone(), entry.language_id.clone())
+            })
+        }) else {
+            return;
+        };
+        let fail = |message: String| {
+            self.update(&id, generation, |entry| {
+                entry.status = Status::Error;
+                entry.last_error = Some(message);
+                entry.process = None;
+            });
+        };
+
+        let binary = match self.installer.resolve(recipe, &|_| {}) {
+            Ok(binary) => binary,
+            Err(error) => return fail(error),
+        };
+        if !self.update(&id, generation, |entry| entry.status = Status::Starting) {
+            return;
+        }
+        let mut command = vec![binary.to_string_lossy().into_owned()];
+        command.extend(recipe.args.iter().map(|arg| arg.to_string()));
+        let folder = Path::new(&workspace_path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let config = SpawnConfig {
+            name: recipe.name.to_owned(),
+            command,
+            root_uri: format!("file://{workspace_path}"),
+            workspace_folder_name: folder,
+            language_id,
+            env: BTreeMap::new(),
+            search_path: Some(self.search_path.clone()),
+        };
+        let forward = Forward { inner: self.clone(), id: id.clone(), generation };
+        let process = match ServerProcess::start(config, Box::new(forward)) {
+            Ok(process) => process,
+            Err(error) => return fail(error),
+        };
+
+        // Hand the process to the entry and tell it about every open
+        // document, under one lock so no change slips between the two.
+        let mut servers = self.servers.lock().unwrap();
+        match servers.get_mut(&id).filter(|entry| entry.generation == generation) {
+            Some(entry) => {
+                for document in entry.documents.all() {
+                    process.notify(
+                        "textDocument/didOpen",
+                        json!({ "textDocument": {
+                            "uri": document.uri,
+                            "languageId": document.language_id,
+                            "version": document.version,
+                            "text": document.text,
+                        }}),
+                    );
+                }
+                entry.process = Some(process);
+                let state = state_of(&id, entry);
+                drop(servers);
+                self.announce(state);
+            }
+            // Stopped or restarted while starting: this process is not wanted.
+            None => {
+                drop(servers);
+                process.stop();
+            }
+        }
+    }
+}
+
+/// The running servers. Clones share them.
+#[derive(Clone)]
+pub struct Registry {
+    inner: Arc<Inner>,
+}
+
+impl Registry {
+    pub fn new(
+        recipes: &'static [Recipe],
+        installer: Installer,
+        search_path: String,
+        events: Box<dyn RegistryEvents>,
+    ) -> Registry {
+        let inner = Inner {
+            recipes,
+            installer,
+            search_path,
+            events,
+            servers: Mutex::default(),
+            announced: Mutex::default(),
+        };
+        Registry { inner: Arc::new(inner) }
+    }
+
+    fn recipe(&self, language_id: &str) -> Option<&'static Recipe> {
+        self.inner.recipes.iter().find(|recipe| recipe.language_ids.contains(&language_id))
+    }
+
+    fn begin(&self, id: String, generation: u64) {
+        let inner = self.inner.clone();
+        std::thread::spawn(move || inner.install_and_start(id, generation));
+    }
+
+    /// Every server's state, for the status popover.
+    pub fn states(&self) -> Vec<ServerState> {
+        self.inner.servers.lock().unwrap().iter().map(|(id, entry)| state_of(id, entry)).collect()
+    }
+
+    /// The server for a language in a workspace, if one has been asked for.
+    pub fn state(&self, workspace_path: &str, language_id: &str) -> Option<ServerState> {
+        let id = entry_id(workspace_path, self.recipe(language_id)?);
+        self.inner.servers.lock().unwrap().get(&id).map(|entry| state_of(&id, entry))
+    }
+
+    /// A document was opened. Starts the language's server if it is not
+    /// running. Returns false when no server is known for the language.
+    pub fn did_open(
+        &self,
+        workspace_path: &str,
+        uri: &str,
+        language_id: &str,
+        version: i64,
+        text: &str,
+    ) -> bool {
+        let Some(recipe) = self.recipe(language_id) else {
+            return false;
+        };
+        let id = entry_id(workspace_path, recipe);
+        let mut started = None;
+        {
+            let mut servers = self.inner.servers.lock().unwrap();
+            let entry = servers.entry(id.clone()).or_insert_with(|| {
+                started = Some(0);
+                Entry {
+                    workspace_path: workspace_path.to_owned(),
+                    language_id: language_id.to_owned(),
+                    recipe,
+                    process: None,
+                    documents: DocumentStore::new(),
+                    status: first_status(recipe),
+                    last_error: None,
+                    restart_count: 0,
+                    generation: 0,
+                }
+            });
+            // Recorded whatever the server's state, so a change made while
+            // it is still installing reaches it when it is ready.
+            entry.documents.open(uri, language_id, version, text);
+            if let (Status::Ready | Status::Indexing, Some(process)) =
+                (entry.status, &entry.process)
+            {
+                process.notify(
+                    "textDocument/didOpen",
+                    json!({ "textDocument": {
+                        "uri": uri, "languageId": language_id, "version": version, "text": text,
+                    }}),
+                );
+            }
+            if started.is_some() {
+                let state = state_of(&id, entry);
+                drop(servers);
+                self.inner.announce(state);
+            }
+        }
+        if let Some(generation) = started {
+            self.begin(id, generation);
+        }
+        true
+    }
+
+    /// A document's text changed. Sent whole: every server accepts that.
+    pub fn did_change(
+        &self,
+        workspace_path: &str,
+        uri: &str,
+        language_id: &str,
+        version: i64,
+        text: &str,
+    ) {
+        let Some(recipe) = self.recipe(language_id) else {
+            return;
+        };
+        let mut servers = self.inner.servers.lock().unwrap();
+        let Some(entry) = servers.get_mut(&entry_id(workspace_path, recipe)) else {
+            return;
+        };
+        if !entry.documents.update(uri, version, text) {
+            return;
+        }
+        if let (Status::Ready | Status::Indexing, Some(process)) = (entry.status, &entry.process) {
+            process.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": uri, "version": version },
+                    "contentChanges": [{ "text": text }],
+                }),
+            );
+        }
+    }
+
+    pub fn did_close(&self, workspace_path: &str, uri: &str, language_id: &str) {
+        let Some(recipe) = self.recipe(language_id) else {
+            return;
+        };
+        let mut servers = self.inner.servers.lock().unwrap();
+        let Some(entry) = servers.get_mut(&entry_id(workspace_path, recipe)) else {
+            return;
+        };
+        entry.documents.close(uri);
+        if let (Status::Ready | Status::Indexing, Some(process)) = (entry.status, &entry.process) {
+            process.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }));
+        }
+    }
+
+    /// The process serving a language in a workspace, if it is ready.
+    pub fn ready_process(&self, workspace_path: &str, language_id: &str) -> Option<ServerProcess> {
+        let id = entry_id(workspace_path, self.recipe(language_id)?);
+        let servers = self.inner.servers.lock().unwrap();
+        let entry = servers.get(&id)?;
+        matches!(entry.status, Status::Ready | Status::Indexing).then(|| entry.process.clone())?
+    }
+
+    /// Ask the language's server something. `None` when there is no ready
+    /// server; the request's own failures come back as `Some(Err(..))`.
+    pub fn request(
+        &self,
+        workspace_path: &str,
+        language_id: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Option<Result<Value, RequestError>> {
+        let process = self.ready_process(workspace_path, language_id)?;
+        Some(process.call(method, params, timeout))
+    }
+
+    /// What a server has logged, or why it failed before it could log.
+    pub fn log(&self, id: &str) -> Vec<String> {
+        let servers = self.inner.servers.lock().unwrap();
+        match servers.get(id) {
+            Some(Entry { process: Some(process), .. }) => process.log_lines(),
+            Some(entry) => entry.last_error.clone().into_iter().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The process ids of running servers, for the memory sampler.
+    pub fn live_pids(&self) -> Vec<(String, u32)> {
+        let servers = self.inner.servers.lock().unwrap();
+        servers
+            .iter()
+            .filter_map(|(id, entry)| Some((id.clone(), entry.process.as_ref()?.pid()?)))
+            .collect()
+    }
+
+    fn remove(&self, ids: Vec<String>) {
+        for id in ids {
+            let Some(mut entry) = self.inner.servers.lock().unwrap().remove(&id) else {
+                continue;
+            };
+            if let Some(process) = entry.process.take() {
+                process.stop();
+            }
+            // Its diagnostics describe nothing any more.
+            for document in entry.documents.all() {
+                self.inner.events.diagnostics(document.uri.clone(), Value::Array(Vec::new()));
+            }
+            entry.status = Status::Stopped;
+            self.inner.announce(state_of(&id, &entry));
+        }
+    }
+
+    /// Stop one server and forget it.
+    pub fn stop(&self, id: &str) {
+        self.remove(vec![id.to_owned()]);
+    }
+
+    /// Stop every server of a workspace, when it closes.
+    pub fn stop_workspace(&self, workspace_path: &str) {
+        let ids = self
+            .inner
+            .servers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, entry)| entry.workspace_path == workspace_path)
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.remove(ids);
+    }
+
+    pub fn stop_all(&self) {
+        let ids = self.inner.servers.lock().unwrap().keys().cloned().collect();
+        self.remove(ids);
+    }
+
+    /// Stop a server and start it afresh, replaying its open documents.
+    pub fn restart(&self, id: &str) {
+        let (old, generation, state) = {
+            let mut servers = self.inner.servers.lock().unwrap();
+            let Some(entry) = servers.get_mut(id) else {
+                return;
+            };
+            entry.generation += 1;
+            entry.restart_count += 1;
+            entry.last_error = None;
+            entry.status = first_status(entry.recipe);
+            (entry.process.take(), entry.generation, state_of(id, entry))
+        };
+        if let Some(process) = old {
+            process.stop();
+        }
+        self.inner.announce(state);
+        self.begin(id.to_owned(), generation);
+    }
+}

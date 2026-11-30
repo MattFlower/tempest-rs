@@ -7,4 +7,5 @@ pub mod documents;
 pub mod install;
 pub mod jsonrpc;
 pub mod recipes;
+pub mod registry;
 pub mod server;

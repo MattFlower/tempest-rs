@@ -1,0 +1,207 @@
+//! The registry against the stand-in language server. Skipped when
+//! `python3` is not installed.
+
+use std::os::unix::fs::PermissionsExt;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempest_lsp::install::Installer;
+use tempest_lsp::recipes::{Installer as Spec, Recipe};
+use tempest_lsp::registry::{Registry, RegistryEvents, ServerState};
+use tempest_lsp::server::Status;
+
+static RECIPES: [Recipe; 2] = [
+    Recipe {
+        name: "fake-ls",
+        language_ids: &["fake", "fakescript"],
+        installer: Spec::System { binary: "fake-ls" },
+        args: &[],
+    },
+    Recipe {
+        name: "ghost-ls",
+        language_ids: &["ghost"],
+        installer: Spec::System { binary: "ghost-ls" },
+        args: &[],
+    },
+];
+
+#[derive(Clone, Default)]
+struct Recorder {
+    states: Arc<Mutex<Vec<ServerState>>>,
+    diagnostics: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl RegistryEvents for Recorder {
+    fn state(&self, state: ServerState) {
+        self.states.lock().unwrap().push(state);
+    }
+    fn diagnostics(&self, uri: String, diagnostics: Value) {
+        self.diagnostics.lock().unwrap().push((uri, diagnostics));
+    }
+}
+
+fn wait_for<T>(what: &str, look: impl Fn() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+impl Recorder {
+    fn statuses(&self) -> Vec<Status> {
+        self.states.lock().unwrap().iter().map(|state| state.status).collect()
+    }
+
+    /// Wait for diagnostics for `uri` saying `message`.
+    fn saw(&self, uri: &str, message: &str) {
+        wait_for(&format!("diagnostics {message:?} for {uri}"), || {
+            let all = self.diagnostics.lock().unwrap();
+            all.iter()
+                .any(|(seen, list)| seen == uri && list[0]["message"] == message)
+                .then_some(())
+        });
+    }
+}
+
+/// A registry whose "fake-ls" is the Python stand-in.
+fn registry(dir: &std::path::Path, events: Recorder) -> Option<Registry> {
+    let python = std::process::Command::new("python3").arg("--version").output().ok()?;
+    if !python.status.success() {
+        return None;
+    }
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_server.py");
+    let launcher = bin.join("fake-ls");
+    std::fs::write(&launcher, format!("#!/bin/sh\nexec python3 '{script}' \"$@\"\n")).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let search_path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let installer = Installer::new(dir.join("lsp"), search_path.clone());
+    Some(Registry::new(&RECIPES, installer, search_path, Box::new(events)))
+}
+
+const WS: &str = "/ws/app";
+
+#[test]
+fn a_server_starts_on_first_open_and_follows_the_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = Recorder::default();
+    let Some(registry) = registry(dir.path(), events.clone()) else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    assert!(
+        !registry.did_open(WS, "file:///ws/app/x.txt", "plaintext", 1, ""),
+        "no server for plain text"
+    );
+    assert!(registry.states().is_empty());
+
+    // Opening returns at once; the document is edited while the server starts.
+    assert!(registry.did_open(WS, "file:///ws/app/a.fake", "fake", 1, "first"));
+    registry.did_change(WS, "file:///ws/app/a.fake", "fake", 2, "second");
+    let state = registry.state(WS, "fake").unwrap();
+    assert_eq!((state.id.as_str(), state.server_name.as_str()), ("/ws/app::fake-ls", "fake-ls"));
+
+    // Once ready, the server is told of the document as it is now.
+    events.saw("file:///ws/app/a.fake", "seen second");
+    let ready = wait_for("ready", || {
+        registry.state(WS, "fake").filter(|state| state.status == Status::Ready)
+    });
+    assert!(ready.pid.is_some() && ready.last_error.is_none());
+    // Each change is announced once; the last adds the process id.
+    assert_eq!(events.statuses(), [Status::Starting, Status::Ready, Status::Ready]);
+
+    // A second language of the same recipe shares the server.
+    assert!(registry.did_open(WS, "file:///ws/app/b.fs", "fakescript", 1, "other"));
+    events.saw("file:///ws/app/b.fs", "seen other");
+    assert_eq!(registry.states().len(), 1);
+    assert_eq!(registry.live_pids(), [("/ws/app::fake-ls".to_owned(), ready.pid.unwrap())]);
+
+    // Requests reach it.
+    let echoed =
+        registry.request(WS, "fake", "test/echo", json!({ "n": 1 }), Duration::from_secs(10));
+    assert_eq!(echoed.unwrap().unwrap(), json!({ "n": 1 }));
+    assert!(
+        registry
+            .request("/elsewhere", "fake", "test/echo", Value::Null, Duration::from_secs(1))
+            .is_none()
+    );
+    assert!(registry.log("/ws/app::fake-ls").iter().any(|line| line == "fake server starting"));
+
+    // Another workspace gets a server of its own.
+    registry.did_open("/ws/other", "file:///ws/other/c.fake", "fake", 1, "c");
+    events.saw("file:///ws/other/c.fake", "seen c");
+    assert_eq!(registry.states().len(), 2);
+
+    // Restart: a new process, told again of the documents still open.
+    registry.did_close(WS, "file:///ws/app/b.fs", "fakescript");
+    events.diagnostics.lock().unwrap().clear();
+    registry.restart("/ws/app::fake-ls");
+    events.saw("file:///ws/app/a.fake", "seen second");
+    let again = wait_for("ready again", || {
+        registry.state(WS, "fake").filter(|state| state.status == Status::Ready)
+    });
+    assert_eq!(again.restart_count, 1);
+    assert_ne!(again.pid, ready.pid);
+    std::thread::sleep(Duration::from_millis(200));
+    let seen = events.diagnostics.lock().unwrap().clone();
+    assert!(
+        !seen.iter().any(|(uri, _)| uri.ends_with("b.fs")),
+        "a closed document is not replayed"
+    );
+    // The old process ending is not taken for a crash of the new one.
+    assert_eq!(registry.state(WS, "fake").unwrap().status, Status::Ready);
+
+    // Stopping a workspace clears its diagnostics and forgets its server.
+    events.diagnostics.lock().unwrap().clear();
+    registry.stop_workspace(WS);
+    assert!(registry.state(WS, "fake").is_none());
+    assert_eq!(
+        *events.diagnostics.lock().unwrap(),
+        [("file:///ws/app/a.fake".to_owned(), json!([]))]
+    );
+    assert_eq!(events.states.lock().unwrap().last().unwrap().status, Status::Stopped);
+    assert_eq!(registry.states().len(), 1);
+    registry.stop_all();
+    assert!(registry.states().is_empty());
+}
+
+#[test]
+fn a_server_that_cannot_be_found_is_an_error_that_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = Recorder::default();
+    let Some(registry) = registry(dir.path(), events.clone()) else {
+        return;
+    };
+    assert!(registry.did_open(WS, "file:///ws/app/g.ghost", "ghost", 1, "boo"));
+    let failed = wait_for("the error", || {
+        registry.state(WS, "ghost").filter(|state| state.status == Status::Error)
+    });
+    assert_eq!(
+        failed.last_error.as_deref(),
+        Some("ghost-ls requires ghost-ls on PATH; not found.")
+    );
+    assert_eq!(
+        registry.log("/ws/app::ghost-ls"),
+        ["ghost-ls requires ghost-ls on PATH; not found."]
+    );
+    assert!(
+        registry.request(WS, "ghost", "test/echo", Value::Null, Duration::from_secs(1)).is_none()
+    );
+
+    // The user installs it and retries: the open document is still known.
+    let launcher = dir.path().join("bin/ghost-ls");
+    std::fs::copy(dir.path().join("bin/fake-ls"), &launcher).unwrap();
+    registry.restart("/ws/app::ghost-ls");
+    events.saw("file:///ws/app/g.ghost", "seen boo");
+    let ready = wait_for("ready", || {
+        registry.state(WS, "ghost").filter(|state| state.status == Status::Ready)
+    });
+    assert_eq!((ready.restart_count, ready.last_error), (1, None));
+    registry.stop_all();
+}

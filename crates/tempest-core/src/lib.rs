@@ -8,6 +8,7 @@ pub mod config;
 pub mod editorconfig;
 pub mod file_tree;
 pub mod files;
+pub mod find_in_files;
 pub mod formatters;
 pub mod fuzzy;
 pub mod keystroke;

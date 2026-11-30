@@ -11,6 +11,7 @@
 mod agents;
 mod dialogs;
 mod files;
+mod find;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -58,6 +59,7 @@ const SCROLLBACK_LINES: usize = 200;
 pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "palette.toggle",
     "palette.files",
+    "find-in-files",
     "open-with-neovim",
     "open-with-monaco",
     "attention.next",
@@ -283,6 +285,8 @@ pub struct AppView {
     file_lists: HashMap<String, Arc<Vec<String>>>,
     /// A quit is being confirmed, so a second request changes nothing.
     quitting: bool,
+    /// Find in Files, when it is open.
+    find: Option<find::FindPanel>,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
     /// The file tree of each workspace it has been shown for.
@@ -362,6 +366,7 @@ impl AppView {
             editors: HashMap::new(),
             file_lists: HashMap::new(),
             quitting: false,
+            find: None,
             sidebar_mode: SidebarMode::Workspaces,
             file_trees: HashMap::new(),
             file_menu: None,
@@ -507,6 +512,10 @@ impl AppView {
                     _ => self.run_command(command_id, window, cx),
                 }
             }
+        }
+        // Search the workspace: TEMPEST_FIND=query
+        if let Ok(query) = std::env::var("TEMPEST_FIND") {
+            self.find_for_testing(&query, window, cx);
         }
         // And open a file in the editor: TEMPEST_OPEN_FILE=/path/to/file[:line]
         if let Ok(target) = std::env::var("TEMPEST_OPEN_FILE") {
@@ -1162,6 +1171,10 @@ impl AppView {
             cx.stop_propagation();
             return;
         }
+        if self.find.is_some() && self.find_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let Some(chord) = chord_from_event(event) else {
             return;
         };
@@ -1199,6 +1212,7 @@ impl AppView {
         match command_id {
             "palette.toggle" => self.toggle_palette(window, cx),
             "palette.files" => self.open_file_palette(None, window, cx),
+            "find-in-files" => self.toggle_find(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
             "open-with-monaco" => self.open_file_palette(Some(EditorType::BuiltIn), window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),
@@ -2243,6 +2257,7 @@ impl Render for AppView {
                 .into_any_element(),
         };
 
+        let find = self.render_find(window, cx);
         let palette = self.palette.as_ref().map(|palette| {
             let left = (window.viewport_size().width - px(560.)) / 2.;
             let list = if palette.files.is_some() {
@@ -2267,6 +2282,7 @@ impl Render for AppView {
             .when(self.sidebar_visible, |root| root.child(self.render_sidebar(cx)))
             .child(div().flex_1().h_full().overflow_hidden().child(main))
             .children(palette)
+            .children(find)
             .children(self.render_context_menu(cx))
             .children(self.render_file_menu(cx))
             .children(self.notice.clone().map(|notice| {

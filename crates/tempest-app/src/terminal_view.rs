@@ -1,17 +1,19 @@
 //! Paints a [`Terminal`] and routes keys to it.
 
 use std::cell::{Cell as StdCell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Font, FontStyle, FontWeight,
-    Hsla, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
-    StrikethroughStyle, Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, font,
-    point, prelude::*, px, rgb, size,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
+    FocusHandle, Font, FontStyle, FontWeight, Hsla, IntoElement, KeyDownEvent, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta,
+    ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Task, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, canvas, div, fill, font, point, prelude::*, px, rgb,
+    size,
 };
 use tempest_term::keys::{Key, Mods};
 use tempest_term::mouse::{self, Button, MouseKind};
@@ -79,6 +81,10 @@ pub struct TerminalView {
     reported_button: Option<Button>,
     last_reported_cell: Option<(u16, u16)>,
     scroll_remainder: f32,
+    /// Text an input method is composing, not yet sent to the program.
+    composing: Rc<RefCell<String>>,
+    /// Where the cursor was last painted, for placing input-method windows.
+    cursor_bounds: Rc<StdCell<Option<Bounds<Pixels>>>>,
     _events: Task<()>,
 }
 
@@ -128,6 +134,8 @@ impl TerminalView {
             reported_button: None,
             last_reported_cell: None,
             scroll_remainder: 0.,
+            composing: Rc::default(),
+            cursor_bounds: Rc::default(),
             _events: task,
         }
     }
@@ -188,6 +196,19 @@ impl TerminalView {
                 cx.notify();
                 return;
             }
+        }
+        // While an input method is composing, the keys belong to it.
+        if !self.composing.borrow().is_empty() {
+            return;
+        }
+        // Plain typing is left alone here: it arrives as text through the
+        // input handler, which is also how composed characters arrive.
+        let named = matches!(
+            keystroke.key.as_str(),
+            "enter" | "tab" | "backspace" | "escape" | "delete"
+        );
+        if !modifiers.control && !modifiers.alt && !named && keystroke.key_char.is_some() {
+            return;
         }
         self.terminal.clear_selection();
         let key = Key {
@@ -364,7 +385,13 @@ impl Render for TerminalView {
         let layout = self.layout.clone();
         let base_font = self.font.clone();
         let font_size = self.font_size;
+        let composing_font = self.font.clone();
+        let composing_font_size = self.font_size;
         let stats = self.stats.clone();
+        let composing = self.composing.clone();
+        let cursor_bounds = self.cursor_bounds.clone();
+        let focus = self.focus.clone();
+        let this = cx.entity();
 
         let grid = canvas(
             move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
@@ -457,12 +484,18 @@ impl Render for TerminalView {
                     );
                     window.paint_quad(fill(rect, color(background.color)));
                 }
-                if let Some(cursor) = snapshot.cursor {
-                    let rect = Bounds::new(
+                window.handle_input(&focus, ElementInputHandler::new(bounds, this.clone()), cx);
+                cursor_bounds.set(snapshot.cursor.map(|cursor| {
+                    Bounds::new(
                         cell_origin(cursor.row, cursor.col),
                         size(cell_width, line_height),
-                    );
-                    window.paint_quad(fill(rect, color(cursor.color).opacity(0.6)));
+                    )
+                }));
+                if let Some(rect) = cursor_bounds.get() {
+                    window.paint_quad(fill(
+                        rect,
+                        color(snapshot.cursor.map_or(0, |c| c.color)).opacity(0.6),
+                    ));
                 }
                 for (row, col, line) in &lines {
                     let _ = line.paint(
@@ -473,6 +506,33 @@ impl Render for TerminalView {
                         window,
                         cx,
                     );
+                }
+
+                // Text being composed sits at the cursor, underlined, over
+                // whatever is there.
+                let composing = composing.borrow().clone();
+                if let (false, Some(rect)) = (composing.is_empty(), cursor_bounds.get()) {
+                    let run = TextRun {
+                        len: composing.len(),
+                        font: composing_font.clone(),
+                        color: color(palette::DEFAULT_FG),
+                        background_color: None,
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: None,
+                            wavy: false,
+                        }),
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(
+                        SharedString::from(composing),
+                        composing_font_size,
+                        &[run],
+                        None,
+                    );
+                    let backdrop = Bounds::new(rect.origin, size(line.width, line_height));
+                    window.paint_quad(fill(backdrop, color(palette::DEFAULT_BG)));
+                    let _ = line.paint(rect.origin, line_height, TextAlign::Left, None, window, cx);
                 }
 
                 let mut stats = stats.borrow_mut();
@@ -500,5 +560,178 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::scroll_wheel))
             .child(grid)
+    }
+}
+
+/// Text input from the system: typed characters, dead keys, the emoji
+/// picker, dictation, and input methods that compose text before
+/// committing it (shown at the cursor until then).
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        _range: Range<usize>,
+        _adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let composing = self.composing.borrow();
+        (!composing.is_empty()).then(|| 0..composing.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.composing.borrow_mut().clear();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composing.borrow_mut().clear();
+        if self.exit_code.is_some() {
+            cx.emit(TerminalViewEvent::CloseRequested);
+        } else if !text.is_empty() {
+            self.terminal.clear_selection();
+            self.terminal.write(text.as_bytes());
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        *self.composing.borrow_mut() = new_text.to_owned();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // Where the input method should put its candidate window: at the cursor.
+        self.cursor_bounds.get()
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, VisualTestContext};
+    use tempest_term::SpawnOptions;
+
+    /// A terminal running `cat -v`, which echoes what it receives with
+    /// control characters made visible, in a focused test window.
+    fn cat_terminal(
+        cx: &mut TestAppContext,
+    ) -> (
+        Terminal,
+        gpui_kit::Entity<TerminalView>,
+        &mut VisualTestContext,
+    ) {
+        cx.executor().allow_parking();
+        let options = SpawnOptions {
+            command: vec!["/bin/sh".into(), "-c".into(), "stty -echo; cat -v".into()],
+            ..Default::default()
+        };
+        let (terminal, events) = Terminal::spawn(options, TermSize::new(80, 24)).unwrap();
+        let handle = terminal.clone();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let view = TerminalView::new(handle, events, cx);
+            view.focus_handle().focus(window, cx);
+            view
+        });
+        (terminal, view, cx)
+    }
+
+    fn wait_for(terminal: &Terminal, cx: &mut VisualTestContext, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let snapshot = terminal.snapshot();
+            let text: Vec<&str> = snapshot.runs.iter().map(|run| run.text.as_str()).collect();
+            if text.iter().any(|run| run.contains(needle)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never saw {needle:?} in {text:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn typed_text_and_special_keys_reach_the_program(cx: &mut TestAppContext) {
+        let (terminal, _view, cx) = cat_terminal(cx);
+        cx.simulate_input("hello");
+        cx.simulate_keystrokes("enter");
+        wait_for(&terminal, cx, "hello");
+
+        // Control and arrow keys are encoded by the terminal itself.
+        cx.simulate_keystrokes("ctrl-a up");
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("enter");
+        wait_for(&terminal, cx, "^A^[[Ax");
+    }
+
+    #[gpui_kit::test]
+    fn composed_text_is_sent_only_when_committed(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = cat_terminal(cx);
+        // An input method marks text while the user composes...
+        view.update_in(cx, |view, window, cx| {
+            view.replace_and_mark_text_in_range(None, "nihon", None, window, cx);
+            assert_eq!(view.marked_text_range(window, cx), Some(0..5));
+        });
+        // ...during which keys go to the input method, not the program.
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(terminal.bytes_read(), 0);
+        // Committing sends the result and ends the composition.
+        view.update_in(cx, |view, window, cx| {
+            view.replace_text_in_range(None, "日本", window, cx);
+            assert_eq!(view.marked_text_range(window, cx), None);
+        });
+        cx.simulate_keystrokes("enter");
+        // Wide characters are laid out one per run.
+        wait_for(&terminal, cx, "本");
     }
 }

@@ -31,3 +31,46 @@ Reading these:
 Known gaps in the spike, all Phase 2 work: selection, scrollback scrolling,
 mouse reporting, IME, kitty keyboard, synchronized-output timeout, OSC
 notifications, images, cursor shapes, configurable font and theme.
+
+**Decision: `alacritty_terminal`.** The comparison with `libghostty-vt` was
+not run. The emulator is hidden behind `tempest_term::Snapshot`, so swapping
+it later touches one crate. Revisit when inline images come up in Phase 2,
+since alacritty has no image protocol.
+
+## Embedded web view
+
+`cargo run --release -p tempest-app --example webview_spike`
+
+The pinned GPUI has a `NativeView` element that composites an `NSView` into
+the element tree. It handles the parts tempest2 needed `auto-mask.ts` for:
+GPUI popups are drawn above the page, the view is hidden whenever it is not
+painted (tab switches keep page state), focus moves between page and GPUI,
+and chosen key bindings can be reserved so the page cannot swallow them.
+The spike builds and launches; the interactive checks listed at the top of
+the example still need a person to try them.
+
+**Decision: WKWebView through `NativeView`, created with `objc2`.** No `wry`.
+`NativeView` is macOS-only today, so on Linux the browser and the
+webview-rendered viewers wait for upstream support or a platform alternative.
+
+## Code editor
+
+`cargo run --release -p tempest-app --example editor_spike -- [FILE]`
+
+| File | Editor state built | Steady frames reached | RSS |
+| --- | --- | --- | --- |
+| Generated Rust, 20,000 lines, 455 KB | 0.3 ms | 95 ms after open | 131 MB |
+| tempest2 `src/bun/index.ts`, 3,341 lines | 0.1 ms | 107 ms after open | 122 MB |
+
+gpui-component's editor has tree-sitter highlighting, line numbers, folding,
+search and replace, indent guides, line decorations, inline spacers (usable
+for comment threads), diagnostics, and provider traits for hover, completion,
+definition, code actions, semantic tokens and document colours. Its own
+documentation says it targets viewing and simple editing up to about 50K
+lines, which matches how the in-app editor is used. It has no Vim mode. The
+same crate ships a virtualized read-only diff view with review comments.
+
+**Decision: build on gpui-component's editor and diff view**, add our LSP
+client behind its provider traits, and write the small Vim layer on top.
+The Monaco-in-a-webview fallback is not needed. Not yet tried: wiring a real
+language server, and how much of a Vim layer the editor's public API allows.

@@ -1,6 +1,6 @@
 # Tempest 3 implementation plan
 
-Rewrite of Tempest in Rust + GPUI. Status: **approved 2026-11-30; Phase 0 in progress.**
+Rewrite of Tempest in Rust + GPUI. Status: **approved 2026-11-30; Phase 0 done, Phase 1 next.**
 
 Baseline surveyed: tempest2 at git `e8a9b15c` (Release 0.26.0, 2026-11-30); the live sync pointer is in `PORTING.md`, about 109k lines of TypeScript, about 80 test files.
 
@@ -28,7 +28,7 @@ What stays the same is everything other programs and your muscle memory depend o
 2. **Phase order.** The editor comes straight after the agent milestone, ahead of the everyday workspace tools. Phases below are numbered in that order.
 3. **Vim.** Neovim is the primary editor for real editing. The in-app editor is for reading files conveniently and for interactive touches such as adding comments, with light edits. The Vim layer is therefore small: navigation, search, visual selection, the LSP mappings, and basic operators. No ex commands, macros or plugin-level fidelity. `buildEditorCommand` (open in Neovim in a terminal tab) stays a first-class path.
 4. **Licence.** MIT. GPUI and gpui-component (Apache-2.0) are usable; Zed's `editor`, `terminal` and `vim` crates (GPL-3) are not.
-5. **Platforms.** macOS first, Linux eventually. Platform-specific code (notifications, Dock badge, keychain, webview, file reveal) goes behind small traits in a `platform` module from the start, and cross-platform crates are preferred where they cost nothing (`wry` for the webview). Linux is not built or tested until after cutover.
+5. **Platforms.** macOS first, Linux eventually. Platform-specific code (notifications, Dock badge, keychain, webview, file reveal) goes behind small traits in a `platform` module from the start, and cross-platform crates are preferred where they cost nothing. The webview is the known exception: GPUI's `NativeView` is macOS-only today. Linux is not built or tested until after cutover.
 6. **Dropped.** The Progress view is not ported. Scheduled Work is not ported; it is due a redesign and will be built fresh later. The Remote control HTTP server, web dashboard and remote terminal hub are not ported; an iOS app will replace them. The control service is kept transport-neutral so that app can get an API later, but nothing is designed for it now.
 7. **Source of truth.** git `main` in `~/code/tempest2`. Working-copy changes are ignored until they land there.
 
@@ -86,7 +86,7 @@ Rules that replace tempest2's "Key Architectural Rules":
 | `tempest-ptyd.js` | `tempest-ptyd` Rust binary | New daemon generation; the CLI keeps the frozen-core protocol so it can still list and stop Bun daemons at cutover |
 | Monaco + monaco-vim | gpui-component code editor (tree-sitter + ropes) with our LSP client and our own Vim layer | Largest single risk; see section 7 |
 | Monaco diff / diff2html | Native diff view built on the same editor element | |
-| WKWebView via `<electrobun-webview>` | WKWebView as a child `NSView` (`wry` or `objc2-web-kit`) | Native views sit above GPUI's layer, so the popup-over-browser problem (`auto-mask.ts`) returns in a new form |
+| WKWebView via `<electrobun-webview>` | WKWebView through GPUI's `NativeView`, created with `objc2` | GPUI composites popups above the native view and hides it when unpainted, which replaces `auto-mask.ts` |
 | markdown-it + mermaid + highlight.js | Rendered in a WKWebView from Rust-built HTML (`comrak`), bundled mermaid.js | Not latency-sensitive; keeps Mermaid and `show_webpage` working unchanged. Short inline markdown (PR bodies, history) is rendered natively |
 | Objective-C attention dylib | `objc2` calls in-process | Notifications, Dock badge, sounds |
 | `bun add` for npm language servers | Use the user's `node`/`npm`/`bun` if present, else download a pinned Node into `~/.config/tempest/lsp/` | GitHub-release, toolchain and system recipes port directly |
@@ -109,6 +109,8 @@ De-risk the three things GPUI does not give us for free, before committing to th
 - Pin the GPUI and gpui-component versions that work together.
 
 Exit: three decisions recorded with numbers, latency budgets agreed, plan revised if a spike fails.
+
+**Done 2026-11-30.** Results and decisions are in `docs/phase0-spikes.md`: `alacritty_terminal` (the libghostty comparison was skipped), WKWebView through GPUI's own `NativeView` rather than `wry`, and gpui-component's editor and diff view. The interactive checks in the webview and editor spikes still need a person to try them.
 
 ### Phase 1: core domain, headless (M)
 
@@ -222,7 +224,7 @@ Two things on your side would help: keep adding CHANGELOG entries as you already
 | Risk | Mitigation |
 | --- | --- |
 | **Editor parity.** Monaco gives a mature editor and diff view for free; nothing in the permissively-licensed GPUI ecosystem matches it yet. The reduced Vim scope (decision 3) makes this much smaller than it first looked. | Phase 0 spike. Fallback: host Monaco in a WKWebView for the editor pane only as an interim, keeping terminals and chrome native, and replace it later. |
-| **Native views over GPUI.** A WKWebView always draws above GPUI content. | Spike in Phase 0; hide or snapshot the webview while a popup overlaps it. |
+| **Native views over GPUI.** | Largely retired: GPUI's `NativeView` handles overlap, visibility and focus. Still to confirm by hand with the spike. |
 | **GPUI churn.** Pre-1.0, and gpui-component tracks a pre-release line. | Pin exact versions; upgrade deliberately between phases, never mid-phase. |
 | **Terminal fidelity.** xterm.js quirks that agents' TUIs rely on (images, kitty keyboard, progress, OSC notifications). | A conformance checklist run against Claude, Codex, Pi and agy in Phase 2; emulator choice made on evidence in Phase 0. |
 | **A moving target.** tempest2 keeps gaining features. | The sync routine in section 5; unported areas cost nothing to track. |

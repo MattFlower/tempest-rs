@@ -28,6 +28,10 @@ use sha2::{Digest, Sha256};
 use crate::config::{AppConfig, PathResolver, Paths, ResolveError, home_dir, write_atomic};
 use crate::secrets::SecretStore;
 
+/// The Keychain service holding the agents' environment variables, shared
+/// with Tempest 2.
+pub const AGENT_ENV_SERVICE: &str = "tempest-pi-env";
+
 /// A command ready to run in a terminal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentCommand {

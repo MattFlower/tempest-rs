@@ -9,7 +9,9 @@ use std::time::Duration;
 use gpui_kit::{Context, Hsla, Window};
 use std::path::Path;
 
-use tempest_core::agents::{AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust};
+use tempest_core::agents::{
+    AGENT_ENV_SERVICE, AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust,
+};
 use tempest_core::attention::{Activity, Effect, Subject};
 use tempest_core::config::{AppConfig, NotificationsConfig, PathResolver, Paths};
 use tempest_core::pane::PaneTab;
@@ -26,9 +28,6 @@ use crate::{native, theme};
 const LABEL_SEEN: &str = "tempest.seen";
 const LABEL_SESSION: &str = "tempest.session";
 const LABEL_TRANSCRIPT: &str = "tempest.transcript";
-/// The Keychain service holding the agents' environment variables, shared
-/// with Tempest 2.
-const AGENT_ENV_SERVICE: &str = "tempest-pi-env";
 
 /// The label that names what to resume an agent with. Pi resumes from its
 /// session file; the others from an id.

@@ -1,0 +1,93 @@
+//! Each agent's inbox: the messages other agents sent it, kept on disk so
+//! one that scrolled away, or arrived while its terminal was busy, can
+//! still be read. One file per agent, one JSON message per line, newest
+//! last, bounded.
+
+use std::path::PathBuf;
+
+use tempest_core::config::{Paths, write_atomic};
+
+use crate::types::InboxMessage;
+
+/// How many messages an inbox keeps.
+pub const MAX_MESSAGES: usize = 50;
+
+fn file(paths: &Paths, agent_id: &str) -> PathBuf {
+    // Agent ids are UUIDs; anything else is flattened so it cannot leave
+    // the inbox directory.
+    let name: String = agent_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    paths.root().join("inbox").join(format!("{name}.jsonl"))
+}
+
+/// The agent's messages, oldest first. Lines that cannot be read are skipped.
+pub fn read(paths: &Paths, agent_id: &str) -> Vec<InboxMessage> {
+    std::fs::read_to_string(file(paths, agent_id))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Add a message, dropping the oldest beyond [`MAX_MESSAGES`].
+pub fn append(paths: &Paths, agent_id: &str, message: &InboxMessage) -> std::io::Result<()> {
+    let mut messages = read(paths, agent_id);
+    messages.push(message.clone());
+    let skip = messages.len().saturating_sub(MAX_MESSAGES);
+    let text: String = messages[skip..]
+        .iter()
+        .filter_map(|message| serde_json::to_string(message).ok())
+        .map(|line| line + "\n")
+        .collect();
+    let path = file(paths, agent_id);
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    write_atomic(&path, text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Delivery, InboxStatus};
+
+    fn message(text: &str) -> InboxMessage {
+        InboxMessage {
+            id: text.into(),
+            from_agent_id: Some("sender".into()),
+            from_kind: None,
+            from_workspace_name: None,
+            text: text.into(),
+            received_at: "2026-01-01T00:00:00.000Z".into(),
+            status: InboxStatus::Delivered,
+            delivery_method: Delivery::Immediate,
+            delivered_at: None,
+        }
+    }
+
+    #[test]
+    fn messages_are_kept_in_order_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        assert!(read(&paths, "a1").is_empty());
+        for n in 0..MAX_MESSAGES + 5 {
+            append(&paths, "a1", &message(&format!("m{n}"))).unwrap();
+        }
+        let kept = read(&paths, "a1");
+        assert_eq!(kept.len(), MAX_MESSAGES);
+        assert_eq!(kept[0].text, "m5");
+        assert_eq!(kept.last().unwrap().text, format!("m{}", MAX_MESSAGES + 4));
+        assert!(read(&paths, "a2").is_empty(), "inboxes are separate");
+    }
+
+    #[test]
+    fn an_odd_id_cannot_escape_the_inbox_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        append(&paths, "../../evil", &message("x")).unwrap();
+        assert!(dir.path().join("inbox/______evil.jsonl").is_file());
+        assert_eq!(read(&paths, "../../evil").len(), 1);
+    }
+}

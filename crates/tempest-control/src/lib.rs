@@ -7,5 +7,9 @@
 
 pub mod args;
 pub mod format;
+pub mod inbox;
+pub mod resolve;
+pub mod service;
 pub mod text;
+pub mod time;
 pub mod types;

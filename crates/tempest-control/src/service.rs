@@ -1,0 +1,959 @@
+//! Agent control, carried out against herdr-core.
+//!
+//! There is no server behind this. herdr-core hosts the terminals, keeps
+//! each one's status, and knows how to type into one without trampling a
+//! person's unsent draft, so whoever wants something done (the `tempest`
+//! command line, the MCP tools) does it here, in its own process. It
+//! works whether or not the app is open; the app follows herdr-core's
+//! events and shows what changed.
+//!
+//! An agent's id is the terminal id on its tab, which is also what
+//! `TEMPEST_AGENT_ID` holds inside it.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempest_core::agents::{
+    AGENT_ENV_SERVICE, AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust,
+    terminal_context_env,
+};
+use tempest_core::config::{PathResolver, Paths};
+use tempest_core::secrets::MacKeychain;
+use tempest_core::workspace::{SourceRepo, Workspace, WorkspaceManager};
+use tempest_hc::{AttachSink, HcClient, HcError, HcTerminal, RunParams, labels};
+
+use crate::text::{
+    Sender, launch_prompt_with_header, message_with_header, sanitize_message, tail_lines,
+};
+use crate::time::{iso8601, now_ms};
+use crate::types::{
+    ActivityCapabilities, ActivityLabel, AgentInfo, AgentKind, AgentMessagesResult, ControlError,
+    CreateWorkspaceParams, CreateWorkspaceResult, Delivery, ExitCode, InboxMessage, InboxStatus,
+    IncomingMessage, LaunchAgentParams, LaunchAgentResult, ReadOutputResult, RepoInfo,
+    SendMessageParams, SendMessageResult, WaitResult, WaitStatus, WaitTarget, WhoamiResult,
+    WorkspaceInfo,
+};
+use crate::{inbox, resolve};
+
+/// The size a terminal starts at, before any tab shows it.
+const COLS: u16 = 120;
+const ROWS: u16 = 36;
+/// `terminal.send` waits out a person's unfinished draft for up to a
+/// minute before it gives its answer.
+const SEND_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Who is asking, taken from the environment Tempest gives every terminal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Caller {
+    /// `TEMPEST_AGENT_ID`: set in agent tabs.
+    pub agent_id: Option<String>,
+    /// `TEMPEST_WORKSPACE_PATH`.
+    pub workspace_path: Option<String>,
+    pub cwd: String,
+    /// `HC_TERMINAL_ID`: the caller's own terminal in herdr-core.
+    pub hc_terminal: Option<String>,
+}
+
+impl Caller {
+    pub fn from_env(env: &dyn Fn(&str) -> Option<String>, cwd: String) -> Caller {
+        let var =
+            |name: &str| env(name).map(|value| value.trim().to_owned()).filter(|v| !v.is_empty());
+        Caller {
+            agent_id: var("TEMPEST_AGENT_ID"),
+            workspace_path: var("TEMPEST_WORKSPACE_PATH"),
+            cwd,
+            hc_terminal: var("HC_TERMINAL_ID"),
+        }
+    }
+
+    /// Where the caller is, for commands that default to "here".
+    fn context_path(&self) -> &str {
+        self.workspace_path.as_deref().unwrap_or(&self.cwd)
+    }
+}
+
+/// One of Tempest's agent terminals, as herdr-core describes it.
+#[derive(Clone, Debug)]
+struct Agent {
+    id: String,
+    kind: AgentKind,
+    terminal: HcTerminal,
+}
+
+impl Agent {
+    fn of(terminal: HcTerminal) -> Option<Agent> {
+        let id = terminal.labels.get(labels::TERMINAL)?.clone();
+        let kind = AgentKind::parse(terminal.labels.get(labels::KIND)?)?;
+        Some(Agent { id, kind, terminal })
+    }
+
+    fn label(&self, name: &str) -> Option<String> {
+        self.terminal.labels.get(name).filter(|value| !value.is_empty()).cloned()
+    }
+
+    fn workspace_path(&self) -> String {
+        self.label(labels::WORKSPACE).unwrap_or_default()
+    }
+
+    fn tab_label(&self) -> String {
+        self.label(labels::LABEL).unwrap_or_else(|| self.kind.default_label().to_owned())
+    }
+
+    fn capabilities(&self) -> ActivityCapabilities {
+        // A terminal the app opened carries no word either way; once its
+        // agent has reported a status, its hooks are evidently working.
+        let hooks = match self.label(labels::HOOKS).as_deref() {
+            Some("0") => Some(false),
+            Some(_) => Some(true),
+            None => None,
+        };
+        ActivityCapabilities::of(self.kind, hooks, self.label(labels::HOOKS_REASON).as_deref())
+    }
+
+    fn activity(&self) -> ActivityLabel {
+        if !self.terminal.is_live() {
+            return ActivityLabel::Unknown;
+        }
+        match self.terminal.status.as_ref().map(|status| status.state.as_str()) {
+            Some("working") => ActivityLabel::Working,
+            Some("blocked") => ActivityLabel::NeedsInput,
+            Some(_) => ActivityLabel::Idle,
+            None => ActivityLabel::Unknown,
+        }
+    }
+}
+
+fn hc_error(error: HcError) -> ControlError {
+    match error {
+        HcError::Refused { kind, message } => ControlError::new(500, &kind, message),
+        other => ControlError::new(503, "herdr_core_unavailable", other.to_string()),
+    }
+}
+
+fn workspace_name_from_path(path: &str) -> Option<String> {
+    path.rsplit('/').find(|part| !part.is_empty()).map(str::to_owned)
+}
+
+/// Input typed straight into a terminal needs its stream open; nothing
+/// that comes back is of interest.
+struct Discard;
+
+impl AttachSink for Discard {
+    fn data(&mut self, _bytes: &[u8]) {}
+    fn closed(&mut self, _reason: Value) {}
+}
+
+pub struct Control {
+    hc: HcClient,
+    paths: Paths,
+    caller: Caller,
+    /// `tempest-hook`, if it is installed beside this program.
+    pub hook_binary: Option<PathBuf>,
+    /// Whether launched agents have Tempest's MCP tools, which changes how
+    /// a message tells them to reply.
+    pub mcp_hint: bool,
+    /// How long one `terminal.wait` call may last.
+    pub wait_slice: Duration,
+    /// How often to look again when herdr-core has nothing to wait on.
+    pub poll: Duration,
+    manager: Option<WorkspaceManager>,
+}
+
+impl Control {
+    pub fn new(hc: HcClient, paths: Paths, caller: Caller) -> Control {
+        Control {
+            hc,
+            paths,
+            caller,
+            hook_binary: None,
+            mcp_hint: false,
+            wait_slice: Duration::from_secs(8),
+            poll: Duration::from_millis(500),
+            manager: None,
+        }
+    }
+
+    /// The repositories and workspaces, loaded on first use: finding them
+    /// asks the version control tools, which takes a moment.
+    pub fn manager(&mut self) -> &mut WorkspaceManager {
+        let paths = &self.paths;
+        self.manager.get_or_insert_with(|| {
+            WorkspaceManager::load(paths.clone(), PathResolver::default(), &|_| false)
+        })
+    }
+
+    fn repos_and_workspaces(&mut self) -> (Vec<SourceRepo>, Vec<Workspace>) {
+        let manager = self.manager();
+        (manager.repos(), manager.all_workspaces())
+    }
+
+    // --- Agents in herdr-core ---
+
+    /// Every agent terminal, live ones first where an id appears twice.
+    fn all_agents(&self) -> Result<Vec<Agent>, ControlError> {
+        let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
+        let mut agents: Vec<Agent> =
+            self.hc.list_all(&ours).map_err(hc_error)?.into_iter().filter_map(Agent::of).collect();
+        agents.sort_by_key(|agent| (!agent.terminal.is_live(), agent.terminal.created_ms));
+        let mut seen = std::collections::HashSet::new();
+        agents.retain(|agent| seen.insert(agent.id.clone()));
+        agents.sort_by_key(|agent| agent.terminal.created_ms);
+        Ok(agents)
+    }
+
+    fn find_agent(&self, id: &str) -> Result<Option<Agent>, ControlError> {
+        let wanted = BTreeMap::from([
+            (labels::OWNER.to_owned(), "1".to_owned()),
+            (labels::TERMINAL.to_owned(), id.to_owned()),
+        ]);
+        let mut found = self.hc.list_all(&wanted).map_err(hc_error)?;
+        found.sort_by_key(|terminal| (!terminal.is_live(), std::cmp::Reverse(terminal.created_ms)));
+        let Some(terminal) = found.into_iter().next() else {
+            return Ok(None);
+        };
+        match Agent::of(terminal) {
+            Some(agent) => Ok(Some(agent)),
+            None => Err(ControlError::new(
+                403,
+                "not_an_agent",
+                format!(
+                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi and antigravity tabs can be controlled)"
+                ),
+            )),
+        }
+    }
+
+    /// The agent a command targets, or why it cannot be one.
+    fn agent(&self, id: &str) -> Result<Agent, ControlError> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(ControlError::bad_request("Agent id is required"));
+        }
+        self.find_agent(id)?.ok_or_else(|| {
+            ControlError::not_found("agent_not_found", format!("Agent not found: {id}"))
+        })
+    }
+
+    fn info(&self, agent: &Agent, workspaces: &[Workspace]) -> AgentInfo {
+        let workspace_path = agent.workspace_path();
+        let workspace = workspaces.iter().find(|workspace| workspace.path == workspace_path);
+        AgentInfo {
+            id: agent.id.clone(),
+            kind: agent.kind,
+            label: agent.tab_label(),
+            workspace_id: workspace.map(|workspace| workspace.id.clone()),
+            workspace_name: workspace
+                .map(|workspace| workspace.name.clone())
+                .or_else(|| workspace_name_from_path(&workspace_path)),
+            workspace_path,
+            running: agent.terminal.is_live(),
+            pid: agent.terminal.pid,
+            session_id: agent.label(labels::SESSION),
+            activity_state: agent.activity(),
+            activity_capabilities: agent.capabilities(),
+            parent_agent_id: agent.label(labels::PARENT),
+            last_sender_agent_id: agent.label(labels::SENDER),
+            queued_message_count: 0,
+            user_typing: None,
+            created_at: Some(iso8601(agent.terminal.created_ms)),
+        }
+    }
+
+    /// Who a message is from, if the sender is an agent Tempest knows.
+    fn sender(&self, from: Option<&str>) -> Result<Option<Sender>, ControlError> {
+        let Some(id) =
+            from.map(str::trim).filter(|id| !id.is_empty()).or(self.caller.agent_id.as_deref())
+        else {
+            return Ok(None);
+        };
+        // A sender that is not an agent tab simply sends without a header.
+        let agent = match self.find_agent(id) {
+            Ok(agent) => agent,
+            Err(error) if error.code == "not_an_agent" => None,
+            Err(error) => return Err(error),
+        };
+        Ok(agent.map(|agent| Sender {
+            id: agent.id.clone(),
+            kind: agent.kind,
+            workspace_name: workspace_name_from_path(&agent.workspace_path()),
+        }))
+    }
+
+    // --- Repositories and workspaces ---
+
+    pub fn repos(&mut self) -> Vec<RepoInfo> {
+        self.manager()
+            .repos()
+            .into_iter()
+            .map(|repo| RepoInfo {
+                id: repo.id,
+                name: repo.name,
+                path: repo.path,
+                vcs_type: serde_json::to_value(repo.vcs_type)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    fn workspace_info(repo: &SourceRepo, workspace: &Workspace, agents: &[Agent]) -> WorkspaceInfo {
+        let activity = agents
+            .iter()
+            .filter(|agent| agent.terminal.is_live() && agent.workspace_path() == workspace.path)
+            .map(Agent::activity)
+            .min_by_key(|activity| match activity {
+                ActivityLabel::NeedsInput => 0,
+                ActivityLabel::Working => 1,
+                ActivityLabel::Idle => 2,
+                ActivityLabel::Unknown => 3,
+            });
+        WorkspaceInfo {
+            id: workspace.id.clone(),
+            name: workspace.name.clone(),
+            path: workspace.path.clone(),
+            repo_id: repo.id.clone(),
+            repo_name: repo.name.clone(),
+            repo_path: repo.path.clone(),
+            activity_state: match activity {
+                Some(ActivityLabel::NeedsInput) => "needs_input",
+                Some(ActivityLabel::Working) => "working",
+                Some(ActivityLabel::Idle) => "idle",
+                Some(ActivityLabel::Unknown) => "unknown",
+                None => "none",
+            }
+            .to_owned(),
+        }
+    }
+
+    pub fn workspaces(&mut self, repo: Option<&str>) -> Result<Vec<WorkspaceInfo>, ControlError> {
+        let (repos, all) = self.repos_and_workspaces();
+        let only = match repo.map(str::trim).filter(|repo| !repo.is_empty()) {
+            Some(spec) => Some(resolve::repo(&repos, &all, Some(spec), None)?.id.clone()),
+            None => None,
+        };
+        let agents = self.all_agents()?;
+        Ok(repos
+            .iter()
+            .filter(|repo| only.as_ref().is_none_or(|id| *id == repo.id))
+            .flat_map(|repo| {
+                all.iter()
+                    .filter(|workspace| workspace.repo_path == repo.path)
+                    .map(|workspace| Self::workspace_info(repo, workspace, &agents))
+                    .collect::<Vec<_>>()
+            })
+            .collect())
+    }
+
+    pub fn create_workspace(
+        &mut self,
+        params: CreateWorkspaceParams,
+    ) -> Result<CreateWorkspaceResult, ControlError> {
+        let name = params.name.trim().to_owned();
+        if name.is_empty() {
+            return Err(ControlError::bad_request("Workspace name is required"));
+        }
+        if params.plan_mode && params.agent.is_some_and(|agent| agent != AgentKind::Claude) {
+            return Err(ControlError::new(
+                400,
+                "unsupported_option",
+                "--plan-mode is only supported for claude",
+            ));
+        }
+        let (repos, all) = self.repos_and_workspaces();
+        let context = params
+            .caller_workspace
+            .clone()
+            .or(params.cwd_fallback.clone())
+            .unwrap_or_else(|| self.caller.context_path().to_owned());
+        let repo = resolve::repo(&repos, &all, params.repo.as_deref(), Some(&context))?.clone();
+        let created = self
+            .manager()
+            .create_workspace(&repo.id, &name, params.branch.as_deref(), params.use_existing_branch)
+            .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?;
+        let agent = match params.agent {
+            Some(agent) => Some(self.launch(LaunchAgentParams {
+                agent: Some(agent),
+                prompt: params.prompt,
+                workspace: Some(created.workspace.path.clone()),
+                cwd_fallback: None,
+                model: params.model,
+                effort: params.effort,
+                plan_mode: params.plan_mode,
+                label: params.label,
+                focus: params.focus,
+                from_agent_id: params.from_agent_id,
+                no_header: params.no_header,
+            })?),
+            None => None,
+        };
+        Ok(CreateWorkspaceResult {
+            workspace: Self::workspace_info(&repo, &created.workspace, &[]),
+            prepare_script_error: created.prepare_error,
+            agent,
+        })
+    }
+
+    // --- Agents ---
+
+    /// The agents of one workspace: the one named, or else the caller's.
+    /// With `all`, or when the caller is in no workspace, every agent.
+    pub fn agents(
+        &mut self,
+        workspace: Option<&str>,
+        all: bool,
+    ) -> Result<Vec<AgentInfo>, ControlError> {
+        let (repos, workspaces) = self.repos_and_workspaces();
+        let only = if all {
+            None
+        } else if let Some(spec) = workspace {
+            let context = self.caller.context_path().to_owned();
+            Some(resolve::workspace(&repos, &workspaces, Some(spec), Some(&context))?.path.clone())
+        } else {
+            resolve::workspace_for_path(&workspaces, self.caller.context_path())
+                .map(|workspace| workspace.path.clone())
+        };
+        Ok(self
+            .all_agents()?
+            .iter()
+            .filter(|agent| only.as_ref().is_none_or(|path| agent.workspace_path() == *path))
+            .map(|agent| self.info(agent, &workspaces))
+            .collect())
+    }
+
+    pub fn whoami(&mut self) -> Result<WhoamiResult, ControlError> {
+        let (repos, workspaces) = self.repos_and_workspaces();
+        let here = resolve::workspace_for_path(&workspaces, self.caller.context_path());
+        let repo_id = |workspace: Option<&Workspace>| {
+            let workspace = workspace?;
+            repos.iter().find(|repo| repo.path == workspace.repo_path).map(|repo| repo.id.clone())
+        };
+        let agent = match self.caller.agent_id.clone() {
+            Some(id) => self.find_agent(&id).ok().flatten(),
+            None => None,
+        };
+        let Some(agent) = agent else {
+            return Ok(WhoamiResult {
+                agent_id: self.caller.agent_id.clone(),
+                workspace_path: here
+                    .map(|workspace| workspace.path.clone())
+                    .or(self.caller.workspace_path.clone()),
+                workspace_id: here.map(|workspace| workspace.id.clone()),
+                workspace_name: here.map(|workspace| workspace.name.clone()),
+                repo_id: repo_id(here),
+                ..Default::default()
+            });
+        };
+        let info = self.info(&agent, &workspaces);
+        let workspace = workspaces.iter().find(|workspace| workspace.path == info.workspace_path);
+        Ok(WhoamiResult {
+            agent_id: Some(info.id),
+            kind: Some(info.kind),
+            label: Some(info.label),
+            workspace_path: Some(info.workspace_path),
+            workspace_id: info.workspace_id,
+            workspace_name: info.workspace_name,
+            repo_id: repo_id(workspace),
+            parent_agent_id: info.parent_agent_id,
+            last_sender_agent_id: info.last_sender_agent_id,
+            activity_state: Some(info.activity_state),
+            activity_capabilities: Some(info.activity_capabilities),
+        })
+    }
+
+    fn build_command(
+        &mut self,
+        agent: AgentKind,
+        params: &LaunchParams,
+    ) -> Result<AgentCommand, ControlError> {
+        let config = self.manager().config().clone();
+        let resolver = PathResolver::default();
+        let keychain = MacKeychain::new(AGENT_ENV_SERVICE);
+        let probe = |codex: &Path, hooks: &str, cwd: &str| {
+            probe_codex_hook_trust(codex, hooks, cwd, resolver.search_path())
+        };
+        let launcher = AgentLauncher {
+            hook_binary: self.hook_binary.as_deref(),
+            secrets: Some(&keychain),
+            codex_trust: Some(&probe),
+            ..AgentLauncher::new(&config, &resolver, &self.paths)
+        };
+        match agent {
+            AgentKind::Claude => launcher.claude(params),
+            AgentKind::Codex => launcher.codex(params),
+            AgentKind::Pi => launcher.pi(params),
+            AgentKind::Antigravity => launcher.antigravity(params),
+        }
+        .map_err(|error| {
+            ControlError::new(
+                500,
+                "command_build_failed",
+                format!("Failed to prepare {agent} command: {error}"),
+            )
+        })
+    }
+
+    /// Start an agent in a new terminal. The app, if it is open, gives the
+    /// terminal a tab when it hears of it.
+    pub fn launch(&mut self, params: LaunchAgentParams) -> Result<LaunchAgentResult, ControlError> {
+        let Some(agent) = params.agent else {
+            return Err(ControlError::new(
+                400,
+                "invalid_agent",
+                "Unsupported agent. Expected one of: claude, codex, pi, antigravity",
+            ));
+        };
+        if params.plan_mode && agent != AgentKind::Claude {
+            return Err(ControlError::new(
+                400,
+                "unsupported_option",
+                format!("--plan-mode is only supported for claude (not {agent})"),
+            ));
+        }
+        let (repos, workspaces) = self.repos_and_workspaces();
+        let context =
+            params.cwd_fallback.clone().unwrap_or_else(|| self.caller.context_path().to_owned());
+        let workspace =
+            resolve::workspace(&repos, &workspaces, params.workspace.as_deref(), Some(&context))?
+                .clone();
+        let repo = repos.iter().find(|repo| repo.path == workspace.repo_path);
+
+        let sender = self.sender(params.from_agent_id.as_deref())?;
+        let prompt = params.prompt.filter(|prompt| !prompt.trim().is_empty());
+        let header = sender.as_ref().filter(|_| prompt.is_some() && !params.no_header);
+        let mcp_hint = self.mcp_hint && agent != AgentKind::Pi;
+        let prompt = match (&prompt, header) {
+            (Some(prompt), Some(sender)) => {
+                Some(launch_prompt_with_header(prompt, sender, mcp_hint))
+            }
+            _ => prompt,
+        };
+
+        let terminal_id = uuid::Uuid::new_v4().to_string();
+        let command = self.build_command(
+            agent,
+            &LaunchParams {
+                workspace_path: workspace.path.clone(),
+                terminal_id: Some(terminal_id.clone()),
+                plan_mode: params.plan_mode,
+                prompt,
+                model: params.model,
+                effort: params.effort,
+                ..Default::default()
+            },
+        )?;
+        // Pi has no hooks to speak of, whatever was injected.
+        let hooks_active = agent != AgentKind::Pi && command.hooks_active;
+        let label = params
+            .label
+            .map(|label| label.trim().to_owned())
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| agent.default_label().to_owned());
+        let parent = sender.as_ref().map(|sender| sender.id.clone());
+
+        let mut env = terminal_context_env(
+            &terminal_id,
+            &workspace.path,
+            Some((&workspace.id, &workspace.name)),
+            repo.map(|repo| repo.id.as_str()),
+            agent.as_str(),
+        );
+        env.insert("TEMPEST_PARENT_AGENT_ID".into(), parent.clone().unwrap_or_default());
+        env.extend([
+            ("TERM".to_owned(), "xterm-256color".to_owned()),
+            ("COLORTERM".to_owned(), "truecolor".to_owned()),
+            ("TERM_PROGRAM".to_owned(), "Tempest".to_owned()),
+        ]);
+        env.extend(command.env);
+
+        let mut terminal_labels = BTreeMap::from([
+            (labels::OWNER.to_owned(), "1".to_owned()),
+            (labels::TERMINAL.to_owned(), terminal_id.clone()),
+            (labels::WORKSPACE.to_owned(), workspace.path.clone()),
+            (labels::KIND.to_owned(), agent.to_string()),
+            (labels::LABEL.to_owned(), label.clone()),
+            (labels::HOOKS.to_owned(), if hooks_active { "1" } else { "0" }.to_owned()),
+        ]);
+        let optional = [
+            (labels::HOOKS_REASON, command.hooks_disabled_reason.clone()),
+            (labels::PARENT, parent.clone()),
+            (labels::FOCUS, params.focus.then(|| "1".to_owned())),
+        ];
+        for (name, value) in optional {
+            if let Some(value) = value {
+                terminal_labels.insert(name.to_owned(), value);
+            }
+        }
+
+        let terminal = self
+            .hc
+            .run(RunParams {
+                argv: command.command,
+                cwd: Some(workspace.path.clone()),
+                env,
+                labels: terminal_labels,
+                cols: COLS,
+                rows: ROWS,
+            })
+            .map_err(|error| ControlError::new(500, "pty_create_failed", error.to_string()))?;
+
+        Ok(LaunchAgentResult {
+            id: terminal_id,
+            kind: agent,
+            label,
+            workspace_path: workspace.path,
+            workspace_id: Some(workspace.id),
+            workspace_name: Some(workspace.name),
+            pid: terminal.pid,
+            parent_agent_id: parent,
+            activity_capabilities: ActivityCapabilities::of(
+                agent,
+                Some(hooks_active),
+                command.hooks_disabled_reason.as_deref(),
+            ),
+            header_attached: header.is_some(),
+        })
+    }
+
+    // --- Messages ---
+
+    /// Type a message into an agent's terminal. herdr-core waits for a
+    /// person's unsent draft to clear first, and refuses an agent that is
+    /// waiting at a prompt unless `now` is set.
+    pub fn send(&mut self, params: SendMessageParams) -> Result<SendMessageResult, ControlError> {
+        let target = self.agent(&params.target_id)?;
+        if !target.terminal.is_live() {
+            return Err(ControlError::new(
+                409,
+                "agent_not_running",
+                format!("Agent {} is not running", target.id),
+            ));
+        }
+        let sender = self.sender(params.from_agent_id.as_deref())?;
+        if sender.as_ref().is_some_and(|sender| sender.id == target.id) {
+            return Err(ControlError::bad_request("An agent cannot send a message to itself"));
+        }
+        let enter = params.enter.unwrap_or(true);
+        let text =
+            if params.raw { params.message.clone() } else { sanitize_message(&params.message) };
+        if !params.raw && text.trim().is_empty() {
+            return Err(ControlError::new(
+                400,
+                "invalid_request",
+                "Message cannot be empty (pass --raw to send a bare Enter keypress)",
+            ));
+        }
+        let header = sender.as_ref().filter(|_| !params.raw && !params.no_header);
+        let mcp_hint = self.mcp_hint && target.kind != AgentKind::Pi;
+        let typed = match header {
+            Some(sender) => message_with_header(&text, sender, mcp_hint),
+            None => text.clone(),
+        };
+        let address = target.terminal.address.as_str();
+        let blocked = || {
+            ControlError::new(
+                409,
+                "agent_needs_input",
+                format!(
+                    "Agent {} is waiting at a prompt, so the message was not typed into it. Pass --now to type it anyway (for example to answer the prompt).",
+                    target.id
+                ),
+            )
+        };
+
+        if params.raw || !enter {
+            // Exact keystrokes: typed as they are, with no paste and no wait.
+            if target.activity() == ActivityLabel::NeedsInput && !params.now {
+                return Err(blocked());
+            }
+            let stream = self
+                .hc
+                .attach(
+                    address,
+                    target.terminal.cols.max(1),
+                    target.terminal.rows.max(1),
+                    0,
+                    Box::new(Discard),
+                )
+                .map_err(hc_error)?;
+            let mut bytes = typed.clone().into_bytes();
+            if enter {
+                bytes.push(b'\r');
+            }
+            stream.write(&bytes);
+            // Let the bytes go out before the stream is closed behind them.
+            let _ = self.hc.get(address);
+            stream.detach();
+        } else {
+            let mut request = json!({ "terminal": address, "text": typed, "force": params.now });
+            if let Some(caller) = &self.caller.hc_terminal {
+                request["caller"] = Value::from(caller.clone());
+            }
+            match self.hc.call_within("terminal.send", request, SEND_TIMEOUT) {
+                Ok(_) => {}
+                Err(error) if error.kind() == Some("blocked") => return Err(blocked()),
+                Err(error) => return Err(hc_error(error)),
+            }
+        }
+
+        if let Some(sender) = &sender {
+            let last = BTreeMap::from([(labels::SENDER.to_owned(), sender.id.clone())]);
+            let _ = self.hc.label(address, &last);
+        }
+        if !params.raw {
+            let now = iso8601(now_ms());
+            let message = InboxMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                from_agent_id: sender.as_ref().map(|sender| sender.id.clone()),
+                from_kind: sender.as_ref().map(|sender| sender.kind),
+                from_workspace_name: sender
+                    .as_ref()
+                    .and_then(|sender| sender.workspace_name.clone()),
+                text,
+                received_at: now.clone(),
+                status: InboxStatus::Delivered,
+                delivery_method: Delivery::Immediate,
+                delivered_at: Some(now),
+            };
+            let _ = inbox::append(&self.paths, &target.id, &message);
+        }
+        Ok(SendMessageResult {
+            target_id: target.id,
+            delivered: Delivery::Immediate,
+            queue_length: None,
+            header_attached: header.is_some(),
+            reason: None,
+        })
+    }
+
+    /// Answer whoever last sent the caller a message, or else whoever
+    /// launched it.
+    pub fn reply(
+        &mut self,
+        message: String,
+        from: Option<String>,
+        no_header: bool,
+        now: bool,
+    ) -> Result<SendMessageResult, ControlError> {
+        let Some(me) = from.clone().or(self.caller.agent_id.clone()) else {
+            return Err(ControlError::bad_request(
+                "tempest agent reply must be run from an agent tab (TEMPEST_AGENT_ID is not set); use tempest agent send <id> instead",
+            ));
+        };
+        let me = self.agent(&me)?;
+        let Some(target) = me.label(labels::SENDER).or(me.label(labels::PARENT)) else {
+            return Err(ControlError::new(
+                400,
+                "no_reply_target",
+                "No agent has messaged or launched this agent, so there is nobody to reply to; use tempest agent send <id>",
+            ));
+        };
+        self.send(SendMessageParams {
+            target_id: target,
+            message,
+            from_agent_id: Some(me.id),
+            no_header,
+            raw: false,
+            now,
+            enter: None,
+        })
+    }
+
+    /// The messages in an agent's inbox: the caller's own unless one is named.
+    pub fn messages(
+        &mut self,
+        target: Option<&str>,
+        limit: Option<usize>,
+        pending_only: bool,
+    ) -> Result<AgentMessagesResult, ControlError> {
+        let Some(id) = target.map(str::to_owned).or(self.caller.agent_id.clone()) else {
+            return Err(ControlError::bad_request(
+                "Specify an agent id (this is not an agent tab, so there is no inbox of its own)",
+            ));
+        };
+        let agent = self.agent(&id)?;
+        let mut messages = inbox::read(&self.paths, &agent.id);
+        if pending_only {
+            messages.retain(|message| {
+                matches!(message.status, InboxStatus::Queued | InboxStatus::Held)
+            });
+        }
+        let limit = limit.unwrap_or(20).clamp(1, inbox::MAX_MESSAGES);
+        let skip = messages.len().saturating_sub(limit);
+        Ok(AgentMessagesResult {
+            id: agent.id.clone(),
+            kind: agent.kind,
+            running: agent.terminal.is_live(),
+            queued_message_count: 0,
+            user_typing: false,
+            messages: messages.split_off(skip),
+        })
+    }
+
+    /// The last `lines` lines of an agent's terminal, as plain text.
+    pub fn read(&mut self, target: &str, lines: usize) -> Result<ReadOutputResult, ControlError> {
+        let agent = self.agent(target)?;
+        let lines = lines.clamp(1, 10_000);
+        let text = self.hc.read(&agent.terminal.address, lines as u32).map_err(hc_error)?;
+        let lines = tail_lines(&text, lines);
+        Ok(ReadOutputResult {
+            id: agent.id,
+            kind: agent.kind,
+            running: agent.terminal.is_live(),
+            source: "xterm".to_owned(),
+            text: lines.join("\n"),
+            lines,
+        })
+    }
+
+    // --- Waiting ---
+
+    fn wait_result(agent: &Agent, status: WaitStatus) -> WaitResult {
+        let capabilities = agent.capabilities();
+        WaitResult {
+            id: agent.id.clone(),
+            kind: agent.kind,
+            status,
+            exit_code: status.exit_code(),
+            activity_state: agent.activity(),
+            limitations: capabilities.limitations.clone(),
+            activity_capabilities: capabilities,
+            process_exit_code: None,
+            message: None,
+            reason: None,
+        }
+    }
+
+    /// Wait until an agent finishes its turn, needs input, exits, or
+    /// sends the caller a message, whichever `wait_for` asks for.
+    /// `timeout` of `None` waits for ever.
+    pub fn wait(
+        &mut self,
+        target: &str,
+        wait_for: WaitTarget,
+        timeout: Option<Duration>,
+    ) -> Result<WaitResult, ControlError> {
+        let mut agent = self.agent(target)?;
+        if self.caller.agent_id.as_deref() == Some(agent.id.as_str()) {
+            return Err(ControlError::new(
+                400,
+                "invalid_request",
+                "An agent cannot wait on itself",
+            ));
+        }
+        let capabilities = agent.capabilities();
+        let unsupported = match wait_for {
+            WaitTarget::Any | WaitTarget::Idle => !capabilities.idle,
+            WaitTarget::NeedsInput => !capabilities.needs_input,
+            WaitTarget::Exit | WaitTarget::Message => false,
+        };
+        if unsupported && agent.terminal.is_live() {
+            let reason = capabilities
+                .reason
+                .clone()
+                .or_else(|| capabilities.limitations.as_ref().and_then(|all| all.first().cloned()));
+            return Ok(WaitResult { reason, ..Self::wait_result(&agent, WaitStatus::Unsupported) });
+        }
+
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        // Messages the agent sends the caller from here on end the wait.
+        let me = self.caller.agent_id.clone();
+        let started = iso8601(now_ms());
+        loop {
+            agent = self.agent(&agent.id)?;
+            if let Some(me) = &me
+                && wait_for != WaitTarget::Exit
+            {
+                let mine = inbox::read(&self.paths, me);
+                let from_target = mine
+                    .iter()
+                    .filter(|message| message.received_at >= started)
+                    .find(|message| message.from_agent_id.as_deref() == Some(agent.id.as_str()));
+                if let Some(message) = from_target {
+                    let incoming = IncomingMessage {
+                        from_agent_id: agent.id.clone(),
+                        from_kind: agent.kind,
+                        from_workspace_name: message.from_workspace_name.clone(),
+                        text: message.text.clone(),
+                        received_at: message.received_at.clone(),
+                    };
+                    return Ok(WaitResult {
+                        message: Some(incoming),
+                        ..Self::wait_result(&agent, WaitStatus::Message)
+                    });
+                }
+            }
+            if !agent.terminal.is_live() {
+                let mut result = Self::wait_result(&agent, WaitStatus::Exited);
+                result.process_exit_code = agent.terminal.exit_code;
+                if wait_for == WaitTarget::Exit {
+                    result.exit_code = ExitCode::Idle;
+                }
+                return Ok(result);
+            }
+            let activity = agent.activity();
+            let wanted = match (wait_for, activity) {
+                (WaitTarget::Any | WaitTarget::NeedsInput, ActivityLabel::NeedsInput) => {
+                    Some(WaitStatus::NeedsInput)
+                }
+                (WaitTarget::Any | WaitTarget::Idle, ActivityLabel::Idle) => Some(WaitStatus::Idle),
+                _ => None,
+            };
+            if let Some(status) = wanted {
+                return Ok(Self::wait_result(&agent, status));
+            }
+
+            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) {
+                return Ok(Self::wait_result(&agent, WaitStatus::Timeout));
+            }
+            // herdr-core can wait for a working program to stop. Anything
+            // else it would answer at once, so look again after a pause.
+            if activity == ActivityLabel::Working {
+                let slice = left.map_or(self.wait_slice, |left| left.min(self.wait_slice));
+                let mut request = json!({
+                    "terminal": agent.terminal.address,
+                    "timeout": slice.as_secs_f64().max(0.1),
+                });
+                if let Some(caller) = &self.caller.hc_terminal {
+                    request["caller"] = Value::from(caller.clone());
+                }
+                let _ =
+                    self.hc.call_within("terminal.wait", request, slice + Duration::from_secs(10));
+            } else {
+                std::thread::sleep(left.map_or(self.poll, |left| left.min(self.poll)));
+            }
+        }
+    }
+
+    // --- Background sessions ---
+
+    /// Every terminal Tempest has running in herdr-core, agents and shells.
+    pub fn sessions(&self) -> Result<Vec<HcTerminal>, ControlError> {
+        let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
+        self.hc.list(&ours).map_err(hc_error)
+    }
+
+    /// Stop one terminal, by its Tempest id or its herdr-core address.
+    pub fn stop_session(&self, id: &str) -> Result<bool, ControlError> {
+        let found = self.sessions()?.into_iter().find(|terminal| {
+            terminal.address == id
+                || terminal.labels.get(labels::TERMINAL).is_some_and(|own| own == id)
+        });
+        match found {
+            Some(terminal) => self.hc.kill(&terminal.address).map(|()| true).map_err(hc_error),
+            None => Ok(false),
+        }
+    }
+
+    /// Stop every terminal of Tempest's. Returns how many were stopped and
+    /// how many could not be.
+    pub fn stop_all_sessions(&self) -> Result<(usize, usize), ControlError> {
+        let sessions = self.sessions()?;
+        let stopped =
+            sessions.iter().filter(|terminal| self.hc.kill(&terminal.address).is_ok()).count();
+        Ok((stopped, sessions.len() - stopped))
+    }
+}

@@ -7,6 +7,7 @@
 //! whoever is waiting for them. Calls block, so make them off the main
 //! thread; writing to an attached terminal does not wait for anything.
 
+pub mod labels;
 mod wire;
 
 use std::collections::{BTreeMap, HashMap};
@@ -417,6 +418,7 @@ impl HcClient {
         method: &str,
         params: Value,
         pending: impl FnOnce(mpsc::Sender<Result<Value, HcError>>) -> Pending,
+        timeout: Duration,
     ) -> Result<Value, HcError> {
         if !self.is_connected() {
             return Err(HcError::Disconnected);
@@ -429,7 +431,7 @@ impl HcClient {
             self.inner.pending.lock().remove(&id);
             return Err(error);
         }
-        match wait.recv_timeout(CALL_TIMEOUT) {
+        match wait.recv_timeout(timeout) {
             Ok(result) => result,
             Err(_) => {
                 self.inner.pending.lock().remove(&id);
@@ -440,7 +442,18 @@ impl HcClient {
 
     /// Call any API method and wait for its result.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, HcError> {
-        self.start_call(method, params, Pending::Call)
+        self.start_call(method, params, Pending::Call, CALL_TIMEOUT)
+    }
+
+    /// Call a method that is slow by design, such as `terminal.wait` or a
+    /// `terminal.send` that waits out a person's unfinished draft.
+    pub fn call_within(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, HcError> {
+        self.start_call(method, params, Pending::Call, timeout)
     }
 
     fn terminal(value: Value) -> Result<HcTerminal, HcError> {
@@ -534,8 +547,12 @@ impl HcClient {
     ) -> Result<Attachment, HcError> {
         let params =
             json!({ "terminal": terminal, "cols": cols, "rows": rows, "history": history });
-        let result =
-            self.start_call("terminal.attach", params, |reply| Pending::Attach(reply, sink))?;
+        let result = self.start_call(
+            "terminal.attach",
+            params,
+            |reply| Pending::Attach(reply, sink),
+            CALL_TIMEOUT,
+        )?;
         let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
         Ok(Attachment { inner: self.inner.clone(), channel, detached: AtomicBool::new(false) })
     }
@@ -548,8 +565,12 @@ impl HcClient {
         handler: impl FnMut(HcNotice) + Send + 'static,
     ) -> Result<Vec<HcTerminal>, HcError> {
         *self.inner.events.lock() = Some(Box::new(handler));
-        let result =
-            self.start_call("events.subscribe", json!({ "labels": labels }), Pending::Subscribe)?;
+        let result = self.start_call(
+            "events.subscribe",
+            json!({ "labels": labels }),
+            Pending::Subscribe,
+            CALL_TIMEOUT,
+        )?;
         let terminals =
             result.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
         Ok(terminals.into_iter().filter_map(|terminal| Self::terminal(terminal).ok()).collect())

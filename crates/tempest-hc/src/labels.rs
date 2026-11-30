@@ -1,0 +1,30 @@
+//! The labels Tempest puts on its terminals in herdr-core. They are what
+//! Tempest knows about a terminal beyond what the core tracks itself, and
+//! because the core keeps them, they outlive the app.
+
+/// Marks a terminal as one of Tempest's (value `1`).
+pub const OWNER: &str = "tempest";
+/// The terminal id a tab refers to it by. For an agent, also its agent id.
+pub const TERMINAL: &str = "tempest.terminal";
+/// The path of the workspace it belongs to.
+pub const WORKSPACE: &str = "tempest.workspace";
+/// The tab kind: shell, claude, codex, pi, antigravity.
+pub const KIND: &str = "tempest.kind";
+/// The tab's label, when it was started from outside the app.
+pub const LABEL: &str = "tempest.label";
+/// The agent that launched this one.
+pub const PARENT: &str = "tempest.parent";
+/// The agent that last sent this one a message.
+pub const SENDER: &str = "tempest.sender";
+/// Whether the agent reports its activity through hooks: `1` or `0`.
+pub const HOOKS: &str = "tempest.hooks";
+/// Why not, when it does not.
+pub const HOOKS_REASON: &str = "tempest.hooks-reason";
+/// `1` asks the app to bring the terminal's tab forward when it adopts it.
+pub const FOCUS: &str = "tempest.focus";
+/// The agent's own session id, reported by its hooks.
+pub const SESSION: &str = "tempest.session";
+/// The agent's transcript or session file, reported by its hooks.
+pub const TRANSCRIPT: &str = "tempest.transcript";
+/// The turn the user last looked at.
+pub const SEEN: &str = "tempest.seen";

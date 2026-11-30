@@ -16,12 +16,10 @@ use tempest_hc::{AttachSink, Attachment, HcClient, HcError, HcTerminal, RunParam
 
 use crate::{Backend, Feeder, TermSize, Terminal, TerminalEvent};
 
-/// Marks a terminal as one of Tempest's.
-pub const LABEL_OWNER: &str = "tempest";
-/// The terminal id a tab refers to it by.
-pub const LABEL_TERMINAL: &str = "tempest.terminal";
-pub const LABEL_WORKSPACE: &str = "tempest.workspace";
-pub const LABEL_KIND: &str = "tempest.kind";
+pub use tempest_hc::labels::{
+    KIND as LABEL_KIND, OWNER as LABEL_OWNER, TERMINAL as LABEL_TERMINAL,
+    WORKSPACE as LABEL_WORKSPACE,
+};
 
 /// Lines of history the core replays above the screen on attach.
 const ATTACH_HISTORY: u32 = 5_000;

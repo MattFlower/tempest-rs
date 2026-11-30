@@ -9,6 +9,7 @@
 
 mod app_view;
 mod bench;
+mod editor_view;
 mod native;
 mod palette;
 mod terminal_view;
@@ -83,6 +84,9 @@ fn main() {
 
     gpui_kit::application().run(|cx: &mut App| {
         gpui_kit::init(cx);
+        // Tempest is dark until its light theme is ported; without this the
+        // component library follows the system and can come up light.
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
         // Everything but quitting goes through Tempest's own keymap; see AppView::on_key.
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.set_menus(menus());

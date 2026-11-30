@@ -30,7 +30,7 @@ use gpui_kit::{
 use parking_lot::Mutex;
 use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome, KeybindingOverrides, Keymap};
 use tempest_core::config::{AppConfig, PathResolver, Paths, SessionsOnQuit, write_atomic};
-use tempest_core::pane::{Pane, PaneNode, PaneTab, default_workspace_tab};
+use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab, default_workspace_tab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::SessionStateStore;
 use tempest_core::types::PaneTabKind;
@@ -40,6 +40,7 @@ use tempest_term::hosted::{self, OpenSpec, SessionHost};
 use tempest_term::osc::ProgressState;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
 
+use crate::editor_view::{EditorView, EditorViewEvent};
 use crate::palette::Palette;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
@@ -54,6 +55,7 @@ const SCROLLBACK_LINES: usize = 200;
 /// keybindings stay stable; the rest arrive with their features.
 pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "palette.toggle",
+    "palette.files",
     "attention.next",
     "notifications.toggle-silence",
     "new-claude",
@@ -266,6 +268,10 @@ pub struct AppView {
     progress: HashMap<String, (ProgressState, u8)>,
     /// Move keyboard focus to the current tab on the next render.
     refocus: bool,
+    /// The built-in editors of open editor tabs, by tab id.
+    editors: HashMap<String, Entity<EditorView>>,
+    /// Each workspace's files as last listed, for "Go to File".
+    file_lists: HashMap<String, Arc<Vec<String>>>,
     /// A quit is being confirmed, so a second request changes nothing.
     quitting: bool,
     /// The sidebar lists the agents wanting attention instead of workspaces.
@@ -338,6 +344,8 @@ impl AppView {
             closed_terminals: Vec::new(),
             progress: HashMap::new(),
             refocus: false,
+            editors: HashMap::new(),
+            file_lists: HashMap::new(),
             quitting: false,
             sidebar_attention: false,
             focus_request: None,
@@ -477,6 +485,14 @@ impl AppView {
                     _ => self.run_command(command_id, window, cx),
                 }
             }
+        }
+        // And open a file in the editor: TEMPEST_OPEN_FILE=/path/to/file[:line]
+        if let Ok(target) = std::env::var("TEMPEST_OPEN_FILE") {
+            let (path, line) = match target.rsplit_once(':') {
+                Some((path, line)) if line.parse::<u32>().is_ok() => (path, line.parse().ok()),
+                _ => (target.as_str(), None),
+            };
+            self.open_file(path, line, window, cx);
         }
         cx.notify();
     }
@@ -971,6 +987,15 @@ impl AppView {
         if self.palette.is_some() {
             return;
         }
+        let editor = self
+            .current_pane()
+            .and_then(|pane| pane.selected_tab())
+            .and_then(|tab| self.editors.get(&tab.id))
+            .cloned();
+        if let Some(editor) = editor {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+            return;
+        }
         let target = self.selected.clone().and_then(|path| {
             let tab = self.current_pane()?.selected_tab()?.clone();
             self.terminal_for(&tab, &path, cx)
@@ -1095,6 +1120,7 @@ impl AppView {
     ) {
         match command_id {
             "palette.toggle" => self.toggle_palette(window, cx),
+            "palette.files" => self.open_file_palette(window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),
             "notifications.toggle-silence" => self.toggle_silence(cx),
             "new-shell" => {
@@ -1155,7 +1181,16 @@ impl AppView {
             cx.notify();
             return;
         }
-        let palette = Palette::new(window, cx);
+        self.open_palette(None, window, cx);
+    }
+
+    fn open_palette(
+        &mut self,
+        files: Option<crate::palette::FileList>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let palette = Palette::new(files, window, cx);
         cx.subscribe_in(&palette.input, window, |this, _, event: &InputEvent, window, cx| {
             match event {
                 InputEvent::Change => {
@@ -1174,6 +1209,40 @@ impl AppView {
         cx.notify();
     }
 
+    /// "Go to File": the palette, choosing among the workspace's files.
+    fn open_file_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.selected.clone() else {
+            return;
+        };
+        // Show what was found last time at once, and look again.
+        let known = self.file_lists.get(&root).cloned();
+        let list = crate::palette::FileList {
+            root: root.clone(),
+            loading: known.is_none(),
+            files: known.unwrap_or_default(),
+        };
+        self.palette = None;
+        self.open_palette(Some(list), window, cx);
+        cx.spawn(async move |this, cx| {
+            let dir = PathBuf::from(&root);
+            let files = cx
+                .background_executor()
+                .spawn(async move { Arc::new(tempest_core::files::list_files(&dir)) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.file_lists.insert(root.clone(), files.clone());
+                if let Some(list) = this.palette.as_mut().and_then(|palette| palette.files.as_mut())
+                    && list.root == root
+                {
+                    list.files = files;
+                    list.loading = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Keys the palette handles itself. Returns whether the key was taken.
     fn palette_key(
         &mut self,
@@ -1184,7 +1253,11 @@ impl AppView {
         let Some(palette) = &mut self.palette else {
             return false;
         };
-        let count = palette.matches(&is_available, cx).len();
+        let count = if palette.files.is_some() {
+            palette.file_matches(cx).len()
+        } else {
+            palette.matches(&is_available, cx).len()
+        };
         match event.keystroke.key.as_str() {
             "escape" => self.toggle_palette(window, cx),
             "down" => palette.move_selection(1, count),
@@ -1200,6 +1273,18 @@ impl AppView {
         let Some(palette) = self.palette.take() else {
             return;
         };
+        if let Some(list) = &palette.files {
+            let chosen = palette.file_matches(cx).get(palette.selected).cloned();
+            match chosen {
+                Some(file) => {
+                    let path = format!("{}/{file}", list.root.trim_end_matches('/'));
+                    self.open_file(&path, None, window, cx);
+                }
+                None => self.focus_current_tab(window, cx),
+            }
+            cx.notify();
+            return;
+        }
         let chosen =
             palette.matches(&is_available, cx).get(palette.selected).map(|command| command.id);
         self.focus_current_tab(window, cx);
@@ -1207,6 +1292,76 @@ impl AppView {
             self.run_command(command_id, window, cx);
         }
         cx.notify();
+    }
+
+    // --- Editor tabs ---
+
+    /// Show a file in the built-in editor: its tab if it has one in this
+    /// workspace, else a new tab in the current pane.
+    pub(crate) fn open_file(
+        &mut self,
+        path: &str,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, tree)) = self.current_tree() else {
+            return;
+        };
+        let existing = tree.all_panes().into_iter().find_map(|pane| {
+            let tab = pane.tabs.iter().find(|tab| {
+                is_builtin_editor(tab) && tab.editor_file_path.as_deref() == Some(path)
+            })?;
+            Some((pane.id.clone(), tab.id.clone()))
+        });
+        if let Some((pane_id, tab_id)) = existing {
+            self.select_tab(&pane_id, &tab_id, window, cx);
+            return;
+        }
+        let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
+            return;
+        };
+        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+        let mut tab = PaneTab::new(PaneTabKind::Editor, name);
+        tab.editor_file_path = Some(path.to_owned());
+        tab.editor_line_number = line;
+        tab.editor_type = Some(EditorType::BuiltIn);
+        self.add_tab(&pane_id, tab, window, cx);
+    }
+
+    /// Make sure every editor tab on screen has its editor, and let go of
+    /// those whose tabs have closed.
+    fn sync_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open: HashSet<String> = self
+            .trees
+            .values()
+            .flat_map(PaneNode::all_panes)
+            .flat_map(|pane| pane.tabs.iter())
+            .filter(|tab| is_builtin_editor(tab))
+            .map(|tab| tab.id.clone())
+            .collect();
+        self.editors.retain(|tab_id, _| open.contains(tab_id));
+        let visible: Vec<PaneTab> = match self.current_tree() {
+            Some((_, tree)) => tree
+                .all_panes()
+                .into_iter()
+                .filter_map(|pane| pane.selected_tab())
+                .filter(|tab| is_builtin_editor(tab) && !self.editors.contains_key(&tab.id))
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+        for tab in visible {
+            let Some(path) = tab.editor_file_path.clone() else {
+                continue;
+            };
+            let line = tab.editor_line_number;
+            let editor = cx.new(|cx| EditorView::new(PathBuf::from(path), line, window, cx));
+            // The tab's label shows whether there are unsaved changes.
+            cx.subscribe(&editor, |_, _, _: &EditorViewEvent, cx| cx.notify()).detach();
+            self.editors.insert(tab.id, editor);
+            self.refocus = true;
+        }
     }
 
     // --- Pane commands ---
@@ -1607,6 +1762,12 @@ impl AppView {
                             .rounded_full()
                             .bg(agents::activity_color(activity))
                     }))
+                    .children(
+                        self.editors
+                            .get(&tab.id)
+                            .filter(|editor| editor.read(cx).is_dirty())
+                            .map(|_| div().text_color(theme::subtext()).child("●")),
+                    )
                     .child(tab.label.clone())
                     .children(tab.terminal_id.as_ref().and_then(|id| self.progress.get(id)).map(
                         |(state, value)| {
@@ -1652,6 +1813,10 @@ impl AppView {
         );
 
         let content: AnyElement = match pane.selected_tab() {
+            Some(tab) if is_builtin_editor(tab) => match self.editors.get(&tab.id) {
+                Some(editor) => editor.clone().into_any_element(),
+                None => div().into_any_element(),
+            },
             Some(tab) => match self.terminal_for(tab, workspace_path, cx) {
                 Some(terminal) => terminal.into_any_element(),
                 None => div()
@@ -1686,6 +1851,12 @@ impl AppView {
             .child(tab_bar)
             .child(div().flex_1().overflow_hidden().pl_2().pt_1().child(content))
     }
+}
+
+/// Whether a tab shows a file in the built-in editor (rather than in a
+/// terminal editor such as Neovim).
+fn is_builtin_editor(tab: &PaneTab) -> bool {
+    tab.kind == PaneTabKind::Editor && tab.editor_type == Some(EditorType::BuiltIn)
 }
 
 /// A tree with one tab closed. The last tab takes its pane with it, and the
@@ -1726,6 +1897,7 @@ impl Render for AppView {
             self.select_workspace(&path, window, cx);
             self.select_tab(&pane_id, &tab_id, window, cx);
         }
+        self.sync_editors(window, cx);
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }
@@ -1751,14 +1923,14 @@ impl Render for AppView {
         };
 
         let palette = self.palette.as_ref().map(|palette| {
-            let matches = palette.matches(&is_available, cx);
             let left = (window.viewport_size().width - px(560.)) / 2.;
-            deferred(
-                anchored()
-                    .position(point(left, px(90.)))
-                    .child(palette.render(&matches, self.keybinding_overrides.as_ref())),
-            )
-            .with_priority(1)
+            let list = if palette.files.is_some() {
+                palette.render_files(&palette.file_matches(cx)).into_any_element()
+            } else {
+                let matches = palette.matches(&is_available, cx);
+                palette.render(&matches, self.keybinding_overrides.as_ref()).into_any_element()
+            };
+            deferred(anchored().position(point(left, px(90.))).child(list)).with_priority(1)
         });
 
         div()

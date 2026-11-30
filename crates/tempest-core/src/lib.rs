@@ -5,6 +5,7 @@ pub mod agents;
 pub mod attention;
 pub mod commands;
 pub mod config;
+pub mod files;
 pub mod fuzzy;
 pub mod keystroke;
 pub mod pane;

@@ -1,0 +1,181 @@
+//! Finding and classifying a workspace's files, for "Go to File" and the
+//! editor.
+
+use std::path::Path;
+
+/// Directories never worth listing: dependencies, build output, VCS data.
+const IGNORED_DIRS: [&str; 14] = [
+    "node_modules",
+    ".git",
+    ".jj",
+    "dist",
+    "build",
+    ".next",
+    ".cache",
+    ".turbo",
+    "coverage",
+    "__pycache__",
+    ".venv",
+    "target",
+    ".idea",
+    ".vscode",
+];
+
+/// "Go to File" offers at most this many files.
+pub const MAX_FILES: usize = 5000;
+
+/// The files under `root`, as paths relative to it: each directory's own
+/// files in name order, then its subdirectories. Ignored directories are skipped, symbolic links are
+/// not followed, and the list stops at [`MAX_FILES`].
+pub fn list_files(root: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                let name = entry.file_name();
+                if !IGNORED_DIRS.iter().any(|ignored| name == *ignored) {
+                    subdirs.push(path);
+                }
+            } else if kind.is_file()
+                && let Ok(relative) = path.strip_prefix(root)
+            {
+                files.push(relative.to_string_lossy().into_owned());
+                if files.len() >= MAX_FILES {
+                    return files;
+                }
+            }
+        }
+        // Depth first, in name order.
+        pending.extend(subdirs.into_iter().rev());
+    }
+    files
+}
+
+/// The language of a file, going by its name. The names are Tempest 2's
+/// (Monaco's), which the LSP and formatter settings are keyed by.
+pub fn infer_language(path: &str) -> &'static str {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if name == "dockerfile" || name.starts_with("dockerfile.") {
+        return "dockerfile";
+    }
+    if name == "makefile" || name == "gnumakefile" {
+        return "makefile";
+    }
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return "plaintext";
+    };
+    match extension {
+        "ts" | "tsx" => "typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "json" | "jsonc" => "json",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "scss" => "scss",
+        "less" => "less",
+        "md" | "mdx" => "markdown",
+        "py" => "python",
+        "rs" => "rust",
+        "go" => "go",
+        "java" => "java",
+        "kt" => "kotlin",
+        "swift" => "swift",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" => "cpp",
+        "cs" => "csharp",
+        "rb" => "ruby",
+        "php" => "php",
+        "sh" | "bash" | "zsh" | "fish" => "shell",
+        "yaml" | "yml" => "yaml",
+        "toml" | "ini" => "ini",
+        "xml" | "svg" => "xml",
+        "sql" => "sql",
+        "graphql" | "gql" => "graphql",
+        "dockerfile" => "dockerfile",
+        "lua" => "lua",
+        "r" => "r",
+        "dart" => "dart",
+        "ex" | "exs" => "elixir",
+        "clj" => "clojure",
+        "scala" => "scala",
+        "zig" => "zig",
+        "jsonnet" | "libsonnet" => "jsonnet",
+        _ => "plaintext",
+    }
+}
+
+/// Whether bytes look like text an editor can show: valid UTF-8 with no
+/// NUL bytes.
+pub fn is_text(bytes: &[u8]) -> bool {
+    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_are_listed_relative_and_in_order_without_ignored_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            "src/main.rs",
+            "src/lib/mod.rs",
+            "README.md",
+            ".env",
+            "node_modules/x/index.js",
+            "target/debug/app",
+            "docs/.git/config",
+            "a/target.rs",
+        ] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        std::os::unix::fs::symlink(dir.path().join("src"), dir.path().join("link")).unwrap();
+        assert_eq!(
+            list_files(dir.path()),
+            [".env", "README.md", "a/target.rs", "src/main.rs", "src/lib/mod.rs"]
+        );
+        assert!(list_files(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn the_list_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..MAX_FILES + 20 {
+            std::fs::write(dir.path().join(format!("f{n:05}")), "").unwrap();
+        }
+        assert_eq!(list_files(dir.path()).len(), MAX_FILES);
+    }
+
+    #[test]
+    fn languages_by_name() {
+        assert_eq!(infer_language("/a/b/main.rs"), "rust");
+        assert_eq!(infer_language("App.TSX"), "typescript");
+        assert_eq!(infer_language("Cargo.toml"), "ini");
+        assert_eq!(infer_language("/x/Dockerfile"), "dockerfile");
+        assert_eq!(infer_language("Dockerfile.dev"), "dockerfile");
+        assert_eq!(infer_language("GNUmakefile"), "makefile");
+        assert_eq!(infer_language("run.zsh"), "shell");
+        assert_eq!(infer_language("LICENSE"), "plaintext");
+        assert_eq!(infer_language("archive.xyz"), "plaintext");
+    }
+
+    #[test]
+    fn text_is_told_from_binary() {
+        assert!(is_text("héllo\n".as_bytes()));
+        assert!(is_text(b""));
+        assert!(!is_text(b"\x89PNG\r\n\x1a\n\0\0"));
+        assert!(!is_text(&[0xff, 0xfe, 0x41]));
+    }
+}

@@ -2,11 +2,12 @@
 //! small changes. Reading and writing the file happen off the main thread.
 
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position};
 use gpui_kit::{
     Context, Entity, EventEmitter, FocusHandle, IntoElement, KeyDownEvent, Render, Subscription,
-    Window, div, prelude::*, px,
+    Task, Window, div, prelude::*, px,
 };
 use tempest_core::config::write_atomic;
 use tempest_core::files::{infer_language, is_text};
@@ -33,6 +34,10 @@ pub struct EditorView {
     dirty: bool,
     /// Why the last save failed, shown until the next one works.
     save_error: Option<String>,
+    /// When the file was last written, as of our last read or save of it.
+    disk: Option<SystemTime>,
+    /// The file changed on disk while there were unsaved changes here.
+    changed_on_disk: bool,
     focus: FocusHandle,
     _changes: Option<Subscription>,
 }
@@ -53,6 +58,14 @@ fn highlighter_language(path: &str) -> &'static str {
         other => other,
     }
 }
+
+fn modified(path: &PathBuf) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
+}
+
+/// How often an open file is checked for changes made elsewhere: an agent
+/// in the next pane, usually.
+const DISK_CHECK: Duration = Duration::from_secs(1);
 
 fn read(path: &PathBuf) -> Result<String, String> {
     let size = std::fs::metadata(path).map_err(|error| error.to_string())?.len();
@@ -76,8 +89,30 @@ impl EditorView {
     ) -> Self {
         let file = path.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let text = cx.background_executor().spawn(async move { read(&file) }).await;
-            let _ = this.update_in(cx, |this, window, cx| this.loaded(text, line, window, cx));
+            let reading = file.clone();
+            let (text, written) = cx
+                .background_executor()
+                .spawn(async move { (read(&reading), modified(&reading)) })
+                .await;
+            let opened = this.update_in(cx, |this, window, cx| {
+                this.disk = written;
+                this.loaded(text, line, window, cx)
+            });
+            if opened.is_err() {
+                return;
+            }
+            // Then watch for changes made elsewhere, for as long as the tab lives.
+            loop {
+                cx.background_executor().timer(DISK_CHECK).await;
+                let checking = file.clone();
+                let written =
+                    cx.background_executor().spawn(async move { modified(&checking) }).await;
+                let alive =
+                    this.update_in(cx, |this, window, cx| this.disk_checked(written, window, cx));
+                if alive.is_err() {
+                    return;
+                }
+            }
         })
         .detach();
         Self {
@@ -85,6 +120,8 @@ impl EditorView {
             content: Content::Loading,
             dirty: false,
             save_error: None,
+            disk: None,
+            changed_on_disk: false,
             focus: cx.focus_handle(),
             _changes: None,
         }
@@ -132,6 +169,58 @@ impl EditorView {
         cx.notify();
     }
 
+    /// The file's write time was looked up. If it moved, show the new
+    /// contents, unless that would throw away unsaved changes: then say so
+    /// and let the user choose.
+    fn disk_checked(
+        &mut self,
+        written: Option<SystemTime>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if written.is_none() || written == self.disk || !matches!(self.content, Content::Ready(_)) {
+            return;
+        }
+        self.disk = written;
+        if self.dirty {
+            self.changed_on_disk = true;
+            cx.notify();
+        } else {
+            self.reload(window, cx);
+        }
+    }
+
+    /// Replace the text with the file's, keeping the cursor where it was.
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let text = cx.background_executor().spawn(async move { read(&path) }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let (Ok(text), Content::Ready(state)) = (text, &this.content) else {
+                    return;
+                };
+                state.update(cx, |state, cx| {
+                    if state.value().as_ref() == text {
+                        return;
+                    }
+                    let cursor = state.cursor_position();
+                    let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
+                    state.set_value(text, window, cx);
+                    // Restoring the cursor takes focus; only keep it if it was here.
+                    if focused {
+                        state.set_cursor_position(cursor, window, cx);
+                    }
+                });
+                this.changed_on_disk = false;
+                if std::mem::take(&mut this.dirty) {
+                    cx.emit(EditorViewEvent::DirtyChanged);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -144,39 +233,54 @@ impl EditorView {
         }
     }
 
-    /// Write the text back to its file.
-    pub fn save(&mut self, cx: &mut Context<Self>) {
+    /// Write the text back to its file. Resolves to whether it was written.
+    pub fn save(&mut self, cx: &mut Context<Self>) -> Task<bool> {
         let Content::Ready(state) = &self.content else {
-            return;
+            return Task::ready(false);
         };
         let text = state.read(cx).value().to_string();
         let path = self.path.clone();
         cx.spawn(async move |this, cx| {
             let written = cx
                 .background_executor()
-                .spawn(async move { write_atomic(&path, text.as_bytes()) })
+                .spawn(
+                    async move { write_atomic(&path, text.as_bytes()).map(|()| modified(&path)) },
+                )
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                match written {
-                    Ok(()) => {
+            this.update(cx, |this, cx| {
+                let saved = match written {
+                    Ok(written) => {
                         this.save_error = None;
+                        // The write is ours, not a change made elsewhere.
+                        this.disk = written;
+                        this.changed_on_disk = false;
                         // Anything typed while the write ran marks it dirty again.
                         this.dirty = false;
                         cx.emit(EditorViewEvent::DirtyChanged);
+                        true
                     }
-                    Err(error) => this.save_error = Some(format!("Could not save: {error}")),
-                }
+                    Err(error) => {
+                        this.save_error = Some(format!("Could not save: {error}"));
+                        false
+                    }
+                };
                 cx.notify();
-            });
+                saved
+            })
+            .unwrap_or(false)
         })
-        .detach();
+    }
+
+    /// The file's name, for messages about it.
+    pub fn file_name(&self) -> String {
+        self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         if keystroke.key == "s" && modifiers.platform && !modifiers.shift && !modifiers.alt {
-            self.save(cx);
+            self.save(cx).detach();
             cx.stop_propagation();
         }
     }
@@ -208,6 +312,41 @@ impl Render for EditorView {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::key_down))
             .bg(theme::terminal_background())
+            .children(self.changed_on_disk.then(|| {
+                let choice = |id: &'static str, label: &'static str| {
+                    div()
+                        .id(id)
+                        .px_2()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .bg(theme::surface1())
+                        .hover(|style| style.bg(theme::overlay()))
+                        .child(label)
+                };
+                div()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .bg(theme::surface0())
+                    .child(
+                        div().flex_1().child(
+                            "This file changed on disk, and there are unsaved changes here.",
+                        ),
+                    )
+                    .child(
+                        choice("editor-reload", "Reload from Disk")
+                            .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                    )
+                    .child(choice("editor-keep", "Keep My Changes").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.changed_on_disk = false;
+                            cx.notify();
+                        },
+                    )))
+            }))
             .child(div().flex_1().overflow_hidden().child(body))
             .children(self.save_error.clone().map(|error| {
                 div()

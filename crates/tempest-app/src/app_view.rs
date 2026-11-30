@@ -1057,10 +1057,49 @@ impl AppView {
         let Some((_, tree)) = self.current_tree() else {
             return;
         };
-        let Some(pane) = tree.find_pane(pane_id) else {
+        if tree.find_pane(pane_id).is_none() {
+            return;
+        }
+        // Unsaved changes are not thrown away without asking.
+        if let Some(editor) = self.editors.get(tab_id).filter(|editor| editor.read(cx).is_dirty()) {
+            let editor = editor.clone();
+            let name = editor.read(cx).file_name();
+            let answer = window.prompt(
+                gpui_kit::PromptLevel::Warning,
+                &format!("Save changes to {name}?"),
+                Some("Your changes will be lost if you do not save them."),
+                &["Save", "Don't Save", "Cancel"],
+                cx,
+            );
+            let (pane_id, tab_id) = (pane_id.to_owned(), tab_id.to_owned());
+            cx.spawn_in(window, async move |this, cx| {
+                let close = match answer.await {
+                    Ok(0) => editor.update(cx, |editor, cx| editor.save(cx)).await,
+                    Ok(1) => true,
+                    _ => false,
+                };
+                if close {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.close_tab_now(&pane_id, &tab_id, window, cx)
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+        self.close_tab_now(pane_id, tab_id, window, cx);
+    }
+
+    fn close_tab_now(
+        &mut self,
+        pane_id: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, tree)) = self.current_tree() else {
             return;
         };
-        let _ = pane;
         let tree = tree_without_tab(tree, pane_id, tab_id);
         self.set_tree(tree, window, cx);
     }

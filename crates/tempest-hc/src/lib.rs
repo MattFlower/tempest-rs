@@ -313,6 +313,18 @@ fn state_dir(session: &str) -> PathBuf {
     home.join("herdr-core").join(session)
 }
 
+/// The herdr-core session development builds keep their terminals in.
+/// Whether released builds share the default session is decided at cutover.
+pub const DEFAULT_SESSION: &str = "tempest3-dev";
+
+/// The session to use: `TEMPEST_HC_SESSION` if set, else the default.
+pub fn session_name() -> String {
+    std::env::var("TEMPEST_HC_SESSION")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_SESSION.to_owned())
+}
+
 /// Where core listens for a session, by its documented rules: `HC_SOCKET`
 /// if set; else under `$XDG_RUNTIME_DIR/herdr-core/`; else under
 /// `/run/user/<uid>/herdr-core/` if that exists; else in the state directory.

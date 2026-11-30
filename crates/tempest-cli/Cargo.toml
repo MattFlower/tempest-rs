@@ -1,0 +1,15 @@
+[package]
+name = "tempest-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tempest"
+path = "src/main.rs"
+
+[dependencies]
+tempest-control = { version = "0.0.1", path = "../tempest-control" }
+tempest-core = { version = "0.0.1", path = "../tempest-core" }
+tempest-hc = { version = "0.0.1", path = "../tempest-hc" }

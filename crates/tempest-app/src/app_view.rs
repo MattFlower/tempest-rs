@@ -173,10 +173,6 @@ fn load(paths: Paths) -> Loaded {
     Loaded { manager, session, scrollback_store, scrollback, host, running }
 }
 
-/// The herdr-core session development builds keep their terminals in.
-/// Whether released builds share the default session is decided at cutover.
-const HC_SESSION: &str = "tempest3-dev";
-
 /// Connect to herdr-core, which hosts terminals so they outlive the app.
 /// `None` (terminals then live in this process and end with it) when `hc`
 /// is not installed, cannot be reached, or `TEMPEST_NO_DAEMON=1`.
@@ -185,7 +181,7 @@ fn connect_session_host() -> Option<SessionHost> {
         return None;
     }
     let hc = PathResolver::default().resolve("hc", None).ok()?;
-    let session = std::env::var("TEMPEST_HC_SESSION").unwrap_or_else(|_| HC_SESSION.to_owned());
+    let session = tempest_hc::session_name();
     match SessionHost::connect(&session, &hc) {
         Ok(host) => Some(host),
         Err(error) => {
@@ -848,6 +844,11 @@ impl AppView {
             repo.map(|repo| repo.id.as_str()),
             kind,
         ));
+        // So the `tempest` command line inside finds the same data.
+        launch.env.insert(
+            "TEMPEST_CONFIG_DIR".to_owned(),
+            self.paths.root().to_string_lossy().into_owned(),
+        );
         let cwd = tab.shell_cwd.clone().unwrap_or_else(|| workspace_path.to_owned());
         let size = TermSize::new(120, 40);
         let (terminal, events) = match &self.host {

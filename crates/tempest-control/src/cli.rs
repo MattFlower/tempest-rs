@@ -1,0 +1,358 @@
+//! Running a `tempest` command: parse, carry out, print, and say how the
+//! process should exit. Output and exit codes match Tempest 2.
+
+use std::io::{Read, Write};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use tempest_hc::labels;
+
+use crate::args::{self, Command, Launch};
+use crate::format;
+use crate::manual::{HELP_TEXT, SKILL_MANUAL};
+use crate::service::Control;
+use crate::time::iso8601;
+use crate::types::{
+    ControlError, CreateWorkspaceParams, ExitCode, LaunchAgentParams, SendMessageParams,
+};
+
+/// Where a command reads and writes.
+pub struct Io<'a> {
+    pub out: &'a mut dyn Write,
+    pub err: &'a mut dyn Write,
+    pub stdin: &'a mut dyn Read,
+}
+
+impl Io<'_> {
+    fn line(&mut self, text: &str) {
+        if !text.is_empty() {
+            let _ = writeln!(self.out, "{}", text.strip_suffix('\n').unwrap_or(text));
+        }
+    }
+
+    fn json(&mut self, value: &impl Serialize) {
+        let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".to_owned());
+        let _ = writeln!(self.out, "{text}");
+    }
+
+    /// Print a result as JSON or as text.
+    fn show(&mut self, json: bool, value: &impl Serialize, text: String) {
+        if json { self.json(value) } else { self.line(&text) }
+    }
+
+    /// All of standard input, without its final newline.
+    fn read_all(&mut self) -> String {
+        let mut text = String::new();
+        let _ = self.stdin.read_to_string(&mut text);
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        text.strip_suffix('\r').unwrap_or(text).to_owned()
+    }
+}
+
+/// The prompt for a launch: given outright, or read from a file or
+/// standard input.
+fn prompt_of(launch: &Launch, io: &mut Io) -> Result<Option<String>, ControlError> {
+    match (&launch.prompt, launch.prompt_file.as_deref()) {
+        (Some(prompt), _) => Ok(Some(prompt.clone())),
+        (None, None) => Ok(None),
+        (None, Some("-")) => Ok(Some(io.read_all())),
+        (None, Some(file)) => match std::fs::read_to_string(file) {
+            Ok(text) => {
+                let text = text.strip_suffix('\n').unwrap_or(&text);
+                Ok(Some(text.strip_suffix('\r').unwrap_or(text).to_owned()))
+            }
+            Err(error) => Err(ControlError::bad_request(format!(
+                "Could not read prompt file {file}: {error}"
+            ))),
+        },
+    }
+}
+
+fn launch_params(
+    launch: &Launch,
+    workspace: Option<String>,
+    io: &mut Io,
+) -> Result<LaunchAgentParams, ControlError> {
+    Ok(LaunchAgentParams {
+        agent: launch.agent,
+        prompt: prompt_of(launch, io)?,
+        workspace,
+        cwd_fallback: None,
+        model: launch.model.clone(),
+        effort: launch.effort.clone(),
+        plan_mode: launch.plan_mode,
+        label: launch.label.clone(),
+        focus: launch.focus,
+        from_agent_id: launch.from.clone(),
+        no_header: launch.no_header,
+    })
+}
+
+fn execute(
+    command: Command,
+    json: bool,
+    io: &mut Io,
+    connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+) -> Result<ExitCode, ControlError> {
+    match command {
+        Command::Help => io.line(HELP_TEXT),
+        Command::Skill => {
+            io.show(json, &json!({ "ok": true, "manual": SKILL_MANUAL }), SKILL_MANUAL.to_owned())
+        }
+        Command::RepoList => {
+            let repos = connect()?.repos();
+            io.show(json, &json!({ "repos": repos }), format::repos(&repos));
+        }
+        Command::WorkspaceList { repo } => {
+            let workspaces = connect()?.workspaces(repo.as_deref())?;
+            io.show(json, &json!({ "workspaces": workspaces }), format::workspaces(&workspaces));
+        }
+        Command::WorkspaceCreate { name, repo, branch, use_existing_branch, launch } => {
+            let agent = match &launch {
+                Some(launch) => Some(launch_params(launch, None, io)?),
+                None => None,
+            };
+            let agent = agent.unwrap_or_default();
+            let created = connect()?.create_workspace(CreateWorkspaceParams {
+                name,
+                repo,
+                caller_workspace: None,
+                cwd_fallback: None,
+                branch,
+                use_existing_branch,
+                agent: agent.agent,
+                prompt: agent.prompt,
+                model: agent.model,
+                effort: agent.effort,
+                plan_mode: agent.plan_mode,
+                label: agent.label,
+                focus: agent.focus,
+                from_agent_id: agent.from_agent_id,
+                no_header: agent.no_header,
+            })?;
+            io.show(json, &created, format::created_workspace(&created));
+        }
+        Command::AgentLaunch { workspace, launch } => {
+            let params = launch_params(&launch, workspace, io)?;
+            let agent = connect()?.launch(params)?;
+            io.show(json, &json!({ "agent": agent }), format::launched_agent(&agent));
+        }
+        Command::AgentList { workspace, all } => {
+            let agents = connect()?.agents(workspace.as_deref(), all)?;
+            io.show(json, &json!({ "agents": agents }), format::agents(&agents));
+        }
+        Command::AgentWhoami => {
+            let me = connect()?.whoami()?;
+            io.show(json, &me, format::whoami(&me));
+        }
+        Command::AgentSend { target, message, from, no_header, raw, now, enter } => {
+            let message = message.unwrap_or_else(|| io.read_all());
+            if !raw && message.is_empty() {
+                return Err(ControlError::new(
+                    400,
+                    "invalid_request",
+                    "Message cannot be empty (pass --raw to send a bare Enter keypress)",
+                ));
+            }
+            let sent = connect()?.send(SendMessageParams {
+                target_id: target,
+                message,
+                from_agent_id: from,
+                no_header,
+                raw,
+                now,
+                enter: Some(enter),
+            })?;
+            io.show(json, &sent, format::sent(&sent));
+        }
+        Command::AgentReply { message, from, no_header, now } => {
+            let message = message.unwrap_or_else(|| io.read_all());
+            if message.is_empty() {
+                return Err(ControlError::new(
+                    400,
+                    "invalid_request",
+                    "Reply message cannot be empty",
+                ));
+            }
+            let sent = connect()?.reply(message, from, no_header, now)?;
+            io.show(json, &sent, format::sent(&sent));
+        }
+        Command::AgentRead { target, lines, raw: _ } => {
+            let output = connect()?.read(&target, lines)?;
+            io.show(json, &output, output.text.clone());
+        }
+        Command::AgentInbox { target, limit, pending } => {
+            let inbox = connect()?.messages(target.as_deref(), limit, pending)?;
+            io.show(json, &inbox, format::messages(&inbox));
+        }
+        Command::AgentWait { target, timeout_sec, wait_for } => {
+            let timeout = (timeout_sec > 0.0).then(|| Duration::from_secs_f64(timeout_sec));
+            let result = connect()?.wait(&target, wait_for, timeout)?;
+            io.show(json, &result, format::waited(&result));
+            return Ok(result.exit_code);
+        }
+        Command::SessionsList => {
+            let control = connect()?;
+            let session = tempest_hc::session_name();
+            let sessions: Vec<Value> = control
+                .sessions()?
+                .iter()
+                .map(|terminal| {
+                    let label = |name: &str| terminal.labels.get(name).cloned();
+                    json!({
+                        "id": label(labels::TERMINAL).unwrap_or_else(|| terminal.address.clone()),
+                        "pid": terminal.pid,
+                        "kind": label(labels::KIND).unwrap_or_else(|| "terminal".into()),
+                        "workspace": label(labels::WORKSPACE).unwrap_or_else(|| "-".into()),
+                        "startedAt": iso8601(terminal.created_ms),
+                        "channel": session,
+                    })
+                })
+                .collect();
+            if json {
+                io.json(&json!({ "ok": true, "sessions": sessions }));
+            } else if sessions.is_empty() {
+                io.line("No sessions are running in the background.");
+            } else {
+                let text = |value: &Value| match value {
+                    Value::String(text) => text.clone(),
+                    Value::Null => "-".to_owned(),
+                    other => other.to_string(),
+                };
+                let rows: Vec<Vec<String>> = sessions
+                    .iter()
+                    .map(|session| {
+                        ["id", "pid", "kind", "workspace", "startedAt", "channel"]
+                            .iter()
+                            .map(|field| text(&session[*field]))
+                            .collect()
+                    })
+                    .collect();
+                io.line(&format::table(
+                    &["ID", "PID", "KIND", "WORKSPACE", "STARTED", "CHANNEL"],
+                    &rows,
+                ));
+            }
+        }
+        Command::SessionsStop { all: true, .. } => {
+            let (stopped, remaining) = connect()?.stop_all_sessions()?;
+            if json {
+                io.json(
+                    &json!({ "ok": remaining == 0, "stopped": stopped, "remaining": remaining }),
+                );
+            } else if remaining > 0 {
+                let _ = writeln!(io.err, "Stopped {stopped}; {remaining} could not be stopped.");
+            } else {
+                io.line(&format!(
+                    "Stopped {stopped} session{}.",
+                    if stopped == 1 { "" } else { "s" }
+                ));
+            }
+            return Ok(if remaining == 0 { ExitCode::Idle } else { ExitCode::Error });
+        }
+        Command::SessionsStop { id, .. } => {
+            let id = id.unwrap_or_default();
+            let stopped = connect()?.stop_session(&id)?;
+            if json {
+                io.json(&json!({ "ok": stopped, "id": id }));
+            } else if stopped {
+                io.line(&format!("Stopped {id}."));
+            } else {
+                let _ = writeln!(io.err, "No background session with id {id}.");
+            }
+            return Ok(if stopped { ExitCode::Idle } else { ExitCode::Error });
+        }
+    }
+    Ok(ExitCode::Idle)
+}
+
+/// Run one command and return the process's exit code. `connect` reaches
+/// herdr-core; it is called only by commands that need it, so `--help`
+/// works with nothing running.
+pub fn run(
+    args: &[String],
+    io: &mut Io,
+    connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+) -> i32 {
+    let (json, outcome) = match args::parse(args) {
+        Ok(parsed) => (parsed.json, execute(parsed.command, parsed.json, io, connect)),
+        Err(error) => (error.json, Err(ControlError::new(400, "invalid_args", error.message))),
+    };
+    match outcome {
+        Ok(code) => code as i32,
+        Err(error) => {
+            if json {
+                io.json(&json!({
+                    "ok": false,
+                    "code": error.code,
+                    "error": error.message,
+                    "exitCode": error.exit_code,
+                }));
+            } else {
+                let _ = writeln!(io.err, "Error: {}", error.message);
+            }
+            error.exit_code as i32
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run a command that must not need herdr-core.
+    fn offline(line: &str, stdin: &str) -> (i32, String, String) {
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut input = stdin.as_bytes();
+        let mut io = Io { out: &mut out, err: &mut err, stdin: &mut input };
+        let mut connect = || Err(ControlError::not_running());
+        let code = run(&args, &mut io, &mut connect);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn help_and_the_manual_need_nothing_running() {
+        let (code, out, err) = offline("--help", "");
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert!(out.starts_with("Tempest CLI — control coding agents"));
+        let (code, out, _) = offline("--skill", "");
+        assert_eq!(code, 0);
+        assert!(out.starts_with("# Tempest CLI (`tempest`)"));
+        let (_, out, _) = offline("manual --json", "");
+        let value: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["ok"], true);
+        assert!(value["manual"].as_str().unwrap().contains("agent wait"));
+    }
+
+    #[test]
+    fn mistakes_exit_1_as_text_or_json() {
+        let (code, out, err) = offline("agent read", "");
+        assert_eq!(code, 1);
+        assert_eq!(out, "");
+        assert_eq!(err, "Error: Usage: tempest agent read <id> [--lines <N>] [--raw] [--json]\n");
+
+        let (code, out, err) = offline("agent read --json", "");
+        assert_eq!((code, err.as_str()), (1, ""));
+        let value: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["code"], "invalid_args");
+        assert_eq!(value["exitCode"], 1);
+
+        // An empty message is caught before anything is asked of the core.
+        let (code, _, err) = offline("agent send a1 --stdin", "\n");
+        assert_eq!(code, 1);
+        assert!(err.contains("Message cannot be empty"), "{err}");
+    }
+
+    #[test]
+    fn a_core_that_cannot_be_reached_is_an_error() {
+        let (code, out, err) = offline("agent list", "");
+        assert_eq!((code, out.as_str()), (1, ""));
+        assert_eq!(err, "Error: Could not connect to Tempest control API (is Tempest running?).\n");
+        let (_, out, _) = offline("repo list --json", "");
+        let value: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["code"], "tempest_not_running");
+    }
+}

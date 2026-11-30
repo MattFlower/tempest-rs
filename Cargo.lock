@@ -7196,6 +7196,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempest-cli"
+version = "0.0.1"
+dependencies = [
+ "tempest-control",
+ "tempest-core",
+ "tempest-hc",
+]
+
+[[package]]
 name = "tempest-control"
 version = "0.0.1"
 dependencies = [

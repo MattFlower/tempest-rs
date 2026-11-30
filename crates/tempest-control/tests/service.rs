@@ -322,6 +322,42 @@ fn what_cannot_be_observed_is_refused_up_front() {
         (WaitStatus::Unsupported, ExitCode::Unsupported)
     );
     assert!(refused.reason.unwrap().contains("hooks"));
+    // The same through the command line, as JSON and as exit codes.
+    let run = |line: &str| {
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut input: &[u8] = b"";
+        let mut io = tempest_control::cli::Io { out: &mut out, err: &mut err, stdin: &mut input };
+        let mut connect = || Ok(scratch.control(None));
+        let code = tempest_control::cli::run(&args, &mut io, &mut connect);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    };
+    let (exit, out, _) = run("agent list --all --json");
+    let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(exit, 0);
+    assert_eq!(listed["agents"][0]["id"], agent.as_str());
+    assert_eq!(listed["agents"][0]["kind"], "claude");
+    assert_eq!(listed["agents"][0]["activityCapabilities"]["needsInput"], false);
+    let (exit, out, _) = run(&format!("agent wait {agent} --for exit --timeout 0.2"));
+    assert_eq!(exit, 124);
+    assert!(
+        out.starts_with(&format!("Timed out waiting for agent {agent} (claude; state: ")),
+        "{out}"
+    );
+    let (exit, out, _) = run(&format!("agent wait {agent}"));
+    assert_eq!(exit, 4);
+    assert!(out.starts_with("Unsupported: "), "{out}");
+    let (exit, _, err) = run("agent read no-such-agent");
+    assert_eq!((exit, err.as_str()), (1, "Error: Agent not found: no-such-agent\n"));
+    let (exit, out, _) = run("sessions");
+    assert_eq!(exit, 0);
+    assert!(out.starts_with("ID") && out.contains("claude"), "{out}");
+    let (_, out, _) = run("repo list");
+    assert!(out.contains("repo") && out.contains("git"), "{out}");
+    let (_, out, _) = run("workspace list --json");
+    let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(listed["workspaces"][0]["activityState"], "unknown");
+
     // Its exit can still be waited for.
     assert!(shell.stop_session(&agent).unwrap());
     assert_eq!(shell.wait(&agent, WaitTarget::Exit, LONG).unwrap().status, WaitStatus::Exited);

@@ -24,7 +24,7 @@
   - [8. Not planned](#8-not-planned)
 <!--toc:end-->
 
-Rewrite of Tempest in Rust + GPUI. Status: **approved 2026-11-30; Phases 0 and 1 done, Phase 2 next.**
+Rewrite of Tempest in Rust + GPUI. Status: **approved 2026-11-30; Phases 0 and 1 done, Phase 2 mostly done, Phase 3 in progress on herdr-core.**
 
 Baseline surveyed: tempest2 at git `e8a9b15c` (Release 0.26.0, 2026-11-30); the live sync pointer is in `PORTING.md`, about 109k lines of TypeScript, about 80 test files.
 
@@ -68,15 +68,15 @@ flowchart LR
     ui --> term
     core --> term
   end
-  ptyd["tempest-ptyd<br/>detached daemon:<br/>PTYs, hook journal, MCP front door"]
+  ptyd["herdr-core (hc)<br/>external daemon:<br/>terminals, status, labels"]
   cli["tempest (CLI)"]
   hook["tempest-hook"]
   agents["claude / codex / pi / agy"]
-  term <-- "binary frames, unix socket" --> ptyd
+  term <-- "framed JSON-RPC, unix socket" --> ptyd
   cli -- "control socket" --> core
   ptyd --> agents
   agents -- "hooks" --> hook --> ptyd
-  agents -- "MCP over HTTP" --> ptyd --> core
+  agents -- "MCP over stdio" --> cli
 ```
 
 Cargo workspace:
@@ -98,7 +98,7 @@ Rules that replace tempest2's "Key Architectural Rules":
 - **Terminal output never touches the main thread until paint.** PTY reader thread → emulator state behind a lock → a coalesced "dirty" notification → the view reads a snapshot during paint. No base64, no sequence numbers, no timers.
 - **`tempest-core` has no GPUI dependency**, so the tempest2 test suites can be ported against it and run headless.
 - **Pane tree stays an immutable value type**, as in tempest2; it is small and makes undo, persistence and tests simple.
-- **The daemon rule is unchanged:** anything an agent is given an address for at spawn belongs to the daemon; the daemon relays and remembers, never interprets.
+- **Sessions live in herdr-core.** Anything that must outlive the app (the terminal, its status, the details hooks report) is kept there; Tempest's own logic stays in the app.
 
 ### Technology mapping
 
@@ -107,7 +107,7 @@ Rules that replace tempest2's "Key Architectural Rules":
 | Electrobun + React + Tailwind + Zustand | GPUI + gpui-component, entities for state | gpui-component supplies inputs, lists, tabs, dialogs, menus, virtual lists |
 | xterm.js + WebGL | `alacritty_terminal` + a custom GPUI grid element | Phase 0 also trials `libghostty-vt`, because xterm's image addon has no alacritty equivalent and Ghostty has kitty graphics |
 | `Bun.Terminal` | `portable-pty` or direct `forkpty` | |
-| `tempest-ptyd.js` | `tempest-ptyd` Rust binary | New daemon generation; the CLI keeps the frozen-core protocol so it can still list and stop Bun daemons at cutover |
+| `tempest-ptyd.js` | herdr-core (`hc`), an external daemon | See `docs/herdr-core-spike.md`. The CLI can still list and stop Bun daemons at cutover through `tempest-proto`'s frozen core, if that proves worth keeping |
 | Monaco + monaco-vim | gpui-component code editor (tree-sitter + ropes) with our LSP client and our own Vim layer | Largest single risk; see section 7 |
 | Monaco diff / diff2html | Native diff view built on the same editor element | |
 | WKWebView via `<electrobun-webview>` | WKWebView through GPUI's `NativeView`, created with `objc2` | GPUI composites popups above the native view and hides it when unpainted, which replaces `auto-mask.ts` |
@@ -160,23 +160,26 @@ Exit (**milestone M1**): usable as a daily terminal multiplexer for plain shells
 
 ### Phase 3: live sessions (M)
 
-Port `src/daemon/` and `pty-manager.ts`, `pty-daemon-client.ts`, `pty-host.ts`.
+**Changed 2026-11-30: sessions are hosted by herdr-core (`hc`), not a daemon of our own.** The spike and its numbers are in `docs/herdr-core-spike.md`. Our own daemon was written and tested first (`tempest-ptyd`, `tempest-proto`); those crates are parked and are deleted at M2.
 
-- `tempest-ptyd`: frame protocol, ring buffer, mode tracker, lock/generation handling, idle exit.
-- App side: route to daemon or in-process host, adopt running terminals at launch, replay, reconnect, spawn recovery.
-- Quit paths (`sessionsOnQuit`, keep/stop, busy confirmation), `tempest sessions list|stop`.
+- A client for core's API: JSON-RPC, framed attach streams with flow control, the event subscription.
+- Terminals get a backend: herdr-core, or a PTY in the app when `hc` is not installed or `TEMPEST_NO_DAEMON=1`.
+- Only terminals on screen have an emulator in the app. Showing a tab attaches (core repaints the screen and history); hiding it detaches. Hidden terminals cost the app no CPU and no memory.
+- Tempest's terminals carry labels (terminal id, workspace, kind, label), which is how a launch finds them again.
+- Launch: list labelled terminals, mark their tabs live, open a tab for any that has none. A tab whose terminal is gone restores the old way, from saved scrollback.
+- Quit paths (`sessionsOnQuit`, keep/stop, busy confirmation) and `tempest sessions list|stop`, implemented over core.
 
-Exit: kill the app mid-`top`, relaunch, same process reattached with correct screen state. Ported daemon tests pass.
+Exit: kill the app mid-`top`, relaunch, same process reattached with correct screen state. Latency budgets still met through the backend.
 
 ### Phase 4: coding agents (XL)
 
 The heart of the product. Port `session-manager.ts`, `hooks/`, `attention/`, `mcp/`, `control/`, `cli/`, `codex-session-watcher.ts`, `session-id-lookup.ts`.
 
 - Command builders and resume for all four agents, plan mode, keychain env vars.
-- Hook injection per agent, `tempest-hook` binary, hook listener, daemon hook journal with replay and `attended` semantics, activity tracker.
+- Hook injection per agent and the `tempest-hook` binary, which reports status to herdr-core (OSC 7501) and session details as labels. The app follows core's event stream; core's turn counter replaces the hook journal and its `attended` bookkeeping.
 - Attention manager: tab/workspace dots, Attention sidebar, notifications, Dock badge, sounds, mute.
-- MCP HTTP server, daemon front door, `show_*` tools (opening the viewer panes lands in Phase 7; until then they open in the system browser).
-- Control service, control socket, `tempest` CLI, MCP agent-control tools, user-input tracker, inbox and the pending-message banner.
+- MCP: a stdio bridge (`tempest mcp`) in each agent's MCP config in place of the HTTP server and daemon front door, and the `show_*` tools (opening the viewer panes lands in Phase 7; until then they open in the system browser).
+- Control service, `tempest` CLI and MCP agent-control tools, keeping tempest2's commands and exit codes but built on core's `terminal.run/send/wait/read` where those match; inbox and the pending-message banner.
 
 Exit (**milestone M2**): you can do a normal multi-agent working day in Tempest 3. This is the earliest sensible point to start dogfooding it instead of tempest2.
 

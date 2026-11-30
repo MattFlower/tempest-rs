@@ -8,8 +8,7 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 ## Layout
 
 - `crates/tempest-core`: config, pane tree, session state, secrets, VCS detection. No UI dependency.
-- `crates/tempest-proto`: the daemon's wire protocol and file layout. Part of it is frozen for ever; see the module docs.
-- `crates/tempest-ptyd`: the session daemon that keeps terminals alive when the app quits.
+- `crates/tempest-proto`, `crates/tempest-ptyd`: our own session daemon. **Parked**: herdr-core (`hc`) hosts sessions instead; see `docs/herdr-core-spike.md`. To be deleted at M2.
 - `crates/tempest-term`: PTY, terminal emulator, paint-ready snapshots. No UI dependency.
 - `crates/tempest-app`: the GPUI application. `examples/` holds the Phase 0 spikes.
 - `docs/phase0-spikes.md`: benchmark results and the technology decisions they led to.

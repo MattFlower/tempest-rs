@@ -37,10 +37,10 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `components/palette/CommandPalette.tsx` | `crates/tempest-app/src/palette.rs` | 2 | in progress: command mode. Not yet: file mode, open-in-pane with ←/→, match highlighting, mouse |
 | `components/palette/RecentFilesPalette.tsx`, `CreateClaudeSettingsDialog.tsx` | | 5 | not started |
 | `src/bun/scrollback-store.ts`, `state/scrollback-autosave.ts` | `tempest-core::scrollback_store`, `tempest-term::serialize`, `AppView::save_scrollback` | 2 | ported at `5f8899d0` |
-| `src/daemon/protocol.ts`, `paths.ts` | `crates/tempest-proto` | 3 | ported at `5f8899d0` |
-| `src/daemon/daemon.ts`, `main.ts`, `mode-tracker.ts`, `src/bun/pty-host.ts` (daemon side) | `crates/tempest-ptyd` | 3 | ported at `5f8899d0`, with integration tests against real daemons |
-| `src/daemon/mcp-front-door.ts` | | 4 | not started (the `mcpUpstream` request is accepted and remembered) |
-| `src/bun/pty-manager.ts`, `pty-daemon-client.ts`, `cli/sessions.ts` | | 3 | not started |
+| `src/daemon/protocol.ts`, `paths.ts` | `crates/tempest-proto` | 3 | ported at `5f8899d0`; **parked**, superseded by herdr-core |
+| `src/daemon/daemon.ts`, `main.ts`, `mode-tracker.ts`, `src/bun/pty-host.ts` (daemon side) | `crates/tempest-ptyd` | 3 | ported at `5f8899d0`, with integration tests against real daemons; **parked**, superseded by herdr-core |
+| `src/daemon/mcp-front-door.ts` | | 4 | dropped: a stdio MCP bridge replaces it |
+| `src/bun/pty-manager.ts`, `pty-daemon-client.ts`, `cli/sessions.ts` | herdr-core client and terminal backends | 3 | not started. Reimplemented over herdr-core rather than ported; see `docs/herdr-core-spike.md` |
 | `src/bun/session-manager.ts`, `session-id-lookup.ts`, `codex-session-watcher.ts` | | 4 | not started |
 | `src/bun/hooks/` | | 4 | not started |
 | `src/bun/attention/`, `native/macos-attention.m`, `sidebar/AttentionView.tsx` | | 4 | not started |
@@ -89,4 +89,5 @@ Places where tempest3 does not do what tempest2 does. Everything else is meant t
 | Daemon | One Bun script, single-threaded | A Rust binary with a thread per client and per terminal, sharing state behind one lock | Same protocol and file layout. Build ids hash the binary, so tempest2's and tempest3's daemons are separate generations that can list and stop each other. |
 | Daemon output | Coalesced per event-loop tick | One frame per read from the PTY | There is no event loop to coalesce in; reads are already up to 64 KB. |
 | Daemon stop | Hangs up at once | Lets queued frames (such as the shutdown response) be written first, for up to a second | A client must not lose the answer to its own shutdown request. |
+| Session daemon | `tempest-ptyd`, Tempest's own | herdr-core (`hc`), an external project | It keeps screen state, so only visible terminals need an emulator in the app; it records agent status itself; and it brings agent messaging and remote machines. Changes to tempest2's daemon, hook journal or MCP front door have no direct counterpart here: port their intent, not their code. |
 | Keychain | `security` CLI | Same | The plan said `security-framework`; items tempest2 created are owned by the CLI, so the API would prompt for access. |

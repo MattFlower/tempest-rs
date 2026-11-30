@@ -1,6 +1,7 @@
 //! Tempest's domain logic: configuration, repositories and workspaces,
 //! session state. Nothing here depends on the UI toolkit.
 
+pub mod agents;
 pub mod commands;
 pub mod config;
 pub mod fuzzy;

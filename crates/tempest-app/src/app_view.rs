@@ -8,6 +8,7 @@
 //! workspaces never restarts one; a terminal that is not rendered costs
 //! parsing only.
 
+mod agents;
 mod dialogs;
 
 use std::cell::RefCell;
@@ -25,7 +26,7 @@ use gpui_kit::{
 };
 use parking_lot::Mutex;
 use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome, KeybindingOverrides, Keymap};
-use tempest_core::config::{PathResolver, Paths, SessionsOnQuit, write_atomic};
+use tempest_core::config::{AppConfig, PathResolver, Paths, SessionsOnQuit, write_atomic};
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_workspace_tab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::SessionStateStore;
@@ -50,6 +51,7 @@ const SCROLLBACK_LINES: usize = 200;
 /// keybindings stay stable; the rest arrive with their features.
 const AVAILABLE_COMMANDS: &[&str] = &[
     "palette.toggle",
+    "new-claude",
     "new-shell",
     "close-tab",
     "split-pane",
@@ -206,6 +208,16 @@ pub struct AppView {
     sessions_on_quit: SessionsOnQuit,
     /// The connection to herdr-core dropped and is being re-established.
     reconnecting: bool,
+    /// What the core says about each of Tempest's terminals, by terminal id.
+    hosted: HashMap<String, agents::Hosted>,
+    /// The core's address for each, to match its events to them.
+    hosted_addresses: HashMap<String, String>,
+    config: AppConfig,
+    paths: Paths,
+    /// The helper agents report through, if it was built beside the app.
+    hook_binary: Option<PathBuf>,
+    /// Why a tab could not start, by tab id.
+    tab_errors: HashMap<String, String>,
     repos: Vec<SourceRepo>,
     workspaces: HashMap<String, Vec<Workspace>>,
     sidebar_info: HashMap<String, SidebarInfo>,
@@ -247,9 +259,10 @@ impl AppView {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let paths = Paths::from_env();
+        let load_paths = paths.clone();
 
         let load_task = cx.spawn_in(window, async move |this, cx| {
-            let loaded = cx.background_executor().spawn(async move { load(paths) }).await;
+            let loaded = cx.background_executor().spawn(async move { load(load_paths) }).await;
             let _ = this.update_in(cx, |this, window, cx| this.finish_loading(loaded, window, cx));
         });
 
@@ -264,6 +277,15 @@ impl AppView {
             tab_terminals: HashSet::new(),
             sessions_on_quit: SessionsOnQuit::Keep,
             reconnecting: false,
+            hosted: HashMap::new(),
+            hosted_addresses: HashMap::new(),
+            config: AppConfig::default(),
+            paths,
+            hook_binary: std::env::current_exe()
+                .ok()
+                .and_then(|exe| Some(exe.parent()?.join("tempest-hook")))
+                .filter(|hook| hook.is_file()),
+            tab_errors: HashMap::new(),
             repos: Vec::new(),
             workspaces: HashMap::new(),
             sidebar_info: HashMap::new(),
@@ -295,6 +317,7 @@ impl AppView {
         self.host = host;
         self.running = running;
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
+        self.config = manager.config().clone();
         self.scrollback_store = Some(scrollback_store);
         self.saved_scrollback = scrollback;
         self.keybinding_overrides = manager.config().keybindings.clone();
@@ -604,25 +627,41 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let subscribed = cx
                 .background_executor()
-                .spawn(async move {
-                    host.subscribe(move |notice| drop(notices.unbounded_send(notice))).is_ok()
+                .spawn({
+                    let host = host.clone();
+                    async move {
+                        host.subscribe(move |notice| drop(notices.unbounded_send(notice))).ok()
+                    }
                 })
                 .await;
-            if !subscribed {
+            let Some(snapshot) = subscribed else {
                 let _ = this.update(cx, |this, cx| this.session_host_lost(cx));
                 return;
-            }
+            };
+            let _ = this.update(cx, |this, cx| this.apply_hosted_snapshot(snapshot, cx));
             use futures::StreamExt;
             while let Some(notice) = heard.next().await {
-                let lost = matches!(notice, HcNotice::Resync)
-                    && this
-                        .read_with(cx, |this, _| {
-                            this.host.as_ref().is_some_and(|host| !host.is_connected())
-                        })
-                        .unwrap_or(true);
-                if lost {
-                    let _ = this.update(cx, |this, cx| this.session_host_lost(cx));
-                    return;
+                match notice {
+                    HcNotice::Event(event) => {
+                        if this.update(cx, |this, cx| this.apply_hosted_event(event, cx)).is_err() {
+                            return;
+                        }
+                    }
+                    HcNotice::Resync if !host.is_connected() => {
+                        let _ = this.update(cx, |this, cx| this.session_host_lost(cx));
+                        return;
+                    }
+                    // Events were missed: ask for everything again.
+                    HcNotice::Resync => {
+                        let host = host.clone();
+                        let listed =
+                            cx.background_executor().spawn(async move { host.hosted().ok() }).await;
+                        if let Some(listed) = listed {
+                            let terminals = listed.into_values().collect();
+                            let _ = this
+                                .update(cx, |this, cx| this.apply_hosted_snapshot(terminals, cx));
+                        }
+                    }
                 }
             }
         })
@@ -664,7 +703,7 @@ impl AppView {
 
     /// Hosted terminals that are not on screen need no emulator here: the
     /// core keeps their screens and repaints on attach. Let their views go.
-    fn release_hidden_terminals(&mut self) {
+    fn release_hidden_terminals(&mut self, window_active: bool) {
         if self.host.is_none() {
             return;
         }
@@ -679,10 +718,10 @@ impl AppView {
             }
             None => HashSet::new(),
         };
-        let hidden: Vec<String> =
-            self.terminals.keys().filter(|id| !visible.contains(id.as_str())).cloned().collect();
-        for id in hidden {
-            self.terminals.remove(&id);
+        let visible: Vec<String> = visible.into_iter().map(str::to_owned).collect();
+        self.terminals.retain(|id, _| visible.contains(id));
+        if window_active {
+            self.mark_seen(&visible);
         }
     }
 
@@ -756,21 +795,27 @@ impl AppView {
         workspace_path: &str,
         cx: &mut Context<Self>,
     ) -> Option<Entity<TerminalView>> {
-        if tab.kind != PaneTabKind::Shell || self.reconnecting {
+        if self.reconnecting {
             return None;
         }
         let id = tab.terminal_id.clone()?;
         if let Some(view) = self.terminals.get(&id) {
             return Some(view.clone());
         }
+        let (command, kind) = match self.command_for_tab(tab, workspace_path) {
+            Ok(command) => command,
+            Err(error) => {
+                self.tab_errors.insert(tab.id.clone(), error);
+                return None;
+            }
+        };
         let cwd = tab.shell_cwd.clone().unwrap_or_else(|| workspace_path.to_owned());
         let size = TermSize::new(120, 40);
         let (terminal, events) = match &self.host {
             Some(host) => {
-                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
                 let spec = OpenSpec {
                     terminal_id: id.clone(),
-                    command: vec![shell, "-l".into()],
+                    command,
                     cwd: Some(cwd),
                     env: BTreeMap::from([
                         ("TERM".to_owned(), "xterm-256color".to_owned()),
@@ -778,12 +823,13 @@ impl AppView {
                         ("TERM_PROGRAM".to_owned(), "Tempest".to_owned()),
                     ]),
                     workspace: workspace_path.to_owned(),
-                    kind: "shell".to_owned(),
+                    kind: kind.to_owned(),
                 };
                 host.open(spec, size)
             }
             None => {
                 let options = SpawnOptions {
+                    command,
                     cwd: Some(PathBuf::from(cwd)),
                     restored_scrollback: tab.scrollback_content.clone(),
                     ..Default::default()
@@ -989,6 +1035,12 @@ impl AppView {
             "new-shell" => {
                 if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
                     let tab = default_workspace_tab(Some(PaneTabKind::Shell));
+                    self.add_tab(&pane_id, tab, window, cx);
+                }
+            }
+            "new-claude" => {
+                if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
+                    let tab = default_workspace_tab(Some(PaneTabKind::Claude));
                     self.add_tab(&pane_id, tab, window, cx);
                 }
             }
@@ -1349,7 +1401,16 @@ impl AppView {
                     cx.notify();
                 })
             })
-            .child(div().truncate().child(workspace.name.clone()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().truncate().child(workspace.name.clone()))
+                    .children(self.workspace_activity(&workspace.path).map(|activity| {
+                        div().size(px(7.)).flex_none().rounded_full().bg(activity.color())
+                    })),
+            )
             .child(detail)
     }
 
@@ -1453,6 +1514,9 @@ impl AppView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(&pane_id, &tab_id, window, cx)
                     }))
+                    .children(self.tab_activity(tab).map(|activity| {
+                        div().size(px(6.)).flex_none().rounded_full().bg(activity.color())
+                    }))
                     .child(tab.label.clone())
                     .children(tab.terminal_id.as_ref().and_then(|id| self.progress.get(id)).map(
                         |(state, value)| {
@@ -1509,7 +1573,9 @@ impl AppView {
                     .child(if self.reconnecting {
                         "Reconnecting to herdr-core…".to_owned()
                     } else {
-                        format!("{} tabs are not available in this build yet.", tab.label)
+                        self.tab_errors.get(&tab.id).cloned().unwrap_or_else(|| {
+                            format!("{} tabs are not available in this build yet.", tab.label)
+                        })
                     })
                     .into_any_element(),
             },
@@ -1547,8 +1613,9 @@ fn tree_without_tab(tree: &PaneNode, pane_id: &str, tab_id: &str) -> PaneNode {
     })
 }
 
-/// The layout of a workspace opened for the first time. Until agents are
-/// ported (Phase 4) this is a shell rather than the configured default pane.
+/// The layout of a workspace opened for the first time: a shell. The
+/// configured default pane takes over once every agent kind is ported;
+/// until then a default of Claude is honoured and anything else is a shell.
 fn new_workspace_tree() -> PaneNode {
     PaneNode::Leaf(Pane::new(Some(default_workspace_tab(Some(PaneTabKind::Shell)))))
 }
@@ -1558,7 +1625,7 @@ impl Render for AppView {
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }
-        self.release_hidden_terminals();
+        self.release_hidden_terminals(window.is_window_active());
         let current = self.current_tree().map(|(path, tree)| (path.to_owned(), tree.clone()));
         let main: AnyElement = match current {
             Some((path, tree)) => {

@@ -7189,6 +7189,7 @@ dependencies = [
  "gpui-kit",
  "objc2 0.6.5",
  "parking_lot 0.13.0",
+ "serde_json",
  "tempest-core",
  "tempest-hc",
  "tempest-term",

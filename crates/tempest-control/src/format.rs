@@ -1,0 +1,417 @@
+//! What the `tempest` command line prints when `--json` is not given.
+
+use crate::types::{
+    AgentInfo, AgentMessagesResult, CreateWorkspaceResult, Delivery, LaunchAgentResult, RepoInfo,
+    SendMessageResult, WaitResult, WaitStatus, WhoamiResult, WorkspaceInfo,
+};
+
+/// Columns padded to their widest cell, with no trailing spaces.
+pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let widths: Vec<usize> = headers
+        .iter()
+        .enumerate()
+        .map(|(column, header)| {
+            let cells =
+                rows.iter().filter_map(|row| row.get(column)).map(|cell| cell.chars().count());
+            cells.chain([header.chars().count()]).max().unwrap_or(0)
+        })
+        .collect();
+    let line = |cells: Vec<&str>| {
+        let padded: Vec<String> =
+            cells.iter().zip(&widths).map(|(cell, width)| format!("{cell:<width$}")).collect();
+        padded.join("  ").trim_end().to_owned()
+    };
+    let mut lines = vec![line(headers.to_vec())];
+    lines.extend(rows.iter().map(|row| line(row.iter().map(String::as_str).collect())));
+    lines.join("\n")
+}
+
+pub fn repos(repos: &[RepoInfo]) -> String {
+    if repos.is_empty() {
+        return "No repositories configured.".to_owned();
+    }
+    let rows: Vec<Vec<String>> = repos
+        .iter()
+        .map(|repo| {
+            vec![repo.name.clone(), repo.vcs_type.clone(), repo.id.clone(), repo.path.clone()]
+        })
+        .collect();
+    table(&["NAME", "VCS", "ID", "PATH"], &rows)
+}
+
+pub fn workspaces(workspaces: &[WorkspaceInfo]) -> String {
+    if workspaces.is_empty() {
+        return "No workspaces found.".to_owned();
+    }
+    let rows: Vec<Vec<String>> = workspaces
+        .iter()
+        .map(|ws| {
+            vec![
+                ws.repo_name.clone(),
+                ws.name.clone(),
+                ws.activity_state.clone(),
+                ws.id.clone(),
+                ws.path.clone(),
+            ]
+        })
+        .collect();
+    table(&["REPO", "WORKSPACE", "ACTIVITY", "ID", "PATH"], &rows)
+}
+
+fn activity_notes(agent: &LaunchAgentResult, prefix: &str) -> Vec<String> {
+    let capabilities = &agent.activity_capabilities;
+    capabilities
+        .reason
+        .iter()
+        .chain(capabilities.limitations.iter().flatten())
+        .map(|note| format!("{prefix}{note}"))
+        .collect()
+}
+
+pub fn created_workspace(result: &CreateWorkspaceResult) -> String {
+    let workspace = &result.workspace;
+    let mut lines = vec![
+        format!("Created workspace {}/{}", workspace.repo_name, workspace.name),
+        format!("  id:   {}", workspace.id),
+        format!("  path: {}", workspace.path),
+    ];
+    if let Some(error) = &result.prepare_script_error {
+        lines.push(format!("  warning: {error}"));
+    }
+    if let Some(agent) = &result.agent {
+        lines.push(format!("Launched {} agent {}", agent.kind, agent.id));
+        lines.extend(activity_notes(agent, "  activity note: "));
+    }
+    lines.join("\n")
+}
+
+fn activity_word(label: crate::types::ActivityLabel) -> String {
+    serde_json::to_value(label)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+pub fn agents(agents: &[AgentInfo]) -> String {
+    if agents.is_empty() {
+        return "No agent sessions found.".to_owned();
+    }
+    let rows: Vec<Vec<String>> = agents
+        .iter()
+        .map(|agent| {
+            vec![
+                agent.id.clone(),
+                agent.kind.to_string(),
+                activity_word(agent.activity_state),
+                if agent.running { "yes" } else { "no" }.to_owned(),
+                agent.workspace_name.clone().unwrap_or_else(|| agent.workspace_path.clone()),
+                agent.label.clone(),
+                agent.parent_agent_id.clone().unwrap_or_else(|| "-".to_owned()),
+            ]
+        })
+        .collect();
+    table(&["ID", "AGENT", "STATE", "RUNNING", "WORKSPACE", "LABEL", "PARENT"], &rows)
+}
+
+pub fn launched_agent(agent: &LaunchAgentResult) -> String {
+    let workspace = agent.workspace_name.as_deref().unwrap_or(&agent.workspace_path);
+    let mut lines = vec![
+        format!("Launched {} agent", agent.kind),
+        format!("  id:        {}", agent.id),
+        format!("  workspace: {workspace} ({})", agent.workspace_path),
+    ];
+    if let Some(pid) = agent.pid {
+        lines.push(format!("  pid:       {pid}"));
+    }
+    if let Some(parent) = &agent.parent_agent_id {
+        lines.push(format!("  parent:    {parent}"));
+    }
+    lines.extend(activity_notes(agent, "  note:      "));
+    lines.join("\n")
+}
+
+pub fn sent(result: &SendMessageResult) -> String {
+    let target = &result.target_id;
+    match result.delivered {
+        Delivery::WokeWaiter => format!("Delivered reply directly to waiting agent {target}."),
+        Delivery::Held => format!(
+            "Held reply briefly for waiting agent {target} (will fall back to queued/PTY delivery if wait does not resume)."
+        ),
+        Delivery::Queued => format!(
+            "Queued message for {target} (queue: {}; will deliver when idle).",
+            result.queue_length.unwrap_or(1)
+        ),
+        Delivery::Immediate | Delivery::Manual => format!("Sent message to {target}."),
+    }
+}
+
+pub fn waited(result: &WaitResult) -> String {
+    let (id, kind) = (&result.id, result.kind);
+    let mut lines = Vec::new();
+    match (result.status, &result.message) {
+        (WaitStatus::Message, Some(message)) => {
+            let workspace = message
+                .from_workspace_name
+                .as_ref()
+                .map(|name| format!(" ({name})"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "Message from {} agent {}{workspace}:",
+                message.from_kind, message.from_agent_id
+            ));
+            lines.push(message.text.clone());
+        }
+        (WaitStatus::Idle, _) => lines.push(format!("Agent {id} ({kind}) is idle.")),
+        (WaitStatus::NeedsInput, _) => lines.push(format!("Agent {id} ({kind}) needs input.")),
+        (WaitStatus::Exited, _) => {
+            let code =
+                result.process_exit_code.map(|code| format!(" (exit {code})")).unwrap_or_default();
+            lines.push(format!("Agent {id} ({kind}) exited{code}."));
+        }
+        (WaitStatus::Unsupported, _) => {
+            let reason = result
+                .reason
+                .clone()
+                .unwrap_or_else(|| format!("{kind} cannot report the requested state."));
+            lines.push(format!("Unsupported: {reason}"));
+        }
+        _ => lines.push(format!(
+            "Timed out waiting for agent {id} ({kind}; state: {}).",
+            activity_word(result.activity_state)
+        )),
+    }
+    lines.extend(
+        result.limitations.iter().flatten().map(|limitation| format!("Note: {limitation}")),
+    );
+    lines.join("\n")
+}
+
+pub fn whoami(info: &WhoamiResult) -> String {
+    let mut lines = vec![format!(
+        "agentId:           {}",
+        info.agent_id.as_deref().unwrap_or("(not an agent tab)")
+    )];
+    let mut field = |name: &str, value: Option<String>| {
+        if let Some(value) = value {
+            lines.push(format!("{:<19}{value}", format!("{name}:")));
+        }
+    };
+    field("kind", info.kind.map(|kind| kind.to_string()));
+    field("workspace", info.workspace_name.clone());
+    field("workspacePath", info.workspace_path.clone());
+    field("parentAgentId", info.parent_agent_id.clone());
+    field("lastSenderAgentId", info.last_sender_agent_id.clone());
+    field("activityState", info.activity_state.map(activity_word));
+    lines.join("\n")
+}
+
+pub fn messages(result: &AgentMessagesResult) -> String {
+    if result.messages.is_empty() {
+        return format!("No inbox messages for {} agent {}.", result.kind, result.id);
+    }
+    let word = |value: serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+    let blocks: Vec<String> = result
+        .messages
+        .iter()
+        .map(|message| {
+            let sender = match &message.from_agent_id {
+                Some(id) => {
+                    let kind = message.from_kind.map(|kind| kind.to_string());
+                    let workspace = message
+                        .from_workspace_name
+                        .as_ref()
+                        .map(|name| format!(" ({name})"))
+                        .unwrap_or_default();
+                    format!("{} {id}{workspace}", kind.as_deref().unwrap_or("agent"))
+                }
+                None => "external caller".to_owned(),
+            };
+            format!(
+                "[{}] {}/{} from {sender}\n{}",
+                message.received_at,
+                word(serde_json::to_value(message.status).unwrap_or_default()),
+                word(serde_json::to_value(message.delivery_method).unwrap_or_default()),
+                message.text
+            )
+        })
+        .collect();
+    blocks.join("\n\n---\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        ActivityCapabilities, ActivityLabel, AgentKind, ExitCode, InboxMessage, InboxStatus,
+        IncomingMessage,
+    };
+
+    fn launched() -> LaunchAgentResult {
+        LaunchAgentResult {
+            id: "a1".into(),
+            kind: AgentKind::Antigravity,
+            label: "Antigravity".into(),
+            workspace_path: "/ws/api".into(),
+            workspace_id: Some("w1".into()),
+            workspace_name: Some("api".into()),
+            pid: Some(42),
+            parent_agent_id: Some("p1".into()),
+            activity_capabilities: ActivityCapabilities::of(
+                AgentKind::Antigravity,
+                Some(true),
+                None,
+            ),
+            header_attached: true,
+        }
+    }
+
+    fn wait(status: WaitStatus) -> WaitResult {
+        WaitResult {
+            id: "a1".into(),
+            kind: AgentKind::Codex,
+            status,
+            exit_code: status.exit_code(),
+            activity_state: ActivityLabel::Working,
+            activity_capabilities: ActivityCapabilities::default(),
+            process_exit_code: None,
+            message: None,
+            reason: None,
+            limitations: None,
+        }
+    }
+
+    #[test]
+    fn tables_pad_columns_and_trim_line_ends() {
+        let rows = vec![vec!["api".to_owned(), "git".to_owned(), "".to_owned()]];
+        assert_eq!(table(&["NAME", "VCS", "ID"], &rows), "NAME  VCS  ID\napi   git");
+        assert_eq!(repos(&[]), "No repositories configured.");
+        assert_eq!(workspaces(&[]), "No workspaces found.");
+        assert_eq!(agents(&[]), "No agent sessions found.");
+    }
+
+    #[test]
+    fn a_launch_lists_what_cannot_be_observed() {
+        assert_eq!(
+            launched_agent(&launched()),
+            "Launched antigravity agent\n  id:        a1\n  workspace: api (/ws/api)\n  pid:       42\n  parent:    p1\n  note:      Antigravity (agy) has no permission-prompt hook; pending approvals appear as working"
+        );
+    }
+
+    #[test]
+    fn a_created_workspace() {
+        let workspace = WorkspaceInfo {
+            id: "w1".into(),
+            name: "fix".into(),
+            path: "/ws/fix".into(),
+            repo_id: "r1".into(),
+            repo_name: "api".into(),
+            repo_path: "/code/api".into(),
+            activity_state: "none".into(),
+        };
+        let result = CreateWorkspaceResult {
+            workspace,
+            prepare_script_error: Some("prepare failed".into()),
+            agent: None,
+        };
+        assert_eq!(
+            created_workspace(&result),
+            "Created workspace api/fix\n  id:   w1\n  path: /ws/fix\n  warning: prepare failed"
+        );
+    }
+
+    #[test]
+    fn wait_results() {
+        assert_eq!(waited(&wait(WaitStatus::Idle)), "Agent a1 (codex) is idle.");
+        assert_eq!(waited(&wait(WaitStatus::NeedsInput)), "Agent a1 (codex) needs input.");
+        let exited = WaitResult { process_exit_code: Some(1), ..wait(WaitStatus::Exited) };
+        assert_eq!(waited(&exited), "Agent a1 (codex) exited (exit 1).");
+        assert_eq!(
+            waited(&wait(WaitStatus::Unsupported)),
+            "Unsupported: codex cannot report the requested state."
+        );
+        assert_eq!(
+            waited(&wait(WaitStatus::Timeout)),
+            "Timed out waiting for agent a1 (codex; state: working)."
+        );
+        let message = IncomingMessage {
+            from_agent_id: "b2".into(),
+            from_kind: AgentKind::Claude,
+            from_workspace_name: Some("api".into()),
+            text: "Which branch?".into(),
+            received_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let asked = WaitResult {
+            message: Some(message),
+            limitations: Some(vec!["a caveat".into()]),
+            ..wait(WaitStatus::Message)
+        };
+        assert_eq!(
+            waited(&asked),
+            "Message from claude agent b2 (api):\nWhich branch?\nNote: a caveat"
+        );
+        assert_eq!(asked.exit_code, ExitCode::Message);
+    }
+
+    #[test]
+    fn send_results_and_whoami() {
+        let result = |delivered| SendMessageResult {
+            target_id: "a1".into(),
+            delivered,
+            queue_length: Some(2),
+            header_attached: true,
+            reason: None,
+        };
+        assert_eq!(sent(&result(Delivery::Immediate)), "Sent message to a1.");
+        assert_eq!(
+            sent(&result(Delivery::Queued)),
+            "Queued message for a1 (queue: 2; will deliver when idle)."
+        );
+        assert_eq!(
+            sent(&result(Delivery::WokeWaiter)),
+            "Delivered reply directly to waiting agent a1."
+        );
+
+        assert_eq!(whoami(&WhoamiResult::default()), "agentId:           (not an agent tab)");
+        let me = WhoamiResult {
+            agent_id: Some("a1".into()),
+            kind: Some(AgentKind::Pi),
+            workspace_name: Some("api".into()),
+            last_sender_agent_id: Some("b2".into()),
+            activity_state: Some(ActivityLabel::NeedsInput),
+            ..Default::default()
+        };
+        assert_eq!(
+            whoami(&me),
+            "agentId:           a1\nkind:              pi\nworkspace:         api\nlastSenderAgentId: b2\nactivityState:     needs_input"
+        );
+    }
+
+    #[test]
+    fn inbox_listing() {
+        let message = |from: Option<&str>, text: &str| InboxMessage {
+            id: "m".into(),
+            from_agent_id: from.map(str::to_owned),
+            from_kind: from.map(|_| AgentKind::Codex),
+            from_workspace_name: None,
+            text: text.into(),
+            received_at: "T1".into(),
+            status: InboxStatus::Delivered,
+            delivery_method: Delivery::Immediate,
+            delivered_at: None,
+        };
+        let mut result = AgentMessagesResult {
+            id: "a1".into(),
+            kind: AgentKind::Claude,
+            running: true,
+            queued_message_count: 0,
+            user_typing: false,
+            messages: vec![],
+        };
+        assert_eq!(messages(&result), "No inbox messages for claude agent a1.");
+        result.messages = vec![message(Some("b2"), "done"), message(None, "hello")];
+        assert_eq!(
+            messages(&result),
+            "[T1] delivered/immediate from codex b2\ndone\n\n---\n\n[T1] delivered/immediate from external caller\nhello"
+        );
+    }
+}

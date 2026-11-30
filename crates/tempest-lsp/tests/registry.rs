@@ -133,6 +133,22 @@ fn a_server_starts_on_first_open_and_follows_the_documents() {
     );
     assert!(registry.log("/ws/app::fake-ls").iter().any(|line| line == "fake server starting"));
 
+    // Formatting: the server is sent the text, and its edits are applied to it.
+    let process = registry.ready_process(WS, "fake").unwrap();
+    assert!(tempest_lsp::edits::advertises_formatting(&process.capabilities().unwrap(), false));
+    let text = "let héllo = 1;\nsecond\n";
+    registry.did_change(WS, "file:///ws/app/a.fake", "fake", 3, text);
+    let params = json!({ "textDocument": { "uri": "file:///ws/app/a.fake" }, "options": { "tabSize": 4, "insertSpaces": true } });
+    let edits = registry
+        .request(WS, "fake", "textDocument/formatting", params, Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tempest_lsp::edits::apply_text_edits(text, &edits).unwrap(),
+        "LET HÉLLO = 1;\nsecond\n"
+    );
+    registry.did_change(WS, "file:///ws/app/a.fake", "fake", 4, "second");
+
     // Another workspace gets a server of its own.
     registry.did_open("/ws/other", "file:///ws/other/c.fake", "fake", 1, "c");
     events.saw("file:///ws/other/c.fake", "seen c");

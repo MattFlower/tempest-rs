@@ -133,6 +133,23 @@ impl DocumentSync {
         self.registry.did_change(&self.workspace_path, &self.uri, &self.language_id, version, text);
     }
 
+    /// What a background thread needs to ask the server to format this
+    /// document. The server is first sent the exact text to format, so the
+    /// version is reserved here, and the editor's own text is sent again
+    /// at the next flush.
+    pub fn format_handle(&self) -> LspFormat {
+        let version = self.version.get() + 1;
+        self.version.set(version);
+        self.stale.set(true);
+        LspFormat {
+            registry: self.registry.clone(),
+            workspace_path: self.workspace_path.clone(),
+            uri: self.uri.clone(),
+            language_id: self.language_id.clone(),
+            version,
+        }
+    }
+
     /// The text was replaced wholesale (reloaded from disk).
     pub fn replaced(&self, text: &str) {
         self.stale.set(true);
@@ -175,6 +192,66 @@ impl DocumentSync {
 impl Drop for DocumentSync {
     fn drop(&mut self) {
         self.registry.did_close(&self.workspace_path, &self.uri, &self.language_id);
+    }
+}
+
+/// Formatting by the document's language server, usable off the main thread.
+pub struct LspFormat {
+    registry: Registry,
+    workspace_path: String,
+    uri: String,
+    language_id: String,
+    version: i64,
+}
+
+impl LspFormat {
+    /// Whether a server is running for the document and says it formats.
+    pub fn available(&self) -> bool {
+        self.registry
+            .ready_process(&self.workspace_path, &self.language_id)
+            .and_then(|process| process.capabilities())
+            .is_some_and(|capabilities| {
+                tempest_lsp::edits::advertises_formatting(&capabilities, false)
+            })
+    }
+
+    /// Have the server format `text`. `Ok(None)` when it has nothing to change.
+    pub fn format(
+        &self,
+        text: &str,
+        tab_size: u32,
+        insert_spaces: bool,
+        timeout: Duration,
+    ) -> Result<Option<String>, String> {
+        // The server formats the text it has; make that this text.
+        self.registry.did_change(
+            &self.workspace_path,
+            &self.uri,
+            &self.language_id,
+            self.version,
+            text,
+        );
+        let params = json!({
+            "textDocument": { "uri": self.uri },
+            "options": { "tabSize": tab_size, "insertSpaces": insert_spaces },
+        });
+        let answer = self
+            .registry
+            .request(
+                &self.workspace_path,
+                &self.language_id,
+                "textDocument/formatting",
+                params,
+                timeout,
+            )
+            .ok_or("LSP formatting is not available")?
+            .map_err(|error| format!("LSP formatting failed: {error}"))?;
+        if answer.is_null() || answer.as_array().is_some_and(Vec::is_empty) {
+            return Ok(None);
+        }
+        let formatted = tempest_lsp::edits::apply_text_edits(text, &answer)
+            .ok_or("LSP formatting failed: the server's edits could not be applied")?;
+        Ok((formatted != text).then_some(formatted))
     }
 }
 

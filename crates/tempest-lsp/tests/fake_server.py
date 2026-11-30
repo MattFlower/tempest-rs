@@ -4,6 +4,7 @@ import json
 import sys
 
 cancelled = []
+documents = {}
 
 
 def send(message):
@@ -41,7 +42,7 @@ while True:
     method, ident, params = message.get("method"), message.get("id"), message.get("params")
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": ident, "result": {
-            "capabilities": {"hoverProvider": True},
+            "capabilities": {"hoverProvider": True, "documentFormattingProvider": True},
             "root": params["rootUri"], "folder": params["workspaceFolders"][0]["name"]}})
     elif method == "initialized":
         send({"jsonrpc": "2.0", "method": "window/logMessage", "params": {"type": 3, "message": "ready to go"}})
@@ -55,6 +56,15 @@ while True:
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
             "uri": params["textDocument"]["uri"],
             "diagnostics": [{"message": "seen " + params["textDocument"]["text"]}]}})
+    elif method == "textDocument/didChange":
+        documents[params["textDocument"]["uri"]] = params["contentChanges"][0]["text"]
+    elif method == "textDocument/formatting":
+        # "Formats" by upper-casing the first line of what it was last sent.
+        text = documents.get(params["textDocument"]["uri"], "")
+        first = text.split("\n")[0]
+        send({"jsonrpc": "2.0", "id": ident, "result": [{
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": len(first)}},
+            "newText": first.upper()}]})
     elif method == "test/echo":
         send({"jsonrpc": "2.0", "id": ident, "result": params})
     elif method == "test/fail":

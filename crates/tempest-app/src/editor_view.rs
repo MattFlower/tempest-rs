@@ -25,7 +25,7 @@ use tempest_core::vim;
 
 use serde_json::Value;
 
-use crate::lsp::{DocumentSync, LspContext, Provider, uri_path};
+use crate::lsp::{DocumentSync, LspContext, LspFormat, Provider, uri_path};
 use crate::theme;
 
 /// Files larger than this are not opened: the editor holds the whole text.
@@ -522,6 +522,7 @@ impl EditorView {
         text: String,
         path: &Path,
         settings: Option<&FormatSettings>,
+        lsp: Option<&LspFormat>,
         on_save: bool,
     ) -> (String, Option<String>) {
         let Some(settings) = settings else {
@@ -560,6 +561,20 @@ impl EditorView {
         // A save is held up only as long as the settings allow; asking for
         // a format outright can take longer.
         let timeout = if on_save { resolved.timeout } else { FORMAT_TIMEOUT };
+        // The language server is the last resort, or the first if asked for.
+        let by_server = |text: String| match lsp {
+            Some(lsp) => {
+                match lsp.format(&text, context.tab_size, context.insert_spaces, timeout) {
+                    Ok(Some(formatted)) => (formatted, None),
+                    Ok(None) => (text, None),
+                    Err(message) => (text, Some(message)),
+                }
+            }
+            None => (text, Some("LSP formatting is not available".to_owned())),
+        };
+        if resolved.forced_provider.as_deref() == Some("lsp") {
+            return by_server(text.clone());
+        }
         let search_path = PathResolver::default().search_path().to_owned();
         let outcome = Formatters::new(search_path).format(
             &context,
@@ -569,6 +584,14 @@ impl EditorView {
         match outcome.result {
             FormatResult::FullText(formatted) => (formatted, None),
             FormatResult::Noop => (text, None),
+            // No external formatter is this file's: try its language server.
+            FormatResult::Error(_)
+                if outcome.formatter.is_none()
+                    && resolved.forced_provider.is_none()
+                    && lsp.is_some_and(LspFormat::available) =>
+            {
+                by_server(text.clone())
+            }
             // On save, having no formatter for a language is not worth a message.
             FormatResult::Error(_) if on_save && outcome.formatter.is_none() => (text, None),
             FormatResult::Error(message) => (text, Some(message)),
@@ -609,12 +632,14 @@ impl EditorView {
         let original = state.read(cx).value().to_string();
         let path = self.path.clone();
         let settings = self.format.clone();
+        let lsp = self.sync.as_ref().map(|sync| sync.format_handle());
         cx.spawn_in(window, async move |this, cx| {
             let before = original.clone();
             let (text, note, written) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (text, note) = Self::prepared(original, &path, settings.as_ref(), true);
+                    let (text, note) =
+                        Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), true);
                     let written = write_atomic(&path, text.as_bytes()).map(|()| modified(&path));
                     (text, note, written)
                 })
@@ -659,11 +684,14 @@ impl EditorView {
         let original = state.read(cx).value().to_string();
         let path = self.path.clone();
         let settings = self.format.clone();
+        let lsp = self.sync.as_ref().map(|sync| sync.format_handle());
         cx.spawn_in(window, async move |this, cx| {
             let before = original.clone();
             let (text, note) = cx
                 .background_executor()
-                .spawn(async move { Self::prepared(original, &path, settings.as_ref(), false) })
+                .spawn(async move {
+                    Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), false)
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.notice = note;
@@ -912,34 +940,43 @@ mod tests {
         };
 
         // No settings: the text is written as it is.
-        assert_eq!(EditorView::prepared(untidy.clone(), &file, None, true), (untidy.clone(), None));
+        assert_eq!(
+            EditorView::prepared(untidy.clone(), &file, None, None, true),
+            (untidy.clone(), None)
+        );
         // Whitespace only.
         let (text, note) =
-            EditorView::prepared(untidy.clone(), &file, Some(&settings(false)), true);
+            EditorView::prepared(untidy.clone(), &file, Some(&settings(false)), None, true);
         assert_eq!((text.as_str(), note), ("fn  a( ){ }\n", None));
         // Formatting too, where rustfmt is installed.
         let has_rustfmt = PathResolver::default().resolve("rustfmt", None).is_ok();
         if has_rustfmt {
             let (text, note) =
-                EditorView::prepared(untidy.clone(), &file, Some(&settings(true)), true);
+                EditorView::prepared(untidy.clone(), &file, Some(&settings(true)), None, true);
             assert_eq!((text.as_str(), note), ("fn a() {}\n", None));
             // Asked for outright, a format ignores the save actions.
-            let (text, _) =
-                EditorView::prepared("fn  b( ){ }".into(), &file, Some(&settings(false)), false);
+            let (text, _) = EditorView::prepared(
+                "fn  b( ){ }".into(),
+                &file,
+                Some(&settings(false)),
+                None,
+                false,
+            );
             assert_eq!(text, "fn b() {}\n");
             // Code that does not parse is left alone, and the reason given.
             let (text, note) =
-                EditorView::prepared("fn {".into(), &file, Some(&settings(true)), true);
+                EditorView::prepared("fn {".into(), &file, Some(&settings(true)), None, true);
             assert_eq!(text, "fn {\n");
             assert!(note.unwrap().starts_with("rustfmt failed: "));
         }
         // A language with no formatter saves quietly, but says so when asked.
         let plain = dir.join("notes.txt");
         assert_eq!(
-            EditorView::prepared("x".into(), &plain, Some(&settings(true)), true),
+            EditorView::prepared("x".into(), &plain, Some(&settings(true)), None, true),
             ("x\n".into(), None)
         );
-        let (_, note) = EditorView::prepared("x".into(), &plain, Some(&settings(true)), false);
+        let (_, note) =
+            EditorView::prepared("x".into(), &plain, Some(&settings(true)), None, false);
         assert_eq!(note.as_deref(), Some("No formatter available for plaintext."));
         let _ = std::fs::remove_dir(&dir);
     }

@@ -77,7 +77,10 @@ fn a_server_is_started_talked_to_and_stopped() {
     let server = ServerProcess::start(config, Box::new(seen.clone())).unwrap();
     assert_eq!(server.status(), Status::Ready);
     assert_eq!(seen.statuses(), [Status::Starting, Status::Ready]);
-    assert_eq!(server.capabilities().unwrap(), json!({ "hoverProvider": true }));
+    assert_eq!(
+        server.capabilities().unwrap(),
+        json!({ "hoverProvider": true, "documentFormattingProvider": true })
+    );
     assert!(server.pid().is_some());
 
     // Requests are answered, with accents and all.

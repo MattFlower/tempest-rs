@@ -4,6 +4,7 @@
 //! Ported from Tempest 2's `src/bun/lsp/`.
 
 pub mod documents;
+pub mod edits;
 pub mod install;
 pub mod jsonrpc;
 pub mod recipes;

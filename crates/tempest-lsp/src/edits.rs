@@ -1,0 +1,160 @@
+//! Applying the text edits a language server answers with (formatting,
+//! code actions) to a document's text.
+//!
+//! The protocol counts columns in UTF-16 code units; Rust strings are
+//! UTF-8. The conversion happens here and nowhere else.
+
+use serde_json::Value;
+
+/// The byte offset of an LSP position. Past the end of a line it is the
+/// line's end; past the last line, the text's.
+pub fn position_offset(text: &str, line: u64, character: u64) -> usize {
+    let mut start = 0;
+    for _ in 0..line {
+        match text[start..].find('\n') {
+            Some(newline) => start += newline + 1,
+            None => return text.len(),
+        }
+    }
+    let end = text[start..].find('\n').map_or(text.len(), |newline| start + newline);
+    // A line that ends in CR LF does not include the CR.
+    let end = if text[start..end].ends_with('\r') { end - 1 } else { end };
+    let mut units = 0;
+    for (offset, c) in text[start..end].char_indices() {
+        if units >= character {
+            return start + offset;
+        }
+        units += c.len_utf16() as u64;
+    }
+    end
+}
+
+/// The position of a byte offset, with the column in UTF-16 code units.
+pub fn offset_position(text: &str, offset: usize) -> (u64, u64) {
+    let before = &text[..offset.min(text.len())];
+    let line = before.matches('\n').count() as u64;
+    let start = before.rfind('\n').map_or(0, |newline| newline + 1);
+    let character = before[start..].chars().map(|c| c.len_utf16() as u64).sum();
+    (line, character)
+}
+
+/// Whether a server's capabilities say it formats documents (or, with
+/// `range`, parts of them). The capability is `true` or an options object.
+pub fn advertises_formatting(capabilities: &Value, range: bool) -> bool {
+    let name = if range { "documentRangeFormattingProvider" } else { "documentFormattingProvider" };
+    match &capabilities[name] {
+        Value::Bool(flag) => *flag,
+        Value::Object(_) => true,
+        _ => false,
+    }
+}
+
+/// Apply `TextEdit[]` to `text`. `None` if the answer is not a list of
+/// edits or two of them overlap, in which case nothing should be changed.
+pub fn apply_text_edits(text: &str, edits: &Value) -> Option<String> {
+    let mut ranges: Vec<(usize, usize, &str)> = Vec::new();
+    for edit in edits.as_array()? {
+        let position = |end: &str| {
+            let at = &edit["range"][end];
+            Some(position_offset(text, at["line"].as_u64()?, at["character"].as_u64()?))
+        };
+        let (start, end) = (position("start")?, position("end")?);
+        if start > end {
+            return None;
+        }
+        ranges.push((start, end, edit["newText"].as_str()?));
+    }
+    // From the end backwards, so earlier offsets stay true. Edits at one
+    // point keep the order the server gave them.
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_by_key(|&index| (ranges[index].0, index));
+    let mut out = text.to_owned();
+    let mut limit = text.len();
+    for &index in order.iter().rev() {
+        let (start, end, new_text) = ranges[index];
+        if end > limit {
+            return None;
+        }
+        out.replace_range(start..end, new_text);
+        limit = start;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn edit(start: (u64, u64), end: (u64, u64), text: &str) -> Value {
+        json!({
+            "range": {
+                "start": { "line": start.0, "character": start.1 },
+                "end": { "line": end.0, "character": end.1 },
+            },
+            "newText": text,
+        })
+    }
+
+    #[test]
+    fn positions_count_utf16_units() {
+        let text = "ab\n日本語 x\n😀!\r\nend";
+        assert_eq!(position_offset(text, 0, 1), 1);
+        assert_eq!(position_offset(text, 1, 2), 3 + 6, "two characters of three bytes each");
+        assert_eq!(position_offset(text, 2, 2), 15 + 4, "an emoji is two UTF-16 units");
+        assert_eq!(
+            position_offset(text, 2, 99),
+            15 + 5,
+            "past the line's end stops before its CR LF"
+        );
+        assert_eq!(position_offset(text, 9, 0), text.len());
+        for offset in [0, 1, 3, 9, 15, 19, text.len()] {
+            let (line, character) = offset_position(text, offset);
+            assert_eq!(position_offset(text, line, character), offset, "offset {offset}");
+        }
+        assert_eq!(offset_position(text, 19), (2, 2));
+    }
+
+    #[test]
+    fn edits_are_applied_whatever_order_they_come_in() {
+        let text = "fn  a( ){\n}\n";
+        let edits = json!([
+            edit((0, 2), (0, 4), " "),
+            edit((0, 6), (0, 7), ""),
+            edit((0, 8), (0, 8), " "),
+            edit((1, 1), (1, 1), "\n// end"),
+        ]);
+        assert_eq!(apply_text_edits(text, &edits).unwrap(), "fn a() {\n}\n// end\n");
+        let reversed = Value::Array(edits.as_array().unwrap().iter().rev().cloned().collect());
+        assert_eq!(apply_text_edits(text, &reversed).unwrap(), "fn a() {\n}\n// end\n");
+        // Two inserts at one point keep their order.
+        let together = json!([edit((0, 0), (0, 0), "a"), edit((0, 0), (0, 0), "b")]);
+        assert_eq!(apply_text_edits("c", &together).unwrap(), "abc");
+        // A whole-document replacement, as some servers send.
+        let whole = json!([edit((0, 0), (99, 0), "new\n")]);
+        assert_eq!(apply_text_edits(text, &whole).unwrap(), "new\n");
+        assert_eq!(apply_text_edits(text, &json!([])).unwrap(), text);
+    }
+
+    #[test]
+    fn edits_that_make_no_sense_change_nothing() {
+        let overlapping = json!([edit((0, 0), (0, 3), "x"), edit((0, 2), (0, 4), "y")]);
+        assert_eq!(apply_text_edits("abcdef", &overlapping), None);
+        assert_eq!(apply_text_edits("abc", &json!(null)), None);
+        assert_eq!(apply_text_edits("abc", &json!([{ "range": {}, "newText": "x" }])), None);
+        assert_eq!(apply_text_edits("abc", &json!([edit((0, 2), (0, 1), "x")])), None);
+    }
+
+    #[test]
+    fn formatting_capability() {
+        assert!(advertises_formatting(&json!({ "documentFormattingProvider": true }), false));
+        assert!(advertises_formatting(&json!({ "documentFormattingProvider": {} }), false));
+        assert!(!advertises_formatting(&json!({ "documentFormattingProvider": false }), false));
+        assert!(!advertises_formatting(&json!({ "documentFormattingProvider": true }), true));
+        assert!(advertises_formatting(
+            &json!({ "documentRangeFormattingProvider": { "x": 1 } }),
+            true
+        ));
+        assert!(!advertises_formatting(&json!({}), false));
+    }
+}

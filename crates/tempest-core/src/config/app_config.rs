@@ -1,0 +1,846 @@
+//! `config.json` and `repos.json`.
+//!
+//! Reading is lenient, as in tempest2: a field with the wrong type is ignored
+//! and the rest of the file is kept. Unlike tempest2, top-level keys this
+//! version does not know (for example the Remote control server settings) are
+//! carried through a load and save untouched, so both versions can share a file.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+use super::{Paths, home_dir, read_json, to_pretty_json, write_atomic};
+use crate::types::PaneTabKind;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    Dark,
+    Light,
+}
+
+/// What happens to terminals and agents when Tempest quits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionsOnQuit {
+    Keep,
+    Stop,
+}
+
+/// Which Tempest MCP tools agents are offered. Unset means enabled.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_webpage: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_mermaid_diagram: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_markdown: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_control: Option<bool>,
+}
+
+impl McpToolConfig {
+    /// True when at least one tool is enabled.
+    pub fn any_enabled(config: Option<&McpToolConfig>) -> bool {
+        config.is_none_or(|c| {
+            [
+                c.show_webpage,
+                c.show_mermaid_diagram,
+                c.show_markdown,
+                c.agent_control,
+            ]
+            .iter()
+            .any(|tool| *tool != Some(false))
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanguageFormattingConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_on_save: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_formatter: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormattingConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_on_save: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_on_paste: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_on_type: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_formatter: Option<String>,
+    /// Soft timeout for one formatter run, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<f64>,
+    /// Overrides keyed by language id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub languages: Option<BTreeMap<String, LanguageFormattingConfig>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorSaveActionsConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trim_trailing_whitespace: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert_final_newline: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerformanceLoggingConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slow_task_threshold_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_loop_lag_threshold_ms: Option<u64>,
+}
+
+pub const DEFAULT_NOTIFICATION_SOUND: &str = "Glass";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationsConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silenced: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify_on_needs_input: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify_on_turn_finished: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub play_sound: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_dock_badge: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted_workspace_paths: Option<Vec<String>>,
+}
+
+/// [`NotificationsConfig`] with every default applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedNotificationsConfig {
+    pub silenced: bool,
+    pub notify_on_needs_input: bool,
+    pub notify_on_turn_finished: bool,
+    pub play_sound: bool,
+    pub sound_name: String,
+    pub show_dock_badge: bool,
+    pub muted_workspace_paths: Vec<String>,
+}
+
+impl NotificationsConfig {
+    pub fn resolve(config: Option<&NotificationsConfig>) -> ResolvedNotificationsConfig {
+        let default = NotificationsConfig::default();
+        let config = config.unwrap_or(&default);
+        ResolvedNotificationsConfig {
+            silenced: config.silenced == Some(true),
+            notify_on_needs_input: config.notify_on_needs_input != Some(false),
+            notify_on_turn_finished: config.notify_on_turn_finished != Some(false),
+            play_sound: config.play_sound == Some(true),
+            sound_name: config
+                .sound_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_NOTIFICATION_SOUND.to_owned()),
+            show_dock_badge: config.show_dock_badge != Some(false),
+            muted_workspace_paths: config.muted_workspace_paths.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// The user's settings.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    pub workspace_root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jj_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gh_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pi_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_path: Option<String>,
+    /// Path to the Antigravity CLI (`agy`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity_path: Option<String>,
+    pub claude_args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pi_args: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_args: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity_args: Option<Vec<String>>,
+    /// Names of environment variables passed to each agent at launch. The
+    /// values live in the Keychain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pi_env_var_names: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_env_var_names: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity_env_var_names: Option<Vec<String>>,
+    /// Terminal editor for "open in editor", e.g. `nvim`. Defaults to `nvim`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor: Option<String>,
+    /// Pane a new workspace opens with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_pane_kind: Option<PaneTabKind>,
+    /// Vim keybindings in the built-in editor. Keeps tempest2's key name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monaco_vim_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<Theme>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_tools: Option<McpToolConfig>,
+    /// Command id → keystroke ("cmd+shift+p", or a chord "cmd+k cmd+s").
+    /// `None` unbinds the command's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keybindings: Option<BTreeMap<String, Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lsp_disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_quotas_disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions_on_quit: Option<SessionsOnQuit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatting: Option<FormattingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_save_actions: Option<EditorSaveActionsConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub performance_logging: Option<PerformanceLoggingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<NotificationsConfig>,
+    /// Top-level keys this version does not interpret, written back as read.
+    #[serde(flatten)]
+    pub unknown: Map<String, Value>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            workspace_root: home_dir()
+                .join("tempest/workspaces")
+                .to_string_lossy()
+                .into_owned(),
+            jj_path: None,
+            git_path: None,
+            claude_path: None,
+            gh_path: None,
+            pi_path: None,
+            codex_path: None,
+            antigravity_path: None,
+            claude_args: vec!["--dangerously-skip-permissions".to_owned()],
+            pi_args: None,
+            codex_args: None,
+            antigravity_args: None,
+            pi_env_var_names: None,
+            codex_env_var_names: None,
+            antigravity_env_var_names: None,
+            editor: None,
+            default_pane_kind: Some(PaneTabKind::Claude),
+            monaco_vim_mode: None,
+            theme: None,
+            mcp_tools: None,
+            keybindings: None,
+            lsp_disabled: None,
+            subscription_quotas_disabled: None,
+            sessions_on_quit: None,
+            formatting: None,
+            editor_save_actions: None,
+            performance_logging: None,
+            notifications: None,
+            unknown: Map::new(),
+        }
+    }
+}
+
+/// Keys [`AppConfig`] reads. Everything else at the top level is passed through.
+const KNOWN_KEYS: &[&str] = &[
+    "workspaceRoot",
+    "jjPath",
+    "gitPath",
+    "claudePath",
+    "ghPath",
+    "piPath",
+    "codexPath",
+    "antigravityPath",
+    "claudeArgs",
+    "piArgs",
+    "codexArgs",
+    "antigravityArgs",
+    "piEnvVarNames",
+    "codexEnvVarNames",
+    "antigravityEnvVarNames",
+    "editor",
+    "defaultPaneKind",
+    "monacoVimMode",
+    "theme",
+    "mcpTools",
+    "keybindings",
+    "lspDisabled",
+    "subscriptionQuotasDisabled",
+    "sessionsOnQuit",
+    "formatting",
+    "editorSaveActions",
+    "performanceLogging",
+    "notifications",
+];
+
+fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
+    object.get(key)?.as_str().map(str::to_owned)
+}
+
+fn non_empty_string(object: &Map<String, Value>, key: &str) -> Option<String> {
+    string(object, key).filter(|text| !text.is_empty())
+}
+
+fn boolean(object: &Map<String, Value>, key: &str) -> Option<bool> {
+    object.get(key)?.as_bool()
+}
+
+fn number(object: &Map<String, Value>, key: &str) -> Option<f64> {
+    object.get(key)?.as_f64().filter(|n| n.is_finite())
+}
+
+/// An array whose items are all strings; anything else is rejected whole.
+fn string_array(object: &Map<String, Value>, key: &str) -> Option<Vec<String>> {
+    object
+        .get(key)?
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn section<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a Map<String, Value>> {
+    object.get(key)?.as_object()
+}
+
+/// `Some(value)` unless it equals the all-unset default.
+fn unless_empty<T: Default + PartialEq>(value: T) -> Option<T> {
+    (value != T::default()).then_some(value)
+}
+
+fn normalize_mcp_tools(raw: &Map<String, Value>) -> Option<McpToolConfig> {
+    unless_empty(McpToolConfig {
+        show_webpage: boolean(raw, "showWebpage"),
+        show_mermaid_diagram: boolean(raw, "showMermaidDiagram"),
+        show_markdown: boolean(raw, "showMarkdown"),
+        agent_control: boolean(raw, "agentControl"),
+    })
+}
+
+fn normalize_language_formatting(raw: &Map<String, Value>) -> Option<LanguageFormattingConfig> {
+    unless_empty(LanguageFormattingConfig {
+        format_on_save: boolean(raw, "formatOnSave"),
+        default_formatter: non_empty_string(raw, "defaultFormatter"),
+    })
+}
+
+/// Normalize a formatting block from disk. Also used for per-repo overrides.
+pub fn normalize_formatting(raw: &Value) -> Option<FormattingConfig> {
+    let raw = raw.as_object()?;
+    let languages = section(raw, "languages").and_then(|languages| {
+        let languages: BTreeMap<_, _> = languages
+            .iter()
+            .filter_map(|(language, value)| {
+                Some((
+                    language.clone(),
+                    normalize_language_formatting(value.as_object()?)?,
+                ))
+            })
+            .collect();
+        (!languages.is_empty()).then_some(languages)
+    });
+    unless_empty(FormattingConfig {
+        format_on_save: boolean(raw, "formatOnSave"),
+        format_on_paste: boolean(raw, "formatOnPaste"),
+        format_on_type: boolean(raw, "formatOnType"),
+        default_formatter: non_empty_string(raw, "defaultFormatter"),
+        timeout_ms: number(raw, "timeoutMs").filter(|ms| *ms > 0.),
+        languages,
+    })
+}
+
+/// Normalize a save-actions block from disk. Also used for per-repo overrides.
+pub fn normalize_editor_save_actions(raw: &Value) -> Option<EditorSaveActionsConfig> {
+    let raw = raw.as_object()?;
+    unless_empty(EditorSaveActionsConfig {
+        trim_trailing_whitespace: boolean(raw, "trimTrailingWhitespace"),
+        insert_final_newline: boolean(raw, "insertFinalNewline"),
+    })
+}
+
+/// A cheap shape check; the keystroke parser in the UI is the authority.
+fn looks_like_keystroke(stroke: &str) -> bool {
+    !stroke.trim().is_empty()
+        && stroke
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-[]\\=`',./;? ".contains(c))
+}
+
+fn normalize_keybindings(raw: &Map<String, Value>) -> BTreeMap<String, Option<String>> {
+    raw.iter()
+        .filter(|(id, _)| !id.is_empty())
+        .filter_map(|(id, stroke)| match stroke {
+            Value::Null => Some((id.clone(), None)),
+            Value::String(stroke) if looks_like_keystroke(stroke) => {
+                Some((id.clone(), Some(stroke.clone())))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn normalize_performance_logging(raw: &Map<String, Value>) -> Option<PerformanceLoggingConfig> {
+    let threshold = |key| {
+        number(raw, key)
+            .filter(|ms| *ms >= 0.)
+            .map(|ms| ms.round() as u64)
+    };
+    unless_empty(PerformanceLoggingConfig {
+        enabled: boolean(raw, "enabled"),
+        slow_task_threshold_ms: threshold("slowTaskThresholdMs"),
+        event_loop_lag_threshold_ms: threshold("eventLoopLagThresholdMs"),
+    })
+}
+
+fn normalize_notifications(raw: &Map<String, Value>) -> Option<NotificationsConfig> {
+    let muted = raw
+        .get("mutedWorkspacePaths")
+        .and_then(Value::as_array)
+        .map(|paths| {
+            let mut unique: Vec<String> = Vec::new();
+            for path in paths.iter().filter_map(Value::as_str) {
+                if !path.trim().is_empty() && !unique.iter().any(|seen| seen == path) {
+                    unique.push(path.to_owned());
+                }
+            }
+            unique
+        });
+    unless_empty(NotificationsConfig {
+        silenced: boolean(raw, "silenced"),
+        notify_on_needs_input: boolean(raw, "notifyOnNeedsInput"),
+        notify_on_turn_finished: boolean(raw, "notifyOnTurnFinished"),
+        play_sound: boolean(raw, "playSound"),
+        sound_name: string(raw, "soundName")
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty()),
+        show_dock_badge: boolean(raw, "showDockBadge"),
+        muted_workspace_paths: muted,
+    })
+}
+
+/// Build a config from parsed JSON, taking each well-formed field and
+/// falling back to the default for the rest.
+pub fn normalize_config(raw: &Value) -> AppConfig {
+    let mut config = AppConfig::default();
+    let Some(raw) = raw.as_object() else {
+        return config;
+    };
+
+    if let Some(root) = string(raw, "workspaceRoot").filter(|root| !root.trim().is_empty()) {
+        config.workspace_root = root;
+    }
+    if let Some(args) = string_array(raw, "claudeArgs") {
+        config.claude_args = args;
+    }
+    config.jj_path = string(raw, "jjPath");
+    config.git_path = string(raw, "gitPath");
+    config.claude_path = string(raw, "claudePath");
+    config.gh_path = string(raw, "ghPath");
+    config.pi_path = string(raw, "piPath");
+    config.codex_path = string(raw, "codexPath");
+    config.antigravity_path = string(raw, "antigravityPath");
+    config.pi_args = string_array(raw, "piArgs");
+    config.codex_args = string_array(raw, "codexArgs");
+    config.antigravity_args = string_array(raw, "antigravityArgs");
+    config.pi_env_var_names = string_array(raw, "piEnvVarNames");
+    config.codex_env_var_names = string_array(raw, "codexEnvVarNames");
+    config.antigravity_env_var_names = string_array(raw, "antigravityEnvVarNames");
+    config.editor = string(raw, "editor");
+
+    let pane_kind = raw
+        .get("defaultPaneKind")
+        .and_then(|kind| serde_json::from_value::<PaneTabKind>(kind.clone()).ok())
+        .filter(|kind| PaneTabKind::DEFAULT_WORKSPACE_KINDS.contains(kind));
+    if pane_kind.is_some() {
+        config.default_pane_kind = pane_kind;
+    }
+
+    config.monaco_vim_mode = boolean(raw, "monacoVimMode");
+    config.theme = match raw.get("theme").and_then(Value::as_str) {
+        Some("dark") => Some(Theme::Dark),
+        Some("light") => Some(Theme::Light),
+        _ => None,
+    };
+    config.mcp_tools = section(raw, "mcpTools").and_then(normalize_mcp_tools);
+    config.keybindings = section(raw, "keybindings").map(normalize_keybindings);
+    config.lsp_disabled = boolean(raw, "lspDisabled");
+    config.subscription_quotas_disabled = boolean(raw, "subscriptionQuotasDisabled");
+    config.sessions_on_quit = match raw.get("sessionsOnQuit").and_then(Value::as_str) {
+        Some("keep") => Some(SessionsOnQuit::Keep),
+        Some("stop") => Some(SessionsOnQuit::Stop),
+        _ => None,
+    };
+    config.formatting = raw.get("formatting").and_then(normalize_formatting);
+    config.editor_save_actions = raw
+        .get("editorSaveActions")
+        .and_then(normalize_editor_save_actions);
+    config.performance_logging =
+        section(raw, "performanceLogging").and_then(normalize_performance_logging);
+    config.notifications = section(raw, "notifications").and_then(normalize_notifications);
+
+    config.unknown = raw
+        .iter()
+        .filter(|(key, _)| !KNOWN_KEYS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    config
+}
+
+/// Keep the strings from a parsed `repos.json`.
+pub fn normalize_repo_paths(raw: &Value) -> Vec<String> {
+    raw.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl AppConfig {
+    /// Load from a file. Missing or unparseable means defaults.
+    pub fn load_from(path: &Path) -> AppConfig {
+        read_json(path)
+            .map(|raw| normalize_config(&raw))
+            .unwrap_or_default()
+    }
+
+    pub fn load(paths: &Paths) -> AppConfig {
+        Self::load_from(&paths.config_file())
+    }
+
+    pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
+        write_atomic(&paths.config_file(), &to_pretty_json(self))
+    }
+}
+
+/// The repositories the user has added, in sidebar order.
+pub fn load_repo_paths(paths: &Paths) -> Vec<String> {
+    read_json(&paths.repos_file())
+        .map(|raw| normalize_repo_paths(&raw))
+        .unwrap_or_default()
+}
+
+pub fn save_repo_paths(paths: &Paths, repos: &[String]) -> std::io::Result<()> {
+    write_atomic(&paths.repos_file(), &to_pretty_json(&repos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn falls_back_to_defaults_when_required_fields_are_invalid() {
+        let normalized = normalize_config(&json!({ "workspaceRoot": 123, "claudeArgs": null }));
+        assert_eq!(normalized, AppConfig::default());
+        assert_eq!(normalize_config(&json!("nonsense")), AppConfig::default());
+    }
+
+    #[test]
+    fn keeps_valid_values_and_drops_invalid_optional_values() {
+        let normalized = normalize_config(&json!({
+            "workspaceRoot": "/tmp/workspaces",
+            "claudeArgs": ["--foo"],
+            "jjPath": "/opt/homebrew/bin/jj",
+            "piArgs": ["--session", "abc"],
+            "theme": "light",
+            "monacoVimMode": true,
+            "mcpTools": { "showWebpage": true, "agentControl": false, "showMarkdown": "not-a-bool" },
+            "editor": "nvim",
+            "gitPath": 123,
+            "piPath": null,
+            "codexArgs": ["ok", 5],
+            "sessionsOnQuit": "sometimes",
+        }));
+        assert_eq!(normalized.workspace_root, "/tmp/workspaces");
+        assert_eq!(normalized.claude_args, ["--foo"]);
+        assert_eq!(normalized.jj_path.as_deref(), Some("/opt/homebrew/bin/jj"));
+        assert_eq!(
+            normalized.pi_args,
+            Some(vec!["--session".to_owned(), "abc".to_owned()])
+        );
+        assert_eq!(normalized.theme, Some(Theme::Light));
+        assert_eq!(normalized.monaco_vim_mode, Some(true));
+        assert_eq!(
+            normalized.mcp_tools,
+            Some(McpToolConfig {
+                show_webpage: Some(true),
+                agent_control: Some(false),
+                ..Default::default()
+            })
+        );
+        assert_eq!(normalized.editor.as_deref(), Some("nvim"));
+        assert_eq!(normalized.git_path, None);
+        assert_eq!(normalized.pi_path, None);
+        assert_eq!(normalized.codex_args, None);
+        assert_eq!(normalized.sessions_on_quit, None);
+    }
+
+    #[test]
+    fn preserves_valid_default_pane_kinds_and_drops_invalid_values() {
+        let kind =
+            |value: &str| normalize_config(&json!({ "defaultPaneKind": value })).default_pane_kind;
+        assert_eq!(kind("codex"), Some(PaneTabKind::Codex));
+        assert_eq!(kind("editor"), AppConfig::default().default_pane_kind);
+        assert_eq!(kind("nonsense"), AppConfig::default().default_pane_kind);
+    }
+
+    #[test]
+    fn preserves_a_well_formed_formatting_block() {
+        let normalized = normalize_config(&json!({
+            "formatting": {
+                "formatOnSave": true,
+                "defaultFormatter": "prettier",
+                "timeoutMs": 4000,
+                "languages": { "python": { "defaultFormatter": "ruff" } },
+            },
+        }));
+        let python = LanguageFormattingConfig {
+            default_formatter: Some("ruff".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            normalized.formatting,
+            Some(FormattingConfig {
+                format_on_save: Some(true),
+                default_formatter: Some("prettier".into()),
+                timeout_ms: Some(4000.),
+                languages: Some(BTreeMap::from([("python".to_owned(), python)])),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn drops_malformed_formatting_fields_and_empty_language_entries() {
+        let normalized = normalize_config(&json!({
+            "formatting": {
+                "formatOnSave": "yes",
+                "timeoutMs": -1,
+                "defaultFormatter": "",
+                "languages": {
+                    "typescript": { "formatOnSave": 5 },
+                    "python": { "defaultFormatter": "ruff" },
+                },
+            },
+        }));
+        let formatting = normalized.formatting.expect("the python entry survives");
+        assert_eq!(formatting.format_on_save, None);
+        assert_eq!(formatting.timeout_ms, None);
+        assert_eq!(formatting.default_formatter, None);
+        assert_eq!(
+            formatting.languages.unwrap().keys().collect::<Vec<_>>(),
+            ["python"]
+        );
+
+        let junk = normalize_config(&json!({ "formatting": { "junk": 123 } }));
+        assert_eq!(junk.formatting, None);
+    }
+
+    #[test]
+    fn normalizes_editor_save_actions_independently() {
+        let normalized = normalize_config(&json!({
+            "editorSaveActions": { "trimTrailingWhitespace": true, "insertFinalNewline": "x" },
+        }));
+        assert_eq!(
+            normalized.editor_save_actions,
+            Some(EditorSaveActionsConfig {
+                trim_trailing_whitespace: Some(true),
+                insert_final_newline: None
+            })
+        );
+    }
+
+    #[test]
+    fn performance_logging_rounds_and_rejects_bad_values() {
+        let normalized = normalize_config(&json!({
+            "performanceLogging": {
+                "enabled": true,
+                "slowTaskThresholdMs": 750.4,
+                "eventLoopLagThresholdMs": 250.6,
+            },
+        }));
+        assert_eq!(
+            normalized.performance_logging,
+            Some(PerformanceLoggingConfig {
+                enabled: Some(true),
+                slow_task_threshold_ms: Some(750),
+                event_loop_lag_threshold_ms: Some(251),
+            })
+        );
+        let malformed = normalize_config(&json!({
+            "performanceLogging": { "enabled": "yes", "slowTaskThresholdMs": -1 },
+        }));
+        assert_eq!(malformed.performance_logging, None);
+    }
+
+    #[test]
+    fn repo_paths_keep_only_strings() {
+        assert!(normalize_repo_paths(&json!({})).is_empty());
+        assert_eq!(
+            normalize_repo_paths(&json!(["/repo/a", 123, null, "/repo/b"])),
+            ["/repo/a", "/repo/b"]
+        );
+    }
+
+    #[test]
+    fn subscription_quotas_flag_must_be_boolean() {
+        let flag = |value: Value| {
+            normalize_config(&json!({ "subscriptionQuotasDisabled": value }))
+                .subscription_quotas_disabled
+        };
+        assert_eq!(flag(json!(true)), Some(true));
+        assert_eq!(flag(json!(false)), Some(false));
+        assert_eq!(flag(json!("yes")), None);
+    }
+
+    #[test]
+    fn notifications_are_normalized_and_muted_paths_deduplicated() {
+        let normalized = normalize_config(&json!({
+            "notifications": {
+                "silenced": true,
+                "notifyOnNeedsInput": true,
+                "notifyOnTurnFinished": false,
+                "playSound": true,
+                "soundName": "Pop",
+                "showDockBadge": false,
+                "mutedWorkspacePaths": ["/ws/a", "/ws/b", "/ws/a", 123, ""],
+            },
+        }));
+        assert_eq!(
+            normalized.notifications,
+            Some(NotificationsConfig {
+                silenced: Some(true),
+                notify_on_needs_input: Some(true),
+                notify_on_turn_finished: Some(false),
+                play_sound: Some(true),
+                sound_name: Some("Pop".into()),
+                show_dock_badge: Some(false),
+                muted_workspace_paths: Some(vec!["/ws/a".into(), "/ws/b".into()]),
+            })
+        );
+        let malformed = normalize_config(&json!({
+            "notifications": {
+                "silenced": "yes",
+                "playSound": 1,
+                "soundName": "   ",
+                "mutedWorkspacePaths": "not-an-array",
+            },
+        }));
+        assert_eq!(malformed.notifications, None);
+    }
+
+    #[test]
+    fn notification_defaults_resolve() {
+        let resolved = NotificationsConfig::resolve(None);
+        assert!(!resolved.silenced && resolved.notify_on_needs_input && resolved.show_dock_badge);
+        assert_eq!(resolved.sound_name, DEFAULT_NOTIFICATION_SOUND);
+    }
+
+    #[test]
+    fn keybindings_keep_strokes_and_explicit_unbinds() {
+        let normalized = normalize_config(&json!({
+            "keybindings": {
+                "palette.open": "cmd+shift+p",
+                "chord": "cmd+k cmd+s",
+                "unbound": null,
+                "bad-type": 5,
+                "bad-chars": "cmd+<script>",
+                "blank": "  ",
+            },
+        }));
+        let keybindings = normalized.keybindings.unwrap();
+        assert_eq!(keybindings.len(), 3);
+        assert_eq!(keybindings["palette.open"].as_deref(), Some("cmd+shift+p"));
+        assert_eq!(keybindings["chord"].as_deref(), Some("cmd+k cmd+s"));
+        assert_eq!(keybindings["unbound"], None);
+    }
+
+    #[test]
+    fn mcp_is_enabled_unless_every_tool_is_off() {
+        assert!(McpToolConfig::any_enabled(None));
+        let all_off = McpToolConfig {
+            show_webpage: Some(false),
+            show_mermaid_diagram: Some(false),
+            show_markdown: Some(false),
+            agent_control: Some(false),
+        };
+        assert!(!McpToolConfig::any_enabled(Some(&all_off)));
+        let one_unset = McpToolConfig {
+            agent_control: None,
+            ..all_off
+        };
+        assert!(McpToolConfig::any_enabled(Some(&one_unset)));
+    }
+
+    #[test]
+    fn save_and_load_round_trip_and_keep_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("nested"));
+        assert_eq!(AppConfig::load(&paths), AppConfig::default());
+
+        let remote =
+            json!({ "enabled": true, "port": 8080, "hostname": "127.0.0.1", "token": "t" });
+        let mut config = normalize_config(&json!({
+            "workspaceRoot": "/tmp/ws",
+            "httpServer": remote,
+            "somethingNewer": [1, 2, 3],
+        }));
+        config.theme = Some(Theme::Light);
+        config.save(&paths).unwrap();
+
+        let reloaded = AppConfig::load(&paths);
+        assert_eq!(reloaded, config);
+        assert_eq!(reloaded.unknown["httpServer"], remote);
+
+        let on_disk = read_json(&paths.config_file()).unwrap();
+        assert_eq!(on_disk["theme"], "light");
+        assert_eq!(on_disk["defaultPaneKind"], "claude");
+        assert_eq!(on_disk["somethingNewer"], json!([1, 2, 3]));
+        assert!(on_disk.get("jjPath").is_none());
+
+        std::fs::write(paths.config_file(), "{ not json").unwrap();
+        assert_eq!(AppConfig::load(&paths), AppConfig::default());
+    }
+
+    #[test]
+    fn repo_paths_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        assert!(load_repo_paths(&paths).is_empty());
+        save_repo_paths(&paths, &["/a".into(), "/b".into()]).unwrap();
+        assert_eq!(load_repo_paths(&paths), ["/a", "/b"]);
+    }
+}

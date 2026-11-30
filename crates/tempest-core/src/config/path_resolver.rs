@@ -1,0 +1,151 @@
+//! Finding the external programs Tempest drives (`git`, `jj`, `gh`, the agents).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use super::home_dir;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ResolveError {
+    #[error("Configured path '{0}' is not executable")]
+    NotExecutable(String),
+    #[error("'{0}' not found in PATH")]
+    NotFound(String),
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Append the places tools are commonly installed that a login shell may not list.
+fn with_additional_paths(mut path: String, home: &Path) -> String {
+    let additional = [
+        home.join(".local/bin"),
+        home.join(".cargo/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    for dir in additional {
+        let dir = dir.to_string_lossy().into_owned();
+        if !path.split(':').any(|existing| existing == dir) {
+            path.push(':');
+            path.push_str(&dir);
+        }
+    }
+    path
+}
+
+fn capture_login_shell_path() -> String {
+    let fallback = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    let captured = Command::new("/bin/zsh")
+        .args(["-l", "-c", "echo $PATH"])
+        .output()
+        .ok()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|path| !path.is_empty());
+    with_additional_paths(captured.unwrap_or_else(|| fallback.to_owned()), &home_dir())
+}
+
+/// The login shell's `PATH` plus common install locations. A GUI app does not
+/// inherit the shell's `PATH`, so this is captured once, on first use.
+pub fn resolved_path() -> &'static str {
+    static PATH: OnceLock<String> = OnceLock::new();
+    PATH.get_or_init(capture_login_shell_path)
+}
+
+/// Locates binaries on a search path.
+#[derive(Clone, Debug)]
+pub struct PathResolver {
+    search_path: String,
+}
+
+impl Default for PathResolver {
+    fn default() -> Self {
+        Self::with_search_path(resolved_path())
+    }
+}
+
+impl PathResolver {
+    pub fn with_search_path(search_path: impl Into<String>) -> Self {
+        Self {
+            search_path: search_path.into(),
+        }
+    }
+
+    /// The path to `binary`: the configured path if one is given (it must be
+    /// executable), otherwise the first match on the search path.
+    pub fn resolve(&self, binary: &str, configured: Option<&str>) -> Result<PathBuf, ResolveError> {
+        if let Some(configured) = configured.filter(|path| !path.is_empty()) {
+            return if is_executable(Path::new(configured)) {
+                Ok(PathBuf::from(configured))
+            } else {
+                Err(ResolveError::NotExecutable(configured.to_owned()))
+            };
+        }
+        self.search_path
+            .split(':')
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| Path::new(dir).join(binary))
+            .find(|candidate| is_executable(candidate))
+            .ok_or_else(|| ResolveError::NotFound(binary.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn executable(dir: &Path, name: &str, mode: u32) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn finds_the_first_executable_on_the_path() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        executable(first.path(), "tool", 0o644);
+        let expected = executable(second.path(), "tool", 0o755);
+        let resolver = PathResolver::with_search_path(format!(
+            "{}:{}",
+            first.path().display(),
+            second.path().display()
+        ));
+        assert_eq!(resolver.resolve("tool", None), Ok(expected));
+        assert_eq!(
+            resolver.resolve("missing", None),
+            Err(ResolveError::NotFound("missing".into()))
+        );
+    }
+
+    #[test]
+    fn a_configured_path_must_be_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = executable(dir.path(), "good", 0o755);
+        let bad = executable(dir.path(), "bad", 0o644);
+        let resolver = PathResolver::with_search_path("");
+        assert_eq!(resolver.resolve("x", good.to_str()), Ok(good.clone()));
+        assert_eq!(
+            resolver.resolve("x", bad.to_str()),
+            Err(ResolveError::NotExecutable(
+                bad.to_string_lossy().into_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn additional_paths_are_appended_once() {
+        let path =
+            with_additional_paths("/usr/bin:/opt/homebrew/bin".into(), Path::new("/Users/me"));
+        assert_eq!(
+            path,
+            "/usr/bin:/opt/homebrew/bin:/Users/me/.local/bin:/Users/me/.cargo/bin:/usr/local/bin"
+        );
+    }
+}

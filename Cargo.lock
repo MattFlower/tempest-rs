@@ -6785,6 +6785,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempest-core"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "tempest-term"
 version = "0.0.1"
 dependencies = [

@@ -179,7 +179,14 @@ The heart of the product. Port `session-manager.ts`, `hooks/`, `attention/`, `mc
 - Hook injection per agent and the `tempest-hook` binary, which reports status to herdr-core (OSC 7501) and session details as labels. The app follows core's event stream; core's turn counter replaces the hook journal and its `attended` bookkeeping.
 - Attention manager: tab/workspace dots, Attention sidebar, notifications, Dock badge, sounds, mute.
 - MCP: a stdio bridge (`tempest mcp`) in each agent's MCP config in place of the HTTP server and daemon front door, and the `show_*` tools (opening the viewer panes lands in Phase 7; until then they open in the system browser).
-- Control service, `tempest` CLI and MCP agent-control tools, keeping tempest2's commands and exit codes but built on core's `terminal.run/send/wait/read` where those match; inbox and the pending-message banner.
+- `tempest` CLI and MCP agent-control tools, keeping tempest2's commands, `--json` shapes and exit codes. **Decided while building it (2026-11-30): there is no control service or socket in the app.** herdr-core's `terminal.send` already protects a person's unsent draft and refuses a blocked program, `terminal.wait` already ends on a message to the waiter, and it records each terminal's parent. So the CLI (crate `tempest-cli`, binary `tempest`, with `tempest mcp` as the stdio MCP server) talks to herdr-core directly:
+  - An agent's id is its terminal id (the `tempest.terminal` label, which is also `TEMPEST_AGENT_ID`). Kind, workspace, tab label, parent, last sender and whether hooks are active are labels on the terminal, so they survive the app.
+  - `agent launch` builds the command with `tempest-core::agents` and calls `terminal.run`; the app sees the `created` event and gives the terminal a tab (label `tempest.focus=1` asks it to show the tab).
+  - `agent send` is `terminal.send` (`--now` is `force`; `--raw` uses `terminal.keys`/attach input). Each message is also appended to the target's inbox file under the data directory (`inbox/<agent>.jsonl`, last 50), which `agent inbox` reads and from which `agent wait` takes the body of a message that woke it.
+  - `agent wait` is `terminal.wait` in slices, mapped to tempest2's statuses and exit codes; `agent read` is `terminal.read`.
+  - `workspace create` uses `tempest-core`'s workspace manager in the CLI process; the app notices new workspaces on its periodic check.
+  - It works while the app is closed. `crates/tempest-control` keeps the shared types and text handling.
+  - Not carried over: holding a message until the target is idle (herdr-core types it in, and the agents queue input themselves) and the pending-message banner that went with it.
 
 Exit (**milestone M2**): you can do a normal multi-agent working day in Tempest 3. This is the earliest sensible point to start dogfooding it instead of tempest2.
 

@@ -17,8 +17,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempest_core::agents::{AgentCommand, terminal_context_env};
+use tempest_core::attention::Attention;
 
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::{
@@ -53,6 +54,8 @@ const SCROLLBACK_LINES: usize = 200;
 /// keybindings stay stable; the rest arrive with their features.
 const AVAILABLE_COMMANDS: &[&str] = &[
     "palette.toggle",
+    "attention.next",
+    "notifications.toggle-silence",
     "new-claude",
     "new-pi",
     "new-codex",
@@ -223,6 +226,14 @@ pub struct AppView {
     hook_binary: Option<PathBuf>,
     /// Why a tab could not start, by tab id.
     tab_errors: HashMap<String, String>,
+    /// Decides what to announce about the agents.
+    attention: Attention,
+    /// When the attention system is next due a wake-up, if one is set.
+    attention_tick_at: Option<u64>,
+    /// What the attention system was last told is on screen.
+    seen_visibility: Option<(bool, Vec<String>)>,
+    /// The zero of the attention system's clock.
+    started: Instant,
     /// Terminals whose command is being worked out in the background.
     launching: HashSet<String>,
     /// Commands worked out and not yet started, by terminal id.
@@ -267,6 +278,8 @@ impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // Coming to the front, or leaving it, changes what the user has seen.
+        cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
         let paths = Paths::from_env();
         let load_paths = paths.clone();
 
@@ -295,6 +308,10 @@ impl AppView {
                 .and_then(|exe| Some(exe.parent()?.join("tempest-hook")))
                 .filter(|hook| hook.is_file()),
             tab_errors: HashMap::new(),
+            attention: Attention::new(),
+            attention_tick_at: None,
+            seen_visibility: None,
+            started: Instant::now(),
             launching: HashSet::new(),
             prepared: HashMap::new(),
             repos: Vec::new(),
@@ -717,7 +734,7 @@ impl AppView {
 
     /// Hosted terminals that are not on screen need no emulator here: the
     /// core keeps their screens and repaints on attach. Let their views go.
-    fn release_hidden_terminals(&mut self, window_active: bool) {
+    fn release_hidden_terminals(&mut self, window_active: bool, cx: &mut Context<Self>) {
         if self.host.is_none() {
             return;
         }
@@ -737,6 +754,9 @@ impl AppView {
         if window_active {
             self.mark_seen(&visible);
         }
+        let mut visible = visible;
+        visible.sort();
+        self.attention_visibility(window_active, &visible, cx);
     }
 
     // --- Scrollback persistence ---
@@ -927,8 +947,10 @@ impl AppView {
                 }
                 cx.notify();
             }
-            // Desktop notifications arrive with the attention system (Phase 4).
-            TerminalViewEvent::Notification { .. } => {}
+            TerminalViewEvent::Notification { title, body } => {
+                self.terminal_notification(terminal_id, title, body.as_deref());
+            }
+            TerminalViewEvent::PromptAnswered => self.prompt_answered(terminal_id, cx),
         }
     }
 
@@ -1055,6 +1077,8 @@ impl AppView {
     fn run_command(&mut self, command_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match command_id {
             "palette.toggle" => self.toggle_palette(window, cx),
+            "attention.next" => self.go_to_next_waiting(window, cx),
+            "notifications.toggle-silence" => self.toggle_silence(cx),
             "new-shell" => {
                 if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
                     let tab = default_workspace_tab(Some(PaneTabKind::Shell));
@@ -1437,7 +1461,11 @@ impl AppView {
                     .gap_2()
                     .child(div().flex_1().truncate().child(workspace.name.clone()))
                     .children(self.workspace_activity(&workspace.path).map(|activity| {
-                        div().size(px(7.)).flex_none().rounded_full().bg(activity.color())
+                        div()
+                            .size(px(7.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(agents::activity_color(activity))
                     })),
             )
             .child(detail)
@@ -1544,7 +1572,11 @@ impl AppView {
                         this.select_tab(&pane_id, &tab_id, window, cx)
                     }))
                     .children(self.tab_activity(tab).map(|activity| {
-                        div().size(px(6.)).flex_none().rounded_full().bg(activity.color())
+                        div()
+                            .size(px(6.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(agents::activity_color(activity))
                     }))
                     .child(tab.label.clone())
                     .children(tab.terminal_id.as_ref().and_then(|id| self.progress.get(id)).map(
@@ -1662,7 +1694,7 @@ impl Render for AppView {
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }
-        self.release_hidden_terminals(window.is_window_active());
+        self.release_hidden_terminals(window.is_window_active(), cx);
         let current = self.current_tree().map(|(path, tree)| (path.to_owned(), tree.clone()));
         let main: AnyElement = match current {
             Some((path, tree)) => {

@@ -4,6 +4,7 @@ use std::cell::{Cell as StdCell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use tempest_core::attention::answers_a_prompt;
 
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
@@ -44,6 +45,8 @@ fn button(button: MouseButton) -> Option<Button> {
 pub enum TerminalViewEvent {
     /// The process has exited and the user pressed a key.
     CloseRequested,
+    /// The user typed something that would answer a permission prompt.
+    PromptAnswered,
     Cwd(String),
     Notification {
         title: String,
@@ -219,6 +222,16 @@ impl TerminalView {
                 platform: modifiers.platform,
             },
         };
+        let typed = match keystroke.key.as_str() {
+            "enter" => "\r",
+            "escape" => "\x1b",
+            "c" if modifiers.control => "\x03",
+            _ if modifiers.control || modifiers.alt => "",
+            _ => keystroke.key_char.as_deref().unwrap_or_default(),
+        };
+        if answers_a_prompt(typed) {
+            cx.emit(TerminalViewEvent::PromptAnswered);
+        }
         if self.terminal.send_key(key) {
             cx.stop_propagation();
         }
@@ -570,6 +583,9 @@ impl EntityInputHandler for TerminalView {
         } else if !text.is_empty() {
             self.terminal.clear_selection();
             self.terminal.write(text.as_bytes());
+            if answers_a_prompt(text) {
+                cx.emit(TerminalViewEvent::PromptAnswered);
+            }
         }
         cx.notify();
     }

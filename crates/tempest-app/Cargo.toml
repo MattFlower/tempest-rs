@@ -14,7 +14,7 @@ tempest-core = { version = "0.0.1", path = "../tempest-core" }
 tempest-hc = { version = "0.0.1", path = "../tempest-hc" }
 tempest-term = { version = "0.0.1", path = "../tempest-term" }
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 
 [dev-dependencies]

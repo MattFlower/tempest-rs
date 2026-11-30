@@ -4,11 +4,14 @@
 
 use std::collections::BTreeMap;
 
-use gpui_kit::{Context, Hsla};
+use std::time::Duration;
+
+use gpui_kit::{Context, Hsla, Window};
 use std::path::Path;
 
 use tempest_core::agents::{AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust};
-use tempest_core::config::{AppConfig, PathResolver, Paths};
+use tempest_core::attention::{Activity, Effect, Subject};
+use tempest_core::config::{AppConfig, NotificationsConfig, PathResolver, Paths};
 use tempest_core::pane::PaneTab;
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
@@ -16,7 +19,7 @@ use tempest_hc::{HcEvent, HcTerminal};
 use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKSPACE};
 
 use super::AppView;
-use crate::theme;
+use crate::{native, theme};
 
 /// The turn the user last looked at, kept with the terminal in herdr-core
 /// so it survives the app.
@@ -33,25 +36,12 @@ fn session_label(kind: &str) -> &'static str {
     if kind == "pi" { LABEL_TRANSCRIPT } else { LABEL_SESSION }
 }
 
-/// What an agent is doing, most urgent first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Activity {
-    /// Waiting on the user: a permission prompt or a question.
-    NeedsInput,
-    /// Finished a turn the user has not looked at yet.
-    DoneUnseen,
-    Working,
-    Idle,
-}
-
-impl Activity {
-    pub(super) fn color(self) -> Hsla {
-        match self {
-            Activity::NeedsInput => theme::red(),
-            Activity::DoneUnseen => theme::blue(),
-            Activity::Working => theme::green(),
-            Activity::Idle => theme::overlay(),
-        }
+pub(super) fn activity_color(activity: Activity) -> Hsla {
+    match activity {
+        Activity::NeedsInput => theme::red(),
+        Activity::DoneUnseen => theme::blue(),
+        Activity::Working => theme::green(),
+        Activity::Idle => theme::overlay(),
     }
 }
 
@@ -118,6 +108,7 @@ impl AppView {
         for (id, session) in sessions {
             self.remember_session(&id, &session, cx);
         }
+        self.sync_attention(cx);
         cx.notify();
     }
 
@@ -131,6 +122,7 @@ impl AppView {
             if let Some((id, hosted)) = record.as_ref().and_then(Hosted::from_terminal) {
                 self.hosted_addresses.insert(address, id.clone());
                 self.hosted.insert(id, hosted);
+                self.sync_attention(cx);
                 cx.notify();
             }
             return;
@@ -165,6 +157,188 @@ impl AppView {
                 }
             }
             _ => return,
+        }
+        self.sync_attention(cx);
+        cx.notify();
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn notifications_config(&self) -> tempest_core::config::ResolvedNotificationsConfig {
+        NotificationsConfig::resolve(self.config.notifications.as_ref())
+    }
+
+    /// Who is in a terminal, for the text of a notification.
+    fn subject_of(&self, terminal_id: &str, hosted: &Hosted) -> Subject {
+        let tab = self.trees.values().flat_map(|tree| tree.all_panes()).find_map(|pane| {
+            pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))
+        });
+        let workspace = self.workspaces.values().flatten().find(|ws| ws.path == hosted.workspace);
+        Subject {
+            workspace_path: hosted.workspace.clone(),
+            workspace_name: workspace.map(|workspace| workspace.name.clone()),
+            kind: hosted.kind.clone(),
+            label: tab.map(|tab| tab.label.clone()),
+        }
+    }
+
+    /// Tell the attention system what every agent is doing now, and carry
+    /// out what it decides.
+    pub(super) fn sync_attention(&mut self, cx: &mut Context<Self>) {
+        let config = self.notifications_config();
+        let now = self.now_ms();
+        let alive = self.hosted.keys().cloned().collect();
+        let mut effects = self.attention.retain(&alive, &config);
+        let observed: Vec<(String, Subject, Option<Activity>)> = self
+            .hosted
+            .iter()
+            .map(|(id, hosted)| (id.clone(), self.subject_of(id, hosted), hosted.activity()))
+            .collect();
+        for (id, subject, activity) in observed {
+            effects.extend(self.attention.observe(&id, subject, activity, now, &config));
+        }
+        self.perform(effects);
+        self.schedule_attention_tick(cx);
+    }
+
+    /// Which terminals the user can see changed, or the window gained or
+    /// lost focus.
+    pub(super) fn attention_visibility(
+        &mut self,
+        window_active: bool,
+        visible: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .seen_visibility
+            .as_ref()
+            .is_some_and(|(active, seen)| *active == window_active && seen == visible)
+        {
+            return;
+        }
+        self.seen_visibility = Some((window_active, visible.to_vec()));
+        let config = self.notifications_config();
+        let now = self.now_ms();
+        let effects =
+            self.attention.set_visibility(window_active, visible.iter().cloned(), now, &config);
+        self.perform(effects);
+        self.schedule_attention_tick(cx);
+    }
+
+    fn perform(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Notify(notification) => {
+                    native::post_notification(&notification.title, &notification.body)
+                }
+                // Banners posted through osascript cannot be taken back.
+                Effect::Withdraw(_) => {}
+                Effect::Sound(name) => native::play_sound(&name),
+                Effect::Badge(label) => native::set_dock_badge(&label),
+            }
+        }
+    }
+
+    /// Wake up when the next notification's debounce runs out.
+    fn schedule_attention_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(due) = self.attention.next_due() else {
+            return;
+        };
+        if self.attention_tick_at == Some(due) {
+            return;
+        }
+        self.attention_tick_at = Some(due);
+        let delay = Duration::from_millis(due.saturating_sub(self.now_ms()));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.attention_tick_at == Some(due) {
+                    this.attention_tick_at = None;
+                }
+                let effects = this.attention.tick(this.now_ms(), &this.notifications_config());
+                this.perform(effects);
+                this.schedule_attention_tick(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// A program in a terminal asked for a notification.
+    pub(super) fn terminal_notification(
+        &mut self,
+        terminal_id: &str,
+        title: &str,
+        body: Option<&str>,
+    ) {
+        let Some(hosted) = self.hosted.get(terminal_id) else {
+            // Not hosted: a plain local terminal.
+            native::post_notification(
+                if title.is_empty() { "Terminal notification" } else { title },
+                body.unwrap_or_default(),
+            );
+            return;
+        };
+        let subject = self.subject_of(terminal_id, hosted);
+        let hooks_active = hosted.state.is_some();
+        let config = self.notifications_config();
+        let effects = self.attention.terminal_notification(
+            terminal_id,
+            &subject,
+            hooks_active,
+            (title, body),
+            self.now_ms(),
+            &config,
+        );
+        self.perform(effects);
+    }
+
+    /// The user answered a permission prompt. Claude says nothing until
+    /// the approved tool has finished, so do not wait to be told.
+    pub(super) fn prompt_answered(&mut self, terminal_id: &str, cx: &mut Context<Self>) {
+        if let Some(hosted) = self.hosted.get_mut(terminal_id)
+            && hosted.state.as_deref() == Some("blocked")
+        {
+            hosted.state = Some("working".to_owned());
+            self.sync_attention(cx);
+            cx.notify();
+        }
+    }
+
+    /// Show the agent that has waited longest for the user, preferring
+    /// those that need input.
+    pub(super) fn go_to_next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting = self.attention.waiting();
+        let next = waiting
+            .iter()
+            .find(|agent| !self.attention.is_looking_at(&agent.terminal_id))
+            .or(waiting.first());
+        let Some((path, pane_id, tab_id)) =
+            next.and_then(|agent| self.locate_terminal(&agent.terminal_id))
+        else {
+            return;
+        };
+        self.select_workspace(&path, window, cx);
+        self.select_tab(&pane_id, &tab_id, window, cx);
+    }
+
+    /// Turn every notification off, or back on.
+    pub(super) fn toggle_silence(&mut self, cx: &mut Context<Self>) {
+        let mut notifications = self.config.notifications.clone().unwrap_or_default();
+        notifications.silenced = Some(notifications.silenced != Some(true));
+        self.config.notifications = Some(notifications);
+        let effects = self.attention.config_changed(&self.notifications_config());
+        self.perform(effects);
+        if let Some(manager) = self.manager.clone() {
+            let config = self.config.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(error) = manager.lock().save_config(config) {
+                        eprintln!("tempest: could not save settings: {error}");
+                    }
+                })
+                .detach();
         }
         cx.notify();
     }

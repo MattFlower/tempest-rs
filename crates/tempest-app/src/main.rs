@@ -9,6 +9,7 @@
 
 mod app_view;
 mod bench;
+mod native;
 mod palette;
 mod terminal_view;
 mod theme;

@@ -15,9 +15,10 @@ use tempest_core::agents::{
 use tempest_core::attention::{Activity, Effect, Subject};
 use tempest_core::config::{AppConfig, NotificationsConfig, PathResolver, Paths};
 use tempest_core::pane::PaneTab;
+use tempest_core::pane::default_workspace_tab;
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
-use tempest_hc::{HcEvent, HcTerminal};
+use tempest_hc::{HcEvent, HcTerminal, labels};
 use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKSPACE};
 
 use super::AppView;
@@ -28,6 +29,25 @@ use crate::{native, theme};
 const LABEL_SEEN: &str = "tempest.seen";
 const LABEL_SESSION: &str = "tempest.session";
 const LABEL_TRANSCRIPT: &str = "tempest.transcript";
+
+/// The tab for a terminal found running without one: its kind and label
+/// are on the terminal.
+pub(super) fn tab_for_stray(terminal_id: &str, terminal: &HcTerminal) -> PaneTab {
+    let kind = match terminal.labels.get(LABEL_KIND).map(String::as_str) {
+        Some("claude") => PaneTabKind::Claude,
+        Some("codex") => PaneTabKind::Codex,
+        Some("pi") => PaneTabKind::Pi,
+        Some("antigravity") => PaneTabKind::Antigravity,
+        _ => PaneTabKind::Shell,
+    };
+    let mut tab = default_workspace_tab(Some(kind));
+    if let Some(label) = terminal.labels.get(labels::LABEL).filter(|label| !label.is_empty()) {
+        tab.label = label.clone();
+    }
+    tab.terminal_id = Some(terminal_id.to_owned());
+    tab.reattach = true;
+    tab
+}
 
 /// The label that names what to resume an agent with. Pi resumes from its
 /// session file; the others from an id.
@@ -120,7 +140,10 @@ impl AppView {
             let record = serde_json::from_value::<HcTerminal>(event.data).ok();
             if let Some((id, hosted)) = record.as_ref().and_then(Hosted::from_terminal) {
                 self.hosted_addresses.insert(address, id.clone());
-                self.hosted.insert(id, hosted);
+                self.hosted.insert(id.clone(), hosted);
+                if let Some(terminal) = record {
+                    self.adopt_created(&id, terminal, cx);
+                }
                 self.sync_attention(cx);
                 cx.notify();
             }
@@ -340,6 +363,46 @@ impl AppView {
                 .detach();
         }
         cx.notify();
+    }
+
+    /// A terminal appeared that this window did not start: the `tempest`
+    /// command line launched an agent. Give it a tab, so nothing runs out
+    /// of sight.
+    fn adopt_created(&mut self, terminal_id: &str, terminal: HcTerminal, cx: &mut Context<Self>) {
+        if self.locate_terminal(terminal_id).is_some() {
+            return;
+        }
+        let workspace = terminal.labels.get(LABEL_WORKSPACE).cloned().unwrap_or_default();
+        let wants_focus = terminal.labels.get(labels::FOCUS).is_some_and(|focus| focus == "1");
+        let Some(tree) = self.trees.get(&workspace) else {
+            // Its workspace has not been opened yet; it gets its tab then.
+            self.running.insert(terminal_id.to_owned(), terminal);
+            return;
+        };
+        let pane_id = self
+            .focused_panes
+            .get(&workspace)
+            .filter(|id| tree.find_pane(id).is_some())
+            .cloned()
+            .or_else(|| tree.all_panes().first().map(|pane| pane.id.clone()));
+        let Some(pane_id) = pane_id else {
+            return;
+        };
+        let tab = tab_for_stray(terminal_id, &terminal);
+        let tree = tree.updating_pane(&pane_id, &|pane| {
+            let mut pane = pane.clone();
+            // In the background unless asked: the user's own tab stays put.
+            if wants_focus || pane.selected_tab_id.is_none() {
+                pane.selected_tab_id = Some(tab.id.clone());
+            }
+            pane.tabs.push(tab.clone());
+            pane
+        });
+        self.trees.insert(workspace.clone(), tree);
+        self.save_tree(&workspace, cx);
+        if wants_focus {
+            self.focus_request = Some(terminal_id.to_owned());
+        }
     }
 
     /// Store an agent's session id on its tab, so a later launch can resume

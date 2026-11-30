@@ -265,6 +265,8 @@ pub struct AppView {
     progress: HashMap<String, (ProgressState, u8)>,
     /// Move keyboard focus to the current tab on the next render.
     refocus: bool,
+    /// A terminal whose tab was asked to come forward, on the next render.
+    focus_request: Option<String>,
     /// Width of each split as last painted, to turn drag distances into ratios.
     split_widths: Rc<RefCell<HashMap<String, Pixels>>>,
     _tasks: Vec<Task<()>>,
@@ -331,6 +333,7 @@ impl AppView {
             closed_terminals: Vec::new(),
             progress: HashMap::new(),
             refocus: false,
+            focus_request: None,
             split_widths: Rc::default(),
             _tasks: vec![load_task],
         }
@@ -632,10 +635,10 @@ impl AppView {
             return tree;
         };
         strays.into_iter().fold(tree, |tree, id| {
-            self.running.remove(&id);
-            let mut tab = default_workspace_tab(Some(PaneTabKind::Shell));
-            tab.terminal_id = Some(id);
-            tab.reattach = true;
+            let Some(terminal) = self.running.remove(&id) else {
+                return tree;
+            };
+            let tab = agents::tab_for_stray(&id, &terminal);
             tree.updating_pane(&pane_id, &|pane| {
                 let mut pane = pane.clone();
                 pane.tabs.push(tab.clone());
@@ -1692,6 +1695,12 @@ fn new_workspace_tree(default: Option<PaneTabKind>) -> PaneNode {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(terminal_id) = self.focus_request.take()
+            && let Some((path, pane_id, tab_id)) = self.locate_terminal(&terminal_id)
+        {
+            self.select_workspace(&path, window, cx);
+            self.select_tab(&pane_id, &tab_id, window, cx);
+        }
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }

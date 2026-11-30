@@ -1,0 +1,630 @@
+//! Terminal sessions: a PTY, the emulator state it feeds, and a paint-ready
+//! snapshot of that state. Nothing here depends on the UI toolkit.
+//!
+//! Output path: a reader thread per terminal parses PTY bytes into the
+//! emulator behind a lock and raises one coalesced wake-up. The UI takes a
+//! snapshot when it paints. A terminal nobody paints costs parsing only.
+
+pub mod keys;
+pub mod palette;
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Processor, Rgb};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use parking_lot::Mutex;
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+/// Grid size in cells, with the cell size in pixels for programs that ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermSize {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_width: u16,
+    pub cell_height: u16,
+}
+
+impl TermSize {
+    pub fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            cols: cols.max(2),
+            rows: rows.max(1),
+            cell_width: 8,
+            cell_height: 16,
+        }
+    }
+
+    fn pty_size(self) -> PtySize {
+        PtySize {
+            rows: self.rows,
+            cols: self.cols,
+            pixel_width: self.cols.saturating_mul(self.cell_width),
+            pixel_height: self.rows.saturating_mul(self.cell_height),
+        }
+    }
+}
+
+impl Dimensions for TermSize {
+    fn total_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn columns(&self) -> usize {
+        self.cols as usize
+    }
+}
+
+/// What to run in a terminal.
+#[derive(Clone, Debug, Default)]
+pub struct SpawnOptions {
+    /// Program and arguments. Empty means the user's login shell.
+    pub command: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+    pub scrollback_lines: usize,
+}
+
+/// Things the UI needs to hear about. Output is not among them: it arrives
+/// as [`TerminalEvent::Wakeup`], at most once per snapshot taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalEvent {
+    Wakeup,
+    Title(String),
+    Bell,
+    Exit(Option<u32>),
+}
+
+struct Shared {
+    writer: Mutex<Box<dyn Write + Send>>,
+    events: UnboundedSender<TerminalEvent>,
+    /// Set by the reader when there is unpainted output; cleared by `snapshot`.
+    dirty: AtomicBool,
+    size: Mutex<TermSize>,
+    bytes_read: AtomicU64,
+    /// When the oldest keystroke not yet reflected in a snapshot was sent.
+    pending_input: Mutex<Option<Instant>>,
+    output_since_input: AtomicBool,
+}
+
+impl Shared {
+    fn write(&self, bytes: &[u8]) {
+        let mut writer = self.writer.lock();
+        if writer.write_all(bytes).is_ok() {
+            let _ = writer.flush();
+        }
+    }
+
+    fn wake(&self) {
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            let _ = self.events.unbounded_send(TerminalEvent::Wakeup);
+        }
+    }
+}
+
+/// Receives the emulator's side effects (replies to queries, title changes).
+struct Listener(Arc<Shared>);
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::PtyWrite(text) => self.0.write(text.as_bytes()),
+            Event::Title(title) => {
+                let _ = self.0.events.unbounded_send(TerminalEvent::Title(title));
+            }
+            Event::ResetTitle => {
+                let _ = self
+                    .0
+                    .events
+                    .unbounded_send(TerminalEvent::Title(String::new()));
+            }
+            Event::Bell => {
+                let _ = self.0.events.unbounded_send(TerminalEvent::Bell);
+            }
+            Event::ColorRequest(index, format) => {
+                let rgb = palette::default_indexed(index);
+                let rgb = match index {
+                    i if i == NamedColor::Foreground as usize => palette::DEFAULT_FG,
+                    i if i == NamedColor::Background as usize => palette::DEFAULT_BG,
+                    i if i == NamedColor::Cursor as usize => palette::DEFAULT_CURSOR,
+                    _ => rgb,
+                };
+                let rgb = Rgb {
+                    r: (rgb >> 16) as u8,
+                    g: (rgb >> 8) as u8,
+                    b: rgb as u8,
+                };
+                self.0.write(format(rgb).as_bytes());
+            }
+            Event::TextAreaSizeRequest(format) => {
+                let size = *self.0.size.lock();
+                let reply = format(WindowSize {
+                    num_lines: size.rows,
+                    num_cols: size.cols,
+                    cell_width: size.cell_width,
+                    cell_height: size.cell_height,
+                });
+                self.0.write(reply.as_bytes());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A running terminal. Cheap to clone; all clones refer to the same session.
+#[derive(Clone)]
+pub struct Terminal {
+    term: Arc<FairMutex<Term<Listener>>>,
+    shared: Arc<Shared>,
+    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    pid: Option<u32>,
+}
+
+impl Terminal {
+    /// Start a program on a new PTY. The receiver must be drained by the UI.
+    pub fn spawn(
+        options: SpawnOptions,
+        size: TermSize,
+    ) -> std::io::Result<(Terminal, UnboundedReceiver<TerminalEvent>)> {
+        let to_io = |e| std::io::Error::other(format!("{e:#}"));
+        let to_io: fn(_) -> std::io::Error = to_io;
+        let pair = native_pty_system()
+            .openpty(size.pty_size())
+            .map_err(to_io)?;
+
+        let mut command = match options.command.split_first() {
+            Some((program, args)) => {
+                let mut command = CommandBuilder::new(program);
+                command.args(args);
+                command
+            }
+            None => {
+                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+                let mut command = CommandBuilder::new(shell);
+                command.arg("-l");
+                command
+            }
+        };
+        command.env("TERM", "xterm-256color");
+        command.env("COLORTERM", "truecolor");
+        for (key, value) in &options.env {
+            command.env(key, value);
+        }
+        let cwd = options
+            .cwd
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        if let Some(cwd) = cwd {
+            command.cwd(cwd);
+        }
+
+        let mut child = pair.slave.spawn_command(command).map_err(to_io)?;
+        drop(pair.slave);
+        let pid = child.process_id();
+        let mut reader = pair.master.try_clone_reader().map_err(to_io)?;
+        let writer = pair.master.take_writer().map_err(to_io)?;
+
+        let (events, receiver) = unbounded();
+        let shared = Arc::new(Shared {
+            writer: Mutex::new(writer),
+            events,
+            dirty: AtomicBool::new(false),
+            size: Mutex::new(size),
+            bytes_read: AtomicU64::new(0),
+            pending_input: Mutex::new(None),
+            output_since_input: AtomicBool::new(false),
+        });
+
+        let config = Config {
+            scrolling_history: if options.scrollback_lines == 0 {
+                10_000
+            } else {
+                options.scrollback_lines
+            },
+            ..Config::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(
+            config,
+            &size,
+            Listener(shared.clone()),
+        )));
+
+        {
+            let term = term.clone();
+            let shared = shared.clone();
+            std::thread::Builder::new()
+                .name("pty-reader".into())
+                .spawn(move || {
+                    let mut processor: Processor = Processor::new();
+                    let mut buffer = vec![0u8; 64 * 1024];
+                    loop {
+                        match reader.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => {
+                                processor.advance(&mut *term.lock(), &buffer[..count]);
+                                shared.bytes_read.fetch_add(count as u64, Ordering::Relaxed);
+                                shared.output_since_input.store(true, Ordering::Release);
+                                shared.wake();
+                            }
+                        }
+                    }
+                })?;
+        }
+        {
+            let shared = shared.clone();
+            std::thread::Builder::new()
+                .name("pty-wait".into())
+                .spawn(move || {
+                    let code = child.wait().ok().map(|status| status.exit_code());
+                    let _ = shared.events.unbounded_send(TerminalEvent::Exit(code));
+                })?;
+        }
+
+        let terminal = Terminal {
+            term,
+            shared,
+            master: Arc::new(Mutex::new(pair.master)),
+            pid,
+        };
+        Ok((terminal, receiver))
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn size(&self) -> TermSize {
+        *self.shared.size.lock()
+    }
+
+    /// Total bytes the program has written so far.
+    pub fn bytes_read(&self) -> u64 {
+        self.shared.bytes_read.load(Ordering::Relaxed)
+    }
+
+    /// Send bytes to the program as if typed.
+    pub fn write(&self, bytes: &[u8]) {
+        {
+            let mut pending = self.shared.pending_input.lock();
+            if pending.is_none() {
+                *pending = Some(Instant::now());
+                self.shared
+                    .output_since_input
+                    .store(false, Ordering::Release);
+            }
+        }
+        self.shared.write(bytes);
+    }
+
+    /// Encode and send a key press. Returns false if the key is not for the terminal.
+    pub fn send_key(&self, key: keys::Key<'_>) -> bool {
+        let app_cursor = self.term.lock().mode().contains(TermMode::APP_CURSOR);
+        match keys::encode(key, app_cursor) {
+            Some(bytes) => {
+                self.write(&bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Send pasted text, bracketed if the program asked for that.
+    pub fn paste(&self, text: &str) {
+        if self.term.lock().mode().contains(TermMode::BRACKETED_PASTE) {
+            let cleaned = text.replace('\x1b', "");
+            self.write(format!("\x1b[200~{cleaned}\x1b[201~").as_bytes());
+        } else {
+            self.write(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
+        }
+    }
+
+    pub fn resize(&self, size: TermSize) {
+        {
+            let mut current = self.shared.size.lock();
+            if *current == size {
+                return;
+            }
+            *current = size;
+        }
+        self.term.lock().resize(size);
+        let _ = self.master.lock().resize(size.pty_size());
+    }
+
+    /// Capture what should be on screen. Clears the dirty flag, so the next
+    /// output raises a new wake-up.
+    pub fn snapshot(&self) -> Snapshot {
+        self.shared.dirty.store(false, Ordering::Release);
+        let echo = self.shared.output_since_input.load(Ordering::Acquire);
+
+        let term = self.term.lock();
+        let content = term.renderable_content();
+        let cols = term.columns();
+        let rows = term.screen_lines();
+        let display_offset = content.display_offset as i32;
+        let colors = content.colors;
+
+        let mut runs: Vec<Run> = Vec::with_capacity(rows * 4);
+        let mut backgrounds: Vec<Background> = Vec::new();
+        // Whether the next cell may extend the last run.
+        let mut open = false;
+
+        for indexed in content.display_iter {
+            let cell = indexed.cell;
+            let row = indexed.point.line.0 + display_offset;
+            if row < 0 || row as usize >= rows {
+                continue;
+            }
+            let row = row as u16;
+            let col = indexed.point.column.0 as u16;
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                open = false;
+                continue;
+            }
+
+            let mut fg = palette::resolve(cell.fg, colors);
+            let mut bg = palette::resolve(cell.bg, colors);
+            if cell.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if cell.flags.contains(Flags::DIM) {
+                fg = palette::dimmed(fg);
+            }
+            let wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let width = if wide { 2 } else { 1 };
+
+            if bg != palette::DEFAULT_BG {
+                match backgrounds.last_mut() {
+                    Some(last)
+                        if last.row == row && last.col + last.cells == col && last.color == bg =>
+                    {
+                        last.cells += width;
+                    }
+                    _ => backgrounds.push(Background {
+                        row,
+                        col,
+                        cells: width,
+                        color: bg,
+                    }),
+                }
+            }
+
+            let blank = cell.c == ' ' || cell.c == '\0' || cell.flags.contains(Flags::HIDDEN);
+            let decorated = cell
+                .flags
+                .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+            if blank && !decorated {
+                open = false;
+                continue;
+            }
+
+            let style = Style {
+                fg,
+                bold: cell.flags.contains(Flags::BOLD),
+                italic: cell.flags.contains(Flags::ITALIC),
+                underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+                strikethrough: cell.flags.contains(Flags::STRIKEOUT),
+            };
+            let extend = open
+                && runs.last().is_some_and(|last| {
+                    last.row == row && last.col + last.cells == col && last.style == style
+                });
+            if !extend {
+                runs.push(Run {
+                    row,
+                    col,
+                    cells: 0,
+                    text: String::new(),
+                    style,
+                });
+            }
+            let run = runs.last_mut().expect("a run was just ensured");
+            run.text.push(if blank { ' ' } else { cell.c });
+            if let Some(extra) = cell.zerowidth() {
+                run.text.extend(extra);
+            }
+            run.cells += width;
+            // A wide glyph may not advance exactly two cells in a fallback
+            // font, so start a new run after it to realign.
+            open = !wide;
+        }
+
+        let cursor_point = content.cursor.point;
+        let cursor_row = cursor_point.line.0 + display_offset;
+        let cursor = (content.cursor.shape != CursorShape::Hidden
+            && cursor_row >= 0
+            && (cursor_row as usize) < rows)
+            .then(|| Cursor {
+                row: cursor_row as u16,
+                col: cursor_point.column.0 as u16,
+                color: palette::resolve(
+                    alacritty_terminal::vte::ansi::Color::Named(NamedColor::Cursor),
+                    colors,
+                ),
+            });
+        drop(term);
+
+        let echo_latency = if echo {
+            self.shared
+                .pending_input
+                .lock()
+                .take()
+                .map(|sent| sent.elapsed())
+        } else {
+            None
+        };
+
+        Snapshot {
+            cols: cols as u16,
+            rows: rows as u16,
+            runs,
+            backgrounds,
+            cursor,
+            echo_latency,
+        }
+    }
+}
+
+/// How a run of text is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Style {
+    /// 0xRRGGBB.
+    pub fg: u32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+}
+
+/// Consecutive cells in one row that share a style.
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub row: u16,
+    pub col: u16,
+    pub cells: u16,
+    pub text: String,
+    pub style: Style,
+}
+
+/// Consecutive cells in one row with the same non-default background.
+#[derive(Clone, Copy, Debug)]
+pub struct Background {
+    pub row: u16,
+    pub col: u16,
+    pub cells: u16,
+    pub color: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Cursor {
+    pub row: u16,
+    pub col: u16,
+    pub color: u32,
+}
+
+/// Everything needed to paint one frame of a terminal.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub cols: u16,
+    pub rows: u16,
+    pub runs: Vec<Run>,
+    pub backgrounds: Vec<Background>,
+    pub cursor: Option<Cursor>,
+    /// Time from the oldest unreflected keystroke to this snapshot, when this
+    /// is the first snapshot to include output produced after it.
+    pub echo_latency: Option<Duration>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+
+    fn wait_for(terminal: &Terminal, needle: &str) -> Snapshot {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = terminal.snapshot();
+            if snapshot.runs.iter().any(|run| run.text.contains(needle)) {
+                return snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never saw {needle:?}: {:?}",
+                snapshot.runs
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn output_reaches_the_snapshot_with_colour() {
+        let options = SpawnOptions {
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '\\033[31mred\\033[0m plain'; sleep 5".into(),
+            ],
+            ..Default::default()
+        };
+        let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        let snapshot = wait_for(&terminal, "plain");
+        let red = snapshot
+            .runs
+            .iter()
+            .find(|run| run.text == "red")
+            .expect("a red run");
+        assert_eq!(red.style.fg, palette::default_indexed(1));
+        assert_eq!((red.row, red.col, red.cells), (0, 0, 3));
+    }
+
+    #[test]
+    fn input_is_echoed_and_latency_is_reported_once() {
+        let options = SpawnOptions {
+            command: vec!["/bin/cat".into()],
+            ..Default::default()
+        };
+        let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        terminal.write(b"hello");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let latency = loop {
+            let snapshot = terminal.snapshot();
+            if snapshot.runs.iter().any(|run| run.text.contains("hello")) {
+                break snapshot.echo_latency;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(latency.is_some());
+        assert!(terminal.snapshot().echo_latency.is_none());
+    }
+
+    #[test]
+    fn exit_is_reported_and_wakeups_are_coalesced() {
+        let options = SpawnOptions {
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "yes | head -n 20000; exit 3".into(),
+            ],
+            ..Default::default()
+        };
+        let (terminal, events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        let events: Vec<_> = futures::executor::block_on(
+            events
+                .take_while(|e| futures::future::ready(!matches!(e, TerminalEvent::Exit(_))))
+                .collect(),
+        );
+        // Nothing snapshots while the output streams, so one wake-up covers it all.
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == TerminalEvent::Wakeup)
+                .count(),
+            1
+        );
+        assert!(terminal.bytes_read() >= 40_000);
+    }
+
+    #[test]
+    fn resize_changes_the_grid() {
+        let options = SpawnOptions {
+            command: vec!["/bin/cat".into()],
+            ..Default::default()
+        };
+        let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        terminal.resize(TermSize::new(100, 30));
+        let snapshot = terminal.snapshot();
+        assert_eq!((snapshot.cols, snapshot.rows), (100, 30));
+    }
+}

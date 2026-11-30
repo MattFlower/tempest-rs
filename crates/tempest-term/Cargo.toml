@@ -1,0 +1,12 @@
+[package]
+name = "tempest-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+alacritty_terminal = "0.26"
+futures = "0.3.34"
+parking_lot = "0.13.0"
+portable-pty = "0.9"

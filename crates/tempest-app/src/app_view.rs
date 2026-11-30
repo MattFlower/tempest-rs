@@ -31,10 +31,11 @@ use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::SessionStateStore;
 use tempest_core::types::PaneTabKind;
 use tempest_core::workspace::{SidebarInfo, SourceRepo, Workspace, WorkspaceManager};
+use tempest_term::osc::ProgressState;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
 
 use crate::palette::Palette;
-use crate::terminal_view::TerminalView;
+use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
 
 const SIDEBAR_REFRESH: Duration = Duration::from_secs(15);
@@ -198,6 +199,10 @@ pub struct AppView {
     notice: Option<String>,
     /// Terminals closed since scrollback was last saved; their files go next time.
     closed_terminals: Vec<String>,
+    /// Progress reported by terminals (OSC 9;4), by terminal id.
+    progress: HashMap<String, (ProgressState, u8)>,
+    /// Move keyboard focus to the current tab on the next render.
+    refocus: bool,
     /// Width of each split as last painted, to turn drag distances into ratios.
     split_widths: Rc<RefCell<HashMap<String, Pixels>>>,
     _tasks: Vec<Task<()>>,
@@ -244,6 +249,8 @@ impl AppView {
             context_menu: None,
             notice: None,
             closed_terminals: Vec::new(),
+            progress: HashMap::new(),
+            refocus: false,
             split_widths: Rc::default(),
             _tasks: vec![load_task],
         }
@@ -353,6 +360,28 @@ impl AppView {
             })
         })
         .detach();
+
+        // Development aid: type into the focused terminal a moment after
+        // startup. `\n` in TEMPEST_DEBUG_TYPE presses return.
+        if let Ok(text) = std::env::var("TEMPEST_DEBUG_TYPE") {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let terminal = this
+                        .current_pane()
+                        .and_then(|pane| pane.selected_tab())
+                        .and_then(|tab| tab.terminal_id.as_ref())
+                        .and_then(|id| this.terminals.get(id))
+                        .map(|view| view.read(cx).terminal().clone());
+                    if let Some(terminal) = terminal {
+                        terminal.write(text.replace("\\n", "\r").as_bytes());
+                    }
+                });
+            })
+            .detach();
+        }
 
         // Development aid: run commands at startup, e.g.
         // TEMPEST_RUN_COMMANDS=split-pane,palette.toggle, to script a
@@ -603,8 +632,78 @@ impl AppView {
         };
         let (terminal, events) = Terminal::spawn(options, TermSize::new(120, 40)).ok()?;
         let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
+        let terminal_id = id.clone();
+        cx.subscribe(&view, move |this, _, event: &TerminalViewEvent, cx| {
+            this.on_terminal_event(&terminal_id, event, cx)
+        })
+        .detach();
         self.terminals.insert(id, view.clone());
         Some(view)
+    }
+
+    /// Where a terminal's tab is: workspace path, pane id, tab id.
+    fn locate_terminal(&self, terminal_id: &str) -> Option<(String, String, String)> {
+        self.trees.iter().find_map(|(path, tree)| {
+            tree.all_panes().into_iter().find_map(|pane| {
+                let tab = pane
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
+                Some((path.clone(), pane.id.clone(), tab.id.clone()))
+            })
+        })
+    }
+
+    fn on_terminal_event(
+        &mut self,
+        terminal_id: &str,
+        event: &TerminalViewEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TerminalViewEvent::CloseRequested => {
+                let Some((path, pane_id, tab_id)) = self.locate_terminal(terminal_id) else {
+                    return;
+                };
+                if let Some(tree) = self.trees.get(&path) {
+                    let tree = tree_without_tab(tree, &pane_id, &tab_id);
+                    self.trees.insert(path.clone(), tree);
+                    self.progress.remove(terminal_id);
+                    self.drop_closed_terminals();
+                    self.save_tree(&path, cx);
+                    // Focus moves on the next render, which has the window.
+                    self.refocus = true;
+                    cx.notify();
+                }
+            }
+            TerminalViewEvent::Cwd(cwd) => {
+                let Some((path, pane_id, tab_id)) = self.locate_terminal(terminal_id) else {
+                    return;
+                };
+                if let Some(tree) = self.trees.get(&path) {
+                    let tree = tree.updating_pane(&pane_id, &|pane| {
+                        let mut pane = pane.clone();
+                        if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                            tab.shell_cwd = Some(cwd.clone());
+                        }
+                        pane
+                    });
+                    self.trees.insert(path.clone(), tree);
+                    self.save_tree(&path, cx);
+                }
+            }
+            TerminalViewEvent::Progress { state, value } => {
+                if *state == ProgressState::None {
+                    self.progress.remove(terminal_id);
+                } else {
+                    self.progress
+                        .insert(terminal_id.to_owned(), (*state, *value));
+                }
+                cx.notify();
+            }
+            // Desktop notifications arrive with the attention system (Phase 4).
+            TerminalViewEvent::Notification { .. } => {}
+        }
     }
 
     fn focus_current_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -675,26 +774,8 @@ impl AppView {
         let Some(pane) = tree.find_pane(pane_id) else {
             return;
         };
-        let tree = if pane.tabs.len() <= 1 {
-            // The last tab takes its pane with it; the last pane starts over.
-            tree.removing_pane(pane_id)
-                .unwrap_or_else(new_workspace_tree)
-        } else {
-            tree.updating_pane(pane_id, &|pane| {
-                let index = pane
-                    .tabs
-                    .iter()
-                    .position(|tab| tab.id == tab_id)
-                    .unwrap_or(0);
-                let mut pane = pane.clone();
-                pane.tabs.retain(|tab| tab.id != tab_id);
-                if pane.selected_tab_id.as_deref() == Some(tab_id) {
-                    let neighbour = index.min(pane.tabs.len() - 1);
-                    pane.selected_tab_id = Some(pane.tabs[neighbour].id.clone());
-                }
-                pane
-            })
-        };
+        let _ = pane;
+        let tree = tree_without_tab(tree, pane_id, tab_id);
         self.set_tree(tree, window, cx);
     }
 
@@ -1273,6 +1354,20 @@ impl AppView {
                         this.select_tab(&pane_id, &tab_id, window, cx)
                     }))
                     .child(tab.label.clone())
+                    .children(
+                        tab.terminal_id
+                            .as_ref()
+                            .and_then(|id| self.progress.get(id))
+                            .map(|(state, value)| {
+                                let (text, color) = match state {
+                                    ProgressState::Error => (format!("{value}%"), theme::red()),
+                                    ProgressState::Pause => (format!("{value}%"), theme::overlay()),
+                                    ProgressState::Indeterminate => ("…".to_owned(), theme::blue()),
+                                    _ => (format!("{value}%"), theme::blue()),
+                                };
+                                div().text_size(px(10.)).text_color(color).child(text)
+                            }),
+                    )
                     .child(
                         div()
                             .id(SharedString::from(format!("close-{}", tab.id)))
@@ -1340,6 +1435,33 @@ impl AppView {
     }
 }
 
+/// A tree with one tab closed. The last tab takes its pane with it, and the
+/// last pane is replaced by a fresh one.
+fn tree_without_tab(tree: &PaneNode, pane_id: &str, tab_id: &str) -> PaneNode {
+    let Some(pane) = tree.find_pane(pane_id) else {
+        return tree.clone();
+    };
+    if pane.tabs.len() <= 1 {
+        return tree
+            .removing_pane(pane_id)
+            .unwrap_or_else(new_workspace_tree);
+    }
+    tree.updating_pane(pane_id, &|pane| {
+        let index = pane
+            .tabs
+            .iter()
+            .position(|tab| tab.id == tab_id)
+            .unwrap_or(0);
+        let mut pane = pane.clone();
+        pane.tabs.retain(|tab| tab.id != tab_id);
+        if pane.selected_tab_id.as_deref() == Some(tab_id) {
+            let neighbour = index.min(pane.tabs.len() - 1);
+            pane.selected_tab_id = Some(pane.tabs[neighbour].id.clone());
+        }
+        pane
+    })
+}
+
 /// The layout of a workspace opened for the first time. Until agents are
 /// ported (Phase 4) this is a shell rather than the configured default pane.
 fn new_workspace_tree() -> PaneNode {
@@ -1350,6 +1472,9 @@ fn new_workspace_tree() -> PaneNode {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.refocus) {
+            self.focus_current_tab(window, cx);
+        }
         let current = self
             .current_tree()
             .map(|(path, tree)| (path.to_owned(), tree.clone()));

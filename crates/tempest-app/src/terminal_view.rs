@@ -7,14 +7,15 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, FocusHandle, Font, FontStyle, FontWeight, Hsla,
-    IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Font, FontStyle, FontWeight,
+    Hsla, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
     StrikethroughStyle, Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, font,
     point, prelude::*, px, rgb, size,
 };
 use tempest_term::keys::{Key, Mods};
 use tempest_term::mouse::{self, Button, MouseKind};
+use tempest_term::osc::ProgressState;
 use tempest_term::{
     Cell, ScrollAmount, SelectionKind, Snapshot, TermSize, Terminal, TerminalEvent, palette,
 };
@@ -35,6 +36,24 @@ fn button(button: MouseButton) -> Option<Button> {
         _ => None,
     }
 }
+
+/// What a terminal view tells whoever hosts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalViewEvent {
+    /// The process has exited and the user pressed a key.
+    CloseRequested,
+    Cwd(String),
+    Notification {
+        title: String,
+        body: Option<String>,
+    },
+    Progress {
+        state: ProgressState,
+        value: u8,
+    },
+}
+
+impl EventEmitter<TerminalViewEvent> for TerminalView {}
 
 /// Counters the benchmarks read back.
 #[derive(Default)]
@@ -75,7 +94,20 @@ impl TerminalView {
                 let alive = this.update(cx, |this, cx| {
                     match event {
                         TerminalEvent::Wakeup | TerminalEvent::Bell | TerminalEvent::Title(_) => {}
-                        TerminalEvent::Exit(code) => this.exit_code = Some(code),
+                        TerminalEvent::Exit(code) => {
+                            this.exit_code = Some(code);
+                            let code = code.map_or(-1, i64::from);
+                            this.terminal.print(&format!(
+                                "\r\n\x1b[33m[Process exited with code {code}. Press any key to close.]\x1b[0m"
+                            ));
+                        }
+                        TerminalEvent::Cwd(path) => cx.emit(TerminalViewEvent::Cwd(path)),
+                        TerminalEvent::Notification { title, body } => {
+                            cx.emit(TerminalViewEvent::Notification { title, body })
+                        }
+                        TerminalEvent::Progress { state, value } => {
+                            cx.emit(TerminalViewEvent::Progress { state, value })
+                        }
                     }
                     cx.notify();
                 });
@@ -119,6 +151,12 @@ impl TerminalView {
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        // Once the process has exited, any key closes the tab.
+        if self.exit_code.is_some() && !modifiers.platform {
+            cx.emit(TerminalViewEvent::CloseRequested);
+            cx.stop_propagation();
+            return;
+        }
         if modifiers.platform {
             match keystroke.key.as_str() {
                 "v" => {

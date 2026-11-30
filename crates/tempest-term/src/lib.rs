@@ -7,6 +7,7 @@
 
 pub mod keys;
 pub mod mouse;
+pub mod osc;
 pub mod palette;
 mod serialize;
 
@@ -90,6 +91,18 @@ pub enum TerminalEvent {
     Title(String),
     Bell,
     Exit(Option<u32>),
+    /// The shell reported a new working directory (OSC 7).
+    Cwd(String),
+    /// The program asked for a desktop notification (OSC 9 or 99).
+    Notification {
+        title: String,
+        body: Option<String>,
+    },
+    /// The program reported progress (OSC 9;4). `value` is a percentage.
+    Progress {
+        state: osc::ProgressState,
+        value: u8,
+    },
 }
 
 struct Shared {
@@ -313,10 +326,24 @@ impl Terminal {
                     let processor = Arc::new(Mutex::new(Processor::<StdSyncHandler>::new()));
                     let watching = Arc::new(AtomicBool::new(false));
                     let mut buffer = vec![0u8; 64 * 1024];
+                    let mut scanner = osc::OscScanner::default();
+                    let mut osc_events = Vec::new();
                     loop {
                         match reader.read(&mut buffer) {
                             Ok(0) | Err(_) => break,
                             Ok(count) => {
+                                scanner.feed(&buffer[..count], &mut osc_events);
+                                for event in osc_events.drain(..) {
+                                    let _ = shared.events.unbounded_send(match event {
+                                        osc::OscEvent::Cwd(path) => TerminalEvent::Cwd(path),
+                                        osc::OscEvent::Notification { title, body } => {
+                                            TerminalEvent::Notification { title, body }
+                                        }
+                                        osc::OscEvent::Progress { state, value } => {
+                                            TerminalEvent::Progress { state, value }
+                                        }
+                                    });
+                                }
                                 let deadline = {
                                     let mut processor = processor.lock();
                                     processor.advance(&mut *term.lock(), &buffer[..count]);
@@ -463,6 +490,14 @@ impl Terminal {
 
     pub fn clear_selection(&self) {
         self.term.lock().selection = None;
+    }
+
+    /// Show text in the terminal as though the program had printed it. For
+    /// messages from Tempest itself, such as the note that a process exited.
+    pub fn print(&self, text: &str) {
+        let mut processor: Processor = Processor::new();
+        processor.advance(&mut *self.term.lock(), text.as_bytes());
+        self.shared.wake();
     }
 
     /// The last `max_lines` lines as text with escape sequences, for saving

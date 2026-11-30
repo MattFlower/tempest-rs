@@ -6,13 +6,14 @@ use std::collections::BTreeMap;
 
 use std::time::Duration;
 
-use gpui_kit::{Context, Hsla, Window};
+use gpui_kit::prelude::*;
+use gpui_kit::{Context, Hsla, SharedString, Window, div, px};
 use std::path::Path;
 
 use tempest_core::agents::{
     AGENT_ENV_SERVICE, AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust,
 };
-use tempest_core::attention::{Activity, Effect, Subject};
+use tempest_core::attention::{Activity, Effect, Subject, elapsed};
 use tempest_core::config::{AppConfig, NotificationsConfig, PathResolver, Paths};
 use tempest_core::pane::PaneTab;
 use tempest_core::pane::default_workspace_tab;
@@ -363,6 +364,112 @@ impl AppView {
         };
         self.select_workspace(&path, window, cx);
         self.select_tab(&pane_id, &tab_id, window, cx);
+    }
+
+    /// The sidebar's list of agents doing or wanting something, most
+    /// urgent first. Clicking one goes to it.
+    pub(super) fn render_attention_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = self.now_ms();
+        let silenced = self.notifications_config().silenced;
+        let mut list =
+            div().id("attention-list").flex_1().overflow_y_scroll().p_2().flex().flex_col().gap_1();
+        let active = self.attention.active();
+        if active.is_empty() {
+            list = list.child(
+                div().p_2().text_color(theme::overlay()).child("No agents need you right now."),
+            );
+        }
+        for agent in active {
+            let terminal_id = agent.terminal_id.clone();
+            let state = match agent.state {
+                Activity::NeedsInput => "Needs input",
+                Activity::DoneUnseen => "Finished",
+                Activity::Working => "Working",
+                Activity::Idle => "Idle",
+            };
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("attention-{}", agent.terminal_id)))
+                    .px_2()
+                    .py_1p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface0()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.focus_request = Some(terminal_id.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(activity_color(agent.state)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(div().truncate().child(agent.subject.agent_display()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme::overlay())
+                                    .child(agent.subject.workspace_display()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(theme::subtext())
+                            .child(format!("{state} · {}", elapsed(agent.since, now))),
+                    ),
+            );
+        }
+        let link = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .cursor_pointer()
+                .text_color(theme::subtext())
+                .hover(|style| style.text_color(theme::text()))
+                .child(label)
+        };
+        div()
+            .w(px(260.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme::crust())
+            .border_r_1()
+            .border_color(theme::surface0())
+            .child(
+                div()
+                    .px_4()
+                    .pt_8()
+                    .pb_2()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_size(px(11.))
+                    .child(div().flex_1().text_color(theme::overlay()).child("ATTENTION"))
+                    .child(
+                        link("attention-silence", if silenced { "Unsilence" } else { "Silence" })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_silence(cx))),
+                    )
+                    .child(link("attention-back", "Workspaces").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.sidebar_attention = false;
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(list)
     }
 
     /// Turn every notification off, or back on.

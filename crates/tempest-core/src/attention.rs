@@ -42,7 +42,7 @@ pub struct Subject {
 }
 
 impl Subject {
-    fn workspace_display(&self) -> String {
+    pub fn workspace_display(&self) -> String {
         self.workspace_name.clone().unwrap_or_else(|| {
             self.workspace_path
                 .rsplit('/')
@@ -52,7 +52,7 @@ impl Subject {
         })
     }
 
-    fn agent_display(&self) -> String {
+    pub fn agent_display(&self) -> String {
         if let Some(label) = self.label.as_deref().map(str::trim).filter(|label| !label.is_empty())
         {
             return label.to_owned();
@@ -166,6 +166,27 @@ impl Attention {
     /// When [`Attention::tick`] next has something to do.
     pub fn next_due(&self) -> Option<u64> {
         self.pending.values().map(|(_, due)| *due).min()
+    }
+
+    /// The agents doing or wanting something: those needing input first,
+    /// then those finished and unseen, then those working; within each,
+    /// the longest in that state first. Idle agents are left out.
+    pub fn active(&self) -> Vec<WaitingAgent> {
+        let mut active: Vec<WaitingAgent> = self
+            .records
+            .iter()
+            .filter(|(_, record)| record.state != Activity::Idle)
+            .map(|(id, record)| WaitingAgent {
+                terminal_id: id.clone(),
+                subject: record.subject.clone(),
+                state: record.state,
+                since: record.since,
+            })
+            .collect();
+        active.sort_by(|a, b| {
+            (a.state, a.since, &a.terminal_id).cmp(&(b.state, b.since, &b.terminal_id))
+        });
+        active
     }
 
     /// The agents waiting for the user: those needing input first, then
@@ -472,6 +493,17 @@ impl Attention {
     }
 }
 
+/// How long ago, in the fewest words: `42s`, `5m`, `3h`, `2d`.
+pub fn elapsed(since: u64, now: u64) -> String {
+    let seconds = now.saturating_sub(since) / 1000;
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
 /// Whether typed input answers a permission prompt: Enter, Ctrl+C, Esc,
 /// or one of the single-key choices. Terminal protocol replies (focus
 /// reports, mouse events, arrows) do not count.
@@ -729,6 +761,15 @@ mod tests {
         let order: Vec<String> =
             attention.waiting().into_iter().map(|agent| agent.terminal_id).collect();
         assert_eq!(order, ["c", "b", "a"]);
+        let active: Vec<String> =
+            attention.active().into_iter().map(|agent| agent.terminal_id).collect();
+        assert_eq!(
+            active,
+            ["c", "b", "a", "d", "t1"],
+            "working agents follow, idle ones are left out"
+        );
+        attention.observe("t1", subject(), Some(Idle), 50, &config());
+        assert_eq!(attention.active().len(), 4);
     }
 
     #[test]
@@ -772,6 +813,16 @@ mod tests {
         assert_eq!(labelled.workspace_display(), "app");
         assert_eq!(Subject { kind: "shell".into(), ..subject() }.agent_display(), "Agent");
         assert_eq!(Subject::default().workspace_display(), "Tempest");
+    }
+
+    #[test]
+    fn elapsed_times() {
+        assert_eq!(elapsed(1000, 500), "0s");
+        assert_eq!(elapsed(0, 59_999), "59s");
+        assert_eq!(elapsed(0, 60_000), "1m");
+        assert_eq!(elapsed(0, 3_599_000), "59m");
+        assert_eq!(elapsed(0, 7_200_000), "2h");
+        assert_eq!(elapsed(0, 200_000_000), "2d");
     }
 
     #[test]

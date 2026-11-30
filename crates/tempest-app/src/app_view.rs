@@ -70,6 +70,7 @@ const AVAILABLE_COMMANDS: &[&str] = &[
     "toggle-maximize",
     "reset-ratios",
     "sidebar.workspaces",
+    "sidebar.attention",
     "toggle-sidebar",
     "add-repo",
 ];
@@ -265,6 +266,8 @@ pub struct AppView {
     progress: HashMap<String, (ProgressState, u8)>,
     /// Move keyboard focus to the current tab on the next render.
     refocus: bool,
+    /// The sidebar lists the agents wanting attention instead of workspaces.
+    sidebar_attention: bool,
     /// A terminal whose tab was asked to come forward, on the next render.
     focus_request: Option<String>,
     /// Width of each split as last painted, to turn drag distances into ratios.
@@ -333,6 +336,7 @@ impl AppView {
             closed_terminals: Vec::new(),
             progress: HashMap::new(),
             refocus: false,
+            sidebar_attention: false,
             focus_request: None,
             split_widths: Rc::default(),
             _tasks: vec![load_task],
@@ -1116,6 +1120,13 @@ impl AppView {
             }
             "sidebar.workspaces" => {
                 self.sidebar_visible = true;
+                self.sidebar_attention = false;
+                cx.notify();
+            }
+            "sidebar.attention" => {
+                // The same command again goes back to the workspaces.
+                self.sidebar_attention = !(self.sidebar_visible && self.sidebar_attention);
+                self.sidebar_visible = true;
                 cx.notify();
             }
             "toggle-sidebar" => {
@@ -1337,7 +1348,10 @@ impl AppView {
 
     // --- Rendering ---
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.sidebar_attention {
+            return self.render_attention_list(cx).into_any_element();
+        }
         let mut list =
             div().id("sidebar-list").flex_1().overflow_y_scroll().p_2().flex().flex_col().gap_1();
         if self.manager.is_none() {
@@ -1411,6 +1425,7 @@ impl AppView {
                     .child("WORKSPACES"),
             )
             .child(list)
+            .into_any_element()
     }
 
     fn render_workspace_row(

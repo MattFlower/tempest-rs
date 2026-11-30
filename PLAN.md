@@ -84,9 +84,7 @@ Cargo workspace:
 | Crate | Contents | GPUI? |
 | --- | --- | --- |
 | `tempest-core` | Domain logic ported from `src/bun/`: config, repos/workspaces, VCS providers, agent command builders, hooks, activity/attention state machines, control service, MCP server, history stores, usage, PR, LSP client, formatters | no |
-| `tempest-proto` | Daemon frame protocol, control API types, hook wire types | no |
 | `tempest-term` | Terminal emulation wrapper, PTY host, daemon client, scrollback store | no |
-| `tempest-ptyd` | Daemon binary | no |
 | `tempest-cli` | `tempest` binary | no |
 | `tempest-hook` | Hook helper binary (replaces `tempest-hook.ts`; starts in about a millisecond instead of a Bun boot) | no |
 | `tempest-ui` | All views, pane tree, keybinding dispatch, theme | yes |
@@ -160,7 +158,7 @@ Exit (**milestone M1**): usable as a daily terminal multiplexer for plain shells
 
 ### Phase 3: live sessions (M)
 
-**Changed 2026-11-30: sessions are hosted by herdr-core (`hc`), not a daemon of our own.** The spike and its numbers are in `docs/herdr-core-spike.md`. Our own daemon was written and tested first (`tempest-ptyd`, `tempest-proto`); those crates are parked and are deleted at M2.
+**Changed 2026-11-30: sessions are hosted by herdr-core (`hc`), not a daemon of our own.** The spike and its numbers are in `docs/herdr-core-spike.md`. Our own daemon was written and tested first (`tempest-ptyd`, `tempest-proto`); those crates were deleted once agents ran on herdr-core; they are in the history up to `5619676`.
 
 - A client for core's API: JSON-RPC, framed attach streams with flow control, the event subscription.
 - Terminals get a backend: herdr-core, or a PTY in the app when `hc` is not installed or `TEMPEST_NO_DAEMON=1`.
@@ -236,7 +234,7 @@ The routine, run at the start of every working session and before closing any ph
 2. Classify each commit against the port map:
    - **Area already ported** → port the change now, tests included, in a tempest3 commit carrying a `Tempest2-Sync: <sha>` trailer.
    - **Area not yet ported** → nothing to port; that area is always ported from tempest2's HEAD at the time its phase starts, never from the baseline.
-   - **Touches a shared contract** (CLI, MCP tools, hook format, config schema, daemon protocol, agent launch flags) → update the contract in `tempest-proto`/`tempest-core` immediately, even if the surrounding feature is not ported yet.
+   - **Touches a shared contract** (CLI, MCP tools, hook format, config schema, daemon protocol, agent launch flags) → update the contract in `tempest-control`/`tempest-core` immediately, even if the surrounding feature is not ported yet.
 3. Advance the pointer in the same commit as the last ported change.
 4. Tell you what came across and anything that does not translate (for example a fix for a React or Electrobun quirk that has no equivalent here).
 

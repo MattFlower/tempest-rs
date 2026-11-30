@@ -7252,31 +7252,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tempest-proto"
-version = "0.0.1"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
-]
-
-[[package]]
-name = "tempest-ptyd"
-version = "0.0.1"
-dependencies = [
- "humantime",
- "libc",
- "parking_lot 0.13.0",
- "portable-pty",
- "serde",
- "serde_json",
- "tempest-proto",
- "tempfile",
-]
-
-[[package]]
 name = "tempest-term"
 version = "0.0.1"
 dependencies = [

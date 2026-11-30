@@ -4,8 +4,8 @@
 (`hc`, Apache-2.0) to keep terminals alive instead of our own `tempest-ptyd`?
 
 **Decision: yes.** herdr-core becomes the session backend. `tempest-ptyd` and
-`tempest-proto` are parked and will be deleted once agents run on herdr-core
-(milestone M2). An in-process PTY remains as the fallback when `hc` is absent.
+`tempest-proto` were deleted once agents ran on it; they, and the benchmark
+below, are in the history up to `5619676`.
 
 Tested against `hc` 0.1.22 under a scratch session (`HC_SESSION=tempest-spike`),
 so nothing touched the real terminals.

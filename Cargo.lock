@@ -7251,6 +7251,9 @@ dependencies = [
  "futures",
  "parking_lot 0.13.0",
  "portable-pty",
+ "serde_json",
+ "tempest-hc",
+ "tempfile",
 ]
 
 [[package]]

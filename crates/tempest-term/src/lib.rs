@@ -5,6 +5,7 @@
 //! emulator behind a lock and raises one coalesced wake-up. The UI takes a
 //! snapshot when it paints. A terminal nobody paints costs parsing only.
 
+pub mod hosted;
 pub mod keys;
 pub mod mouse;
 pub mod osc;
@@ -27,7 +28,7 @@ use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Processor, Rgb, StdSyncHandler};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use parking_lot::Mutex;
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 /// Grid size in cells, with the cell size in pixels for programs that ask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +102,7 @@ pub enum TerminalEvent {
 }
 
 struct Shared {
-    writer: Mutex<Box<dyn Write + Send>>,
+    backend: Box<dyn Backend>,
     events: UnboundedSender<TerminalEvent>,
     /// Set by the reader when there is unpainted output; cleared by `snapshot`.
     dirty: AtomicBool,
@@ -114,10 +115,7 @@ struct Shared {
 
 impl Shared {
     fn write(&self, bytes: &[u8]) {
-        let mut writer = self.writer.lock();
-        if writer.write_all(bytes).is_ok() {
-            let _ = writer.flush();
-        }
+        self.backend.write(bytes);
     }
 
     fn wake(&self) {
@@ -215,12 +213,148 @@ fn watch_synchronized_update(
 pub struct Terminal {
     term: Arc<FairMutex<Term<Listener>>>,
     shared: Arc<Shared>,
-    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    /// Releases the backend when the last clone goes.
+    _guard: Arc<Guard>,
     pid: Option<u32>,
 }
 
+/// Where a terminal's program actually runs: a PTY in this process, or a
+/// session daemon.
+pub trait Backend: Send + Sync + 'static {
+    /// Send bytes to the program, as typed.
+    fn write(&self, bytes: &[u8]);
+    fn resize(&self, size: TermSize);
+    /// Nobody holds the terminal any more. A PTY in this process ends its
+    /// program, since nothing else could reach it; a daemon just stops
+    /// sending.
+    fn release(&self);
+}
+
+struct Guard(Arc<Shared>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.backend.release();
+    }
+}
+
+/// A PTY owned by this process.
+struct LocalPty {
+    writer: Mutex<Box<dyn Write + Send>>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+}
+
+impl Backend for LocalPty {
+    fn write(&self, bytes: &[u8]) {
+        let mut writer = self.writer.lock();
+        if writer.write_all(bytes).is_ok() {
+            let _ = writer.flush();
+        }
+    }
+
+    fn resize(&self, size: TermSize) {
+        let _ = self.master.lock().resize(size.pty_size());
+    }
+
+    fn release(&self) {
+        let _ = self.killer.lock().kill();
+    }
+}
+
+/// Feeds a program's output into its terminal's emulator. Cheap to clone.
+#[derive(Clone)]
+pub struct Feeder {
+    term: Arc<FairMutex<Term<Listener>>>,
+    shared: Arc<Shared>,
+    /// Shared with the synchronized-update watchdog, the only other thing
+    /// that ever locks it.
+    processor: Arc<Mutex<Processor<StdSyncHandler>>>,
+    scanner: Arc<Mutex<osc::OscScanner>>,
+    watching: Arc<AtomicBool>,
+}
+
+impl Feeder {
+    /// Parse a chunk of output. The UI hears about it through one coalesced
+    /// wake-up and reads the result when it next paints.
+    pub fn feed(&self, bytes: &[u8]) {
+        let mut osc_events = Vec::new();
+        self.scanner.lock().feed(bytes, &mut osc_events);
+        for event in osc_events {
+            let _ = self.shared.events.unbounded_send(match event {
+                osc::OscEvent::Cwd(path) => TerminalEvent::Cwd(path),
+                osc::OscEvent::Notification { title, body } => {
+                    TerminalEvent::Notification { title, body }
+                }
+                osc::OscEvent::Progress { state, value } => {
+                    TerminalEvent::Progress { state, value }
+                }
+            });
+        }
+        let deadline = {
+            let mut processor = self.processor.lock();
+            processor.advance(&mut *self.term.lock(), bytes);
+            processor.sync_timeout().sync_timeout()
+        };
+        self.shared.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.shared.output_since_input.store(true, Ordering::Release);
+        self.shared.wake();
+        if let Some(deadline) = deadline {
+            watch_synchronized_update(
+                deadline,
+                &self.processor,
+                &self.term,
+                &self.shared,
+                &self.watching,
+            );
+        }
+    }
+
+    /// The program has ended.
+    pub fn exited(&self, code: Option<u32>) {
+        let _ = self.shared.events.unbounded_send(TerminalEvent::Exit(code));
+    }
+}
+
 impl Terminal {
-    /// Start a program on a new PTY. The receiver must be drained by the UI.
+    /// A terminal whose program lives behind `backend`. Whatever produces
+    /// the program's output passes it to the returned [`Feeder`]. The
+    /// receiver must be drained by the UI.
+    pub fn with_backend(
+        size: TermSize,
+        scrollback_lines: usize,
+        backend: Box<dyn Backend>,
+    ) -> (Terminal, Feeder, UnboundedReceiver<TerminalEvent>) {
+        let (events, receiver) = unbounded();
+        let shared = Arc::new(Shared {
+            backend,
+            events,
+            dirty: AtomicBool::new(false),
+            size: Mutex::new(size),
+            bytes_read: AtomicU64::new(0),
+            pending_input: Mutex::new(None),
+            output_since_input: AtomicBool::new(false),
+        });
+        let config = Config {
+            scrolling_history: if scrollback_lines == 0 { 10_000 } else { scrollback_lines },
+            // Honour programs that turn the kitty keyboard protocol on.
+            kitty_keyboard: true,
+            ..Config::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &size, Listener(shared.clone()))));
+        let feeder = Feeder {
+            term: term.clone(),
+            shared: shared.clone(),
+            processor: Arc::new(Mutex::new(Processor::new())),
+            scanner: Arc::new(Mutex::new(osc::OscScanner::default())),
+            watching: Arc::new(AtomicBool::new(false)),
+        };
+        let guard = Arc::new(Guard(shared.clone()));
+        (Terminal { term, shared, _guard: guard, pid: None }, feeder, receiver)
+    }
+
+    /// Start a program on a new PTY in this process. The receiver must be
+    /// drained by the UI. The program ends when the last clone is dropped.
     pub fn spawn(
         options: SpawnOptions,
         size: TermSize,
@@ -256,92 +390,36 @@ impl Terminal {
         drop(pair.slave);
         let pid = child.process_id();
         let mut reader = pair.master.try_clone_reader().map_err(to_io)?;
-        let writer = pair.master.take_writer().map_err(to_io)?;
-
-        let (events, receiver) = unbounded();
-        let shared = Arc::new(Shared {
-            writer: Mutex::new(writer),
-            events,
-            dirty: AtomicBool::new(false),
-            size: Mutex::new(size),
-            bytes_read: AtomicU64::new(0),
-            pending_input: Mutex::new(None),
-            output_since_input: AtomicBool::new(false),
-        });
-
-        let config = Config {
-            scrolling_history: if options.scrollback_lines == 0 {
-                10_000
-            } else {
-                options.scrollback_lines
-            },
-            // Honour programs that turn the kitty keyboard protocol on.
-            kitty_keyboard: true,
-            ..Config::default()
+        let backend = LocalPty {
+            writer: Mutex::new(pair.master.take_writer().map_err(to_io)?),
+            killer: Mutex::new(child.clone_killer()),
+            master: Mutex::new(pair.master),
         };
-        let term = Arc::new(FairMutex::new(Term::new(config, &size, Listener(shared.clone()))));
+
+        let (mut terminal, feeder, receiver) =
+            Terminal::with_backend(size, options.scrollback_lines, Box::new(backend));
+        terminal.pid = pid;
         if let Some(saved) = options.restored_scrollback.filter(|saved| !saved.is_empty()) {
-            let mut replay: Processor = Processor::new();
-            let marker = "\r\n\x1b[90m--- previous session restored ---\x1b[0m\r\n\r\n";
-            let mut term = term.lock();
-            replay.advance(&mut *term, saved.as_bytes());
-            replay.advance(&mut *term, marker.as_bytes());
+            terminal.print(&saved);
+            terminal.print("\r\n\x1b[90m--- previous session restored ---\x1b[0m\r\n\r\n");
         }
 
         {
-            let term = term.clone();
-            let shared = shared.clone();
+            let feeder = feeder.clone();
             std::thread::Builder::new().name("pty-reader".into()).spawn(move || {
-                // Shared with the watchdog below, which is the only
-                // other thing that ever locks it.
-                let processor = Arc::new(Mutex::new(Processor::<StdSyncHandler>::new()));
-                let watching = Arc::new(AtomicBool::new(false));
                 let mut buffer = vec![0u8; 64 * 1024];
-                let mut scanner = osc::OscScanner::default();
-                let mut osc_events = Vec::new();
                 loop {
                     match reader.read(&mut buffer) {
                         Ok(0) | Err(_) => break,
-                        Ok(count) => {
-                            scanner.feed(&buffer[..count], &mut osc_events);
-                            for event in osc_events.drain(..) {
-                                let _ = shared.events.unbounded_send(match event {
-                                    osc::OscEvent::Cwd(path) => TerminalEvent::Cwd(path),
-                                    osc::OscEvent::Notification { title, body } => {
-                                        TerminalEvent::Notification { title, body }
-                                    }
-                                    osc::OscEvent::Progress { state, value } => {
-                                        TerminalEvent::Progress { state, value }
-                                    }
-                                });
-                            }
-                            let deadline = {
-                                let mut processor = processor.lock();
-                                processor.advance(&mut *term.lock(), &buffer[..count]);
-                                processor.sync_timeout().sync_timeout()
-                            };
-                            shared.bytes_read.fetch_add(count as u64, Ordering::Relaxed);
-                            shared.output_since_input.store(true, Ordering::Release);
-                            shared.wake();
-                            if let Some(deadline) = deadline {
-                                watch_synchronized_update(
-                                    deadline, &processor, &term, &shared, &watching,
-                                );
-                            }
-                        }
+                        Ok(count) => feeder.feed(&buffer[..count]),
                     }
                 }
             })?;
         }
-        {
-            let shared = shared.clone();
-            std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
-                let code = child.wait().ok().map(|status| status.exit_code());
-                let _ = shared.events.unbounded_send(TerminalEvent::Exit(code));
-            })?;
-        }
-
-        let terminal = Terminal { term, shared, master: Arc::new(Mutex::new(pair.master)), pid };
+        std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
+            let code = child.wait().ok().map(|status| status.exit_code());
+            feeder.exited(code);
+        })?;
         Ok((terminal, receiver))
     }
 
@@ -531,7 +609,7 @@ impl Terminal {
             *current = size;
         }
         self.term.lock().resize(size);
-        let _ = self.master.lock().resize(size.pty_size());
+        self.shared.backend.resize(size);
     }
 
     /// Capture what should be on screen. Clears the dirty flag, so the next
@@ -964,6 +1042,30 @@ mod tests {
         terminal.send_key(keys::Key { key: "enter", text: None, mods: shift });
         terminal.send_key(keys::Key { key: "enter", text: None, mods: Default::default() });
         wait_for(&terminal, "^[[13;2u");
+    }
+
+    #[test]
+    fn dropping_the_last_handle_ends_the_program() {
+        let options = SpawnOptions { command: vec!["/bin/cat".into()], ..Default::default() };
+        let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        let pid = terminal.pid().unwrap() as i32;
+        let alive = || unsafe { libc_kill(pid, 0) } == 0;
+        assert!(alive());
+        let clone = terminal.clone();
+        drop(terminal);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(alive(), "a clone still holds it");
+        drop(clone);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive() {
+            assert!(Instant::now() < deadline, "the program outlived its terminal");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    unsafe extern "C" {
+        #[link_name = "kill"]
+        fn libc_kill(pid: i32, signal: i32) -> i32;
     }
 
     #[test]

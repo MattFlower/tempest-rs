@@ -49,10 +49,7 @@ fn parse_params(bytes: &[u8]) -> Vec<u32> {
         match byte {
             b'0'..=b'9' => {
                 current = Some(
-                    current
-                        .unwrap_or(0)
-                        .saturating_mul(10)
-                        .saturating_add((byte - b'0') as u32),
+                    current.unwrap_or(0).saturating_mul(10).saturating_add((byte - b'0') as u32),
                 );
             }
             b';' => params.push(current.take().unwrap_or(0)),
@@ -65,11 +62,7 @@ fn parse_params(bytes: &[u8]) -> Vec<u32> {
 
 impl ModeTracker {
     fn set_mode(&mut self, mode: u32, set: bool) {
-        match self
-            .modes
-            .iter_mut()
-            .find(|(existing, _)| *existing == mode)
-        {
+        match self.modes.iter_mut().find(|(existing, _)| *existing == mode) {
             Some(entry) => entry.1 = set,
             None => self.modes.push((mode, set)),
         }
@@ -90,19 +83,15 @@ impl ModeTracker {
             }
             (Some(b'>'), b'u') => {
                 // Push kitty keyboard flags.
-                self.kitty_stack
-                    .push(parse_params(&params[1..]).first().copied().unwrap_or(0));
+                self.kitty_stack.push(parse_params(&params[1..]).first().copied().unwrap_or(0));
                 if self.kitty_stack.len() > 16 {
                     self.kitty_stack.remove(0);
                 }
             }
             (Some(b'<'), b'u') => {
                 // Pop n entries (default 1).
-                let count = parse_params(&params[1..])
-                    .first()
-                    .copied()
-                    .filter(|n| *n > 0)
-                    .unwrap_or(1);
+                let count =
+                    parse_params(&params[1..]).first().copied().filter(|n| *n > 0).unwrap_or(1);
                 let keep = self.kitty_stack.len().saturating_sub(count as usize);
                 self.kitty_stack.truncate(keep);
             }
@@ -166,9 +155,7 @@ impl ModeTracker {
     }
 
     pub fn alt_screen(&self) -> bool {
-        self.modes
-            .iter()
-            .any(|(mode, set)| *set && ALT_SCREEN_MODES.contains(mode))
+        self.modes.iter().any(|(mode, set)| *set && ALT_SCREEN_MODES.contains(mode))
     }
 
     /// Escape sequences that bring a freshly reset emulator to the tracked state.
@@ -230,16 +217,10 @@ mod tests {
         let mut tracker = ModeTracker::default();
         tracker.feed(b"\x1b[?2004h\x1b[?1049h");
         assert!(tracker.alt_screen());
-        assert_eq!(
-            String::from_utf8(tracker.preamble()).unwrap(),
-            "\x1b[?1049h\x1b[?2004h"
-        );
+        assert_eq!(String::from_utf8(tracker.preamble()).unwrap(), "\x1b[?1049h\x1b[?2004h");
         tracker.feed(b"\x1b[?1049l");
         assert!(!tracker.alt_screen());
-        assert_eq!(
-            String::from_utf8(tracker.preamble()).unwrap(),
-            "\x1b[?2004h"
-        );
+        assert_eq!(String::from_utf8(tracker.preamble()).unwrap(), "\x1b[?2004h");
     }
 
     #[test]
@@ -263,11 +244,7 @@ mod tests {
         assert_eq!(preamble_after(&[b"\x1b[>1u\x1b[>3u"]), "\x1b[>1u\x1b[>3u");
         assert_eq!(preamble_after(&[b"\x1b[>1u\x1b[>3u\x1b[<u"]), "\x1b[>1u");
         assert_eq!(preamble_after(&[b"\x1b[>1u\x1b[>3u\x1b[<2u"]), "");
-        assert_eq!(
-            preamble_after(&[b"\x1b[<5u"]),
-            "",
-            "popping an empty stack is harmless"
-        );
+        assert_eq!(preamble_after(&[b"\x1b[<5u"]), "", "popping an empty stack is harmless");
     }
 
     #[test]

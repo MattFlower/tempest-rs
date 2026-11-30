@@ -14,10 +14,7 @@ fn rss_kb() -> f64 {
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
         .output()
         .expect("ps");
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0.)
+    String::from_utf8_lossy(&output.stdout).trim().parse().unwrap_or(0.)
 }
 
 fn spawn(count: usize, script: &str) -> Vec<Terminal> {
@@ -28,27 +25,19 @@ fn spawn(count: usize, script: &str) -> Vec<Terminal> {
                 ..Default::default()
             };
             // Dropping the receiver is fine: events are simply not delivered.
-            Terminal::spawn(options, TermSize::new(120, 40))
-                .expect("spawn")
-                .0
+            Terminal::spawn(options, TermSize::new(120, 40)).expect("spawn").0
         })
         .collect()
 }
 
 fn main() {
-    let count: usize = std::env::args()
-        .nth(1)
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(50);
+    let count: usize = std::env::args().nth(1).and_then(|n| n.parse().ok()).unwrap_or(50);
     let base = rss_kb();
 
     let idle = spawn(count, "sleep 30");
     std::thread::sleep(Duration::from_secs(2));
     let after_idle = rss_kb();
-    println!(
-        "idle terminal:            {:.0} KB each",
-        (after_idle - base) / count as f64
-    );
+    println!("idle terminal:            {:.0} KB each", (after_idle - base) / count as f64);
 
     let busy = spawn(
         count,
@@ -56,9 +45,6 @@ fn main() {
     );
     std::thread::sleep(Duration::from_secs(4));
     let after_busy = rss_kb();
-    println!(
-        "after 2,000 lines output: {:.0} KB each",
-        (after_busy - after_idle) / count as f64
-    );
+    println!("after 2,000 lines output: {:.0} KB each", (after_busy - after_idle) / count as f64);
     drop((idle, busy));
 }

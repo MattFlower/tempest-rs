@@ -120,11 +120,7 @@ for (let i = 1; i <= 80; i++) {
                         .rounded_md()
                         .bg(rgb(0x3e7bfa))
                         .cursor_pointer()
-                        .child(if self.page_visible {
-                            "Hide page"
-                        } else {
-                            "Show page"
-                        })
+                        .child(if self.page_visible { "Hide page" } else { "Show page" })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.page_visible = !this.page_visible;
                             cx.notify();

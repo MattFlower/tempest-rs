@@ -139,30 +139,20 @@ fn load(paths: Paths) -> Loaded {
     seed_from_installed_tempest(&paths);
     let mut session = SessionStateStore::new(&paths);
     session.load();
-    let manager = WorkspaceManager::load(paths, PathResolver::default(), &|id| {
-        session.is_repo_collapsed(id)
-    });
+    let manager =
+        WorkspaceManager::load(paths, PathResolver::default(), &|id| session.is_repo_collapsed(id));
     // Saved contents for every terminal a saved tab refers to; files for
     // terminals no tab refers to any more are removed.
     let scrollback_store = ScrollbackStore::new(&Paths::new(session_root(&session)));
     let ids = session.terminal_ids();
     let scrollback = scrollback_store.read_many(ids.iter().map(String::as_str));
     scrollback_store.gc(&ids.into_iter().collect());
-    Loaded {
-        manager,
-        session,
-        scrollback_store,
-        scrollback,
-    }
+    Loaded { manager, session, scrollback_store, scrollback }
 }
 
 /// The data directory a session store lives in.
 fn session_root(session: &SessionStateStore) -> PathBuf {
-    session
-        .file()
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_default()
+    session.file().parent().map(PathBuf::from).unwrap_or_default()
 }
 
 pub struct AppView {
@@ -215,13 +205,8 @@ impl AppView {
         let paths = Paths::from_env();
 
         let load_task = cx.spawn_in(window, async move |this, cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move { load(paths) })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_loading(loaded, window, cx)
-            });
+            let loaded = cx.background_executor().spawn(async move { load(paths) }).await;
+            let _ = this.update_in(cx, |this, window, cx| this.finish_loading(loaded, window, cx));
         });
 
         Self {
@@ -257,26 +242,16 @@ impl AppView {
     }
 
     fn finish_loading(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
-        let Loaded {
-            manager,
-            session,
-            scrollback_store,
-            scrollback,
-        } = loaded;
+        let Loaded { manager, session, scrollback_store, scrollback } = loaded;
         self.scrollback_store = Some(scrollback_store);
         self.saved_scrollback = scrollback;
         self.keybinding_overrides = manager.config().keybindings.clone();
         self.keymap = Keymap::new(self.keybinding_overrides.as_ref());
         self.repos = manager.repos();
         for repo in &self.repos {
-            self.workspaces
-                .insert(repo.id.clone(), manager.workspaces(&repo.id));
+            self.workspaces.insert(repo.id.clone(), manager.workspaces(&repo.id));
         }
-        let known: Vec<String> = manager
-            .all_workspaces()
-            .into_iter()
-            .map(|ws| ws.path)
-            .collect();
+        let known: Vec<String> = manager.all_workspaces().into_iter().map(|ws| ws.path).collect();
         let remembered = session
             .state()
             .and_then(|state| state.selected_workspace_path.clone())
@@ -299,10 +274,7 @@ impl AppView {
                     .spawn(async move {
                         let (changes, targets) = {
                             let mut manager = manager.lock();
-                            (
-                                manager.check_for_workspace_changes(),
-                                manager.sidebar_targets(),
-                            )
+                            (manager.check_for_workspace_changes(), manager.sidebar_targets())
                         };
                         let infos: Vec<(String, SidebarInfo)> = targets
                             .into_iter()
@@ -330,13 +302,8 @@ impl AppView {
 
         let autosave = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(SCROLLBACK_SAVE_INTERVAL)
-                    .await;
-                if this
-                    .update(cx, |this, cx| this.save_scrollback(cx))
-                    .is_err()
-                {
+                cx.background_executor().timer(SCROLLBACK_SAVE_INTERVAL).await;
+                if this.update(cx, |this, cx| this.save_scrollback(cx)).is_err() {
                     break;
                 }
             }
@@ -345,10 +312,7 @@ impl AppView {
 
         // On quit, write the layout and every terminal's contents before exiting.
         cx.on_app_quit(|this, cx| {
-            let session = this
-                .session
-                .as_mut()
-                .and_then(SessionStateStore::take_pending_write);
+            let session = this.session.as_mut().and_then(SessionStateStore::take_pending_write);
             let scrollback = this.scrollback_job(cx);
             cx.background_executor().spawn(async move {
                 if let Some((file, bytes)) = session {
@@ -365,9 +329,7 @@ impl AppView {
         // startup. `\n` in TEMPEST_DEBUG_TYPE presses return.
         if let Ok(text) = std::env::var("TEMPEST_DEBUG_TYPE") {
             cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(1500))
-                    .await;
+                cx.background_executor().timer(Duration::from_millis(1500)).await;
                 let _ = this.update(cx, |this, cx| {
                     let terminal = this
                         .current_pane()
@@ -416,19 +378,15 @@ impl AppView {
             let pending = this
                 .update(cx, |this, _| {
                     this.save_scheduled = false;
-                    this.session
-                        .as_mut()
-                        .and_then(SessionStateStore::take_pending_write)
+                    this.session.as_mut().and_then(SessionStateStore::take_pending_write)
                 })
                 .ok()
                 .flatten();
             let Some((file, bytes)) = pending else {
                 return;
             };
-            let written = cx
-                .background_executor()
-                .spawn(async move { write_atomic(&file, &bytes) })
-                .await;
+            let written =
+                cx.background_executor().spawn(async move { write_atomic(&file, &bytes) }).await;
             if written.is_err() {
                 let _ = this.update(cx, |this, _| {
                     if let Some(session) = &mut this.session {
@@ -451,10 +409,7 @@ impl AppView {
 
     fn select_workspace(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.trees.contains_key(path) {
-            let saved = self
-                .session
-                .as_ref()
-                .and_then(|session| session.pane_state(path));
+            let saved = self.session.as_ref().and_then(|session| session.pane_state(path));
             let tree = match saved {
                 Some(state) => {
                     // Hand each tab what its terminal showed last time. The
@@ -525,12 +480,8 @@ impl AppView {
             .flat_map(|pane| pane.tabs.iter())
             .filter_map(|tab| tab.terminal_id.as_deref())
             .collect();
-        let closed: Vec<String> = self
-            .terminals
-            .keys()
-            .filter(|id| !open.contains(id.as_str()))
-            .cloned()
-            .collect();
+        let closed: Vec<String> =
+            self.terminals.keys().filter(|id| !open.contains(id.as_str())).cloned().collect();
         self.terminals.retain(|id, _| open.contains(id.as_str()));
         self.closed_terminals.extend(closed);
     }
@@ -557,19 +508,13 @@ impl AppView {
         let closed = std::mem::take(&mut self.closed_terminals);
         // A tab not yet shown has no terminal; keep what it was restored with.
         let mut pending: Vec<PendingScrollback> = Vec::new();
-        for tab in self
-            .trees
-            .values()
-            .flat_map(PaneNode::all_panes)
-            .flat_map(|pane| pane.tabs.iter())
+        for tab in
+            self.trees.values().flat_map(PaneNode::all_panes).flat_map(|pane| pane.tabs.iter())
         {
             let Some(id) = &tab.terminal_id else {
                 continue;
             };
-            let terminal = self
-                .terminals
-                .get(id)
-                .map(|view| view.read(cx).terminal().clone());
+            let terminal = self.terminals.get(id).map(|view| view.read(cx).terminal().clone());
             pending.push(PendingScrollback {
                 id: id.clone(),
                 terminal,
@@ -581,13 +526,7 @@ impl AppView {
             for id in closed {
                 store.delete(&id);
             }
-            for PendingScrollback {
-                id,
-                terminal,
-                restored,
-                cwd,
-            } in pending
-            {
+            for PendingScrollback { id, terminal, restored, cwd } in pending {
                 let scrollback = match terminal {
                     Some(terminal) => terminal.serialize(SCROLLBACK_LINES),
                     None => restored.unwrap_or_default(),
@@ -602,9 +541,7 @@ impl AppView {
     /// Save every terminal's recent output in the background.
     fn save_scrollback(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.scrollback_job(cx) {
-            cx.background_executor()
-                .spawn(async move { job() })
-                .detach();
+            cx.background_executor().spawn(async move { job() }).detach();
         }
     }
 
@@ -621,10 +558,7 @@ impl AppView {
         if let Some(view) = self.terminals.get(&id) {
             return Some(view.clone());
         }
-        let cwd = tab
-            .shell_cwd
-            .clone()
-            .unwrap_or_else(|| workspace_path.to_owned());
+        let cwd = tab.shell_cwd.clone().unwrap_or_else(|| workspace_path.to_owned());
         let options = SpawnOptions {
             cwd: Some(PathBuf::from(cwd)),
             restored_scrollback: tab.scrollback_content.clone(),
@@ -645,10 +579,8 @@ impl AppView {
     fn locate_terminal(&self, terminal_id: &str) -> Option<(String, String, String)> {
         self.trees.iter().find_map(|(path, tree)| {
             tree.all_panes().into_iter().find_map(|pane| {
-                let tab = pane
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
+                let tab =
+                    pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
                 Some((path.clone(), pane.id.clone(), tab.id.clone()))
             })
         })
@@ -696,8 +628,7 @@ impl AppView {
                 if *state == ProgressState::None {
                     self.progress.remove(terminal_id);
                 } else {
-                    self.progress
-                        .insert(terminal_id.to_owned(), (*state, *value));
+                    self.progress.insert(terminal_id.to_owned(), (*state, *value));
                 }
                 cx.notify();
             }
@@ -869,10 +800,8 @@ impl AppView {
             return;
         }
         let palette = Palette::new(window, cx);
-        cx.subscribe_in(
-            &palette.input,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
+        cx.subscribe_in(&palette.input, window, |this, _, event: &InputEvent, window, cx| {
+            match event {
                 InputEvent::Change => {
                     if let Some(palette) = &mut this.palette {
                         palette.selected = 0;
@@ -881,12 +810,10 @@ impl AppView {
                 }
                 InputEvent::PressEnter { .. } => this.run_palette_selection(window, cx),
                 _ => {}
-            },
-        )
+            }
+        })
         .detach();
-        palette
-            .input
-            .update(cx, |input, cx| input.focus(window, cx));
+        palette.input.update(cx, |input, cx| input.focus(window, cx));
         self.palette = Some(palette);
         cx.notify();
     }
@@ -917,10 +844,8 @@ impl AppView {
         let Some(palette) = self.palette.take() else {
             return;
         };
-        let chosen = palette
-            .matches(&is_available, cx)
-            .get(palette.selected)
-            .map(|command| command.id);
+        let chosen =
+            palette.matches(&is_available, cx).get(palette.selected).map(|command| command.id);
         self.focus_current_tab(window, cx);
         if let Some(command_id) = chosen {
             self.run_command(command_id, window, cx);
@@ -965,13 +890,9 @@ impl AppView {
         }
         let panes = tree.all_panes();
         let current = self.current_pane().map(|pane| pane.id.as_str());
-        let index = panes
-            .iter()
-            .position(|pane| Some(pane.id.as_str()) == current)
-            .unwrap_or(0);
-        let next = panes[(index as isize + step).rem_euclid(panes.len() as isize) as usize]
-            .id
-            .clone();
+        let index = panes.iter().position(|pane| Some(pane.id.as_str()) == current).unwrap_or(0);
+        let next =
+            panes[(index as isize + step).rem_euclid(panes.len() as isize) as usize].id.clone();
         let path = path.to_owned();
         self.focused_panes.insert(path, next);
         self.focus_current_tab(window, cx);
@@ -1041,12 +962,7 @@ impl AppView {
             self.end_divider_drag(cx);
             return;
         }
-        let width = self
-            .split_widths
-            .borrow()
-            .get(&drag.split_id)
-            .copied()
-            .unwrap_or(px(0.));
+        let width = self.split_widths.borrow().get(&drag.split_id).copied().unwrap_or(px(0.));
         if width <= px(0.) {
             return;
         }
@@ -1085,23 +1001,13 @@ impl AppView {
     // --- Rendering ---
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div()
-            .id("sidebar-list")
-            .flex_1()
-            .overflow_y_scroll()
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap_1();
+        let mut list =
+            div().id("sidebar-list").flex_1().overflow_y_scroll().p_2().flex().flex_col().gap_1();
         if self.manager.is_none() {
             list = list.child(div().p_2().text_color(theme::overlay()).child("Loading…"));
         } else if self.repos.is_empty() {
-            list = list.child(
-                div()
-                    .p_2()
-                    .text_color(theme::overlay())
-                    .child("No repositories yet."),
-            );
+            list =
+                list.child(div().p_2().text_color(theme::overlay()).child("No repositories yet."));
         }
         for repo in &self.repos {
             let repo_id = repo.id.clone();
@@ -1179,30 +1085,15 @@ impl AppView {
         let info = self.sidebar_info.get(&workspace.path);
         let path = workspace.path.clone();
 
-        let mut detail = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_size(px(11.))
-            .text_color(theme::overlay());
+        let mut detail =
+            div().flex().items_center().gap_2().text_size(px(11.)).text_color(theme::overlay());
         if let Some(branch) = info.and_then(|info| info.bookmark_name.clone()) {
             detail = detail.child(div().truncate().child(branch));
         }
-        if let Some(stats) = info
-            .and_then(|info| info.diff_stats)
-            .filter(|s| s.files_changed > 0)
-        {
+        if let Some(stats) = info.and_then(|info| info.diff_stats).filter(|s| s.files_changed > 0) {
             detail = detail
-                .child(
-                    div()
-                        .text_color(theme::green())
-                        .child(format!("+{}", stats.additions)),
-                )
-                .child(
-                    div()
-                        .text_color(theme::red())
-                        .child(format!("-{}", stats.deletions)),
-                );
+                .child(div().text_color(theme::green()).child(format!("+{}", stats.additions)))
+                .child(div().text_color(theme::red()).child(format!("-{}", stats.deletions)));
         }
 
         div()
@@ -1216,11 +1107,7 @@ impl AppView {
             .rounded_md()
             .cursor_pointer()
             .text_size(px(13.))
-            .text_color(if selected {
-                theme::text()
-            } else {
-                theme::subtext()
-            })
+            .text_color(if selected { theme::text() } else { theme::subtext() })
             .when(selected, |row| row.bg(theme::surface0()))
             .hover(|style| style.bg(theme::surface0()))
             .on_click(
@@ -1247,14 +1134,8 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
-            PaneNode::Leaf(pane) => self
-                .render_pane(pane, workspace_path, cx)
-                .into_any_element(),
-            PaneNode::Split {
-                id,
-                children,
-                ratios,
-            } => {
+            PaneNode::Leaf(pane) => self.render_pane(pane, workspace_path, cx).into_any_element(),
+            PaneNode::Split { id, children, ratios } => {
                 let widths = self.split_widths.clone();
                 let split_id = id.clone();
                 // Remember how wide this split is, for divider drags.
@@ -1268,10 +1149,7 @@ impl AppView {
                 .size_full();
                 let mut row = div().relative().size_full().flex().child(measure);
                 for (index, child) in children.iter().enumerate() {
-                    let ratio = ratios
-                        .get(index)
-                        .copied()
-                        .unwrap_or(1. / children.len() as f64);
+                    let ratio = ratios.get(index).copied().unwrap_or(1. / children.len() as f64);
                     if index > 0 {
                         let split_id = id.clone();
                         row = row.child(
@@ -1343,31 +1221,24 @@ impl AppView {
                     .gap_2()
                     .cursor_pointer()
                     .text_size(px(12.))
-                    .text_color(if selected {
-                        theme::text()
-                    } else {
-                        theme::overlay()
-                    })
+                    .text_color(if selected { theme::text() } else { theme::overlay() })
                     .when(selected, |tab| tab.bg(theme::terminal_background()))
                     .hover(|style| style.text_color(theme::text()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(&pane_id, &tab_id, window, cx)
                     }))
                     .child(tab.label.clone())
-                    .children(
-                        tab.terminal_id
-                            .as_ref()
-                            .and_then(|id| self.progress.get(id))
-                            .map(|(state, value)| {
-                                let (text, color) = match state {
-                                    ProgressState::Error => (format!("{value}%"), theme::red()),
-                                    ProgressState::Pause => (format!("{value}%"), theme::overlay()),
-                                    ProgressState::Indeterminate => ("…".to_owned(), theme::blue()),
-                                    _ => (format!("{value}%"), theme::blue()),
-                                };
-                                div().text_size(px(10.)).text_color(color).child(text)
-                            }),
-                    )
+                    .children(tab.terminal_id.as_ref().and_then(|id| self.progress.get(id)).map(
+                        |(state, value)| {
+                            let (text, color) = match state {
+                                ProgressState::Error => (format!("{value}%"), theme::red()),
+                                ProgressState::Pause => (format!("{value}%"), theme::overlay()),
+                                ProgressState::Indeterminate => ("…".to_owned(), theme::blue()),
+                                _ => (format!("{value}%"), theme::blue()),
+                            };
+                            div().text_size(px(10.)).text_color(color).child(text)
+                        },
+                    ))
                     .child(
                         div()
                             .id(SharedString::from(format!("close-{}", tab.id)))
@@ -1409,10 +1280,7 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .text_color(theme::overlay())
-                    .child(format!(
-                        "{} tabs are not available in this build yet.",
-                        tab.label
-                    ))
+                    .child(format!("{} tabs are not available in this build yet.", tab.label))
                     .into_any_element(),
             },
             None => div().into_any_element(),
@@ -1424,14 +1292,7 @@ impl AppView {
             .flex_col()
             .bg(theme::terminal_background())
             .child(tab_bar)
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .pl_2()
-                    .pt_1()
-                    .child(content),
-            )
+            .child(div().flex_1().overflow_hidden().pl_2().pt_1().child(content))
     }
 }
 
@@ -1442,16 +1303,10 @@ fn tree_without_tab(tree: &PaneNode, pane_id: &str, tab_id: &str) -> PaneNode {
         return tree.clone();
     };
     if pane.tabs.len() <= 1 {
-        return tree
-            .removing_pane(pane_id)
-            .unwrap_or_else(new_workspace_tree);
+        return tree.removing_pane(pane_id).unwrap_or_else(new_workspace_tree);
     }
     tree.updating_pane(pane_id, &|pane| {
-        let index = pane
-            .tabs
-            .iter()
-            .position(|tab| tab.id == tab_id)
-            .unwrap_or(0);
+        let index = pane.tabs.iter().position(|tab| tab.id == tab_id).unwrap_or(0);
         let mut pane = pane.clone();
         pane.tabs.retain(|tab| tab.id != tab_id);
         if pane.selected_tab_id.as_deref() == Some(tab_id) {
@@ -1465,9 +1320,7 @@ fn tree_without_tab(tree: &PaneNode, pane_id: &str, tab_id: &str) -> PaneNode {
 /// The layout of a workspace opened for the first time. Until agents are
 /// ported (Phase 4) this is a shell rather than the configured default pane.
 fn new_workspace_tree() -> PaneNode {
-    PaneNode::Leaf(Pane::new(Some(default_workspace_tab(Some(
-        PaneTabKind::Shell,
-    )))))
+    PaneNode::Leaf(Pane::new(Some(default_workspace_tab(Some(PaneTabKind::Shell)))))
 }
 
 impl Render for AppView {
@@ -1475,16 +1328,11 @@ impl Render for AppView {
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }
-        let current = self
-            .current_tree()
-            .map(|(path, tree)| (path.to_owned(), tree.clone()));
+        let current = self.current_tree().map(|(path, tree)| (path.to_owned(), tree.clone()));
         let main: AnyElement = match current {
             Some((path, tree)) => {
-                let maximized = self
-                    .maximized_panes
-                    .get(&path)
-                    .and_then(|id| tree.find_pane(id))
-                    .cloned();
+                let maximized =
+                    self.maximized_panes.get(&path).and_then(|id| tree.find_pane(id)).cloned();
                 match maximized {
                     Some(pane) => self.render_pane(&pane, &path, cx).into_any_element(),
                     None => self.render_node(&tree, &path, cx),
@@ -1496,11 +1344,7 @@ impl Render for AppView {
                 .items_center()
                 .justify_center()
                 .text_color(theme::overlay())
-                .child(if self.manager.is_some() {
-                    "Select a workspace"
-                } else {
-                    ""
-                })
+                .child(if self.manager.is_some() { "Select a workspace" } else { "" })
                 .into_any_element(),
         };
 
@@ -1524,13 +1368,8 @@ impl Render for AppView {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key))
             .on_mouse_move(cx.listener(Self::drag_divider))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.end_divider_drag(cx)),
-            )
-            .when(self.sidebar_visible, |root| {
-                root.child(self.render_sidebar(cx))
-            })
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_divider_drag(cx)))
+            .when(self.sidebar_visible, |root| root.child(self.render_sidebar(cx)))
             .child(div().flex_1().h_full().overflow_hidden().child(main))
             .children(palette)
             .children(self.render_context_menu(cx))

@@ -54,9 +54,7 @@ fn csi_tilde(number: u8, mods: Mods) -> Vec<u8> {
 /// The protocol's other modes (event types, alternate keys, all keys as
 /// escape codes, associated text) are not implemented.
 pub fn encode_disambiguated(key: Key<'_>) -> Option<Vec<u8>> {
-    let Key {
-        key: name, mods, ..
-    } = key;
+    let Key { key: name, mods, .. } = key;
     if mods.platform {
         return None;
     }
@@ -92,11 +90,7 @@ pub fn encode_disambiguated(key: Key<'_>) -> Option<Vec<u8>> {
 /// Encode a key press, or `None` if the terminal should not consume it
 /// (for example a Cmd shortcut).
 pub fn encode(key: Key<'_>, app_cursor: bool) -> Option<Vec<u8>> {
-    let Key {
-        key: name,
-        text,
-        mods,
-    } = key;
+    let Key { key: name, text, mods } = key;
     if mods.platform {
         return None;
     }
@@ -159,11 +153,7 @@ pub fn encode(key: Key<'_>, app_cursor: bool) -> Option<Vec<u8>> {
             } else if mods.alt {
                 // Option acts as Meta: send ESC followed by the unmodified key.
                 let c = single?;
-                let c = if mods.shift {
-                    c.to_ascii_uppercase()
-                } else {
-                    c
-                };
+                let c = if mods.shift { c.to_ascii_uppercase() } else { c };
                 let mut bytes = vec![0x1b];
                 bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
                 bytes
@@ -186,29 +176,20 @@ mod tests {
     #[test]
     fn plain_text_uses_typed_text() {
         assert_eq!(press("a", Some("a"), Mods::default()), Some(b"a".to_vec()));
-        let shift = Mods {
-            shift: true,
-            ..Default::default()
-        };
+        let shift = Mods { shift: true, ..Default::default() };
         assert_eq!(press("a", Some("A"), shift), Some(b"A".to_vec()));
     }
 
     #[test]
     fn control_letters() {
-        let ctrl = Mods {
-            control: true,
-            ..Default::default()
-        };
+        let ctrl = Mods { control: true, ..Default::default() };
         assert_eq!(press("c", None, ctrl), Some(vec![0x03]));
         assert_eq!(press("[", None, ctrl), Some(vec![0x1b]));
     }
 
     #[test]
     fn alt_prefixes_escape() {
-        let alt = Mods {
-            alt: true,
-            ..Default::default()
-        };
+        let alt = Mods { alt: true, ..Default::default() };
         assert_eq!(press("b", Some("∫"), alt), Some(b"\x1bb".to_vec()));
         assert_eq!(press("backspace", None, alt), Some(vec![0x1b, 0x7f]));
     }
@@ -218,20 +199,10 @@ mod tests {
         let none = Mods::default();
         assert_eq!(press("up", None, none), Some(b"\x1b[A".to_vec()));
         assert_eq!(
-            encode(
-                Key {
-                    key: "up",
-                    text: None,
-                    mods: none
-                },
-                true
-            ),
+            encode(Key { key: "up", text: None, mods: none }, true),
             Some(b"\x1bOA".to_vec())
         );
-        let ctrl = Mods {
-            control: true,
-            ..Default::default()
-        };
+        let ctrl = Mods { control: true, ..Default::default() };
         assert_eq!(press("right", None, ctrl), Some(b"\x1b[1;5C".to_vec()));
     }
 
@@ -242,35 +213,19 @@ mod tests {
                 .map(|bytes| String::from_utf8(bytes).unwrap())
         };
         let none = Mods::default();
-        let shift = Mods {
-            shift: true,
-            ..none
-        };
-        let ctrl = Mods {
-            control: true,
-            ..none
-        };
+        let shift = Mods { shift: true, ..none };
+        let ctrl = Mods { control: true, ..none };
         let alt = Mods { alt: true, ..none };
-        let ctrl_shift = Mods {
-            control: true,
-            shift: true,
-            ..none
-        };
+        let ctrl_shift = Mods { control: true, shift: true, ..none };
 
         assert_eq!(kitty("enter", None, shift).as_deref(), Some("\x1b[13;2u"));
         assert_eq!(kitty("enter", None, none), None);
         assert_eq!(kitty("escape", None, none).as_deref(), Some("\x1b[27u"));
         assert_eq!(kitty("tab", None, ctrl).as_deref(), Some("\x1b[9;5u"));
-        assert_eq!(
-            kitty("backspace", None, alt).as_deref(),
-            Some("\x1b[127;3u")
-        );
+        assert_eq!(kitty("backspace", None, alt).as_deref(), Some("\x1b[127;3u"));
         assert_eq!(kitty("c", None, ctrl).as_deref(), Some("\x1b[99;5u"));
         assert_eq!(kitty("i", None, ctrl).as_deref(), Some("\x1b[105;5u"));
-        assert_eq!(
-            kitty("A", Some("A"), ctrl_shift).as_deref(),
-            Some("\x1b[97;6u")
-        );
+        assert_eq!(kitty("A", Some("A"), ctrl_shift).as_deref(), Some("\x1b[97;6u"));
         assert_eq!(kitty("space", None, ctrl).as_deref(), Some("\x1b[32;5u"));
         // Left in their legacy form.
         assert_eq!(kitty("a", Some("a"), none), None);
@@ -278,25 +233,12 @@ mod tests {
         assert_eq!(kitty("space", Some(" "), shift), None);
         assert_eq!(kitty("up", None, ctrl), None);
         assert_eq!(kitty("f5", None, none), None);
-        assert_eq!(
-            kitty(
-                "c",
-                None,
-                Mods {
-                    platform: true,
-                    ..none
-                }
-            ),
-            None
-        );
+        assert_eq!(kitty("c", None, Mods { platform: true, ..none }), None);
     }
 
     #[test]
     fn platform_shortcuts_are_not_consumed() {
-        let cmd = Mods {
-            platform: true,
-            ..Default::default()
-        };
+        let cmd = Mods { platform: true, ..Default::default() };
         assert_eq!(press("c", Some("c"), cmd), None);
     }
 }

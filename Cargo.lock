@@ -7207,6 +7207,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tempest-hc"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "parking_lot 0.13.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tempest-proto"
 version = "0.0.1"
 dependencies = [

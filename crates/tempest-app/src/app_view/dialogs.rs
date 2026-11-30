@@ -64,11 +64,7 @@ impl AppView {
             None => self.focus.focus(window, cx),
         }
         self.context_menu = None;
-        self.dialog = Some(DialogState {
-            dialog,
-            error: None,
-            busy: false,
-        });
+        self.dialog = Some(DialogState { dialog, error: None, busy: false });
         cx.notify();
     }
 
@@ -78,15 +74,11 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.subscribe_in(
-            input,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.submit_dialog(window, cx),
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            },
-        )
+        cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::PressEnter { .. } => this.submit_dialog(window, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        })
         .detach();
     }
 
@@ -110,12 +102,7 @@ impl AppView {
         let branch = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Existing branch, or blank for a new one")
         });
-        let dialog = Dialog::New {
-            repo,
-            name,
-            branch,
-            branches: Vec::new(),
-        };
+        let dialog = Dialog::New { repo, name, branch, branches: Vec::new() };
         self.open_dialog(dialog, window, cx);
 
         // Fill in the branch list when the VCS answers.
@@ -131,10 +118,8 @@ impl AppView {
                     .await
             };
             let _ = this.update(cx, |this, cx| {
-                if let Some(DialogState {
-                    dialog: Dialog::New { repo, branches, .. },
-                    ..
-                }) = &mut this.dialog
+                if let Some(DialogState { dialog: Dialog::New { repo, branches, .. }, .. }) =
+                    &mut this.dialog
                     && repo.id == repo_id
                 {
                     *branches = listed;
@@ -181,12 +166,7 @@ impl AppView {
             return;
         }
         match &state.dialog {
-            Dialog::New {
-                repo,
-                name,
-                branch,
-                branches,
-            } => {
+            Dialog::New { repo, name, branch, branches } => {
                 let name = name.read(cx).value().trim().to_owned();
                 let branch = branch.read(cx).value().trim().to_owned();
                 if invalid_name(&name) {
@@ -349,9 +329,7 @@ impl AppView {
             .rounded_md()
             .cursor_pointer()
             .text_size(px(12.))
-            .when(primary, |button| {
-                button.bg(theme::blue()).text_color(theme::crust())
-            })
+            .when(primary, |button| button.bg(theme::blue()).text_color(theme::crust()))
             .when(!primary, |button| button.bg(theme::surface1()))
             .hover(|style| style.opacity(0.85))
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
@@ -361,12 +339,8 @@ impl AppView {
 
     pub(super) fn render_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = self.dialog.as_ref()?;
-        let label = |text: &'static str| {
-            div()
-                .text_size(px(11.))
-                .text_color(theme::subtext())
-                .child(text)
-        };
+        let label =
+            |text: &'static str| div().text_size(px(11.)).text_color(theme::subtext()).child(text);
         let field = |input: &Entity<InputState>| {
             div()
                 .rounded_md()
@@ -376,12 +350,7 @@ impl AppView {
         };
 
         let (title, body, confirm): (SharedString, AnyElement, &'static str) = match &state.dialog {
-            Dialog::New {
-                repo,
-                name,
-                branch,
-                branches,
-            } => {
+            Dialog::New { repo, name, branch, branches } => {
                 let typed = branch.read(cx).value();
                 let typed = typed.trim();
                 let badge = if typed.is_empty() {
@@ -401,23 +370,14 @@ impl AppView {
                     .gap_2()
                     .child(label("Name"))
                     .child(field(name))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(label(branch_label))
-                            .children(badge.map(|(text, color)| {
-                                div().text_size(px(10.)).text_color(color).child(text)
-                            })),
-                    )
+                    .child(div().flex().items_center().gap_2().child(label(branch_label)).children(
+                        badge.map(|(text, color)| {
+                            div().text_size(px(10.)).text_color(color).child(text)
+                        }),
+                    ))
                     .child(field(branch))
                     .into_any_element();
-                (
-                    format!("New Workspace in {}", repo.name).into(),
-                    body,
-                    "Create",
-                )
+                (format!("New Workspace in {}", repo.name).into(), body, "Create")
             }
             Dialog::Rename { workspace, name } => {
                 let body = div()
@@ -438,11 +398,7 @@ impl AppView {
                         workspace.path
                     ))
                     .into_any_element();
-                (
-                    format!("Archive {}?", workspace.name).into(),
-                    body,
-                    "Archive",
-                )
+                (format!("Archive {}?", workspace.name).into(), body, "Archive")
             }
         };
 
@@ -459,28 +415,23 @@ impl AppView {
             .shadow_xl()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(title),
+                div().text_size(px(14.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(title),
             )
             .child(body)
-            .children(state.error.clone().map(|error| {
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::red())
-                    .child(error)
-            }))
+            .children(
+                state
+                    .error
+                    .clone()
+                    .map(|error| div().text_size(px(12.)).text_color(theme::red()).child(error)),
+            )
             .child(
                 div()
                     .flex()
                     .justify_end()
                     .gap_2()
-                    .child(
-                        self.button("dialog-cancel", "Cancel", false, cx, |this, window, cx| {
-                            this.close_dialog(window, cx)
-                        }),
-                    )
+                    .child(self.button("dialog-cancel", "Cancel", false, cx, |this, window, cx| {
+                        this.close_dialog(window, cx)
+                    }))
                     .child(self.button(
                         "dialog-confirm",
                         if state.busy { "Working…" } else { confirm },

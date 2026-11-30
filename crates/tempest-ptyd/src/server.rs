@@ -129,11 +129,7 @@ fn random_token() -> std::io::Result<String> {
 
 /// Compare without revealing where two tokens first differ.
 fn safe_token_equal(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes()
-            .zip(b.bytes())
-            .fold(0u8, |diff, (x, y)| diff | (x ^ y))
-            == 0
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
 /// True when something accepts connections on `socket_path`.
@@ -185,17 +181,11 @@ impl HostSink for Sink {
             // The agent is gone; its history can no longer affect anything.
             let pid = record.pid as u64;
             state.hook_journal.retain(|entry| entry.pid != pid);
-            state.hook_journal_bytes = state
-                .hook_journal
-                .iter()
-                .map(|entry| entry.payload.len())
-                .sum();
+            state.hook_journal_bytes =
+                state.hook_journal.iter().map(|entry| entry.payload.len()).sum();
             state.hook_history_lost.retain(|lost| *lost != pid);
         }
-        let event = event_value(&Event::Exit {
-            id: id.to_owned(),
-            code,
-        });
+        let event = event_value(&Event::Exit { id: id.to_owned(), code });
         shared.broadcast(&mut state, &frame::encode_json(&event));
         shared.update_idle(&mut state);
     }
@@ -220,12 +210,8 @@ impl Shared {
     }
 
     fn broadcast(self: &Arc<Self>, state: &mut State, frame: &[u8]) {
-        let authed: Vec<u64> = state
-            .clients
-            .iter()
-            .filter(|(_, client)| client.authed)
-            .map(|(id, _)| *id)
-            .collect();
+        let authed: Vec<u64> =
+            state.clients.iter().filter(|(_, client)| client.authed).map(|(id, _)| *id).collect();
         for client_id in authed {
             self.send_to(state, client_id, frame.to_vec());
         }
@@ -255,21 +241,14 @@ impl Shared {
             return;
         };
         let _ = client.stream.shutdown(std::net::Shutdown::Both);
-        if state
-            .mcp_upstream
-            .as_ref()
-            .is_some_and(|(owner, _, _)| *owner == client_id)
-        {
+        if state.mcp_upstream.as_ref().is_some_and(|(owner, _, _)| *owner == client_id) {
             state.mcp_upstream = None;
         }
         let has_authed_client = state.clients.values().any(|other| other.authed);
         let kill =
             state.disconnect_policy.unwrap_or(DisconnectPolicy::Kill) == DisconnectPolicy::Kill;
         if client.authed && !has_authed_client && kill && !state.host.is_empty() {
-            eprintln!(
-                "[ptyd] last client left; stopping {} terminal(s)",
-                state.host.len()
-            );
+            eprintln!("[ptyd] last client left; stopping {} terminal(s)", state.host.len());
             let shared = self.clone();
             std::thread::spawn(move || {
                 shared.kill_all_and_wait();
@@ -291,9 +270,7 @@ impl Shared {
                     cols: terminal.cols,
                     rows: terminal.rows,
                     seq: terminal.seq,
-                    started_at: record
-                        .map(|record| record.started_at.clone())
-                        .unwrap_or_default(),
+                    started_at: record.map(|record| record.started_at.clone()).unwrap_or_default(),
                     meta: record.and_then(|record| record.meta.clone()),
                 }
             })
@@ -307,12 +284,7 @@ impl Shared {
         let mut state = self.state.lock();
         let state = &mut *state;
 
-        if let Request::Hello {
-            token,
-            on_disconnect,
-            ..
-        } = &envelope.request
-        {
+        if let Request::Hello { token, on_disconnect, .. } = &envelope.request {
             if !safe_token_equal(token, &self.token) {
                 self.respond(
                     state,
@@ -341,19 +313,8 @@ impl Shared {
             return;
         }
 
-        if !state
-            .clients
-            .get(&client_id)
-            .is_some_and(|client| client.authed)
-        {
-            self.respond(
-                state,
-                client_id,
-                rid,
-                false,
-                Some("unauthorized".into()),
-                Value::Null,
-            );
+        if !state.clients.get(&client_id).is_some_and(|client| client.authed) {
+            self.respond(state, client_id, rid, false, Some("unauthorized".into()), Value::Null);
             self.close_after_flush(state, client_id);
             return;
         }
@@ -366,23 +327,8 @@ impl Shared {
                 self.respond(state, client_id, rid, true, None, fields);
             }
 
-            Request::Spawn {
-                id,
-                command,
-                cwd,
-                env,
-                cols,
-                rows,
-                meta,
-            } => {
-                let params = SpawnParams {
-                    id: id.clone(),
-                    command,
-                    cwd,
-                    env,
-                    cols,
-                    rows,
-                };
+            Request::Spawn { id, command, cwd, env, cols, rows, meta } => {
+                let params = SpawnParams { id: id.clone(), command, cwd, env, cols, rows };
                 match state.host.spawn(params, Arc::new(Sink(self.clone()))) {
                     Ok(pid) => {
                         state.records.insert(
@@ -412,10 +358,8 @@ impl Shared {
                     return;
                 }
                 let truncated = buffered.as_ref().is_some_and(|buffered| buffered.truncated);
-                let alt_screen = state
-                    .records
-                    .get(&id)
-                    .is_some_and(|record| record.modes.alt_screen());
+                let alt_screen =
+                    state.records.get(&id).is_some_and(|record| record.modes.alt_screen());
                 if let (Some(rid), Some(buffered)) = (rid, &buffered) {
                     // A ring that has dropped its beginning no longer holds the
                     // sequences that set the terminal's modes; put them back first.
@@ -424,17 +368,9 @@ impl Shared {
                         data = record.modes.preamble();
                     }
                     data.extend_from_slice(&buffered.data);
-                    self.send_to(
-                        state,
-                        client_id,
-                        frame::encode_replay(rid, buffered.seq, &data),
-                    );
+                    self.send_to(state, client_id, frame::encode_replay(rid, buffered.seq, &data));
                 }
-                let live = state
-                    .host
-                    .list()
-                    .into_iter()
-                    .find(|terminal| terminal.id == id);
+                let live = state.host.list().into_iter().find(|terminal| terminal.id == id);
                 let fields = json!({
                     "seq": buffered.as_ref().map_or(0, |buffered| buffered.seq),
                     "running": live.is_some(),
@@ -496,11 +432,7 @@ impl Shared {
             }
 
             Request::HooksSeen { up_to } => {
-                for entry in state
-                    .hook_journal
-                    .iter_mut()
-                    .filter(|entry| entry.n <= up_to)
-                {
+                for entry in state.hook_journal.iter_mut().filter(|entry| entry.n <= up_to) {
                     entry.attended = true;
                 }
                 self.respond(state, client_id, rid, true, None, Value::Null);
@@ -577,18 +509,9 @@ impl Shared {
         // not interpret it; a returning app uses it to tell news from history.
         let attended = state.clients.values().any(|client| client.wants_hooks);
         state.hook_journal_bytes += payload.len();
-        state.hook_journal.push_back(JournalEntry {
-            n,
-            pid,
-            payload: payload.clone(),
-            attended,
-        });
+        state.hook_journal.push_back(JournalEntry { n, pid, payload: payload.clone(), attended });
 
-        if state
-            .hook_journal
-            .iter()
-            .filter(|entry| entry.pid == pid)
-            .count()
+        if state.hook_journal.iter().filter(|entry| entry.pid == pid).count()
             > MAX_HOOK_EVENTS_PER_PID
             && let Some(index) = state.hook_journal.iter().position(|entry| entry.pid == pid)
             && let Some(dropped) = state.hook_journal.remove(index)
@@ -629,12 +552,7 @@ impl Shared {
     fn kill_all_and_wait(&self) -> usize {
         let targets: Vec<(String, u32)> = {
             let mut state = self.state.lock();
-            let targets = state
-                .host
-                .list()
-                .into_iter()
-                .map(|t| (t.id, t.pid))
-                .collect();
+            let targets = state.host.list().into_iter().map(|t| (t.id, t.pid)).collect();
             state.host.kill_all();
             targets
         };
@@ -643,14 +561,7 @@ impl Shared {
         while running() > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
-        let alive: Vec<String> = self
-            .state
-            .lock()
-            .host
-            .list()
-            .into_iter()
-            .map(|t| t.id)
-            .collect();
+        let alive: Vec<String> = self.state.lock().host.list().into_iter().map(|t| t.id).collect();
         for (id, pid) in targets {
             if pid == 0 {
                 continue;
@@ -699,9 +610,7 @@ impl Shared {
             (std::mem::take(&mut state.holds_lock), backlogs)
         };
         let flushed = Instant::now() + Duration::from_secs(1);
-        while backlogs
-            .iter()
-            .any(|backlog| backlog.load(Ordering::Acquire) > 0)
+        while backlogs.iter().any(|backlog| backlog.load(Ordering::Acquire) > 0)
             && Instant::now() < flushed
         {
             std::thread::sleep(Duration::from_millis(5));
@@ -740,9 +649,7 @@ impl Daemon {
             stopped: AtomicBool::new(false),
             finished: AtomicBool::new(false),
         };
-        Ok(Self {
-            shared: Arc::new(shared),
-        })
+        Ok(Self { shared: Arc::new(shared) })
     }
 
     pub fn paths(&self) -> &DaemonPaths {
@@ -830,10 +737,7 @@ impl Daemon {
         std::fs::set_permissions(&paths.socket_path, std::fs::Permissions::from_mode(0o600))?;
         let _ = std::fs::remove_file(&paths.hook_socket_path);
         let hook_listener = UnixListener::bind(&paths.hook_socket_path)?;
-        std::fs::set_permissions(
-            &paths.hook_socket_path,
-            std::fs::Permissions::from_mode(0o600),
-        )?;
+        std::fs::set_permissions(&paths.hook_socket_path, std::fs::Permissions::from_mode(0o600))?;
 
         let info = DaemonInfo {
             pid: std::process::id(),
@@ -843,9 +747,7 @@ impl Daemon {
             socket_path: paths.socket_path.to_string_lossy().into_owned(),
             started_at: now_iso(),
         };
-        let temporary = paths
-            .info_path
-            .with_extension(format!("json.tmp-{}", std::process::id()));
+        let temporary = paths.info_path.with_extension(format!("json.tmp-{}", std::process::id()));
         let mut contents = serde_json::to_vec_pretty(&info).expect("info serializes");
         contents.push(b'\n');
         write_private(&temporary, &contents)?;
@@ -853,50 +755,44 @@ impl Daemon {
 
         {
             let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("ptyd-accept".into())
-                .spawn(move || {
-                    for stream in listener.incoming() {
-                        if shared.stopped.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if let Ok(stream) = stream {
-                            accept_client(&shared, stream);
-                        }
+            std::thread::Builder::new().name("ptyd-accept".into()).spawn(move || {
+                for stream in listener.incoming() {
+                    if shared.stopped.load(Ordering::Acquire) {
+                        break;
                     }
-                })?;
+                    if let Ok(stream) = stream {
+                        accept_client(&shared, stream);
+                    }
+                }
+            })?;
         }
         {
             let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("ptyd-hooks".into())
-                .spawn(move || {
-                    for stream in hook_listener.incoming() {
-                        if shared.stopped.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if let Ok(stream) = stream {
-                            accept_hook(&shared, stream);
-                        }
+            std::thread::Builder::new().name("ptyd-hooks".into()).spawn(move || {
+                for stream in hook_listener.incoming() {
+                    if shared.stopped.load(Ordering::Acquire) {
+                        break;
                     }
-                })?;
+                    if let Ok(stream) = stream {
+                        accept_hook(&shared, stream);
+                    }
+                }
+            })?;
         }
         {
             let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("ptyd-idle".into())
-                .spawn(move || {
-                    let tick = (shared.idle_exit / 4)
-                        .clamp(Duration::from_millis(10), Duration::from_secs(1));
-                    while !shared.stopped.load(Ordering::Acquire) {
-                        std::thread::sleep(tick);
-                        let idle_for = shared.state.lock().idle_since.map(|since| since.elapsed());
-                        if idle_for.is_some_and(|idle| idle >= shared.idle_exit) {
-                            eprintln!("[ptyd] idle; exiting");
-                            shared.stop();
-                        }
+            std::thread::Builder::new().name("ptyd-idle".into()).spawn(move || {
+                let tick =
+                    (shared.idle_exit / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
+                while !shared.stopped.load(Ordering::Acquire) {
+                    std::thread::sleep(tick);
+                    let idle_for = shared.state.lock().idle_since.map(|since| since.elapsed());
+                    if idle_for.is_some_and(|idle| idle >= shared.idle_exit) {
+                        eprintln!("[ptyd] idle; exiting");
+                        shared.stop();
                     }
-                })?;
+                }
+            })?;
         }
 
         eprintln!(
@@ -939,13 +835,8 @@ fn accept_client(shared: &Arc<Shared>, stream: UnixStream) {
         let mut state = shared.state.lock();
         state.next_client_id += 1;
         let client_id = state.next_client_id;
-        let client = Client {
-            sender,
-            backlog: backlog.clone(),
-            stream,
-            authed: false,
-            wants_hooks: false,
-        };
+        let client =
+            Client { sender, backlog: backlog.clone(), stream, authed: false, wants_hooks: false };
         state.clients.insert(client_id, client);
         shared.update_idle(&mut state);
         client_id
@@ -984,11 +875,7 @@ fn accept_client(shared: &Arc<Shared>, stream: UnixStream) {
                 match frame {
                     Frame::Input { id, data } => {
                         let mut state = shared.state.lock();
-                        if state
-                            .clients
-                            .get(&client_id)
-                            .is_some_and(|client| client.authed)
-                        {
+                        if state.clients.get(&client_id).is_some_and(|client| client.authed) {
                             state.host.write(&id, &data);
                         }
                     }
@@ -999,10 +886,8 @@ fn accept_client(shared: &Arc<Shared>, stream: UnixStream) {
                         // An op this version does not know is refused, not ignored,
                         // so a newer client learns it is talking to an older daemon.
                         None if value.get("t").and_then(Value::as_str) == Some("req") => {
-                            let rid = value
-                                .get("rid")
-                                .and_then(Value::as_u64)
-                                .map(|rid| rid as u32);
+                            let rid =
+                                value.get("rid").and_then(Value::as_u64).map(|rid| rid as u32);
                             let op = value.get("op").and_then(Value::as_str).unwrap_or("?");
                             let error = format!("unknown op {op}");
                             let mut state = shared.state.lock();

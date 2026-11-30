@@ -14,9 +14,7 @@ use tempest_ptyd::server::{DEFAULT_IDLE_EXIT, Daemon, DaemonOptions};
 fn arg(name: &str) -> Option<String> {
     let flag = format!("--{name}");
     let args: Vec<String> = std::env::args().collect();
-    args.iter()
-        .position(|arg| *arg == flag)
-        .and_then(|index| args.get(index + 1).cloned())
+    args.iter().position(|arg| *arg == flag).and_then(|index| args.get(index + 1).cloned())
 }
 
 fn main() {

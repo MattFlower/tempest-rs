@@ -108,11 +108,7 @@ pub struct Pane {
 impl Pane {
     pub fn new(tab: Option<PaneTab>) -> Self {
         let selected_tab_id = tab.as_ref().map(|tab| tab.id.clone());
-        Self {
-            id: new_id(),
-            tabs: tab.into_iter().collect(),
-            selected_tab_id,
-        }
+        Self { id: new_id(), tabs: tab.into_iter().collect(), selected_tab_id }
     }
 
     pub fn selected_tab(&self) -> Option<&PaneTab> {
@@ -124,11 +120,7 @@ impl Pane {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaneNode {
     Leaf(Pane),
-    Split {
-        id: String,
-        children: Vec<PaneNode>,
-        ratios: Vec<f64>,
-    },
+    Split { id: String, children: Vec<PaneNode>, ratios: Vec<f64> },
 }
 
 /// The narrowest a pane can be dragged, as a share of its split.
@@ -142,11 +134,7 @@ impl PaneNode {
     /// A split with the given ratios, or even ones.
     pub fn split(children: Vec<PaneNode>, ratios: Option<Vec<f64>>) -> PaneNode {
         let ratios = ratios.unwrap_or_else(|| even_ratios(children.len()));
-        PaneNode::Split {
-            id: new_id(),
-            children,
-            ratios,
-        }
+        PaneNode::Split { id: new_id(), children, ratios }
     }
 
     pub fn all_panes(&self) -> Vec<&Pane> {
@@ -163,9 +151,7 @@ impl PaneNode {
     }
 
     pub fn find_pane_by_tab_id(&self, tab_id: &str) -> Option<&Pane> {
-        self.all_panes()
-            .into_iter()
-            .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+        self.all_panes().into_iter().find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
     }
 
     /// Insert `new_pane` next to the pane `anchor_id`: as a sibling if the
@@ -175,23 +161,12 @@ impl PaneNode {
         let leaf = || PaneNode::Leaf(new_pane.clone());
         match self {
             PaneNode::Leaf(pane) if pane.id == anchor_id => {
-                let children = if after {
-                    vec![self.clone(), leaf()]
-                } else {
-                    vec![leaf(), self.clone()]
-                };
-                PaneNode::Split {
-                    id: new_id(),
-                    children,
-                    ratios: vec![0.5, 0.5],
-                }
+                let children =
+                    if after { vec![self.clone(), leaf()] } else { vec![leaf(), self.clone()] };
+                PaneNode::Split { id: new_id(), children, ratios: vec![0.5, 0.5] }
             }
             PaneNode::Leaf(_) => self.clone(),
-            PaneNode::Split {
-                id,
-                children,
-                ratios,
-            } => {
+            PaneNode::Split { id, children, ratios } => {
                 let direct = children
                     .iter()
                     .position(|child| matches!(child, PaneNode::Leaf(p) if p.id == anchor_id));
@@ -200,11 +175,7 @@ impl PaneNode {
                         let mut children = children.clone();
                         children.insert(index + after as usize, leaf());
                         let ratios = even_ratios(children.len());
-                        PaneNode::Split {
-                            id: id.clone(),
-                            children,
-                            ratios,
-                        }
+                        PaneNode::Split { id: id.clone(), children, ratios }
                     }
                     None => PaneNode::Split {
                         id: id.clone(),
@@ -232,15 +203,9 @@ impl PaneNode {
     pub fn removing_pane(&self, pane_id: &str) -> Option<PaneNode> {
         match self {
             PaneNode::Leaf(pane) => (pane.id != pane_id).then(|| self.clone()),
-            PaneNode::Split {
-                id,
-                children,
-                ratios,
-            } => {
-                let mut remaining: Vec<PaneNode> = children
-                    .iter()
-                    .filter_map(|child| child.removing_pane(pane_id))
-                    .collect();
+            PaneNode::Split { id, children, ratios } => {
+                let mut remaining: Vec<PaneNode> =
+                    children.iter().filter_map(|child| child.removing_pane(pane_id)).collect();
                 match remaining.len() {
                     0 => None,
                     1 => remaining.pop(),
@@ -251,11 +216,7 @@ impl PaneNode {
                         } else {
                             even_ratios(count)
                         };
-                        Some(PaneNode::Split {
-                            id: id.clone(),
-                            children: remaining,
-                            ratios,
-                        })
+                        Some(PaneNode::Split { id: id.clone(), children: remaining, ratios })
                     }
                 }
             }
@@ -266,11 +227,7 @@ impl PaneNode {
         match self {
             PaneNode::Leaf(pane) if pane.id == pane_id => PaneNode::Leaf(transform(pane)),
             PaneNode::Leaf(_) => self.clone(),
-            PaneNode::Split {
-                id,
-                children,
-                ratios,
-            } => PaneNode::Split {
+            PaneNode::Split { id, children, ratios } => PaneNode::Split {
                 id: id.clone(),
                 children: children
                     .iter()
@@ -302,23 +259,12 @@ impl PaneNode {
             let mut tabs = tabs;
             let index = at_index.unwrap_or(tabs.len()).min(tabs.len());
             tabs.insert(index, tab.clone());
-            Pane {
-                id: pane.id.clone(),
-                tabs,
-                selected_tab_id: Some(tab.id.clone()),
-            }
+            Pane { id: pane.id.clone(), tabs, selected_tab_id: Some(tab.id.clone()) }
         };
 
         if from_pane_id == to_pane_id {
             return self.updating_pane(from_pane_id, &|pane| {
-                insert(
-                    pane,
-                    pane.tabs
-                        .iter()
-                        .filter(|t| t.id != tab_id)
-                        .cloned()
-                        .collect(),
-                )
+                insert(pane, pane.tabs.iter().filter(|t| t.id != tab_id).cloned().collect())
             });
         }
         if self.find_pane(to_pane_id).is_none() {
@@ -330,22 +276,13 @@ impl PaneNode {
             return added.removing_pane(from_pane_id).unwrap_or(added);
         }
         added.updating_pane(from_pane_id, &|pane| {
-            let tabs: Vec<PaneTab> = pane
-                .tabs
-                .iter()
-                .filter(|t| t.id != tab_id)
-                .cloned()
-                .collect();
+            let tabs: Vec<PaneTab> = pane.tabs.iter().filter(|t| t.id != tab_id).cloned().collect();
             let selected_tab_id = if pane.selected_tab_id.as_deref() == Some(tab_id) {
                 tabs.last().map(|tab| tab.id.clone())
             } else {
                 pane.selected_tab_id.clone()
             };
-            Pane {
-                id: pane.id.clone(),
-                tabs,
-                selected_tab_id,
-            }
+            Pane { id: pane.id.clone(), tabs, selected_tab_id }
         })
     }
 
@@ -354,9 +291,9 @@ impl PaneNode {
         match self {
             PaneNode::Leaf(_) => None,
             PaneNode::Split { id, ratios, .. } if id == split_id => Some(ratios),
-            PaneNode::Split { children, .. } => children
-                .iter()
-                .find_map(|child| child.split_ratios(split_id)),
+            PaneNode::Split { children, .. } => {
+                children.iter().find_map(|child| child.split_ratios(split_id))
+            }
         }
     }
 
@@ -398,21 +335,13 @@ impl PaneNode {
     pub fn with_ratios(&self, split_id: &str, new_ratios: &[f64]) -> PaneNode {
         match self {
             PaneNode::Leaf(_) => self.clone(),
-            PaneNode::Split {
-                id,
-                children,
-                ratios,
-            } => PaneNode::Split {
+            PaneNode::Split { id, children, ratios } => PaneNode::Split {
                 id: id.clone(),
                 children: children
                     .iter()
                     .map(|child| child.with_ratios(split_id, new_ratios))
                     .collect(),
-                ratios: if id == split_id {
-                    new_ratios.to_vec()
-                } else {
-                    ratios.clone()
-                },
+                ratios: if id == split_id { new_ratios.to_vec() } else { ratios.clone() },
             },
         }
     }
@@ -436,45 +365,20 @@ pub const DEFAULT_PANE_OPTIONS: [DefaultPaneOption; 9] = {
         description: &'static str,
         tab_label: &'static str,
     ) -> DefaultPaneOption {
-        DefaultPaneOption {
-            kind,
-            label,
-            description,
-            tab_label,
-        }
+        DefaultPaneOption { kind, label, description, tab_label }
     }
     [
-        option(
-            PaneTabKind::Claude,
-            "Claude",
-            "Start Claude Code in the workspace.",
-            "Claude",
-        ),
+        option(PaneTabKind::Claude, "Claude", "Start Claude Code in the workspace.", "Claude"),
         option(PaneTabKind::Pi, "Pi", "Start Pi in the workspace.", "Pi"),
-        option(
-            PaneTabKind::Codex,
-            "Codex",
-            "Start Codex in the workspace.",
-            "Codex",
-        ),
+        option(PaneTabKind::Codex, "Codex", "Start Codex in the workspace.", "Codex"),
         option(
             PaneTabKind::Antigravity,
             "Antigravity",
             "Start Antigravity (agy) in the workspace.",
             "Antigravity",
         ),
-        option(
-            PaneTabKind::Shell,
-            "Terminal",
-            "Start a regular shell terminal.",
-            "Shell",
-        ),
-        option(
-            PaneTabKind::Browser,
-            "Browser",
-            "Open a browser pane.",
-            "Browser",
-        ),
+        option(PaneTabKind::Shell, "Terminal", "Start a regular shell terminal.", "Shell"),
+        option(PaneTabKind::Browser, "Browser", "Open a browser pane.", "Browser"),
         option(
             PaneTabKind::HistoryViewer,
             "Chat History",
@@ -487,12 +391,7 @@ pub const DEFAULT_PANE_OPTIONS: [DefaultPaneOption; 9] = {
             "Open the pull request code review view.",
             "Code Review",
         ),
-        option(
-            PaneTabKind::KeymapHelp,
-            "Keymap",
-            "Open the keymap reference.",
-            "Keymap",
-        ),
+        option(PaneTabKind::KeymapHelp, "Keymap", "Open the keymap reference.", "Keymap"),
     ]
 };
 
@@ -583,10 +482,7 @@ pub struct PaneTabState {
 /// Read tabs one by one so a single unreadable tab does not lose the pane.
 fn lenient_tabs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<PaneTabState>, D::Error> {
     let raw = Vec::<Value>::deserialize(deserializer)?;
-    Ok(raw
-        .into_iter()
-        .filter_map(|tab| serde_json::from_value(tab).ok())
-        .collect())
+    Ok(raw.into_iter().filter_map(|tab| serde_json::from_value(tab).ok()).collect())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -601,13 +497,8 @@ pub struct PaneState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum PaneNodeState {
-    Leaf {
-        pane: PaneState,
-    },
-    Split {
-        children: Vec<PaneNodeState>,
-        ratios: Vec<f64>,
-    },
+    Leaf { pane: PaneState },
+    Split { children: Vec<PaneNodeState>, ratios: Vec<f64> },
 }
 
 impl PaneNodeState {
@@ -625,9 +516,9 @@ impl PaneNodeState {
     pub fn for_each_tab_mut(&mut self, update: &mut dyn FnMut(&mut PaneTabState)) {
         match self {
             PaneNodeState::Leaf { pane } => pane.tabs.iter_mut().for_each(update),
-            PaneNodeState::Split { children, .. } => children
-                .iter_mut()
-                .for_each(|child| child.for_each_tab_mut(update)),
+            PaneNodeState::Split { children, .. } => {
+                children.iter_mut().for_each(|child| child.for_each_tab_mut(update))
+            }
         }
     }
 }
@@ -678,16 +569,9 @@ impl PaneNode {
                     .iter()
                     .position(|tab| Some(&tab.id) == pane.selected_tab_id.as_ref())
                     .unwrap_or(0);
-                PaneNodeState::Leaf {
-                    pane: PaneState {
-                        tabs,
-                        selected_tab_index,
-                    },
-                }
+                PaneNodeState::Leaf { pane: PaneState { tabs, selected_tab_index } }
             }
-            PaneNode::Split {
-                children, ratios, ..
-            } => PaneNodeState::Split {
+            PaneNode::Split { children, ratios, .. } => PaneNodeState::Split {
                 children: children.iter().map(PaneNode::to_state).collect(),
                 ratios: ratios.clone(),
             },
@@ -724,11 +608,8 @@ impl PaneNode {
                         if tab.needs_terminal() {
                             let live = saved.live == Some(true) && saved.terminal_id.is_some();
                             tab.reattach = live;
-                            tab.terminal_id = if live {
-                                saved.terminal_id.clone()
-                            } else {
-                                Some(new_id())
-                            };
+                            tab.terminal_id =
+                                if live { saved.terminal_id.clone() } else { Some(new_id()) };
                         }
                         Some(tab)
                     })
@@ -737,11 +618,7 @@ impl PaneNode {
                     .get(pane.selected_tab_index)
                     .or_else(|| tabs.first())
                     .map(|tab| tab.id.clone());
-                PaneNode::Leaf(Pane {
-                    id: new_id(),
-                    tabs,
-                    selected_tab_id,
-                })
+                PaneNode::Leaf(Pane { id: new_id(), tabs, selected_tab_id })
             }
             PaneNodeState::Split { children, ratios } => PaneNode::Split {
                 id: new_id(),
@@ -758,16 +635,10 @@ mod tests {
     use serde_json::json;
 
     fn pane(labels: &[&str]) -> Pane {
-        let tabs: Vec<PaneTab> = labels
-            .iter()
-            .map(|label| PaneTab::new(PaneTabKind::Shell, *label))
-            .collect();
+        let tabs: Vec<PaneTab> =
+            labels.iter().map(|label| PaneTab::new(PaneTabKind::Shell, *label)).collect();
         let selected_tab_id = tabs.first().map(|tab| tab.id.clone());
-        Pane {
-            id: new_id(),
-            tabs,
-            selected_tab_id,
-        }
+        Pane { id: new_id(), tabs, selected_tab_id }
     }
 
     fn labels(pane: &Pane) -> Vec<&str> {
@@ -775,10 +646,7 @@ mod tests {
     }
 
     fn pane_order(node: &PaneNode) -> Vec<&str> {
-        node.all_panes()
-            .into_iter()
-            .map(|pane| pane.tabs[0].label.as_str())
-            .collect()
+        node.all_panes().into_iter().map(|pane| pane.tabs[0].label.as_str()).collect()
     }
 
     fn leaf_state(tabs: Value) -> PaneNodeState {
@@ -858,10 +726,7 @@ mod tests {
         assert!(tabs[3].terminal_id.is_some(), "a terminal editor does");
 
         let saved = serde_json::to_value(node.to_state()).unwrap();
-        assert_eq!(
-            saved["pane"]["tabs"][0]["markdownViewerState"]["filePath"],
-            "/n.md"
-        );
+        assert_eq!(saved["pane"]["tabs"][0]["markdownViewerState"]["filePath"], "/n.md");
         assert_eq!(saved["pane"]["tabs"][1]["sessionID"], "lower");
         assert_eq!(saved["pane"]["tabs"][1]["browserURL"], "https://a.test");
         assert_eq!(saved["pane"]["tabs"][2]["editorType"], "monaco");
@@ -905,44 +770,25 @@ mod tests {
 
         let three = two.adding_pane(&c, &a.id);
         assert_eq!(pane_order(&three), ["a", "c", "b"]);
-        let PaneNode::Split {
-            children, ratios, ..
-        } = &three
-        else {
-            panic!()
-        };
+        let PaneNode::Split { children, ratios, .. } = &three else { panic!() };
         assert_eq!(children.len(), 3, "a sibling, not a nested split");
         assert!(ratios.iter().all(|ratio| (ratio - 1. / 3.).abs() < 1e-9));
 
-        assert_eq!(
-            pane_order(&two.adding_pane_before(&c, &a.id)),
-            ["c", "a", "b"]
-        );
+        assert_eq!(pane_order(&two.adding_pane_before(&c, &a.id)), ["c", "a", "b"]);
         assert_eq!(root.adding_pane(&b, "missing"), root);
     }
 
     #[test]
     fn removing_a_pane_collapses_single_child_splits() {
         let (a, b, c) = (pane(&["a"]), pane(&["b"]), pane(&["c"]));
-        let inner = PaneNode::split(
-            vec![PaneNode::Leaf(b.clone()), PaneNode::Leaf(c.clone())],
-            None,
-        );
+        let inner =
+            PaneNode::split(vec![PaneNode::Leaf(b.clone()), PaneNode::Leaf(c.clone())], None);
         let root = PaneNode::split(vec![PaneNode::Leaf(a.clone()), inner], Some(vec![0.2, 0.8]));
 
         let without_c = root.removing_pane(&c.id).unwrap();
         assert_eq!(pane_order(&without_c), ["a", "b"]);
-        let PaneNode::Split {
-            children, ratios, ..
-        } = &without_c
-        else {
-            panic!()
-        };
-        assert!(
-            children
-                .iter()
-                .all(|child| matches!(child, PaneNode::Leaf(_)))
-        );
+        let PaneNode::Split { children, ratios, .. } = &without_c else { panic!() };
+        assert!(children.iter().all(|child| matches!(child, PaneNode::Leaf(_))));
         assert_eq!(ratios, &[0.2, 0.8], "the outer split kept its ratios");
 
         let only_inner = root.removing_pane(&a.id).unwrap();
@@ -953,10 +799,8 @@ mod tests {
     #[test]
     fn moving_a_tab_between_panes_selects_it_and_removes_an_emptied_pane() {
         let (a, b) = (pane(&["a1", "a2"]), pane(&["b1"]));
-        let root = PaneNode::split(
-            vec![PaneNode::Leaf(a.clone()), PaneNode::Leaf(b.clone())],
-            None,
-        );
+        let root =
+            PaneNode::split(vec![PaneNode::Leaf(a.clone()), PaneNode::Leaf(b.clone())], None);
 
         let moved = root.moving_tab(&a.tabs[0].id, &a.id, &b.id, Some(0));
         let to = moved.find_pane(&b.id).unwrap();
@@ -982,36 +826,21 @@ mod tests {
         let a = pane(&["one", "two", "three"]);
         let root = PaneNode::Leaf(a.clone());
         let last = root.moving_tab(&a.tabs[0].id, &a.id, &a.id, None);
-        assert_eq!(
-            labels(last.find_pane(&a.id).unwrap()),
-            ["two", "three", "one"]
-        );
+        assert_eq!(labels(last.find_pane(&a.id).unwrap()), ["two", "three", "one"]);
         let middle = root.moving_tab(&a.tabs[2].id, &a.id, &a.id, Some(1));
-        assert_eq!(
-            labels(middle.find_pane(&a.id).unwrap()),
-            ["one", "three", "two"]
-        );
+        assert_eq!(labels(middle.find_pane(&a.id).unwrap()), ["one", "three", "two"]);
         let clamped = root.moving_tab(&a.tabs[0].id, &a.id, &a.id, Some(99));
-        assert_eq!(
-            labels(clamped.find_pane(&a.id).unwrap()),
-            ["two", "three", "one"]
-        );
+        assert_eq!(labels(clamped.find_pane(&a.id).unwrap()), ["two", "three", "one"]);
     }
 
     #[test]
     fn ratios_are_set_on_the_named_split_only() {
-        let inner = PaneNode::split(
-            vec![PaneNode::Leaf(pane(&["b"])), PaneNode::Leaf(pane(&["c"]))],
-            None,
-        );
-        let PaneNode::Split { id: inner_id, .. } = &inner else {
-            panic!()
-        };
+        let inner =
+            PaneNode::split(vec![PaneNode::Leaf(pane(&["b"])), PaneNode::Leaf(pane(&["c"]))], None);
+        let PaneNode::Split { id: inner_id, .. } = &inner else { panic!() };
         let inner_id = inner_id.clone();
         let root = PaneNode::split(vec![PaneNode::Leaf(pane(&["a"])), inner], None);
-        let PaneNode::Split {
-            children, ratios, ..
-        } = root.with_ratios(&inner_id, &[0.9, 0.1])
+        let PaneNode::Split { children, ratios, .. } = root.with_ratios(&inner_id, &[0.9, 0.1])
         else {
             panic!()
         };
@@ -1029,44 +858,24 @@ mod tests {
             ],
             Some(vec![0.25, 0.25, 0.5]),
         );
-        let PaneNode::Split { id, .. } = &root else {
-            panic!()
-        };
+        let PaneNode::Split { id, .. } = &root else { panic!() };
         let ratios = |node: &PaneNode| node.split_ratios(id).unwrap().to_vec();
         let close = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
 
-        assert!(close(
-            &ratios(&root.dragging_divider(id, 0, 0.1)),
-            &[0.35, 0.15, 0.5]
-        ));
-        assert!(close(
-            &ratios(&root.dragging_divider(id, 1, -0.1)),
-            &[0.25, 0.15, 0.6]
-        ));
+        assert!(close(&ratios(&root.dragging_divider(id, 0, 0.1)), &[0.35, 0.15, 0.5]));
+        assert!(close(&ratios(&root.dragging_divider(id, 1, -0.1)), &[0.25, 0.15, 0.6]));
         // Dragging too far stops at the minimum width, and the sum is kept.
-        assert!(close(
-            &ratios(&root.dragging_divider(id, 0, 0.9)),
-            &[0.45, 0.05, 0.5]
-        ));
-        assert!(close(
-            &ratios(&root.dragging_divider(id, 0, -0.9)),
-            &[0.05, 0.45, 0.5]
-        ));
+        assert!(close(&ratios(&root.dragging_divider(id, 0, 0.9)), &[0.45, 0.05, 0.5]));
+        assert!(close(&ratios(&root.dragging_divider(id, 0, -0.9)), &[0.05, 0.45, 0.5]));
         assert_eq!(root.dragging_divider(id, 2, 0.1), root);
         assert_eq!(root.dragging_divider("missing", 0, 0.1), root);
-        assert!(close(
-            &ratios(&root.resetting_ratios()),
-            &[1. / 3., 1. / 3., 1. / 3.]
-        ));
+        assert!(close(&ratios(&root.resetting_ratios()), &[1. / 3., 1. / 3., 1. / 3.]));
     }
 
     #[test]
     fn default_workspace_tabs() {
         let claude = default_workspace_tab(None);
-        assert_eq!(
-            (claude.kind, claude.label.as_str()),
-            (PaneTabKind::Claude, "Claude")
-        );
+        assert_eq!((claude.kind, claude.label.as_str()), (PaneTabKind::Claude, "Claude"));
         assert!(claude.terminal_id.is_some());
 
         let browser = default_workspace_tab(Some(PaneTabKind::Browser));
@@ -1074,14 +883,8 @@ mod tests {
         assert_eq!(browser.terminal_id, None);
 
         // Not offered as a default, so it falls back to Claude.
-        assert_eq!(
-            default_pane_option(Some(PaneTabKind::Editor)).kind,
-            PaneTabKind::Claude
-        );
-        assert_eq!(
-            default_pane_option(Some(PaneTabKind::PrDashboard)).tab_label,
-            "Code Review"
-        );
+        assert_eq!(default_pane_option(Some(PaneTabKind::Editor)).kind, PaneTabKind::Claude);
+        assert_eq!(default_pane_option(Some(PaneTabKind::PrDashboard)).tab_label, "Code Review");
         let kinds: Vec<_> = DEFAULT_PANE_OPTIONS.iter().map(|o| o.kind).collect();
         assert_eq!(kinds, PaneTabKind::DEFAULT_WORKSPACE_KINDS);
     }

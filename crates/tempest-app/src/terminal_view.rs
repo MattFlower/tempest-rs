@@ -203,10 +203,8 @@ impl TerminalView {
         }
         // Plain typing is left alone here: it arrives as text through the
         // input handler, which is also how composed characters arrive.
-        let named = matches!(
-            keystroke.key.as_str(),
-            "enter" | "tab" | "backspace" | "escape" | "delete"
-        );
+        let named =
+            matches!(keystroke.key.as_str(), "enter" | "tab" | "backspace" | "escape" | "delete");
         if !modifiers.control && !modifiers.alt && !named && keystroke.key_char.is_some() {
             return;
         }
@@ -235,11 +233,7 @@ impl TerminalView {
         };
         let x = f32::from(position.x - layout.origin.x) / f32::from(layout.cell_width);
         let y = f32::from(position.y - layout.origin.y) / f32::from(layout.line_height);
-        Cell {
-            row: y.max(0.) as u16,
-            col: x.max(0.) as u16,
-            right_half: x.max(0.).fract() >= 0.5,
-        }
+        Cell { row: y.max(0.) as u16, col: x.max(0.) as u16, right_half: x.max(0.).fract() >= 0.5 }
     }
 
     fn mods(modifiers: Modifiers) -> Mods {
@@ -302,11 +296,7 @@ impl TerminalView {
         let cell = self.cell_at(event.position);
         if self.last_reported_cell != Some((cell.row, cell.col)) {
             self.last_reported_cell = Some((cell.row, cell.col));
-            self.report(
-                MouseKind::Move(self.reported_button),
-                event.position,
-                event.modifiers,
-            );
+            self.report(MouseKind::Move(self.reported_button), event.position, event.modifiers);
         }
     }
 
@@ -325,10 +315,7 @@ impl TerminalView {
     }
 
     fn scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let line_height = self
-            .layout
-            .get()
-            .map_or(px(17.), |layout| layout.line_height);
+        let line_height = self.layout.get().map_or(px(17.), |layout| layout.line_height);
         let lines = match event.delta {
             ScrollDelta::Lines(lines) => lines.y,
             ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / f32::from(line_height),
@@ -338,10 +325,7 @@ impl TerminalView {
         let whole = self.scroll_remainder.trunc();
         self.scroll_remainder -= whole;
         let cell = self.cell_at(event.position);
-        if self
-            .terminal
-            .wheel(whole as i32, cell, Self::mods(event.modifiers))
-        {
+        if self.terminal.wheel(whole as i32, cell, Self::mods(event.modifiers)) {
             cx.notify();
         }
     }
@@ -352,16 +336,10 @@ fn terminal_font_family(cx: &App) -> SharedString {
     static FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
     let family = FAMILY.get_or_init(|| {
         let installed = cx.text_system().all_font_names();
-        [
-            "MesloLGS Nerd Font",
-            "SF Mono",
-            "Menlo",
-            "Monaco",
-            "Courier New",
-        ]
-        .into_iter()
-        .find(|family| installed.iter().any(|name| name == family))
-        .unwrap_or("Menlo")
+        ["MesloLGS Nerd Font", "SF Mono", "Menlo", "Monaco", "Courier New"]
+            .into_iter()
+            .find(|family| installed.iter().any(|name| name == family))
+            .unwrap_or("Menlo")
     });
     SharedString::from(*family)
 }
@@ -398,9 +376,8 @@ impl Render for TerminalView {
                 let started = Instant::now();
                 let text_system = window.text_system().clone();
                 let font_id = text_system.resolve_font(&base_font);
-                let cell_width = text_system
-                    .em_advance(font_id, font_size)
-                    .unwrap_or(font_size * 0.6);
+                let cell_width =
+                    text_system.em_advance(font_id, font_size).unwrap_or(font_size * 0.6);
                 let line_height = (font_size * 1.2).round();
 
                 let cols = (bounds.size.width / cell_width).floor().max(2.) as u16;
@@ -412,11 +389,7 @@ impl Render for TerminalView {
                     cell_height: f32::from(line_height) as u16,
                 });
 
-                layout.set(Some(GridLayout {
-                    origin: bounds.origin,
-                    cell_width,
-                    line_height,
-                }));
+                layout.set(Some(GridLayout { origin: bounds.origin, cell_width, line_height }));
 
                 let snapshot = terminal.snapshot();
                 let lines = snapshot
@@ -441,10 +414,9 @@ impl Render for TerminalView {
                                 color: None,
                                 wavy: false,
                             }),
-                            strikethrough: style.strikethrough.then(|| StrikethroughStyle {
-                                thickness: px(1.),
-                                color: None,
-                            }),
+                            strikethrough: style
+                                .strikethrough
+                                .then(|| StrikethroughStyle { thickness: px(1.), color: None }),
                         };
                         let line = text_system.shape_line(
                             SharedString::from(run.text.clone()),
@@ -455,22 +427,10 @@ impl Render for TerminalView {
                         (run.row, run.col, line)
                     })
                     .collect();
-                Frame {
-                    snapshot,
-                    lines,
-                    cell_width,
-                    line_height,
-                    started,
-                }
+                Frame { snapshot, lines, cell_width, line_height, started }
             },
             move |bounds: Bounds<Pixels>, frame: Frame, window: &mut Window, cx: &mut App| {
-                let Frame {
-                    snapshot,
-                    lines,
-                    cell_width,
-                    line_height,
-                    started,
-                } = frame;
+                let Frame { snapshot, lines, cell_width, line_height, started } = frame;
                 let cell_origin = |row: u16, col: u16| {
                     point(
                         bounds.origin.x + cell_width * col as f32,
@@ -486,10 +446,7 @@ impl Render for TerminalView {
                 }
                 window.handle_input(&focus, ElementInputHandler::new(bounds, this.clone()), cx);
                 cursor_bounds.set(snapshot.cursor.map(|cursor| {
-                    Bounds::new(
-                        cell_origin(cursor.row, cursor.col),
-                        size(cell_width, line_height),
-                    )
+                    Bounds::new(cell_origin(cursor.row, cursor.col), size(cell_width, line_height))
                 }));
                 if let Some(rect) = cursor_bounds.get() {
                     window.paint_quad(fill(
@@ -583,10 +540,7 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        Some(UTF16Selection {
-            range: 0..0,
-            reversed: false,
-        })
+        Some(UTF16Selection { range: 0..0, reversed: false })
     }
 
     fn marked_text_range(
@@ -663,11 +617,7 @@ mod tests {
     /// control characters made visible, in a focused test window.
     fn cat_terminal(
         cx: &mut TestAppContext,
-    ) -> (
-        Terminal,
-        gpui_kit::Entity<TerminalView>,
-        &mut VisualTestContext,
-    ) {
+    ) -> (Terminal, gpui_kit::Entity<TerminalView>, &mut VisualTestContext) {
         cx.executor().allow_parking();
         let options = SpawnOptions {
             command: vec!["/bin/sh".into(), "-c".into(), "stty -echo; cat -v".into()],
@@ -692,10 +642,7 @@ mod tests {
             if text.iter().any(|run| run.contains(needle)) {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "never saw {needle:?} in {text:?}"
-            );
+            assert!(Instant::now() < deadline, "never saw {needle:?} in {text:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }

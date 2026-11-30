@@ -102,15 +102,9 @@ impl PtyHost {
             return Err("command is empty".to_owned());
         };
 
-        let size = PtySize {
-            rows: params.rows,
-            cols: params.cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        };
-        let pair = native_pty_system()
-            .openpty(size)
-            .map_err(|error| error.to_string())?;
+        let size =
+            PtySize { rows: params.rows, cols: params.cols, pixel_width: 0, pixel_height: 0 };
+        let pair = native_pty_system().openpty(size).map_err(|error| error.to_string())?;
         let mut command = CommandBuilder::new(program);
         command.args(args);
         command.env_clear();
@@ -118,20 +112,11 @@ impl PtyHost {
             command.env(key, value);
         }
         command.cwd(&params.cwd);
-        let mut child = pair
-            .slave
-            .spawn_command(command)
-            .map_err(|error| error.to_string())?;
+        let mut child = pair.slave.spawn_command(command).map_err(|error| error.to_string())?;
         drop(pair.slave);
         let pid = child.process_id().unwrap_or(0);
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|error| error.to_string())?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|error| error.to_string())?;
+        let mut reader = pair.master.try_clone_reader().map_err(|error| error.to_string())?;
+        let writer = pair.master.take_writer().map_err(|error| error.to_string())?;
         let killer = child.clone_killer();
 
         self.next_generation += 1;
@@ -174,10 +159,7 @@ impl PtyHost {
         std::thread::Builder::new()
             .name("pty-wait".into())
             .spawn(move || {
-                let code = child
-                    .wait()
-                    .map(|status| status.exit_code() as i32)
-                    .unwrap_or(-1);
+                let code = child.wait().map(|status| status.exit_code() as i32).unwrap_or(-1);
                 // Let the last output through first. A background child may
                 // keep the PTY open, so this cannot wait for ever.
                 let _ = wait_for_drain.recv_timeout(DRAIN_GRACE);
@@ -202,21 +184,14 @@ impl PtyHost {
         let seq = self.seq.entry(id.to_owned()).or_insert(0);
         *seq = seq.wrapping_add(1);
         let seq = *seq;
-        self.rings
-            .entry(id.to_owned())
-            .or_default()
-            .append(data.to_vec(), seq);
+        self.rings.entry(id.to_owned()).or_default().append(data.to_vec(), seq);
         Some(seq)
     }
 
     /// Forget an exited terminal, keeping its ring and code for a while.
     /// False for a stale exit from an earlier holder of the id.
     pub fn record_exit(&mut self, id: &str, generation: u64, code: i32) -> bool {
-        if self
-            .terminals
-            .get(id)
-            .is_none_or(|instance| instance.generation != generation)
-        {
+        if self.terminals.get(id).is_none_or(|instance| instance.generation != generation) {
             return false;
         }
         self.terminals.remove(id);
@@ -261,21 +236,13 @@ impl PtyHost {
 
     pub fn write(&mut self, id: &str, data: &[u8]) {
         if let Some(instance) = self.terminals.get_mut(id) {
-            let _ = instance
-                .writer
-                .write_all(data)
-                .and_then(|()| instance.writer.flush());
+            let _ = instance.writer.write_all(data).and_then(|()| instance.writer.flush());
         }
     }
 
     pub fn resize(&mut self, id: &str, cols: u16, rows: u16) {
         if let Some(instance) = self.terminals.get_mut(id) {
-            let size = PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            };
+            let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
             if instance.master.resize(size).is_ok() {
                 instance.cols = cols;
                 instance.rows = rows;
@@ -400,10 +367,7 @@ mod tests {
         let pid = harness
             .host
             .lock()
-            .spawn(
-                params("a", "echo \"$MARK home=${HOME:-unset}\"; exit 7"),
-                harness.clone(),
-            )
+            .spawn(params("a", "echo \"$MARK home=${HOME:-unset}\"; exit 7"), harness.clone())
             .unwrap();
         assert!(pid > 0);
         until("exit", || !harness.exits.lock().is_empty());
@@ -416,12 +380,7 @@ mod tests {
         // The ring outlives the process for late attachers.
         let buffered = host.buffered_output("a").unwrap();
         assert!(String::from_utf8_lossy(&buffered.data).contains("from-env"));
-        let seqs: Vec<u32> = harness
-            .output
-            .lock()
-            .iter()
-            .map(|(_, seq, _)| *seq)
-            .collect();
+        let seqs: Vec<u32> = harness.output.lock().iter().map(|(_, seq, _)| *seq).collect();
         assert_eq!(
             seqs,
             (1..=seqs.len() as u32).collect::<Vec<_>>(),
@@ -433,24 +392,15 @@ mod tests {
     #[test]
     fn input_resize_and_kill() {
         let harness = Arc::new(Harness::default());
-        harness
-            .host
-            .lock()
-            .spawn(params("a", "stty -echo; cat"), harness.clone())
-            .unwrap();
-        until("the terminal to start", || {
-            harness.host.lock().is_running("a")
-        });
+        harness.host.lock().spawn(params("a", "stty -echo; cat"), harness.clone()).unwrap();
+        until("the terminal to start", || harness.host.lock().is_running("a"));
         std::thread::sleep(Duration::from_millis(100));
         harness.host.lock().write("a", b"typed\n");
         until("the echo", || text(&harness, "a").contains("typed"));
 
         harness.host.lock().resize("a", 132, 50);
         let listed = harness.host.lock().list();
-        assert_eq!(
-            (listed[0].cols, listed[0].rows, listed[0].id.as_str()),
-            (132, 50, "a")
-        );
+        assert_eq!((listed[0].cols, listed[0].rows, listed[0].id.as_str()), (132, 50, "a"));
         assert!(listed[0].seq >= 1);
 
         harness.host.lock().kill("a");
@@ -464,22 +414,13 @@ mod tests {
         let harness = Arc::new(Harness::default());
         let spawn = |p: SpawnParams| harness.host.lock().spawn(p, harness.clone());
         spawn(params("a", "sleep 5")).unwrap();
-        assert_eq!(
-            spawn(params("a", "sleep 5")),
-            Err("Terminal a already exists".into())
-        );
+        assert_eq!(spawn(params("a", "sleep 5")), Err("Terminal a already exists".into()));
         let mut missing = params("b", "true");
         missing.cwd = "/definitely/not/here".into();
-        assert_eq!(
-            spawn(missing),
-            Err("cwd does not exist: /definitely/not/here".into())
-        );
+        assert_eq!(spawn(missing), Err("cwd does not exist: /definitely/not/here".into()));
         let mut file = params("c", "true");
         file.cwd = "/etc/hosts".into();
-        assert_eq!(
-            spawn(file),
-            Err("cwd is not a directory: /etc/hosts".into())
-        );
+        assert_eq!(spawn(file), Err("cwd is not a directory: /etc/hosts".into()));
         let mut empty = params("d", "true");
         empty.command.clear();
         assert!(spawn(empty).is_err());
@@ -490,20 +431,10 @@ mod tests {
     #[test]
     fn an_id_can_be_reused_and_stale_events_are_ignored() {
         let harness = Arc::new(Harness::default());
-        harness
-            .host
-            .lock()
-            .spawn(params("a", "echo first"), harness.clone())
-            .unwrap();
+        harness.host.lock().spawn(params("a", "echo first"), harness.clone()).unwrap();
         until("the first exit", || harness.exits.lock().len() == 1);
-        harness
-            .host
-            .lock()
-            .spawn(params("a", "echo second; sleep 5"), harness.clone())
-            .unwrap();
-        until("the second output", || {
-            text(&harness, "a").contains("second")
-        });
+        harness.host.lock().spawn(params("a", "echo second; sleep 5"), harness.clone()).unwrap();
+        until("the second output", || text(&harness, "a").contains("second"));
         {
             let mut host = harness.host.lock();
             // The ring started over with the new process.

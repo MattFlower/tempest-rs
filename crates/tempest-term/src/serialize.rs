@@ -10,11 +10,7 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor};
 
 /// The SGR parameters that select a colour, for foreground or background.
 fn color_params(color: Color, foreground: bool) -> Option<String> {
-    let (base, bright_base, extended) = if foreground {
-        (30, 90, 38)
-    } else {
-        (40, 100, 48)
-    };
+    let (base, bright_base, extended) = if foreground { (30, 90, 38) } else { (40, 100, 48) };
     match color {
         Color::Named(NamedColor::Foreground | NamedColor::Background) => None,
         Color::Named(name) => {
@@ -56,9 +52,7 @@ fn style_sequence(cell: &Cell) -> String {
 fn is_blank(cell: &Cell) -> bool {
     (cell.c == ' ' || cell.c == '\0')
         && matches!(cell.bg, Color::Named(NamedColor::Background))
-        && !cell
-            .flags
-            .intersects(Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+        && !cell.flags.intersects(Flags::INVERSE | Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
 }
 
 /// The last `max_lines` lines of history and screen as replayable text.
@@ -92,10 +86,7 @@ pub fn serialize<T: EventListener>(term: &Term<T>, max_lines: usize) -> String {
         };
         for column in 0..used {
             let cell = &row[Column(column)];
-            if cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
             }
             let style = style_sequence(cell);

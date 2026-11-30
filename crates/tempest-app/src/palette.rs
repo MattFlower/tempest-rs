@@ -44,18 +44,10 @@ impl Palette {
         matches: &[&'static Command],
         overrides: Option<&KeybindingOverrides>,
     ) -> impl IntoElement {
-        let mut list = div()
-            .id("palette-list")
-            .max_h(px(360.))
-            .overflow_y_scroll()
-            .py_1();
+        let mut list = div().id("palette-list").max_h(px(360.)).overflow_y_scroll().py_1();
         if matches.is_empty() {
             list = list.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_color(theme::overlay())
-                    .child("No matching commands"),
+                div().px_3().py_2().text_color(theme::overlay()).child("No matching commands"),
             );
         }
         for (index, command) in matches.iter().enumerate() {
@@ -75,12 +67,7 @@ impl Palette {
                     .text_size(px(13.))
                     .when(index == self.selected, |row| row.bg(theme::surface1()))
                     .child(command.label)
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme::overlay())
-                            .child(shortcut),
-                    ),
+                    .child(div().text_size(px(12.)).text_color(theme::overlay()).child(shortcut)),
             );
         }
         div()

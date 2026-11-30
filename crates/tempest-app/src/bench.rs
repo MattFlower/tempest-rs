@@ -50,14 +50,10 @@ fn cpu_time() -> Duration {
         .args(["-o", "time=,rss=", "-p", &std::process::id().to_string()])
         .output()
         .ok();
-    let text = output
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    let text = output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     // `time` is [[hh:]mm:]ss.cc
     let time = text.split_whitespace().next().unwrap_or("0");
-    let seconds = time
-        .split(':')
-        .fold(0., |total, part| total * 60. + part.parse().unwrap_or(0.));
+    let seconds = time.split(':').fold(0., |total, part| total * 60. + part.parse().unwrap_or(0.));
     Duration::from_secs_f64(seconds)
 }
 
@@ -66,9 +62,7 @@ fn rss_mb() -> f64 {
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
         .output()
         .ok();
-    let text = output
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    let text = output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     text.trim().parse::<f64>().unwrap_or(0.) / 1024.
 }
 

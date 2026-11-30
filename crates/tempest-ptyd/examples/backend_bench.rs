@@ -41,12 +41,7 @@ fn script(file: &str) -> String {
 
 fn local(file: &str) -> Session {
     let pair = native_pty_system()
-        .openpty(PtySize {
-            rows: 40,
-            cols: 120,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
+        .openpty(PtySize { rows: 40, cols: 120, pixel_width: 0, pixel_height: 0 })
         .unwrap();
     let mut command = CommandBuilder::new("/bin/bash");
     command.args(["-c", &script(file)]);
@@ -75,10 +70,7 @@ fn local(file: &str) -> Session {
 }
 
 fn ptyd(file: &str) -> Session {
-    let scratch = tempfile::Builder::new()
-        .prefix("bench")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let scratch = tempfile::Builder::new().prefix("bench").tempdir_in("/tmp").unwrap();
     let dir = scratch.path().canonicalize().unwrap().join("d");
     let daemon = Daemon::new(DaemonOptions {
         dir: dir.clone(),
@@ -125,9 +117,7 @@ fn ptyd(file: &str) -> Session {
     });
     Session {
         input: Box::new(move |bytes| {
-            stream
-                .write_all(&frame::encode_input("bench", bytes))
-                .unwrap()
+            stream.write_all(&frame::encode_input("bench", bytes)).unwrap()
         }),
         output,
         _keep: Box::new((daemon, scratch)),
@@ -170,9 +160,7 @@ fn hc(socket: &Path, file: &str) -> Session {
 
     let mut call = |id: u32, method: &str, params: Value| -> Value {
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        stream
-            .write_all(&hc_frame(0, 0, message.to_string().as_bytes()))
-            .unwrap();
+        stream.write_all(&hc_frame(0, 0, message.to_string().as_bytes())).unwrap();
         loop {
             let (channel, kind, payload) = hc_read_frame(&mut reader).unwrap();
             if channel == 0 && kind == 0 {
@@ -191,11 +179,8 @@ fn hc(socket: &Path, file: &str) -> Session {
                 "no_parent": true, "rm": true }),
     );
     let address = run["address"].as_str().unwrap().to_owned();
-    let attach = call(
-        3,
-        "terminal.attach",
-        json!({ "terminal": address, "cols": 120, "rows": 40 }),
-    );
+    let attach =
+        call(3, "terminal.attach", json!({ "terminal": address, "cols": 120, "rows": 40 }));
     let channel = attach["channel"].as_u64().unwrap() as u32;
 
     let mut credit = stream.try_clone().unwrap();
@@ -276,9 +261,7 @@ fn measure(name: &str, mut session: Session, file_bytes: u64) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let value = |flag: &str| {
-        args.iter()
-            .position(|arg| arg == flag)
-            .and_then(|index| args.get(index + 1).cloned())
+        args.iter().position(|arg| arg == flag).and_then(|index| args.get(index + 1).cloned())
     };
     let file = value("--file").expect("--file <large text file>");
     let file_bytes = std::fs::metadata(&file).unwrap().len();

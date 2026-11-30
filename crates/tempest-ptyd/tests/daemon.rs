@@ -26,15 +26,9 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         // Short, so the socket paths fit; canonical, because /tmp is a link.
-        let scratch = tempfile::Builder::new()
-            .prefix("ptyd")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let scratch = tempfile::Builder::new().prefix("ptyd").tempdir_in("/tmp").unwrap();
         let dir = scratch.path().canonicalize().unwrap().join("d");
-        Self {
-            _scratch: scratch,
-            dir,
-        }
+        Self { _scratch: scratch, dir }
     }
 
     fn daemon(&self, idle_exit: Duration) -> Daemon {
@@ -80,15 +74,8 @@ struct Client {
 impl Client {
     fn connect(socket: &Path) -> Self {
         let stream = UnixStream::connect(socket).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
-        Self {
-            stream,
-            decoder: FrameDecoder::default(),
-            backlog: Vec::new(),
-            next_rid: 0,
-        }
+        stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        Self { stream, decoder: FrameDecoder::default(), backlog: Vec::new(), next_rid: 0 }
     }
 
     /// Read whatever has arrived. False once the daemon has hung up.
@@ -97,8 +84,7 @@ impl Client {
         match self.stream.read(&mut buffer) {
             Ok(0) => false,
             Ok(count) => {
-                self.backlog
-                    .extend(self.decoder.push(&buffer[..count]).unwrap());
+                self.backlog.extend(self.decoder.push(&buffer[..count]).unwrap());
                 true
             }
             Err(error)
@@ -133,9 +119,7 @@ impl Client {
     fn send(&mut self, request: Request) -> u32 {
         self.next_rid += 1;
         let envelope = RequestEnvelope::new(Some(self.next_rid), request);
-        self.stream
-            .write_all(&frame::encode_json(&envelope))
-            .unwrap();
+        self.stream.write_all(&frame::encode_json(&envelope)).unwrap();
         self.next_rid
     }
 
@@ -172,9 +156,7 @@ impl Client {
     }
 
     fn input(&mut self, id: &str, text: &str) {
-        self.stream
-            .write_all(&frame::encode_input(id, text.as_bytes()))
-            .unwrap();
+        self.stream.write_all(&frame::encode_input(id, text.as_bytes())).unwrap();
     }
 
     /// Collect a terminal's output until it contains `needle`. Returns the
@@ -183,17 +165,15 @@ impl Client {
         let mut text = String::new();
         let mut seqs = Vec::new();
         while !text.contains(needle) {
-            let (seq, data) = self.wait(
-                &format!("output containing {needle:?} (have {text:?})"),
-                |frame| match frame {
-                    Frame::Output {
-                        id: from,
-                        seq,
-                        data,
-                    } if from == id => Some((*seq, data.clone())),
-                    _ => None,
-                },
-            );
+            let (seq, data) =
+                self.wait(&format!("output containing {needle:?} (have {text:?})"), |frame| {
+                    match frame {
+                        Frame::Output { id: from, seq, data } if from == id => {
+                            Some((*seq, data.clone()))
+                        }
+                        _ => None,
+                    }
+                });
             seqs.push(seq);
             text.push_str(&String::from_utf8_lossy(&data));
         }
@@ -228,10 +208,7 @@ impl Client {
             if n == wanted {
                 return payload;
             }
-            assert!(
-                n < wanted,
-                "hook event {n} arrived while waiting for {wanted}"
-            );
+            assert!(n < wanted, "hook event {n} arrived while waiting for {wanted}");
         }
     }
 
@@ -275,11 +252,7 @@ fn relays_ordered_output_and_input_and_reports_pid_and_exit() {
     let (text, second) = client.output_until("t1", "got hello");
     assert!(text.contains("got hello"));
     let seqs: Vec<u32> = first.into_iter().chain(second).collect();
-    assert_eq!(
-        seqs,
-        (1..=seqs.len() as u32).collect::<Vec<_>>(),
-        "numbered from one without gaps"
-    );
+    assert_eq!(seqs, (1..=seqs.len() as u32).collect::<Vec<_>>(), "numbered from one without gaps");
 
     assert_eq!(client.exit_of("t1"), 4);
     assert!(client.terminal_ids().is_empty());
@@ -287,9 +260,7 @@ fn relays_ordered_output_and_input_and_reports_pid_and_exit() {
     // Attaching after the exit still gives the final output and the code.
     let rid = client.send(Request::Attach { id: "t1".into() });
     let replay = client.wait("the replay", |frame| match frame {
-        Frame::Replay {
-            rid: for_rid, data, ..
-        } if *for_rid == rid => Some(data.clone()),
+        Frame::Replay { rid: for_rid, data, .. } if *for_rid == rid => Some(data.clone()),
         _ => None,
     });
     assert!(String::from_utf8_lossy(&replay).contains("got hello"));
@@ -303,16 +274,10 @@ fn relays_ordered_output_and_input_and_reports_pid_and_exit() {
     );
 
     let missing = client.request(Request::Attach { id: "never".into() });
-    assert_eq!(
-        missing.error.as_deref(),
-        Some("Terminal never is not running")
-    );
+    assert_eq!(missing.error.as_deref(), Some("Terminal never is not running"));
     let duplicate_free = client.spawn("t2", "sleep 30");
     assert!(duplicate_free.ok);
-    assert_eq!(
-        client.spawn("t2", "sleep 30").error.as_deref(),
-        Some("Terminal t2 already exists")
-    );
+    assert_eq!(client.spawn("t2", "sleep 30").error.as_deref(), Some("Terminal t2 already exists"));
 }
 
 #[test]
@@ -321,54 +286,25 @@ fn resizes_and_kills_a_terminal() {
     let _daemon = fixture.start();
     let mut client = fixture.client(DisconnectPolicy::Kill);
     assert!(
-        client
-            .spawn(
-                "t1",
-                "trap 'stty size' WINCH; echo ready; while :; do sleep 0.1; done"
-            )
-            .ok
+        client.spawn("t1", "trap 'stty size' WINCH; echo ready; while :; do sleep 0.1; done").ok
     );
     client.output_until("t1", "ready");
 
-    assert!(
-        client
-            .request(Request::Resize {
-                id: "t1".into(),
-                cols: 132,
-                rows: 50
-            })
-            .ok
-    );
+    assert!(client.request(Request::Resize { id: "t1".into(), cols: 132, rows: 50 }).ok);
     client.output_until("t1", "50 132");
     let listed = client.request(Request::List);
     let terminal = &listed.fields["terminals"][0];
-    assert_eq!(
-        (terminal["cols"].clone(), terminal["rows"].clone()),
-        (json!(132), json!(50))
-    );
+    assert_eq!((terminal["cols"].clone(), terminal["rows"].clone()), (json!(132), json!(50)));
     assert_eq!(terminal["meta"]["workspacePath"], "/ws");
     assert!(!terminal["startedAt"].as_str().unwrap().is_empty());
 
     assert!(
         client
-            .request(Request::SetMeta {
-                id: "t1".into(),
-                meta: json!({ "label": "Renamed" })
-            })
+            .request(Request::SetMeta { id: "t1".into(), meta: json!({ "label": "Renamed" }) })
             .ok
     );
-    assert!(
-        !client
-            .request(Request::SetMeta {
-                id: "nope".into(),
-                meta: json!({})
-            })
-            .ok
-    );
-    assert_eq!(
-        client.request(Request::List).fields["terminals"][0]["meta"]["label"],
-        "Renamed"
-    );
+    assert!(!client.request(Request::SetMeta { id: "nope".into(), meta: json!({}) }).ok);
+    assert_eq!(client.request(Request::List).fields["terminals"][0]["meta"]["label"], "Renamed");
 
     assert!(client.request(Request::Kill { id: "t1".into() }).ok);
     client.exit_of("t1");
@@ -381,20 +317,13 @@ fn with_the_kill_policy_losing_the_client_stops_everything_and_the_idle_daemon_e
     let daemon = fixture.daemon(Duration::from_millis(200));
     assert!(daemon.start().unwrap());
     let mut client = fixture.client(DisconnectPolicy::Kill);
-    let pid = client.spawn("t1", "sleep 60").fields["pid"]
-        .as_u64()
-        .unwrap() as u32;
+    let pid = client.spawn("t1", "sleep 60").fields["pid"].as_u64().unwrap() as u32;
     drop(client);
 
     until("the terminal to stop", || !is_pid_alive(pid));
     until("the daemon to exit", || daemon.is_stopped());
     let paths = fixture.paths();
-    for file in [
-        &paths.socket_path,
-        &paths.hook_socket_path,
-        &paths.info_path,
-        &paths.lock_path,
-    ] {
+    for file in [&paths.socket_path, &paths.hook_socket_path, &paths.info_path, &paths.lock_path] {
         assert!(!file.exists(), "{} was left behind", file.display());
     }
 }
@@ -405,14 +334,10 @@ fn with_the_keep_policy_terminals_outlive_the_client_and_a_new_one_picks_them_up
     let daemon = fixture.daemon(Duration::from_millis(200));
     assert!(daemon.start().unwrap());
     let mut first = fixture.client(DisconnectPolicy::Keep);
-    let pid = first
-        .spawn(
-            "t1",
-            "echo before; read line; echo \"after $line\"; sleep 60",
-        )
-        .fields["pid"]
-        .as_u64()
-        .unwrap() as u32;
+    let pid =
+        first.spawn("t1", "echo before; read line; echo \"after $line\"; sleep 60").fields["pid"]
+            .as_u64()
+            .unwrap() as u32;
     first.output_until("t1", "before");
     drop(first);
 
@@ -428,11 +353,7 @@ fn with_the_keep_policy_terminals_outlive_the_client_and_a_new_one_picks_them_up
 
     let rid = second.send(Request::Attach { id: "t1".into() });
     let (replay_seq, replay) = second.wait("the replay", |frame| match frame {
-        Frame::Replay {
-            rid: for_rid,
-            seq,
-            data,
-        } if *for_rid == rid => Some((*seq, data.clone())),
+        Frame::Replay { rid: for_rid, seq, data } if *for_rid == rid => Some((*seq, data.clone())),
         _ => None,
     });
     assert!(String::from_utf8_lossy(&replay).contains("before"));
@@ -468,9 +389,7 @@ fn a_truncated_ring_is_replayed_with_the_modes_that_left_it() {
 
     let rid = client.send(Request::Attach { id: "t1".into() });
     let replay = client.wait("the replay", |frame| match frame {
-        Frame::Replay {
-            rid: for_rid, data, ..
-        } if *for_rid == rid => Some(data.clone()),
+        Frame::Replay { rid: for_rid, data, .. } if *for_rid == rid => Some(data.clone()),
         _ => None,
     });
     let attached = client.wait("the attach response", |frame| match frame {
@@ -481,11 +400,7 @@ fn a_truncated_ring_is_replayed_with_the_modes_that_left_it() {
         (attached["truncated"].clone(), attached["altScreen"].clone()),
         (json!(true), json!(true))
     );
-    assert!(
-        replay.starts_with(b"\x1b[?1049h\x1b[?2004h\x1b[>1u"),
-        "{:?}",
-        &replay[..40]
-    );
+    assert!(replay.starts_with(b"\x1b[?1049h\x1b[?2004h\x1b[>1u"), "{:?}", &replay[..40]);
     assert!(replay.ends_with(b"END-OF-FLOOD"));
     assert!(replay.len() <= 1024 * 1024 + 64);
 }
@@ -506,11 +421,7 @@ fn shutdown_also_stops_background_children_of_a_terminal() {
     until("the child to record its pid", || {
         marker.exists() && std::fs::read_to_string(&marker).is_ok_and(|s| !s.trim().is_empty())
     });
-    let child: u32 = std::fs::read_to_string(&marker)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let child: u32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
     assert!(is_pid_alive(child));
 
     let response = client.request(Request::Shutdown { kill_all: true });
@@ -525,17 +436,11 @@ fn shutdown_without_kill_leaves_running_terminals_alone() {
     let daemon = fixture.start();
     let mut client = fixture.client(DisconnectPolicy::Keep);
     assert!(client.spawn("t1", "sleep 60").ok);
-    assert_eq!(
-        client.request(Request::Shutdown { kill_all: false }).fields["remaining"],
-        1
-    );
+    assert_eq!(client.request(Request::Shutdown { kill_all: false }).fields["remaining"], 1);
     assert!(!daemon.is_stopped());
     client.request(Request::Kill { id: "t1".into() });
     client.exit_of("t1");
-    assert_eq!(
-        client.request(Request::Shutdown { kill_all: false }).fields["remaining"],
-        0
-    );
+    assert_eq!(client.request(Request::Shutdown { kill_all: false }).fields["remaining"], 0);
     until("the daemon to stop", || daemon.is_stopped());
 }
 
@@ -556,12 +461,7 @@ fn hook_events_are_relayed_live_and_journaled_for_a_client_that_arrives_later() 
     let events = journal.fields["events"].as_array().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["n"], 1);
-    assert!(
-        events[0]["payload"]
-            .as_str()
-            .unwrap()
-            .contains("user_prompt")
-    );
+    assert!(events[0]["payload"].as_str().unwrap().contains("user_prompt"));
 
     // Now an app is listening: the next one arrives live, numbered on.
     send_hook(&fixture, &json!({ "pid": 100, "eventType": "stop" }));
@@ -637,9 +537,7 @@ fn replayed_hook_events_are_news_once_flag_lost_history_and_include_notes() {
     for index in 0..205 {
         assert!(
             first
-                .request(Request::HookNote {
-                    payload: json!({ "pid": 9, "i": index }).to_string()
-                })
+                .request(Request::HookNote { payload: json!({ "pid": 9, "i": index }).to_string() })
                 .ok
         );
     }
@@ -647,12 +545,7 @@ fn replayed_hook_events_are_news_once_flag_lost_history_and_include_notes() {
     let of_pid_9: Vec<&(u64, bool, bool)> = events.iter().filter(|(n, _, _)| *n > 3).collect();
     assert_eq!(of_pid_9.len(), 200);
     assert!(of_pid_9.iter().all(|(_, _, history_lost)| *history_lost));
-    assert!(
-        events
-            .iter()
-            .filter(|(n, _, _)| *n <= 3)
-            .all(|(_, _, history_lost)| !history_lost)
-    );
+    assert!(events.iter().filter(|(n, _, _)| *n <= 3).all(|(_, _, history_lost)| !history_lost));
 }
 
 #[test]
@@ -660,9 +553,7 @@ fn an_agents_hook_history_goes_when_its_terminal_exits() {
     let fixture = Fixture::new();
     let _daemon = fixture.start();
     let mut client = fixture.client(DisconnectPolicy::Kill);
-    let pid = client.spawn("t1", "read line").fields["pid"]
-        .as_u64()
-        .unwrap();
+    let pid = client.spawn("t1", "read line").fields["pid"].as_u64().unwrap();
     client.request(Request::Hooks { after: None });
     client.request(Request::HookNote {
         payload: json!({ "pid": pid, "eventType": "stop" }).to_string(),
@@ -671,10 +562,7 @@ fn an_agents_hook_history_goes_when_its_terminal_exits() {
         payload: json!({ "pid": 4242, "eventType": "stop" }).to_string(),
     });
     assert_eq!(
-        client.request(Request::Hooks { after: None }).fields["events"]
-            .as_array()
-            .unwrap()
-            .len(),
+        client.request(Request::Hooks { after: None }).fields["events"].as_array().unwrap().len(),
         2
     );
 
@@ -693,18 +581,12 @@ fn rejects_a_wrong_token_and_anything_before_hello() {
 
     let mut wrong = Client::connect(&fixture.paths().socket_path);
     let refused = wrong.hello("not-the-token", None);
-    assert_eq!(
-        (refused.ok, refused.error.as_deref()),
-        (false, Some("unauthorized"))
-    );
+    assert_eq!((refused.ok, refused.error.as_deref()), (false, Some("unauthorized")));
     until("the daemon to hang up", || !wrong.pump());
 
     let mut silent = Client::connect(&fixture.paths().socket_path);
     let refused = silent.request(Request::List);
-    assert_eq!(
-        (refused.ok, refused.error.as_deref()),
-        (false, Some("unauthorized"))
-    );
+    assert_eq!((refused.ok, refused.error.as_deref()), (false, Some("unauthorized")));
     until("the daemon to hang up", || !silent.pump());
 
     // Input from a client that never authenticated goes nowhere.
@@ -720,9 +602,7 @@ fn rejects_a_wrong_token_and_anything_before_hello() {
     let unknown = {
         authed
             .stream
-            .write_all(&frame::encode_json(
-                &json!({ "t": "req", "rid": 900, "op": "teleport" }),
-            ))
+            .write_all(&frame::encode_json(&json!({ "t": "req", "rid": 900, "op": "teleport" })))
             .unwrap();
         authed.wait("the refusal", |frame| match frame {
             Frame::Json(value) if value["rid"] == 900 => Some(value.clone()),
@@ -744,12 +624,7 @@ fn only_one_daemon_serves_a_directory_and_build() {
     // The loser leaves the winner's files alone.
     second.stop();
     assert!(fixture.paths().info_path.exists());
-    assert!(
-        fixture
-            .client(DisconnectPolicy::Keep)
-            .request(Request::List)
-            .ok
-    );
+    assert!(fixture.client(DisconnectPolicy::Keep).request(Request::List).ok);
     first.stop();
     assert!(!fixture.paths().lock_path.exists());
 }
@@ -766,12 +641,7 @@ fn a_stale_lock_from_a_dead_daemon_is_taken_over() {
         std::fs::read_to_string(fixture.paths().lock_path).unwrap(),
         std::process::id().to_string()
     );
-    assert!(
-        fixture
-            .client(DisconnectPolicy::Keep)
-            .request(Request::List)
-            .ok
-    );
+    assert!(fixture.client(DisconnectPolicy::Keep).request(Request::List).ok);
     daemon.stop();
 }
 
@@ -800,18 +670,9 @@ fn the_frozen_core() {
     let token = info["token"].as_str().unwrap().to_owned();
     let socket = info["socketPath"].as_str().unwrap().to_owned();
     use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        info_path.metadata().unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(
-        Path::new(&socket).metadata().unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(
-        fixture.dir.metadata().unwrap().permissions().mode() & 0o777,
-        0o700
-    );
+    assert_eq!(info_path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(Path::new(&socket).metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fixture.dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
 
     fn send(stream: &mut UnixStream, message: Value) {
         let body = message.to_string().into_bytes();
@@ -838,9 +699,7 @@ fn the_frozen_core() {
     }
 
     let mut stream = UnixStream::connect(&socket).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(8)))
-        .unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
     send(
         &mut stream,
         json!({ "t": "req", "rid": 1, "op": "hello", "protocol": 99, "token": token }),
@@ -863,22 +722,13 @@ fn the_frozen_core() {
     assert_eq!(terminal["meta"]["label"], "Shell");
     assert_eq!(terminal["meta"]["workspacePath"], "/ws");
 
-    send(
-        &mut stream,
-        json!({ "t": "req", "rid": 3, "op": "kill", "id": "frozen" }),
-    );
+    send(&mut stream, json!({ "t": "req", "rid": 3, "op": "kill", "id": "frozen" }));
     assert_eq!(receive(&mut stream, 3)["ok"], true);
     helper.exit_of("frozen");
 
-    send(
-        &mut stream,
-        json!({ "t": "req", "rid": 4, "op": "shutdown", "killAll": true }),
-    );
+    send(&mut stream, json!({ "t": "req", "rid": 4, "op": "shutdown", "killAll": true }));
     let shutdown = receive(&mut stream, 4);
-    assert_eq!(
-        (shutdown["ok"].clone(), shutdown["remaining"].clone()),
-        (json!(true), json!(0))
-    );
+    assert_eq!((shutdown["ok"].clone(), shutdown["remaining"].clone()), (json!(true), json!(0)));
     until("the daemon to stop", || daemon.is_stopped());
     assert!(!info_path.exists());
 }
@@ -889,43 +739,28 @@ fn the_frozen_core() {
 fn the_binary_runs_as_a_process() {
     let fixture = Fixture::new();
     let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_tempest-ptyd"))
-        .args([
-            "--dir",
-            fixture.dir.to_str().unwrap(),
-            "--build",
-            BUILD,
-            "--idle-ms",
-            "60000",
-        ])
+        .args(["--dir", fixture.dir.to_str().unwrap(), "--build", BUILD, "--idle-ms", "60000"])
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     let paths = fixture.paths();
-    until("the daemon to publish its info file", || {
-        paths.info_path.exists()
-    });
+    until("the daemon to publish its info file", || paths.info_path.exists());
     assert_eq!(fixture.info().pid, process.id());
 
     let mut client = fixture.client(DisconnectPolicy::Keep);
-    let pid = client.spawn("t1", "sleep 60").fields["pid"]
-        .as_u64()
-        .unwrap() as u32;
+    let pid = client.spawn("t1", "sleep 60").fields["pid"].as_u64().unwrap() as u32;
 
     // SAFETY: signalling a child process we own.
     unsafe { libc::kill(process.id() as i32, libc::SIGHUP) };
     std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        client.request(Request::List).ok,
-        "a hang-up does not end the daemon"
-    );
+    assert!(client.request(Request::List).ok, "a hang-up does not end the daemon");
 
     unsafe { libc::kill(process.id() as i32, libc::SIGTERM) };
     assert!(process.wait().unwrap().success());
     assert!(!is_pid_alive(pid));
     assert!(!paths.info_path.exists() && !paths.lock_path.exists());
 
-    let missing_args = std::process::Command::new(env!("CARGO_BIN_EXE_tempest-ptyd"))
-        .output()
-        .unwrap();
+    let missing_args =
+        std::process::Command::new(env!("CARGO_BIN_EXE_tempest-ptyd")).output().unwrap();
     assert_eq!(missing_args.status.code(), Some(2));
 }

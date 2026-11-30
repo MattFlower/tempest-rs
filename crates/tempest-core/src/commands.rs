@@ -40,13 +40,7 @@ const fn command(
     default_keybinding: Option<&'static str>,
     can_open_as_pane: bool,
 ) -> Command {
-    Command {
-        id,
-        label,
-        category,
-        default_keybinding,
-        can_open_as_pane,
-    }
+    Command { id, label, category, default_keybinding, can_open_as_pane }
 }
 
 use CommandCategory::*;
@@ -55,28 +49,10 @@ use CommandCategory::*;
 /// "Toggle Developer Tools" are absent: the first feature is dropped and the
 /// second has nothing to inspect.
 pub const COMMANDS: &[Command] = &[
-    command(
-        "palette.toggle",
-        "Show Command Palette",
-        Palette,
-        Some("cmd+shift+p"),
-        false,
-    ),
+    command("palette.toggle", "Show Command Palette", Palette, Some("cmd+shift+p"), false),
     command("palette.files", "Go to File", Palette, Some("cmd+p"), false),
-    command(
-        "find-in-files",
-        "Find in Files",
-        Palette,
-        Some("cmd+shift+f"),
-        false,
-    ),
-    command(
-        "palette.recent-files",
-        "Open Recent File",
-        Palette,
-        Some("cmd+e"),
-        false,
-    ),
+    command("find-in-files", "Find in Files", Palette, Some("cmd+shift+f"), false),
+    command("palette.recent-files", "Open Recent File", Palette, Some("cmd+e"), false),
     command("new-claude", "Claude", Tabs, Some("cmd+t"), true),
     command("new-pi", "Pi", Tabs, None, true),
     command("new-codex", "Codex", Tabs, None, true),
@@ -88,63 +64,15 @@ pub const COMMANDS: &[Command] = &[
     command("close-tab", "Close Tab", Tabs, Some("cmd+w"), false),
     command("split-pane", "Split Pane", Panes, Some("cmd+d"), false),
     command("focus-next", "Focus Next Pane", Panes, Some("cmd+]"), false),
-    command(
-        "focus-prev",
-        "Focus Previous Pane",
-        Panes,
-        Some("cmd+["),
-        false,
-    ),
-    command(
-        "focus-left",
-        "Focus Pane Left",
-        Panes,
-        Some("cmd+alt+left"),
-        false,
-    ),
-    command(
-        "focus-right",
-        "Focus Pane Right",
-        Panes,
-        Some("cmd+alt+right"),
-        false,
-    ),
-    command(
-        "toggle-maximize",
-        "Toggle Maximize Pane",
-        Panes,
-        Some("cmd+shift+enter"),
-        false,
-    ),
-    command(
-        "reset-ratios",
-        "Reset Pane Sizes",
-        Panes,
-        Some("cmd+shift+="),
-        false,
-    ),
-    command(
-        "sidebar.workspaces",
-        "Show Workspaces",
-        View,
-        Some("cmd+1"),
-        false,
-    ),
+    command("focus-prev", "Focus Previous Pane", Panes, Some("cmd+["), false),
+    command("focus-left", "Focus Pane Left", Panes, Some("cmd+alt+left"), false),
+    command("focus-right", "Focus Pane Right", Panes, Some("cmd+alt+right"), false),
+    command("toggle-maximize", "Toggle Maximize Pane", Panes, Some("cmd+shift+enter"), false),
+    command("reset-ratios", "Reset Pane Sizes", Panes, Some("cmd+shift+="), false),
+    command("sidebar.workspaces", "Show Workspaces", View, Some("cmd+1"), false),
     command("sidebar.files", "Show Files", View, Some("cmd+2"), false),
-    command(
-        "session-panel.toggle",
-        "Toggle Session Panel",
-        View,
-        Some("cmd+alt+b"),
-        false,
-    ),
-    command(
-        "sidebar.attention",
-        "Show Attention List",
-        View,
-        None,
-        false,
-    ),
+    command("session-panel.toggle", "Toggle Session Panel", View, Some("cmd+alt+b"), false),
+    command("sidebar.attention", "Show Attention List", View, None, false),
     command(
         "attention.next",
         "Go to Next Agent Needing Attention",
@@ -152,61 +80,19 @@ pub const COMMANDS: &[Command] = &[
         Some("cmd+shift+a"),
         false,
     ),
-    command(
-        "notifications.toggle-silence",
-        "Toggle Silence All Notifications",
-        App,
-        None,
-        false,
-    ),
+    command("notifications.toggle-silence", "Toggle Silence All Notifications", App, None, false),
     // The id predates the rename from "Dashboard"; kept so custom keybindings survive.
-    command(
-        "dashboard-view",
-        "Toggle Code Review View",
-        View,
-        Some("cmd+4"),
-        false,
-    ),
+    command("dashboard-view", "Toggle Code Review View", View, Some("cmd+4"), false),
     command("vcs-view", "Toggle VCS View", View, Some("cmd+5"), false),
-    command(
-        "vcs.refresh",
-        "Refresh VCS View",
-        View,
-        Some("cmd+r"),
-        false,
-    ),
+    command("vcs.refresh", "Refresh VCS View", View, Some("cmd+r"), false),
     command("terminal-view", "Terminal View", View, None, false),
     command("add-repo", "Add Repository", Repo, None, false),
     command("clone-repo", "Add Remote Repository", Repo, None, false),
     command("open-plan", "Open Current Plan", Claude, None, true),
-    command(
-        "open-user-claude-settings",
-        "Open User Claude Settings",
-        Claude,
-        None,
-        true,
-    ),
-    command(
-        "open-workspace-claude-settings",
-        "Open Workspace Claude Settings",
-        Claude,
-        None,
-        true,
-    ),
-    command(
-        "open-repo-in-browser",
-        "Open Repo in Browser",
-        Github,
-        None,
-        true,
-    ),
-    command(
-        "view-pr-in-browser",
-        "View PR in Browser",
-        Github,
-        None,
-        true,
-    ),
+    command("open-user-claude-settings", "Open User Claude Settings", Claude, None, true),
+    command("open-workspace-claude-settings", "Open Workspace Claude Settings", Claude, None, true),
+    command("open-repo-in-browser", "Open Repo in Browser", Github, None, true),
+    command("view-pr-in-browser", "View PR in Browser", Github, None, true),
     command("toggle-sidebar", "Toggle Sidebar", App, None, false),
     command("help.keymap", "Keyboard Shortcuts", Help, None, true),
 ];
@@ -291,11 +177,7 @@ impl Keymap {
     /// Feed one normalized chord.
     pub fn press(&mut self, chord: &str) -> KeyOutcome {
         if let Some(first) = self.pending.take() {
-            return match self
-                .prefix
-                .get(&first)
-                .and_then(|seconds| seconds.get(chord))
-            {
+            return match self.prefix.get(&first).and_then(|seconds| seconds.get(chord)) {
                 Some(id) => KeyOutcome::Run(id),
                 None => KeyOutcome::Aborted,
             };
@@ -320,10 +202,7 @@ mod tests {
     use crate::keystroke::is_valid_keystroke;
 
     fn overrides(entries: &[(&str, Option<&str>)]) -> KeybindingOverrides {
-        entries
-            .iter()
-            .map(|(id, stroke)| (id.to_string(), stroke.map(str::to_owned)))
-            .collect()
+        entries.iter().map(|(id, stroke)| (id.to_string(), stroke.map(str::to_owned))).collect()
     }
 
     #[test]
@@ -333,16 +212,8 @@ mod tests {
         for command in COMMANDS {
             assert!(ids.insert(command.id), "duplicate id {}", command.id);
             if let Some(stroke) = command.default_keybinding {
-                assert!(
-                    is_valid_keystroke(stroke),
-                    "{} has an invalid default",
-                    command.id
-                );
-                assert_eq!(
-                    strokes.insert(stroke, command.id),
-                    None,
-                    "{stroke} is bound twice"
-                );
+                assert!(is_valid_keystroke(stroke), "{} has an invalid default", command.id);
+                assert_eq!(strokes.insert(stroke, command.id), None, "{stroke} is bound twice");
             }
         }
         assert_eq!(get_command("split-pane").unwrap().label, "Split Pane");
@@ -373,16 +244,9 @@ mod tests {
         assert_eq!(keymap.press("cmd+w"), KeyOutcome::Unbound);
         assert_eq!(keymap.press("cmd+alt+p"), KeyOutcome::Run("new-pi"));
         assert_eq!(keymap.press("cmd+9"), KeyOutcome::Unbound);
-        assert_eq!(
-            keymap.press("cmd+shift+h"),
-            KeyOutcome::Unbound,
-            "an invalid override unbinds"
-        );
+        assert_eq!(keymap.press("cmd+shift+h"), KeyOutcome::Unbound, "an invalid override unbinds");
 
-        assert_eq!(
-            effective_keystroke_for("split-pane", Some(&overrides)),
-            Some("Cmd+Shift+D")
-        );
+        assert_eq!(effective_keystroke_for("split-pane", Some(&overrides)), Some("Cmd+Shift+D"));
         assert_eq!(effective_keystroke_for("close-tab", Some(&overrides)), None);
         assert_eq!(effective_keystroke_for("close-tab", None), Some("cmd+w"));
         assert_eq!(effective_keystroke_for("nope", None), None);

@@ -103,28 +103,17 @@ fn decode_body(body: &[u8]) -> Result<Option<Frame>, MalformedStream> {
             let id_len = u16_at(body, 1).ok_or_else(short)?;
             let id = body.get(3..3 + id_len).ok_or_else(short)?;
             let seq = u32_at(body, 3 + id_len).ok_or_else(short)?;
-            Ok(Some(Frame::Output {
-                id: text(id),
-                seq,
-                data: body[7 + id_len..].to_vec(),
-            }))
+            Ok(Some(Frame::Output { id: text(id), seq, data: body[7 + id_len..].to_vec() }))
         }
         FRAME_INPUT => {
             let id_len = u16_at(body, 1).ok_or_else(short)?;
             let id = body.get(3..3 + id_len).ok_or_else(short)?;
-            Ok(Some(Frame::Input {
-                id: text(id),
-                data: body[3 + id_len..].to_vec(),
-            }))
+            Ok(Some(Frame::Input { id: text(id), data: body[3 + id_len..].to_vec() }))
         }
         FRAME_REPLAY => {
             let rid = u32_at(body, 1).ok_or_else(short)?;
             let seq = u32_at(body, 5).ok_or_else(short)?;
-            Ok(Some(Frame::Replay {
-                rid,
-                seq,
-                data: body[9..].to_vec(),
-            }))
+            Ok(Some(Frame::Replay { rid, seq, data: body[9..].to_vec() }))
         }
         _ => Ok(None),
     }
@@ -177,20 +166,9 @@ mod tests {
             frames,
             [
                 Frame::Json(json!({ "t": "req", "rid": 7, "op": "list" })),
-                Frame::Output {
-                    id: "term-é".into(),
-                    seq: 42,
-                    data: bytes.to_vec()
-                },
-                Frame::Input {
-                    id: "term-1".into(),
-                    data: bytes.to_vec()
-                },
-                Frame::Replay {
-                    rid: 9,
-                    seq: 41,
-                    data: bytes.to_vec()
-                },
+                Frame::Output { id: "term-é".into(), seq: 42, data: bytes.to_vec() },
+                Frame::Input { id: "term-1".into(), data: bytes.to_vec() },
+                Frame::Replay { rid: 9, seq: 41, data: bytes.to_vec() },
             ]
         );
     }
@@ -198,34 +176,12 @@ mod tests {
     #[test]
     fn the_layout_is_the_frozen_one() {
         // u32 BE length (type + payload), then the type byte, then the payload.
-        assert_eq!(
-            encode_json(&json!({})),
-            [0, 0, 0, 3, FRAME_JSON, b'{', b'}']
-        );
+        assert_eq!(encode_json(&json!({})), [0, 0, 0, 3, FRAME_JSON, b'{', b'}']);
         assert_eq!(
             encode_output("ab", 0x0102_0304, b"xy"),
-            [
-                0,
-                0,
-                0,
-                11,
-                FRAME_OUTPUT,
-                0,
-                2,
-                b'a',
-                b'b',
-                1,
-                2,
-                3,
-                4,
-                b'x',
-                b'y'
-            ]
+            [0, 0, 0, 11, FRAME_OUTPUT, 0, 2, b'a', b'b', 1, 2, 3, 4, b'x', b'y']
         );
-        assert_eq!(
-            encode_input("ab", b"z"),
-            [0, 0, 0, 6, FRAME_INPUT, 0, 2, b'a', b'b', b'z']
-        );
+        assert_eq!(encode_input("ab", b"z"), [0, 0, 0, 6, FRAME_INPUT, 0, 2, b'a', b'b', b'z']);
         assert_eq!(
             encode_replay(1, 2, b"q"),
             [0, 0, 0, 10, FRAME_REPLAY, 0, 0, 0, 1, 0, 0, 0, 2, b'q']
@@ -236,9 +192,7 @@ mod tests {
     #[test]
     fn reassembles_frames_split_at_arbitrary_boundaries() {
         let mut stream = encode_output("a", 1, b"hello");
-        stream.extend(encode_json(
-            &json!({ "t": "ev", "ev": "exit", "id": "a", "code": 3 }),
-        ));
+        stream.extend(encode_json(&json!({ "t": "ev", "ev": "exit", "id": "a", "code": 3 })));
         stream.extend(encode_output("b", 2, b""));
         for step in 1..=7 {
             let mut decoder = FrameDecoder::default();
@@ -263,22 +217,10 @@ mod tests {
         stream.extend(encode_json(&json!({ "t": "req", "op": "list" })));
         assert_eq!(FrameDecoder::default().push(&stream).unwrap().len(), 1);
 
-        assert!(
-            FrameDecoder::default()
-                .push(&[0xff, 0xff, 0xff, 0xff, 1])
-                .is_err()
-        );
+        assert!(FrameDecoder::default().push(&[0xff, 0xff, 0xff, 0xff, 1]).is_err());
         assert!(FrameDecoder::default().push(&[0, 0, 0, 0]).is_err());
         // A frame that claims an id longer than itself is malformed, not a panic.
-        assert!(
-            FrameDecoder::default()
-                .push(&[0, 0, 0, 4, FRAME_OUTPUT, 0, 9, b'a'])
-                .is_err()
-        );
-        assert!(
-            FrameDecoder::default()
-                .push(&[0, 0, 0, 3, FRAME_JSON, b'{', b'x'])
-                .is_err()
-        );
+        assert!(FrameDecoder::default().push(&[0, 0, 0, 4, FRAME_OUTPUT, 0, 9, b'a']).is_err());
+        assert!(FrameDecoder::default().push(&[0, 0, 0, 3, FRAME_JSON, b'{', b'x']).is_err());
     }
 }

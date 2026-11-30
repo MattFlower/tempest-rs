@@ -47,14 +47,9 @@ impl McpToolConfig {
     /// True when at least one tool is enabled.
     pub fn any_enabled(config: Option<&McpToolConfig>) -> bool {
         config.is_none_or(|c| {
-            [
-                c.show_webpage,
-                c.show_mermaid_diagram,
-                c.show_markdown,
-                c.agent_control,
-            ]
-            .iter()
-            .any(|tool| *tool != Some(false))
+            [c.show_webpage, c.show_mermaid_diagram, c.show_markdown, c.agent_control]
+                .iter()
+                .any(|tool| *tool != Some(false))
         })
     }
 }
@@ -234,10 +229,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            workspace_root: home_dir()
-                .join("tempest/workspaces")
-                .to_string_lossy()
-                .into_owned(),
+            workspace_root: home_dir().join("tempest/workspaces").to_string_lossy().into_owned(),
             jj_path: None,
             git_path: None,
             claude_path: None,
@@ -320,12 +312,7 @@ fn number(object: &Map<String, Value>, key: &str) -> Option<f64> {
 
 /// An array whose items are all strings; anything else is rejected whole.
 fn string_array(object: &Map<String, Value>, key: &str) -> Option<Vec<String>> {
-    object
-        .get(key)?
-        .as_array()?
-        .iter()
-        .map(|item| item.as_str().map(str::to_owned))
-        .collect()
+    object.get(key)?.as_array()?.iter().map(|item| item.as_str().map(str::to_owned)).collect()
 }
 
 fn section<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a Map<String, Value>> {
@@ -360,10 +347,7 @@ pub fn normalize_formatting(raw: &Value) -> Option<FormattingConfig> {
         let languages: BTreeMap<_, _> = languages
             .iter()
             .filter_map(|(language, value)| {
-                Some((
-                    language.clone(),
-                    normalize_language_formatting(value.as_object()?)?,
-                ))
+                Some((language.clone(), normalize_language_formatting(value.as_object()?)?))
             })
             .collect();
         (!languages.is_empty()).then_some(languages)
@@ -390,9 +374,7 @@ pub fn normalize_editor_save_actions(raw: &Value) -> Option<EditorSaveActionsCon
 /// A cheap shape check; the keystroke parser in the UI is the authority.
 fn looks_like_keystroke(stroke: &str) -> bool {
     !stroke.trim().is_empty()
-        && stroke
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "+-[]\\=`',./;? ".contains(c))
+        && stroke.chars().all(|c| c.is_ascii_alphanumeric() || "+-[]\\=`',./;? ".contains(c))
 }
 
 fn normalize_keybindings(raw: &Map<String, Value>) -> BTreeMap<String, Option<String>> {
@@ -409,11 +391,7 @@ fn normalize_keybindings(raw: &Map<String, Value>) -> BTreeMap<String, Option<St
 }
 
 fn normalize_performance_logging(raw: &Map<String, Value>) -> Option<PerformanceLoggingConfig> {
-    let threshold = |key| {
-        number(raw, key)
-            .filter(|ms| *ms >= 0.)
-            .map(|ms| ms.round() as u64)
-    };
+    let threshold = |key| number(raw, key).filter(|ms| *ms >= 0.).map(|ms| ms.round() as u64);
     unless_empty(PerformanceLoggingConfig {
         enabled: boolean(raw, "enabled"),
         slow_task_threshold_ms: threshold("slowTaskThresholdMs"),
@@ -422,18 +400,15 @@ fn normalize_performance_logging(raw: &Map<String, Value>) -> Option<Performance
 }
 
 fn normalize_notifications(raw: &Map<String, Value>) -> Option<NotificationsConfig> {
-    let muted = raw
-        .get("mutedWorkspacePaths")
-        .and_then(Value::as_array)
-        .map(|paths| {
-            let mut unique: Vec<String> = Vec::new();
-            for path in paths.iter().filter_map(Value::as_str) {
-                if !path.trim().is_empty() && !unique.iter().any(|seen| seen == path) {
-                    unique.push(path.to_owned());
-                }
+    let muted = raw.get("mutedWorkspacePaths").and_then(Value::as_array).map(|paths| {
+        let mut unique: Vec<String> = Vec::new();
+        for path in paths.iter().filter_map(Value::as_str) {
+            if !path.trim().is_empty() && !unique.iter().any(|seen| seen == path) {
+                unique.push(path.to_owned());
             }
-            unique
-        });
+        }
+        unique
+    });
     unless_empty(NotificationsConfig {
         silenced: boolean(raw, "silenced"),
         notify_on_needs_input: boolean(raw, "notifyOnNeedsInput"),
@@ -500,9 +475,8 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         _ => None,
     };
     config.formatting = raw.get("formatting").and_then(normalize_formatting);
-    config.editor_save_actions = raw
-        .get("editorSaveActions")
-        .and_then(normalize_editor_save_actions);
+    config.editor_save_actions =
+        raw.get("editorSaveActions").and_then(normalize_editor_save_actions);
     config.performance_logging =
         section(raw, "performanceLogging").and_then(normalize_performance_logging);
     config.notifications = section(raw, "notifications").and_then(normalize_notifications);
@@ -518,22 +492,14 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
 /// Keep the strings from a parsed `repos.json`.
 pub fn normalize_repo_paths(raw: &Value) -> Vec<String> {
     raw.as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default()
 }
 
 impl AppConfig {
     /// Load from a file. Missing or unparseable means defaults.
     pub fn load_from(path: &Path) -> AppConfig {
-        read_json(path)
-            .map(|raw| normalize_config(&raw))
-            .unwrap_or_default()
+        read_json(path).map(|raw| normalize_config(&raw)).unwrap_or_default()
     }
 
     pub fn load(paths: &Paths) -> AppConfig {
@@ -547,9 +513,7 @@ impl AppConfig {
 
 /// The repositories the user has added, in sidebar order.
 pub fn load_repo_paths(paths: &Paths) -> Vec<String> {
-    read_json(&paths.repos_file())
-        .map(|raw| normalize_repo_paths(&raw))
-        .unwrap_or_default()
+    read_json(&paths.repos_file()).map(|raw| normalize_repo_paths(&raw)).unwrap_or_default()
 }
 
 pub fn save_repo_paths(paths: &Paths, repos: &[String]) -> std::io::Result<()> {
@@ -587,10 +551,7 @@ mod tests {
         assert_eq!(normalized.workspace_root, "/tmp/workspaces");
         assert_eq!(normalized.claude_args, ["--foo"]);
         assert_eq!(normalized.jj_path.as_deref(), Some("/opt/homebrew/bin/jj"));
-        assert_eq!(
-            normalized.pi_args,
-            Some(vec!["--session".to_owned(), "abc".to_owned()])
-        );
+        assert_eq!(normalized.pi_args, Some(vec!["--session".to_owned(), "abc".to_owned()]));
         assert_eq!(normalized.theme, Some(Theme::Light));
         assert_eq!(normalized.monaco_vim_mode, Some(true));
         assert_eq!(
@@ -660,10 +621,7 @@ mod tests {
         assert_eq!(formatting.format_on_save, None);
         assert_eq!(formatting.timeout_ms, None);
         assert_eq!(formatting.default_formatter, None);
-        assert_eq!(
-            formatting.languages.unwrap().keys().collect::<Vec<_>>(),
-            ["python"]
-        );
+        assert_eq!(formatting.languages.unwrap().keys().collect::<Vec<_>>(), ["python"]);
 
         let junk = normalize_config(&json!({ "formatting": { "junk": 123 } }));
         assert_eq!(junk.formatting, None);
@@ -798,10 +756,7 @@ mod tests {
             agent_control: Some(false),
         };
         assert!(!McpToolConfig::any_enabled(Some(&all_off)));
-        let one_unset = McpToolConfig {
-            agent_control: None,
-            ..all_off
-        };
+        let one_unset = McpToolConfig { agent_control: None, ..all_off };
         assert!(McpToolConfig::any_enabled(Some(&one_unset)));
     }
 

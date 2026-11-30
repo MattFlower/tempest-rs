@@ -69,11 +69,8 @@ pub fn chord(key: &str, cmd: bool, ctrl: bool, alt: bool, shift: bool) -> Option
 fn normalize_chord(text: &str) -> Option<String> {
     let lowered = text.trim().to_lowercase();
     // A chord may end in "+" only if the key itself were "+", which is not a key.
-    let mut parts: Vec<&str> = lowered
-        .split('+')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .collect();
+    let mut parts: Vec<&str> =
+        lowered.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
     let key = parts.pop()?;
     if parts.iter().any(|modifier| !MODIFIERS.contains(modifier)) {
         return None;
@@ -84,11 +81,7 @@ fn normalize_chord(text: &str) -> Option<String> {
 
 /// Parse a keystroke into its normalized chords. Empty if any chord is invalid.
 pub fn parse_keystroke(input: &str) -> Vec<String> {
-    input
-        .split_whitespace()
-        .map(normalize_chord)
-        .collect::<Option<Vec<_>>>()
-        .unwrap_or_default()
+    input.split_whitespace().map(normalize_chord).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 pub fn is_valid_keystroke(input: &str) -> bool {
@@ -130,11 +123,7 @@ fn format_chord(chord: &str) -> String {
 
 /// A display form with ⌘⇧⌥⌃ glyphs, chords separated by a space.
 pub fn format_keystroke(keystroke: &str) -> String {
-    parse_keystroke(keystroke)
-        .iter()
-        .map(|chord| format_chord(chord))
-        .collect::<Vec<_>>()
-        .join(" ")
+    parse_keystroke(keystroke).iter().map(|chord| format_chord(chord)).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -144,10 +133,7 @@ mod tests {
     #[test]
     fn normalizes_modifier_order_case_and_duplicates() {
         assert_eq!(parse_keystroke("Shift+CMD+P"), ["cmd+shift+p"]);
-        assert_eq!(
-            parse_keystroke("alt+ctrl+cmd+shift+f12"),
-            ["cmd+ctrl+alt+shift+f12"]
-        );
+        assert_eq!(parse_keystroke("alt+ctrl+cmd+shift+f12"), ["cmd+ctrl+alt+shift+f12"]);
         assert_eq!(parse_keystroke("cmd+cmd+k"), ["cmd+k"]);
         assert_eq!(parse_keystroke("  cmd+k   cmd+s "), ["cmd+k", "cmd+s"]);
         assert_eq!(parse_keystroke("cmd+]"), ["cmd+]"]);
@@ -176,14 +162,8 @@ mod tests {
 
     #[test]
     fn builds_chords_from_held_modifiers() {
-        assert_eq!(
-            chord("p", true, false, false, true).as_deref(),
-            Some("cmd+shift+p")
-        );
-        assert_eq!(
-            chord("left", true, false, true, false).as_deref(),
-            Some("cmd+alt+left")
-        );
+        assert_eq!(chord("p", true, false, false, true).as_deref(), Some("cmd+shift+p"));
+        assert_eq!(chord("left", true, false, true, false).as_deref(), Some("cmd+alt+left"));
         assert_eq!(chord("a", false, false, false, false).as_deref(), Some("a"));
         assert_eq!(chord("shift", true, false, false, false), None);
     }

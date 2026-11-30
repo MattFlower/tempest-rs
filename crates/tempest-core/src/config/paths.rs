@@ -71,9 +71,7 @@ paths! {
 
 /// The user's home directory.
 pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
 #[cfg(test)]
@@ -99,9 +97,6 @@ mod tests {
         ] {
             assert!(path.starts_with("/data/tempest"), "{path:?}");
         }
-        assert_eq!(
-            paths.perf_log_file(),
-            Path::new("/data/tempest/perf/backend.jsonl")
-        );
+        assert_eq!(paths.perf_log_file(), Path::new("/data/tempest/perf/backend.jsonl"));
     }
 }

@@ -22,13 +22,7 @@ impl Default for OutputRing {
 
 impl OutputRing {
     pub fn with_capacity(max_bytes: usize) -> Self {
-        Self {
-            chunks: VecDeque::new(),
-            total_bytes: 0,
-            max_bytes,
-            seq: 0,
-            truncated: false,
-        }
+        Self { chunks: VecDeque::new(), total_bytes: 0, max_bytes, seq: 0, truncated: false }
     }
 
     pub fn append(&mut self, data: Vec<u8>, seq: u32) {
@@ -87,10 +81,7 @@ mod tests {
         let mut ring = OutputRing::with_capacity(10);
         ring.append(b"abcd".to_vec(), 1);
         ring.append(b"efgh".to_vec(), 2);
-        assert_eq!(
-            (ring.snapshot(), ring.seq, ring.truncated),
-            (b"abcdefgh".to_vec(), 2, false)
-        );
+        assert_eq!((ring.snapshot(), ring.seq, ring.truncated), (b"abcdefgh".to_vec(), 2, false));
 
         ring.append(b"ijkl".to_vec(), 3);
         assert_eq!(ring.snapshot(), b"efghijkl");
@@ -113,10 +104,7 @@ mod tests {
         let mut ring = OutputRing::with_capacity(100);
         ring.append(b"old".to_vec(), 5);
         ring.reset(b"snapshot".to_vec(), 9, true);
-        assert_eq!(
-            (ring.snapshot(), ring.seq, ring.truncated),
-            (b"snapshot".to_vec(), 9, true)
-        );
+        assert_eq!((ring.snapshot(), ring.seq, ring.truncated), (b"snapshot".to_vec(), 9, true));
         ring.reset(Vec::new(), 12, false);
         assert!(ring.is_empty());
         assert_eq!((ring.seq, ring.truncated), (12, false));

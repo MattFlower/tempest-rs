@@ -105,30 +105,20 @@ pub struct ScriptResult {
 /// path always gives the same id, and tempest2 derives it the same way.
 pub fn stable_id(path: &str) -> String {
     let digest = Sha256::digest(path.as_bytes());
-    digest
-        .iter()
-        .take(8)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The directory name for a repository's workspaces: its last two path
 /// components, e.g. `/Users/me/code/app` → `code-app`.
 pub fn repo_slug(repo_path: &str) -> String {
-    let components: Vec<&str> = repo_path
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect();
+    let components: Vec<&str> = repo_path.split('/').filter(|part| !part.is_empty()).collect();
     components[components.len().saturating_sub(2)..].join("-")
 }
 
 /// Extract `owner/repo` from each URL in `git remote -v` output, in first-seen order.
 pub fn parse_remote_slugs(remote_output: &str) -> Vec<String> {
     let mut slugs: Vec<String> = Vec::new();
-    for url in remote_output
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(1))
-    {
+    for url in remote_output.lines().filter_map(|line| line.split_whitespace().nth(1)) {
         let url = url.strip_suffix(".git").unwrap_or(url);
         // SSH (`git@host:owner/repo`) keeps what follows the colon; HTTPS
         // keeps the last two path components.
@@ -167,18 +157,12 @@ pub fn run_script(script: &str, cwd: &Path) -> ScriptResult {
                 output: text.trim().to_owned(),
             }
         }
-        Err(error) => ScriptResult {
-            exit_code: 1,
-            output: error.to_string(),
-        },
+        Err(error) => ScriptResult { exit_code: 1, output: error.to_string() },
     }
 }
 
 fn script_failure(kind: &str, result: &ScriptResult) -> String {
-    format!(
-        "{kind} script failed (exit {}):\n{}",
-        result.exit_code, result.output
-    )
+    format!("{kind} script failed (exit {}):\n{}", result.exit_code, result.output)
 }
 
 struct RepoEntry {
@@ -253,11 +237,7 @@ impl WorkspaceManager {
     /// Add a repository. Adding one that is already present succeeds.
     pub fn add_repo(&mut self, path: &str) -> Result<SourceRepo, VcsError> {
         let normalized = path.trim_end_matches('/');
-        if let Some(entry) = self
-            .repos
-            .iter()
-            .find(|entry| entry.repo.path == normalized)
-        {
+        if let Some(entry) = self.repos.iter().find(|entry| entry.repo.path == normalized) {
             return Ok(entry.repo.clone());
         }
         let repo = self.add_repo_internal(normalized, true)?;
@@ -280,11 +260,7 @@ impl WorkspaceManager {
             vcs_type: provider.vcs_type(),
         };
         let workspaces = self.list_workspaces(&repo, provider.as_ref())?;
-        self.repos.push(RepoEntry {
-            repo: repo.clone(),
-            provider,
-            workspaces,
-        });
+        self.repos.push(RepoEntry { repo: repo.clone(), provider, workspaces });
         Ok(repo)
     }
 
@@ -311,10 +287,7 @@ impl WorkspaceManager {
             _ => PathBuf::from(local_path),
         };
         if target.exists() {
-            return Err(VcsError::new(format!(
-                "Path already exists: {}",
-                target.display()
-            )));
+            return Err(VcsError::new(format!("Path already exists: {}", target.display())));
         }
         let parent = target.parent().unwrap_or(Path::new("/"));
         std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
@@ -322,11 +295,7 @@ impl WorkspaceManager {
         let target_str = target.to_string_lossy().into_owned();
         let (tool, args): (Tool, Vec<&str>) = match vcs_type {
             VcsType::Jj => {
-                let flag = if colocate {
-                    "--colocate"
-                } else {
-                    "--no-colocate"
-                };
+                let flag = if colocate { "--colocate" } else { "--no-colocate" };
                 let tool = Tool::new("jj", self.config.jj_path.clone(), self.resolver.clone());
                 (tool, vec!["git", "clone", flag, url, &target_str])
             }
@@ -338,11 +307,7 @@ impl WorkspaceManager {
         let output = tool.output(&args, parent)?;
         if output.code != 0 {
             let _ = std::fs::remove_dir_all(&target);
-            let detail = if output.stderr.is_empty() {
-                output.stdout
-            } else {
-                output.stderr
-            };
+            let detail = if output.stderr.is_empty() { output.stdout } else { output.stderr };
             return Err(VcsError::new(format!(
                 "Clone failed (exit {}):\n{}",
                 output.code,
@@ -353,11 +318,7 @@ impl WorkspaceManager {
     }
 
     fn persist_repo_list(&self) -> Result<(), VcsError> {
-        let paths: Vec<String> = self
-            .repos
-            .iter()
-            .map(|entry| entry.repo.path.clone())
-            .collect();
+        let paths: Vec<String> = self.repos.iter().map(|entry| entry.repo.path.clone()).collect();
         save_repo_paths(&self.paths, &paths).map_err(|error| VcsError::new(error.to_string()))
     }
 
@@ -390,36 +351,22 @@ impl WorkspaceManager {
     }
 
     pub fn workspaces(&self, repo_id: &str) -> Vec<Workspace> {
-        self.entry(repo_id)
-            .map(|entry| entry.workspaces.clone())
-            .unwrap_or_default()
+        self.entry(repo_id).map(|entry| entry.workspaces.clone()).unwrap_or_default()
     }
 
     pub fn all_workspaces(&self) -> Vec<Workspace> {
-        self.repos
-            .iter()
-            .flat_map(|entry| entry.workspaces.iter().cloned())
-            .collect()
+        self.repos.iter().flat_map(|entry| entry.workspaces.iter().cloned()).collect()
     }
 
     pub fn find_workspace_by_path(&self, path: &str) -> Option<&Workspace> {
-        self.repos
-            .iter()
-            .flat_map(|entry| entry.workspaces.iter())
-            .find(|ws| ws.path == path)
+        self.repos.iter().flat_map(|entry| entry.workspaces.iter()).find(|ws| ws.path == path)
     }
 
     fn locate(&self, workspace_id: &str) -> Option<(usize, usize)> {
-        self.repos
-            .iter()
-            .enumerate()
-            .find_map(|(repo_index, entry)| {
-                let index = entry
-                    .workspaces
-                    .iter()
-                    .position(|ws| ws.id == workspace_id)?;
-                Some((repo_index, index))
-            })
+        self.repos.iter().enumerate().find_map(|(repo_index, entry)| {
+            let index = entry.workspaces.iter().position(|ws| ws.id == workspace_id)?;
+            Some((repo_index, index))
+        })
     }
 
     /// Branches a new workspace could start from. Empty if they cannot be listed.
@@ -437,9 +384,7 @@ impl WorkspaceManager {
         branch: Option<&str>,
         use_existing_branch: bool,
     ) -> Result<CreatedWorkspace, VcsError> {
-        let entry = self
-            .entry(repo_id)
-            .ok_or_else(|| VcsError::new("Repository not found"))?;
+        let entry = self.entry(repo_id).ok_or_else(|| VcsError::new("Repository not found"))?;
         let repo_path = entry.repo.path.clone();
         let provider = entry.provider.clone();
         let root = self.workspace_root(&repo_path).join(name);
@@ -464,10 +409,7 @@ impl WorkspaceManager {
             .then(|| run_script(&prepare, &root))
             .filter(|result| result.exit_code != 0)
             .map(|result| script_failure("Prepare", &result));
-        Ok(CreatedWorkspace {
-            workspace,
-            prepare_error,
-        })
+        Ok(CreatedWorkspace { workspace, prepare_error })
     }
 
     /// Rename a workspace and move its directory. The workspace gets a new
@@ -480,9 +422,8 @@ impl WorkspaceManager {
         if new_name.is_empty() || new_name.chars().any(|c| "/\\:*?\"<>|. ".contains(c)) {
             return Err(VcsError::new("Name contains invalid characters"));
         }
-        let (repo_index, index) = self
-            .locate(workspace_id)
-            .ok_or_else(|| VcsError::new("Workspace not found"))?;
+        let (repo_index, index) =
+            self.locate(workspace_id).ok_or_else(|| VcsError::new("Workspace not found"))?;
         let entry = &self.repos[repo_index];
         let workspace = entry.workspaces[index].clone();
         if workspace.name == "default" {
@@ -498,9 +439,7 @@ impl WorkspaceManager {
         if new_path.exists() {
             return Err(VcsError::new("A directory with that name already exists"));
         }
-        entry
-            .provider
-            .rename_workspace(Path::new(&workspace.path), new_name, &new_path)?;
+        entry.provider.rename_workspace(Path::new(&workspace.path), new_name, &new_path)?;
 
         let new_path = new_path.to_string_lossy().into_owned();
         let renamed = Workspace {
@@ -526,9 +465,8 @@ impl WorkspaceManager {
     /// Run the repository's archive script, then remove the workspace. A
     /// failing script stops the archive.
     pub fn archive_workspace(&mut self, workspace_id: &str) -> Result<(), VcsError> {
-        let (repo_index, index) = self
-            .locate(workspace_id)
-            .ok_or_else(|| VcsError::new("Workspace not found"))?;
+        let (repo_index, index) =
+            self.locate(workspace_id).ok_or_else(|| VcsError::new("Workspace not found"))?;
         let entry = &self.repos[repo_index];
         let workspace = entry.workspaces[index].clone();
         let path = Path::new(&workspace.path);
@@ -566,11 +504,7 @@ impl WorkspaceManager {
             ids.sort();
             ids
         };
-        let repo_ids: Vec<String> = self
-            .repos
-            .iter()
-            .map(|entry| entry.repo.id.clone())
-            .collect();
+        let repo_ids: Vec<String> = self.repos.iter().map(|entry| entry.repo.id.clone()).collect();
         repo_ids
             .into_iter()
             .filter_map(|repo_id| {
@@ -608,27 +542,20 @@ impl WorkspaceManager {
             return Vec::new();
         };
         let slugs = parse_remote_slugs(&output.stdout);
-        self.remote_repos_cache
-            .insert(repo_path.to_owned(), slugs.clone());
+        self.remote_repos_cache.insert(repo_path.to_owned(), slugs.clone());
         slugs
     }
 
     fn provider_for_workspace(&self, workspace_path: &str) -> Option<(&Workspace, &RepoEntry)> {
         let workspace = self.find_workspace_by_path(workspace_path)?;
-        let entry = self
-            .repos
-            .iter()
-            .find(|entry| entry.repo.path == workspace.repo_path)?;
+        let entry = self.repos.iter().find(|entry| entry.repo.path == workspace.repo_path)?;
         Some((workspace, entry))
     }
 
     /// The workspace's current branch or bookmark, asked of the VCS now.
     pub fn branch_name(&self, workspace_path: &str) -> Option<String> {
         let (workspace, entry) = self.provider_for_workspace(workspace_path)?;
-        entry
-            .provider
-            .bookmark_name(Path::new(&workspace.path))
-            .ok()?
+        entry.provider.bookmark_name(Path::new(&workspace.path)).ok()?
     }
 
     /// The repository path and branch of a workspace that is on a branch.
@@ -646,9 +573,8 @@ impl WorkspaceManager {
         let repo_path = workspace.repo_path.clone();
         let provider = entry.provider.clone();
         let slugs = self.remote_repos(&repo_path);
-        let slug = slugs
-            .first()
-            .ok_or_else(|| VcsError::new("No remote repository configured."))?;
+        let slug =
+            slugs.first().ok_or_else(|| VcsError::new("No remote repository configured."))?;
         let base = format!("https://github.com/{slug}");
         Ok(match self.branch_name(workspace_path) {
             Some(branch) if provider.is_branch_pushed(&branch) => {
@@ -726,23 +652,14 @@ mod tests {
                       local\t/srv/git/thing.git (fetch)\n";
         assert_eq!(
             parse_remote_slugs(output),
-            [
-                "Owner/Repo",
-                "Me/Repo",
-                "Other/Thing",
-                "Org/Tool",
-                "git/thing"
-            ]
+            ["Owner/Repo", "Me/Repo", "Other/Thing", "Org/Tool", "git/thing"]
         );
         assert!(parse_remote_slugs("").is_empty());
     }
 
     #[test]
     fn uri_component_encoding() {
-        assert_eq!(
-            encode_uri_component("feature/add thing#1"),
-            "feature%2Fadd%20thing%231"
-        );
+        assert_eq!(encode_uri_component("feature/add thing#1"), "feature%2Fadd%20thing%231");
         assert_eq!(encode_uri_component("plain-name_1.0"), "plain-name_1.0");
     }
 
@@ -759,11 +676,7 @@ mod tests {
             let config = json!({ "workspaceRoot": root.join("workspaces") });
             std::fs::create_dir_all(paths.root()).unwrap();
             std::fs::write(paths.config_file(), config.to_string()).unwrap();
-            Self {
-                _guard: guard,
-                root,
-                paths,
-            }
+            Self { _guard: guard, root, paths }
         }
         fn manager(&self) -> WorkspaceManager {
             WorkspaceManager::load(self.paths.clone(), resolver(), &|_| false)
@@ -787,11 +700,7 @@ mod tests {
             ("app", VcsType::Git, true)
         );
         assert_eq!(repo.id, stable_id(repo_path));
-        assert_eq!(
-            manager.add_repo(repo_path).unwrap(),
-            repo,
-            "adding twice is harmless"
-        );
+        assert_eq!(manager.add_repo(repo_path).unwrap(), repo, "adding twice is harmless");
         assert_eq!(manager.repos().len(), 1);
         assert_eq!(names(&manager.workspaces(&repo.id)), ["default"]);
         assert!(
@@ -827,23 +736,14 @@ mod tests {
         };
         manager.save_repo_settings(&repo_path, &settings).unwrap();
 
-        let created = manager
-            .create_workspace(&repo.id, "feature", None, false)
-            .unwrap();
+        let created = manager.create_workspace(&repo.id, "feature", None, false).unwrap();
         assert_eq!(created.prepare_error, None);
         let workspace = created.workspace;
-        let expected = fixture
-            .root
-            .join("workspaces")
-            .join(repo_slug(&repo_path))
-            .join("feature");
+        let expected = fixture.root.join("workspaces").join(repo_slug(&repo_path)).join("feature");
         assert_eq!(Path::new(&workspace.path), expected);
         assert!(expected.join("prepared.txt").exists());
         assert_eq!(names(&manager.workspaces(&repo.id)), ["default", "feature"]);
-        assert_eq!(
-            manager.branch_name(&workspace.path).as_deref(),
-            Some("feature")
-        );
+        assert_eq!(manager.branch_name(&workspace.path).as_deref(), Some("feature"));
         assert_eq!(
             manager.workspace_vcs_info(&workspace.path),
             Some((repo_path.clone(), "feature".into()))
@@ -879,10 +779,7 @@ mod tests {
             rename(&mut manager, &default_id, "other").unwrap_err(),
             "Cannot rename the default workspace"
         );
-        assert_eq!(
-            rename(&mut manager, "missing", "other").unwrap_err(),
-            "Workspace not found"
-        );
+        assert_eq!(rename(&mut manager, "missing", "other").unwrap_err(), "Workspace not found");
         let previews = fixture.paths.webpage_previews_dir();
         std::fs::create_dir_all(previews.join(&workspace.id)).unwrap();
 
@@ -898,13 +795,8 @@ mod tests {
         // A failing archive script stops the archive.
         let keep = Path::new(&renamed.new_path).join("keep-me");
         std::fs::write(&keep, "").unwrap();
-        let error = manager
-            .archive_workspace(&renamed.workspace.id)
-            .unwrap_err();
-        assert!(
-            error.0.starts_with("Archive script failed (exit 1)"),
-            "{error}"
-        );
+        let error = manager.archive_workspace(&renamed.workspace.id).unwrap_err();
+        assert!(error.0.starts_with("Archive script failed (exit 1)"), "{error}");
         assert!(keep.exists());
         std::fs::remove_file(&keep).unwrap();
         manager.archive_workspace(&renamed.workspace.id).unwrap();
@@ -920,15 +812,11 @@ mod tests {
         let repo_path = repo_path.to_str().unwrap();
         let mut manager = fixture.manager();
         let repo = manager.add_repo(repo_path).unwrap();
-        let settings = RepoSettings {
-            prepare_script: "echo broken >&2; exit 7".into(),
-            ..Default::default()
-        };
+        let settings =
+            RepoSettings { prepare_script: "echo broken >&2; exit 7".into(), ..Default::default() };
         manager.save_repo_settings(repo_path, &settings).unwrap();
 
-        let created = manager
-            .create_workspace(&repo.id, "w", None, false)
-            .unwrap();
+        let created = manager.create_workspace(&repo.id, "w", None, false).unwrap();
         assert_eq!(
             created.prepare_error.as_deref(),
             Some("Prepare script failed (exit 7):\nbroken")
@@ -945,10 +833,7 @@ mod tests {
         assert!(manager.check_for_workspace_changes().is_empty());
 
         let outside = fixture.root.join("elsewhere");
-        sh(
-            &repo_path,
-            &format!("git worktree add -q {} -b outside", outside.display()),
-        );
+        sh(&repo_path, &format!("git worktree add -q {} -b outside", outside.display()));
         let changes = manager.check_for_workspace_changes();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].0, repo.id);
@@ -964,12 +849,7 @@ mod tests {
 
         let target = fixture.root.join("clones/app");
         let repo = manager
-            .clone_repo(
-                VcsType::Git,
-                upstream.to_str().unwrap(),
-                target.to_str().unwrap(),
-                false,
-            )
+            .clone_repo(VcsType::Git, upstream.to_str().unwrap(), target.to_str().unwrap(), false)
             .unwrap();
         assert_eq!(repo.path, target.to_str().unwrap());
         let again = manager.clone_repo(
@@ -980,36 +860,24 @@ mod tests {
         );
         assert!(again.unwrap_err().0.starts_with("Path already exists"));
         let missing = fixture.root.join("clones/missing");
-        let failed = manager.clone_repo(
-            VcsType::Git,
-            "/no/such/repo",
-            missing.to_str().unwrap(),
-            false,
-        );
+        let failed =
+            manager.clone_repo(VcsType::Git, "/no/such/repo", missing.to_str().unwrap(), false);
         assert!(failed.unwrap_err().0.starts_with("Clone failed (exit "));
         assert!(!missing.exists());
 
-        sh(
-            &target,
-            "git remote set-url origin git@github.com:Owner/App.git",
-        );
+        sh(&target, "git remote set-url origin git@github.com:Owner/App.git");
         assert_eq!(manager.remote_repos(&repo.path), ["Owner/App"]);
         // main exists on the remote-tracking side from the clone.
         assert_eq!(
             manager.repo_github_url(&repo.path).unwrap(),
             "https://github.com/Owner/App/tree/main"
         );
-        let created = manager
-            .create_workspace(&repo.id, "topic/one", None, false)
-            .unwrap();
+        let created = manager.create_workspace(&repo.id, "topic/one", None, false).unwrap();
         assert_eq!(
             manager.repo_github_url(&created.workspace.path).unwrap(),
             "https://github.com/Owner/App",
             "an unpushed branch links to the repository"
         );
-        assert_eq!(
-            manager.repo_github_url("/nowhere").unwrap_err().0,
-            "Workspace not found."
-        );
+        assert_eq!(manager.repo_github_url("/nowhere").unwrap_err().0, "Workspace not found.");
     }
 }

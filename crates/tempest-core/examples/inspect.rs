@@ -17,16 +17,12 @@ fn main() {
 
     let mut session = SessionStateStore::new(&paths);
     session.load();
-    let manager = WorkspaceManager::load(paths, PathResolver::default(), &|id| {
-        session.is_repo_collapsed(id)
-    });
+    let manager =
+        WorkspaceManager::load(paths, PathResolver::default(), &|id| session.is_repo_collapsed(id));
     let config = manager.config();
     println!("workspace root: {}", config.workspace_root);
     println!("default pane:   {:?}", config.default_pane_kind);
-    println!(
-        "unknown config keys: {:?}",
-        config.unknown.keys().collect::<Vec<_>>()
-    );
+    println!("unknown config keys: {:?}", config.unknown.keys().collect::<Vec<_>>());
 
     for repo in manager.repos() {
         let fold = if repo.is_expanded { "" } else { " (collapsed)" };

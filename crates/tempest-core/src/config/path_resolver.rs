@@ -16,8 +16,7 @@ pub enum ResolveError {
 
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// Append the places tools are commonly installed that a login shell may not list.
@@ -70,9 +69,7 @@ impl Default for PathResolver {
 
 impl PathResolver {
     pub fn with_search_path(search_path: impl Into<String>) -> Self {
-        Self {
-            search_path: search_path.into(),
-        }
+        Self { search_path: search_path.into() }
     }
 
     /// The `PATH` this resolver searches, for handing to child processes.
@@ -138,9 +135,7 @@ mod tests {
         assert_eq!(resolver.resolve("x", good.to_str()), Ok(good.clone()));
         assert_eq!(
             resolver.resolve("x", bad.to_str()),
-            Err(ResolveError::NotExecutable(
-                bad.to_string_lossy().into_owned()
-            ))
+            Err(ResolveError::NotExecutable(bad.to_string_lossy().into_owned()))
         );
     }
 

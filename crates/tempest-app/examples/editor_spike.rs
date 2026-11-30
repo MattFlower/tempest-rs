@@ -61,30 +61,17 @@ fn main() {
         }
         None => (generated(), "rust"),
     };
-    println!(
-        "{} lines, {} bytes, {language}",
-        text.lines().count(),
-        text.len()
-    );
+    println!("{} lines, {} bytes, {language}", text.lines().count(), text.len());
 
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             let opened = Instant::now();
             let editor = cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .language(language)
-                    .default_value(text.clone())
+                EditorState::new(window, cx).language(language).default_value(text.clone())
             });
-            println!(
-                "editor state built in {:.1}ms",
-                opened.elapsed().as_secs_f64() * 1000.
-            );
-            cx.new(|_| Spike {
-                editor,
-                opened,
-                frames: 0,
-            })
+            println!("editor state built in {:.1}ms", opened.elapsed().as_secs_f64() * 1000.);
+            cx.new(|_| Spike { editor, opened, frames: 0 })
         })
         .expect("open window");
         cx.activate(true);

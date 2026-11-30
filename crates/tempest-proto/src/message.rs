@@ -130,11 +130,7 @@ pub enum RequestTag {
 
 impl RequestEnvelope {
     pub fn new(rid: Option<u32>, request: Request) -> Self {
-        Self {
-            t: RequestTag::Req,
-            rid,
-            request,
-        }
+        Self { t: RequestTag::Req, rid, request }
     }
 }
 
@@ -235,10 +231,7 @@ mod tests {
             Request::Hello {
                 protocol: 1,
                 token: "secret".into(),
-                client: Some(ClientInfo {
-                    pid: 42,
-                    version: None,
-                }),
+                client: Some(ClientInfo { pid: 42, version: None }),
                 on_disconnect: Some(DisconnectPolicy::Keep),
             },
         );
@@ -280,29 +273,17 @@ mod tests {
             request(json!({ "t": "req", "op": "hooksSeen", "upTo": 9 })),
             Request::HooksSeen { up_to: 9 }
         );
-        assert_eq!(
-            request(json!({ "t": "req", "op": "hooks" })),
-            Request::Hooks { after: None }
-        );
+        assert_eq!(request(json!({ "t": "req", "op": "hooks" })), Request::Hooks { after: None });
         assert_eq!(
             request(json!({ "t": "req", "op": "mcpUpstream", "port": 5000, "token": "x" })),
-            Request::McpUpstream {
-                port: 5000,
-                token: "x".into()
-            }
+            Request::McpUpstream { port: 5000, token: "x".into() }
         );
         assert_eq!(
             request(json!({ "t": "req", "op": "setMeta", "id": "t", "meta": null })),
-            Request::SetMeta {
-                id: "t".into(),
-                meta: Value::Null
-            }
+            Request::SetMeta { id: "t".into(), meta: Value::Null }
         );
         // An op from a newer version is not a message this one can act on.
-        assert_eq!(
-            Message::from_value(json!({ "t": "req", "op": "teleport" })),
-            None
-        );
+        assert_eq!(Message::from_value(json!({ "t": "req", "op": "teleport" })), None);
         assert_eq!(Message::from_value(json!({ "t": "???" })), None);
     }
 
@@ -313,41 +294,21 @@ mod tests {
             value,
             json!({ "t": "res", "rid": 7, "ok": true, "protocol": 1, "terminals": [] })
         );
-        let Some(Message::Response(response)) = Message::from_value(value) else {
-            panic!()
-        };
+        let Some(Message::Response(response)) = Message::from_value(value) else { panic!() };
         assert!(response.ok);
         assert_eq!(response.fields["protocol"], 1);
 
         let failed = response_value(8, false, Some("unauthorized".into()), Value::Null);
-        assert_eq!(
-            failed,
-            json!({ "t": "res", "rid": 8, "ok": false, "error": "unauthorized" })
-        );
+        assert_eq!(failed, json!({ "t": "res", "rid": 8, "ok": false, "error": "unauthorized" }));
 
-        let exit = event_value(&Event::Exit {
-            id: "a".into(),
-            code: 3,
-        });
-        assert_eq!(
-            exit,
-            json!({ "t": "ev", "ev": "exit", "id": "a", "code": 3 })
-        );
+        let exit = event_value(&Event::Exit { id: "a".into(), code: 3 });
+        assert_eq!(exit, json!({ "t": "ev", "ev": "exit", "id": "a", "code": 3 }));
         assert_eq!(
             Message::from_value(exit),
-            Some(Message::Event(Event::Exit {
-                id: "a".into(),
-                code: 3
-            }))
+            Some(Message::Event(Event::Exit { id: "a".into(), code: 3 }))
         );
-        let hook = event_value(&Event::Hook {
-            n: 5,
-            payload: "{}".into(),
-        });
-        assert_eq!(
-            hook,
-            json!({ "t": "ev", "ev": "hook", "n": 5, "payload": "{}" })
-        );
+        let hook = event_value(&Event::Hook { n: 5, payload: "{}".into() });
+        assert_eq!(hook, json!({ "t": "ev", "ev": "hook", "n": 5, "payload": "{}" }));
     }
 
     #[test]
@@ -370,9 +331,6 @@ mod tests {
         let minimal: TerminalDescriptor =
             serde_json::from_value(json!({ "id": "x", "pid": 1, "startedAt": "", "future": true }))
                 .unwrap();
-        assert_eq!(
-            (minimal.id.as_str(), minimal.pid, minimal.meta),
-            ("x", 1, None)
-        );
+        assert_eq!((minimal.id.as_str(), minimal.pid, minimal.meta), ("x", 1, None));
     }
 }

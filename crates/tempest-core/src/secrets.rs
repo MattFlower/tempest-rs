@@ -21,11 +21,7 @@ pub enum SecretError {
     #[error("Invalid env var name: {0}")]
     InvalidName(String),
     #[error("Failed to {action} keychain item {name}: {detail}")]
-    Keychain {
-        action: &'static str,
-        name: String,
-        detail: String,
-    },
+    Keychain { action: &'static str, name: String, detail: String },
     #[error("Keychain-backed env vars are only supported on macOS")]
     Unsupported,
 }
@@ -33,9 +29,7 @@ pub enum SecretError {
 /// Whether `name` can be an environment variable name.
 pub fn is_valid_env_var_name(name: &str) -> bool {
     let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+    chars.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
@@ -55,9 +49,7 @@ pub struct MacKeychain {
 
 impl MacKeychain {
     pub fn new(service: impl Into<String>) -> Self {
-        Self {
-            service: service.into(),
-        }
+        Self { service: service.into() }
     }
 
     fn run(
@@ -69,11 +61,8 @@ impl MacKeychain {
         if !cfg!(target_os = "macos") {
             return Err(SecretError::Unsupported);
         }
-        let failed = |detail: String| SecretError::Keychain {
-            action,
-            name: name.to_owned(),
-            detail,
-        };
+        let failed =
+            |detail: String| SecretError::Keychain { action, name: name.to_owned(), detail };
         let output = Command::new("/usr/bin/security")
             .args(args)
             .stdin(std::process::Stdio::null())
@@ -82,11 +71,7 @@ impl MacKeychain {
         let code = output.status.code().unwrap_or(-1);
         if code != 0 && code != NOT_FOUND {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(failed(if stderr.is_empty() {
-                format!("exit {code}")
-            } else {
-                stderr
-            }));
+            return Err(failed(if stderr.is_empty() { format!("exit {code}") } else { stderr }));
         }
         Ok((code, String::from_utf8_lossy(&output.stdout).into_owned()))
     }
@@ -99,16 +84,7 @@ impl SecretStore for MacKeychain {
         }
         // `security` only takes the password as an argument, so it is briefly
         // visible in the process list. `-U` updates an existing item.
-        let args = [
-            "add-generic-password",
-            "-a",
-            name,
-            "-s",
-            &self.service,
-            "-U",
-            "-w",
-            value,
-        ];
+        let args = ["add-generic-password", "-a", name, "-s", &self.service, "-U", "-w", value];
         match self.run("save", name, &args)? {
             (0, _) => Ok(()),
             (code, _) => Err(SecretError::Keychain {
@@ -123,22 +99,13 @@ impl SecretStore for MacKeychain {
         if !is_valid_env_var_name(name) {
             return Ok(None);
         }
-        let args = [
-            "find-generic-password",
-            "-a",
-            name,
-            "-s",
-            &self.service,
-            "-w",
-        ];
+        let args = ["find-generic-password", "-a", name, "-s", &self.service, "-w"];
         let (code, stdout) = self.run("read", name, &args)?;
         if code == NOT_FOUND {
             return Ok(None);
         }
         // `security` prints the password followed by a newline.
-        Ok(Some(
-            stdout.strip_suffix('\n').unwrap_or(&stdout).to_owned(),
-        ))
+        Ok(Some(stdout.strip_suffix('\n').unwrap_or(&stdout).to_owned()))
     }
 
     fn delete(&self, name: &str) -> Result<(), SecretError> {
@@ -167,10 +134,7 @@ mod tests {
     #[test]
     fn invalid_names_never_reach_the_keychain() {
         let keychain = MacKeychain::new("tempest3-test-never-written");
-        assert_eq!(
-            keychain.set("bad name", "v"),
-            Err(SecretError::InvalidName("bad name".into()))
-        );
+        assert_eq!(keychain.set("bad name", "v"), Err(SecretError::InvalidName("bad name".into())));
         assert_eq!(keychain.get("bad name"), Ok(None));
         assert_eq!(keychain.delete("bad name"), Ok(()));
     }
@@ -187,10 +151,7 @@ mod tests {
         assert_eq!(keychain.get(name), Ok(None));
         keychain.set(name, "first").unwrap();
         keychain.set(name, "second value with spaces").unwrap();
-        assert_eq!(
-            keychain.get(name),
-            Ok(Some("second value with spaces".to_owned()))
-        );
+        assert_eq!(keychain.get(name), Ok(Some("second value with spaces".to_owned())));
         keychain.delete(name).unwrap();
         keychain.delete(name).unwrap();
         assert_eq!(keychain.get(name), Ok(None));

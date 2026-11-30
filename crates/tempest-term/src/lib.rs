@@ -40,12 +40,7 @@ pub struct TermSize {
 
 impl TermSize {
     pub fn new(cols: u16, rows: u16) -> Self {
-        Self {
-            cols: cols.max(2),
-            rows: rows.max(1),
-            cell_width: 8,
-            cell_height: 16,
-        }
+        Self { cols: cols.max(2), rows: rows.max(1), cell_width: 8, cell_height: 16 }
     }
 
     fn pty_size(self) -> PtySize {
@@ -143,10 +138,7 @@ impl EventListener for Listener {
                 let _ = self.0.events.unbounded_send(TerminalEvent::Title(title));
             }
             Event::ResetTitle => {
-                let _ = self
-                    .0
-                    .events
-                    .unbounded_send(TerminalEvent::Title(String::new()));
+                let _ = self.0.events.unbounded_send(TerminalEvent::Title(String::new()));
             }
             Event::Bell => {
                 let _ = self.0.events.unbounded_send(TerminalEvent::Bell);
@@ -159,11 +151,7 @@ impl EventListener for Listener {
                     i if i == NamedColor::Cursor as usize => palette::DEFAULT_CURSOR,
                     _ => rgb,
                 };
-                let rgb = Rgb {
-                    r: (rgb >> 16) as u8,
-                    g: (rgb >> 8) as u8,
-                    b: rgb as u8,
-                };
+                let rgb = Rgb { r: (rgb >> 16) as u8, g: (rgb >> 8) as u8, b: rgb as u8 };
                 self.0.write(format(rgb).as_bytes());
             }
             Event::TextAreaSizeRequest(format) => {
@@ -196,33 +184,27 @@ fn watch_synchronized_update(
     if watching.swap(true, Ordering::AcqRel) {
         return;
     }
-    let (processor, term, shared, finished) = (
-        processor.clone(),
-        term.clone(),
-        shared.clone(),
-        watching.clone(),
-    );
-    let spawned = std::thread::Builder::new()
-        .name("pty-sync".into())
-        .spawn(move || {
-            let mut deadline = deadline;
-            loop {
-                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                let mut processor = processor.lock();
-                match processor.sync_timeout().sync_timeout() {
-                    // The update ended on its own.
-                    None => break,
-                    // A newer update is pending; wait for that one instead.
-                    Some(newer) if newer > Instant::now() => deadline = newer,
-                    Some(_) => {
-                        processor.stop_sync(&mut *term.lock());
-                        shared.wake();
-                        break;
-                    }
+    let (processor, term, shared, finished) =
+        (processor.clone(), term.clone(), shared.clone(), watching.clone());
+    let spawned = std::thread::Builder::new().name("pty-sync".into()).spawn(move || {
+        let mut deadline = deadline;
+        loop {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            let mut processor = processor.lock();
+            match processor.sync_timeout().sync_timeout() {
+                // The update ended on its own.
+                None => break,
+                // A newer update is pending; wait for that one instead.
+                Some(newer) if newer > Instant::now() => deadline = newer,
+                Some(_) => {
+                    processor.stop_sync(&mut *term.lock());
+                    shared.wake();
+                    break;
                 }
             }
-            finished.store(false, Ordering::Release);
-        });
+        }
+        finished.store(false, Ordering::Release);
+    });
     if spawned.is_err() {
         watching.store(false, Ordering::Release);
     }
@@ -245,9 +227,7 @@ impl Terminal {
     ) -> std::io::Result<(Terminal, UnboundedReceiver<TerminalEvent>)> {
         let to_io = |e| std::io::Error::other(format!("{e:#}"));
         let to_io: fn(_) -> std::io::Error = to_io;
-        let pair = native_pty_system()
-            .openpty(size.pty_size())
-            .map_err(to_io)?;
+        let pair = native_pty_system().openpty(size.pty_size()).map_err(to_io)?;
 
         let mut command = match options.command.split_first() {
             Some((program, args)) => {
@@ -267,9 +247,7 @@ impl Terminal {
         for (key, value) in &options.env {
             command.env(key, value);
         }
-        let cwd = options
-            .cwd
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let cwd = options.cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
         if let Some(cwd) = cwd {
             command.cwd(cwd);
         }
@@ -301,15 +279,8 @@ impl Terminal {
             kitty_keyboard: true,
             ..Config::default()
         };
-        let term = Arc::new(FairMutex::new(Term::new(
-            config,
-            &size,
-            Listener(shared.clone()),
-        )));
-        if let Some(saved) = options
-            .restored_scrollback
-            .filter(|saved| !saved.is_empty())
-        {
+        let term = Arc::new(FairMutex::new(Term::new(config, &size, Listener(shared.clone()))));
+        if let Some(saved) = options.restored_scrollback.filter(|saved| !saved.is_empty()) {
             let mut replay: Processor = Processor::new();
             let marker = "\r\n\x1b[90m--- previous session restored ---\x1b[0m\r\n\r\n";
             let mut term = term.lock();
@@ -320,66 +291,57 @@ impl Terminal {
         {
             let term = term.clone();
             let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("pty-reader".into())
-                .spawn(move || {
-                    // Shared with the watchdog below, which is the only
-                    // other thing that ever locks it.
-                    let processor = Arc::new(Mutex::new(Processor::<StdSyncHandler>::new()));
-                    let watching = Arc::new(AtomicBool::new(false));
-                    let mut buffer = vec![0u8; 64 * 1024];
-                    let mut scanner = osc::OscScanner::default();
-                    let mut osc_events = Vec::new();
-                    loop {
-                        match reader.read(&mut buffer) {
-                            Ok(0) | Err(_) => break,
-                            Ok(count) => {
-                                scanner.feed(&buffer[..count], &mut osc_events);
-                                for event in osc_events.drain(..) {
-                                    let _ = shared.events.unbounded_send(match event {
-                                        osc::OscEvent::Cwd(path) => TerminalEvent::Cwd(path),
-                                        osc::OscEvent::Notification { title, body } => {
-                                            TerminalEvent::Notification { title, body }
-                                        }
-                                        osc::OscEvent::Progress { state, value } => {
-                                            TerminalEvent::Progress { state, value }
-                                        }
-                                    });
-                                }
-                                let deadline = {
-                                    let mut processor = processor.lock();
-                                    processor.advance(&mut *term.lock(), &buffer[..count]);
-                                    processor.sync_timeout().sync_timeout()
-                                };
-                                shared.bytes_read.fetch_add(count as u64, Ordering::Relaxed);
-                                shared.output_since_input.store(true, Ordering::Release);
-                                shared.wake();
-                                if let Some(deadline) = deadline {
-                                    watch_synchronized_update(
-                                        deadline, &processor, &term, &shared, &watching,
-                                    );
-                                }
+            std::thread::Builder::new().name("pty-reader".into()).spawn(move || {
+                // Shared with the watchdog below, which is the only
+                // other thing that ever locks it.
+                let processor = Arc::new(Mutex::new(Processor::<StdSyncHandler>::new()));
+                let watching = Arc::new(AtomicBool::new(false));
+                let mut buffer = vec![0u8; 64 * 1024];
+                let mut scanner = osc::OscScanner::default();
+                let mut osc_events = Vec::new();
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            scanner.feed(&buffer[..count], &mut osc_events);
+                            for event in osc_events.drain(..) {
+                                let _ = shared.events.unbounded_send(match event {
+                                    osc::OscEvent::Cwd(path) => TerminalEvent::Cwd(path),
+                                    osc::OscEvent::Notification { title, body } => {
+                                        TerminalEvent::Notification { title, body }
+                                    }
+                                    osc::OscEvent::Progress { state, value } => {
+                                        TerminalEvent::Progress { state, value }
+                                    }
+                                });
+                            }
+                            let deadline = {
+                                let mut processor = processor.lock();
+                                processor.advance(&mut *term.lock(), &buffer[..count]);
+                                processor.sync_timeout().sync_timeout()
+                            };
+                            shared.bytes_read.fetch_add(count as u64, Ordering::Relaxed);
+                            shared.output_since_input.store(true, Ordering::Release);
+                            shared.wake();
+                            if let Some(deadline) = deadline {
+                                watch_synchronized_update(
+                                    deadline, &processor, &term, &shared, &watching,
+                                );
                             }
                         }
                     }
-                })?;
+                }
+            })?;
         }
         {
             let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("pty-wait".into())
-                .spawn(move || {
-                    let code = child.wait().ok().map(|status| status.exit_code());
-                    let _ = shared.events.unbounded_send(TerminalEvent::Exit(code));
-                })?;
+            std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
+                let code = child.wait().ok().map(|status| status.exit_code());
+                let _ = shared.events.unbounded_send(TerminalEvent::Exit(code));
+            })?;
         }
 
-        let terminal = Terminal {
-            term,
-            shared,
-            master: Arc::new(Mutex::new(pair.master)),
-            pid,
-        };
+        let terminal = Terminal { term, shared, master: Arc::new(Mutex::new(pair.master)), pid };
         Ok((terminal, receiver))
     }
 
@@ -403,9 +365,7 @@ impl Terminal {
             let mut pending = self.shared.pending_input.lock();
             if pending.is_none() {
                 *pending = Some(Instant::now());
-                self.shared
-                    .output_since_input
-                    .store(false, Ordering::Release);
+                self.shared.output_since_input.store(false, Ordering::Release);
             }
         }
         self.shared.write(bytes);
@@ -461,18 +421,11 @@ impl Terminal {
     fn grid_point(term: &Term<Listener>, cell: Cell) -> Point {
         let row = (cell.row as usize).min(term.screen_lines().saturating_sub(1)) as i32;
         let column = (cell.col as usize).min(term.columns().saturating_sub(1));
-        Point::new(
-            Line(row - term.grid().display_offset() as i32),
-            Column(column),
-        )
+        Point::new(Line(row - term.grid().display_offset() as i32), Column(column))
     }
 
     fn side(cell: Cell) -> Side {
-        if cell.right_half {
-            Side::Right
-        } else {
-            Side::Left
-        }
+        if cell.right_half { Side::Right } else { Side::Left }
     }
 
     /// Start selecting at a cell.
@@ -516,10 +469,7 @@ impl Terminal {
 
     /// The selected text, if anything is selected.
     pub fn selection_text(&self) -> Option<String> {
-        self.term
-            .lock()
-            .selection_to_string()
-            .filter(|text| !text.is_empty())
+        self.term.lock().selection_to_string().filter(|text| !text.is_empty())
     }
 
     // --- Mouse ---
@@ -611,10 +561,7 @@ impl Terminal {
             }
             let row = row as u16;
             let col = indexed.point.column.0 as u16;
-            if cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 open = false;
                 continue;
             }
@@ -641,19 +588,12 @@ impl Terminal {
                     {
                         last.cells += width;
                     }
-                    _ => backgrounds.push(Background {
-                        row,
-                        col,
-                        cells: width,
-                        color: bg,
-                    }),
+                    _ => backgrounds.push(Background { row, col, cells: width, color: bg }),
                 }
             }
 
             let blank = cell.c == ' ' || cell.c == '\0' || cell.flags.contains(Flags::HIDDEN);
-            let decorated = cell
-                .flags
-                .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+            let decorated = cell.flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
             if blank && !decorated {
                 open = false;
                 continue;
@@ -671,13 +611,7 @@ impl Terminal {
                     last.row == row && last.col + last.cells == col && last.style == style
                 });
             if !extend {
-                runs.push(Run {
-                    row,
-                    col,
-                    cells: 0,
-                    text: String::new(),
-                    style,
-                });
+                runs.push(Run { row, col, cells: 0, text: String::new(), style });
             }
             let run = runs.last_mut().expect("a run was just ensured");
             run.text.push(if blank { ' ' } else { cell.c });
@@ -707,11 +641,7 @@ impl Terminal {
         drop(term);
 
         let echo_latency = if echo {
-            self.shared
-                .pending_input
-                .lock()
-                .take()
-                .map(|sent| sent.elapsed())
+            self.shared.pending_input.lock().take().map(|sent| sent.elapsed())
         } else {
             None
         };
@@ -819,11 +749,7 @@ mod tests {
             if snapshot.runs.iter().any(|run| run.text.contains(needle)) {
                 return snapshot;
             }
-            assert!(
-                Instant::now() < deadline,
-                "never saw {needle:?}: {:?}",
-                snapshot.runs
-            );
+            assert!(Instant::now() < deadline, "never saw {needle:?}: {:?}", snapshot.runs);
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -840,21 +766,14 @@ mod tests {
         };
         let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
         let snapshot = wait_for(&terminal, "plain");
-        let red = snapshot
-            .runs
-            .iter()
-            .find(|run| run.text == "red")
-            .expect("a red run");
+        let red = snapshot.runs.iter().find(|run| run.text == "red").expect("a red run");
         assert_eq!(red.style.fg, palette::default_indexed(1));
         assert_eq!((red.row, red.col, red.cells), (0, 0, 3));
     }
 
     #[test]
     fn input_is_echoed_and_latency_is_reported_once() {
-        let options = SpawnOptions {
-            command: vec!["/bin/cat".into()],
-            ..Default::default()
-        };
+        let options = SpawnOptions { command: vec!["/bin/cat".into()], ..Default::default() };
         let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
         terminal.write(b"hello");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -873,11 +792,7 @@ mod tests {
     #[test]
     fn exit_is_reported_and_wakeups_are_coalesced() {
         let options = SpawnOptions {
-            command: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "yes | head -n 20000; exit 3".into(),
-            ],
+            command: vec!["/bin/sh".into(), "-c".into(), "yes | head -n 20000; exit 3".into()],
             ..Default::default()
         };
         let (terminal, events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
@@ -887,22 +802,13 @@ mod tests {
                 .collect(),
         );
         // Nothing snapshots while the output streams, so one wake-up covers it all.
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| **e == TerminalEvent::Wakeup)
-                .count(),
-            1
-        );
+        assert_eq!(events.iter().filter(|e| **e == TerminalEvent::Wakeup).count(), 1);
         assert!(terminal.bytes_read() >= 40_000);
     }
 
     fn numbered_lines(extra: &str) -> SpawnOptions {
         let script = format!("for i in $(seq 1 30); do echo line-$i{extra}; done; sleep 5");
-        SpawnOptions {
-            command: vec!["/bin/sh".into(), "-c".into(), script],
-            ..Default::default()
-        }
+        SpawnOptions { command: vec!["/bin/sh".into(), "-c".into(), script], ..Default::default() }
     }
 
     #[test]
@@ -919,24 +825,11 @@ mod tests {
         assert!(back.cursor.is_none(), "no cursor while reading history");
         assert!(back.runs.iter().any(|run| run.text.contains("line-24")));
         assert!(terminal.scroll(ScrollAmount::Top));
-        assert!(
-            terminal
-                .snapshot()
-                .runs
-                .iter()
-                .any(|run| run.text == "line-1")
-        );
+        assert!(terminal.snapshot().runs.iter().any(|run| run.text == "line-1"));
         assert!(!terminal.scroll(ScrollAmount::Top), "already there");
 
         // Select a word on the first visible row.
-        terminal.start_selection(
-            Cell {
-                row: 0,
-                col: 1,
-                right_half: false,
-            },
-            SelectionKind::Words,
-        );
+        terminal.start_selection(Cell { row: 0, col: 1, right_half: false }, SelectionKind::Words);
         assert_eq!(terminal.selection_text().as_deref(), Some("line-1"));
         let selected: u16 = terminal
             .snapshot()
@@ -948,29 +841,11 @@ mod tests {
         assert_eq!(selected, 6);
 
         // Drag from the middle of one row into the next.
-        terminal.start_selection(
-            Cell {
-                row: 0,
-                col: 5,
-                right_half: false,
-            },
-            SelectionKind::Cells,
-        );
-        terminal.update_selection(Cell {
-            row: 1,
-            col: 5,
-            right_half: true,
-        });
+        terminal.start_selection(Cell { row: 0, col: 5, right_half: false }, SelectionKind::Cells);
+        terminal.update_selection(Cell { row: 1, col: 5, right_half: true });
         assert_eq!(terminal.selection_text().as_deref(), Some("1 word\nline-2"));
 
-        terminal.start_selection(
-            Cell {
-                row: 2,
-                col: 0,
-                right_half: false,
-            },
-            SelectionKind::Lines,
-        );
+        terminal.start_selection(Cell { row: 2, col: 0, right_half: false }, SelectionKind::Lines);
         assert_eq!(terminal.selection_text().as_deref(), Some("line-3 word\n"));
         terminal.clear_selection();
         assert_eq!(terminal.selection_text(), None);
@@ -1017,15 +892,9 @@ mod tests {
         let saved = terminal.serialize(200);
         assert!(saved.starts_with("plain \x1b[0;1;31mbold"), "{saved:?}");
         assert!(saved.contains("\x1b[0;48;5;22mon"), "{saved:?}");
-        assert!(
-            saved.contains("\x1b[0;38;2;1;2;3mtruecolor\x1b[0m\r\n"),
-            "{saved:?}"
-        );
+        assert!(saved.contains("\x1b[0;38;2;1;2;3mtruecolor\x1b[0m\r\n"), "{saved:?}");
         // A line that wrapped at 40 columns is saved as one line.
-        assert!(
-            saved.contains("0123456789012345678901234567890123456789abc\r\n"),
-            "{saved:?}"
-        );
+        assert!(saved.contains("0123456789012345678901234567890123456789abc\r\n"), "{saved:?}");
         assert!(saved.ends_with("row-6"), "{saved:?}");
         assert_eq!(terminal.serialize(2), "row-5\r\nrow-6");
 
@@ -1043,21 +912,15 @@ mod tests {
         assert!(replayed.ends_with("fresh"));
         restored.scroll(ScrollAmount::Top);
         let top = restored.snapshot();
-        let bold_red = top
-            .runs
-            .iter()
-            .find(|run| run.text == "bold")
-            .expect("the bold run");
+        let bold_red = top.runs.iter().find(|run| run.text == "bold").expect("the bold run");
         assert!(bold_red.style.bold);
         assert_eq!(bold_red.style.fg, palette::default_indexed(1));
     }
 
     #[test]
     fn an_empty_terminal_serializes_to_nothing() {
-        let options = SpawnOptions {
-            command: vec!["/bin/sleep".into(), "5".into()],
-            ..Default::default()
-        };
+        let options =
+            SpawnOptions { command: vec!["/bin/sleep".into(), "5".into()], ..Default::default() };
         let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
         assert_eq!(terminal.serialize(200), "");
     }
@@ -1091,40 +954,21 @@ mod tests {
             ..Default::default()
         };
         let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
-        let shift = keys::Mods {
-            shift: true,
-            ..Default::default()
-        };
+        let shift = keys::Mods { shift: true, ..Default::default() };
         // Wait for the mode to take effect, then press Shift+Enter and Enter.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !terminal
-            .term
-            .lock()
-            .mode()
-            .contains(TermMode::DISAMBIGUATE_ESC_CODES)
-        {
+        while !terminal.term.lock().mode().contains(TermMode::DISAMBIGUATE_ESC_CODES) {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        terminal.send_key(keys::Key {
-            key: "enter",
-            text: None,
-            mods: shift,
-        });
-        terminal.send_key(keys::Key {
-            key: "enter",
-            text: None,
-            mods: Default::default(),
-        });
+        terminal.send_key(keys::Key { key: "enter", text: None, mods: shift });
+        terminal.send_key(keys::Key { key: "enter", text: None, mods: Default::default() });
         wait_for(&terminal, "^[[13;2u");
     }
 
     #[test]
     fn resize_changes_the_grid() {
-        let options = SpawnOptions {
-            command: vec!["/bin/cat".into()],
-            ..Default::default()
-        };
+        let options = SpawnOptions { command: vec!["/bin/cat".into()], ..Default::default() };
         let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
         terminal.resize(TermSize::new(100, 30));
         let snapshot = terminal.snapshot();

@@ -38,10 +38,7 @@ impl PaneTabKind {
 
     /// The four terminal-hosted coding agents.
     pub fn is_agent(self) -> bool {
-        matches!(
-            self,
-            Self::Claude | Self::Pi | Self::Codex | Self::Antigravity
-        )
+        matches!(self, Self::Claude | Self::Pi | Self::Codex | Self::Antigravity)
     }
 }
 
@@ -70,9 +67,6 @@ mod tests {
         assert_eq!(json(PaneTabKind::PrDashboard), "\"prDashboard\"");
         assert_eq!(json(PaneTabKind::Claude), "\"claude\"");
         assert_eq!(serde_json::to_string(&VcsType::Jj).unwrap(), "\"jj\"");
-        assert_eq!(
-            serde_json::to_string(&ScriptRunMode::BottomPane).unwrap(),
-            "\"bottomPane\""
-        );
+        assert_eq!(serde_json::to_string(&ScriptRunMode::BottomPane).unwrap(), "\"bottomPane\"");
     }
 }

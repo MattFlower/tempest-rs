@@ -48,9 +48,7 @@ pub struct ScrollbackStore {
 
 impl ScrollbackStore {
     pub fn new(paths: &Paths) -> Self {
-        Self {
-            dir: paths.scrollback_dir(),
-        }
+        Self { dir: paths.scrollback_dir() }
     }
 
     fn file_for(&self, id: &str) -> std::io::Result<PathBuf> {
@@ -78,15 +76,11 @@ impl ScrollbackStore {
             cwd: record.cwd.as_deref(),
             updated_at: humantime::format_rfc3339_millis(SystemTime::now()).to_string(),
         };
-        let temporary = self
-            .dir
-            .join(format!("{id}.json.tmp-{}", std::process::id()));
-        let written = std::fs::write(
-            &temporary,
-            serde_json::to_vec(&stored).expect("record serializes"),
-        )
-        .map(|()| Self::set_mode(&temporary, 0o600))
-        .and_then(|()| std::fs::rename(&temporary, &file));
+        let temporary = self.dir.join(format!("{id}.json.tmp-{}", std::process::id()));
+        let written =
+            std::fs::write(&temporary, serde_json::to_vec(&stored).expect("record serializes"))
+                .map(|()| Self::set_mode(&temporary, 0o600))
+                .and_then(|()| std::fs::rename(&temporary, &file));
         if written.is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
@@ -103,9 +97,7 @@ impl ScrollbackStore {
         &self,
         ids: impl IntoIterator<Item = &'a str>,
     ) -> HashMap<String, ScrollbackRecord> {
-        ids.into_iter()
-            .filter_map(|id| Some((id.to_owned(), self.read(id)?)))
-            .collect()
+        ids.into_iter().filter_map(|id| Some((id.to_owned(), self.read(id)?))).collect()
     }
 
     pub fn delete(&self, id: &str) {
@@ -153,10 +145,7 @@ mod tests {
     }
 
     fn record(text: &str, cwd: Option<&str>) -> ScrollbackRecord {
-        ScrollbackRecord {
-            scrollback: text.into(),
-            cwd: cwd.map(str::to_owned),
-        }
+        ScrollbackRecord { scrollback: text.into(), cwd: cwd.map(str::to_owned) }
     }
 
     #[test]
@@ -179,13 +168,8 @@ mod tests {
     fn round_trips_and_overwrites() {
         let (_dir, store) = store();
         assert_eq!(store.read(A), None);
-        store
-            .write(A, &record("\x1b[31mred\x1b[0m\r\nline two", Some("/tmp")))
-            .unwrap();
-        assert_eq!(
-            store.read(A),
-            Some(record("\x1b[31mred\x1b[0m\r\nline two", Some("/tmp")))
-        );
+        store.write(A, &record("\x1b[31mred\x1b[0m\r\nline two", Some("/tmp"))).unwrap();
+        assert_eq!(store.read(A), Some(record("\x1b[31mred\x1b[0m\r\nline two", Some("/tmp"))));
         store.write(A, &record("newer", None)).unwrap();
         assert_eq!(store.read(A), Some(record("newer", None)));
         store.delete(A);
@@ -217,11 +201,8 @@ mod tests {
         assert!(store.write("../escape", &record("x", None)).is_err());
         assert_eq!(store.read("../escape"), None);
         store.write(A, &record("ok", None)).unwrap();
-        std::fs::write(
-            dir.path().join("scrollback").join(format!("{B}.json")),
-            "{ not json",
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("scrollback").join(format!("{B}.json")), "{ not json")
+            .unwrap();
         assert_eq!(store.read(B), None);
         let many = store.read_many([A, B, "nope"]);
         assert_eq!(many.len(), 1);

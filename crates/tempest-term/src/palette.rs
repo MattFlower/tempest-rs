@@ -64,9 +64,9 @@ pub fn resolve(color: Color, overrides: &Colors) -> u32 {
     match color {
         Color::Spec(rgb) => pack(rgb),
         Color::Named(name) => overrides[name].map(pack).unwrap_or_else(|| named(name)),
-        Color::Indexed(index) => overrides[index as usize]
-            .map(pack)
-            .unwrap_or_else(|| default_indexed(index as usize)),
+        Color::Indexed(index) => {
+            overrides[index as usize].map(pack).unwrap_or_else(|| default_indexed(index as usize))
+        }
     }
 }
 

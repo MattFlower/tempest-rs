@@ -84,14 +84,7 @@ pub fn encode(event: MouseEvent, mode: TermMode) -> Option<Vec<u8>> {
     if col > 223 || row > 223 {
         return None;
     }
-    Some(vec![
-        0x1b,
-        b'[',
-        b'M',
-        32 + code,
-        32 + col as u8,
-        32 + row as u8,
-    ])
+    Some(vec![0x1b, b'[', b'M', 32 + code, 32 + col as u8, 32 + row as u8])
 }
 
 #[cfg(test)]
@@ -99,37 +92,17 @@ mod tests {
     use super::*;
 
     fn event(kind: MouseKind) -> MouseEvent {
-        MouseEvent {
-            kind,
-            row: 4,
-            col: 9,
-            mods: Mods::default(),
-        }
+        MouseEvent { kind, row: 4, col: 9, mods: Mods::default() }
     }
 
     #[test]
     fn nothing_is_sent_unless_asked_for() {
-        assert_eq!(
-            encode(event(MouseKind::Press(Button::Left)), TermMode::empty()),
-            None
-        );
+        assert_eq!(encode(event(MouseKind::Press(Button::Left)), TermMode::empty()), None);
         let click_only = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
-        assert_eq!(
-            encode(event(MouseKind::Move(Some(Button::Left))), click_only),
-            None
-        );
-        assert_eq!(
-            encode(
-                event(MouseKind::Move(None)),
-                click_only | TermMode::MOUSE_DRAG
-            ),
-            None
-        );
+        assert_eq!(encode(event(MouseKind::Move(Some(Button::Left))), click_only), None);
+        assert_eq!(encode(event(MouseKind::Move(None)), click_only | TermMode::MOUSE_DRAG), None);
         let shifted = MouseEvent {
-            mods: Mods {
-                shift: true,
-                ..Default::default()
-            },
+            mods: Mods { shift: true, ..Default::default() },
             ..event(MouseKind::Press(Button::Left))
         };
         assert_eq!(encode(shifted, click_only), None);
@@ -145,10 +118,7 @@ mod tests {
         assert_eq!(text(MouseKind::Wheel { up: true }), "\x1b[<64;10;5M");
         assert_eq!(text(MouseKind::Wheel { up: false }), "\x1b[<65;10;5M");
         let ctrl = MouseEvent {
-            mods: Mods {
-                control: true,
-                ..Default::default()
-            },
+            mods: Mods { control: true, ..Default::default() },
             ..event(MouseKind::Press(Button::Middle))
         };
         assert_eq!(encode(ctrl, mode).unwrap(), b"\x1b[<17;10;5M");
@@ -165,10 +135,7 @@ mod tests {
             encode(event(MouseKind::Release(Button::Left)), mode).unwrap(),
             [0x1b, b'[', b'M', 35, 42, 37]
         );
-        let far = MouseEvent {
-            col: 300,
-            ..event(MouseKind::Press(Button::Left))
-        };
+        let far = MouseEvent { col: 300, ..event(MouseKind::Press(Button::Left)) };
         assert_eq!(encode(far, mode), None);
     }
 }

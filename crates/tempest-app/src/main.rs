@@ -17,10 +17,7 @@ use gpui_kit::{
     App, AppContext, Bounds, KeyBinding, WindowBounds, WindowOptions, actions, px, size,
 };
 
-actions!(
-    tempest,
-    [Quit, NewShellTab, CloseTab, SplitPane, NextTab, PreviousTab]
-);
+actions!(tempest, [Quit, NewShellTab, CloseTab, SplitPane, NextTab, PreviousTab]);
 
 fn main() {
     let mut bench_mode = None;
@@ -34,10 +31,8 @@ fn main() {
                 bench_mode = Some(bench::Mode::BenchCat(file));
             }
             "--background" => {
-                background = raw
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .expect("--background needs a count");
+                background =
+                    raw.next().and_then(|n| n.parse().ok()).expect("--background needs a count");
             }
             other => {
                 eprintln!("unknown argument {other}");

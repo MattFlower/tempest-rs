@@ -49,11 +49,7 @@ pub struct OscScanner {
 
 impl Default for OscScanner {
     fn default() -> Self {
-        Self {
-            state: State::Ground,
-            payload: Vec::new(),
-            overflowed: false,
-        }
+        Self { state: State::Ground, payload: Vec::new(), overflowed: false }
     }
 }
 
@@ -157,24 +153,11 @@ fn parse(payload: &str) -> Option<OscEvent> {
                     "4" => ProgressState::Pause,
                     _ => return None,
                 };
-                let value = parts
-                    .next()
-                    .and_then(|v| v.trim().parse::<u32>().ok())
-                    .unwrap_or(0);
-                return Some(OscEvent::Progress {
-                    state,
-                    value: value.min(100) as u8,
-                });
+                let value = parts.next().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+                return Some(OscEvent::Progress { state, value: value.min(100) as u8 });
             }
-            let title = if data.is_empty() {
-                "Terminal notification"
-            } else {
-                data
-            };
-            Some(OscEvent::Notification {
-                title: title.to_owned(),
-                body: None,
-            })
+            let title = if data.is_empty() { "Terminal notification" } else { data };
+            Some(OscEvent::Notification { title: title.to_owned(), body: None })
         }
         "99" => {
             // Kitty: `i=<id>:d=<done>[:p=title|body];<text>`.
@@ -183,15 +166,9 @@ fn parse(payload: &str) -> Option<OscEvent> {
                 return None;
             }
             Some(if meta.contains("p=body") {
-                OscEvent::Notification {
-                    title: "Terminal".to_owned(),
-                    body: Some(text.to_owned()),
-                }
+                OscEvent::Notification { title: "Terminal".to_owned(), body: Some(text.to_owned()) }
             } else {
-                OscEvent::Notification {
-                    title: text.to_owned(),
-                    body: None,
-                }
+                OscEvent::Notification { title: text.to_owned(), body: None }
             })
         }
         _ => None,
@@ -212,10 +189,7 @@ mod tests {
     }
 
     fn title(text: &str) -> OscEvent {
-        OscEvent::Notification {
-            title: text.into(),
-            body: None,
-        }
+        OscEvent::Notification { title: text.into(), body: None }
     }
 
     #[test]
@@ -224,26 +198,14 @@ mod tests {
             scan(&[b"\x1b]7;file://my-mac.local/Users/me/My%20Code\x07"]),
             [OscEvent::Cwd("/Users/me/My Code".into())]
         );
-        assert_eq!(
-            scan(&[b"\x1b]7;file:///tmp\x1b\\"]),
-            [OscEvent::Cwd("/tmp".into())]
-        );
-        assert_eq!(
-            scan(&[b"\x1b]7;/plain/path\x07"]),
-            [OscEvent::Cwd("/plain/path".into())]
-        );
-        assert_eq!(
-            scan(&[b"\x1b]7;relative\x07", b"\x1b]7;file://hostonly\x07"]),
-            []
-        );
+        assert_eq!(scan(&[b"\x1b]7;file:///tmp\x1b\\"]), [OscEvent::Cwd("/tmp".into())]);
+        assert_eq!(scan(&[b"\x1b]7;/plain/path\x07"]), [OscEvent::Cwd("/plain/path".into())]);
+        assert_eq!(scan(&[b"\x1b]7;relative\x07", b"\x1b]7;file://hostonly\x07"]), []);
     }
 
     #[test]
     fn notifications() {
-        assert_eq!(
-            scan(&[b"\x1b]9;Build finished\x07"]),
-            [title("Build finished")]
-        );
+        assert_eq!(scan(&[b"\x1b]9;Build finished\x07"]), [title("Build finished")]);
         assert_eq!(scan(&[b"\x1b]9;\x07"]), [title("Terminal notification")]);
         assert_eq!(scan(&[b"\x1b]99;i=1:d=0;Hello\x1b\\"]), [title("Hello")]);
         assert_eq!(
@@ -259,27 +221,12 @@ mod tests {
     #[test]
     fn progress() {
         let progress = |state, value| OscEvent::Progress { state, value };
-        assert_eq!(
-            scan(&[b"\x1b]9;4;1;42\x07"]),
-            [progress(ProgressState::Set, 42)]
-        );
-        assert_eq!(
-            scan(&[b"\x1b]9;4;3\x07"]),
-            [progress(ProgressState::Indeterminate, 0)]
-        );
-        assert_eq!(
-            scan(&[b"\x1b]9;4;0;0\x1b\\"]),
-            [progress(ProgressState::None, 0)]
-        );
-        assert_eq!(
-            scan(&[b"\x1b]9;4;2;250\x07"]),
-            [progress(ProgressState::Error, 100)]
-        );
+        assert_eq!(scan(&[b"\x1b]9;4;1;42\x07"]), [progress(ProgressState::Set, 42)]);
+        assert_eq!(scan(&[b"\x1b]9;4;3\x07"]), [progress(ProgressState::Indeterminate, 0)]);
+        assert_eq!(scan(&[b"\x1b]9;4;0;0\x1b\\"]), [progress(ProgressState::None, 0)]);
+        assert_eq!(scan(&[b"\x1b]9;4;2;250\x07"]), [progress(ProgressState::Error, 100)]);
         // Not progress, and not treated as a notification either.
-        assert_eq!(
-            scan(&[b"\x1b]9;4 files changed\x07", b"\x1b]9;4;9;1\x07"]),
-            []
-        );
+        assert_eq!(scan(&[b"\x1b]9;4 files changed\x07", b"\x1b]9;4;9;1\x07"]), []);
     }
 
     #[test]
@@ -297,14 +244,8 @@ mod tests {
     #[test]
     fn broken_and_oversized_sequences_are_dropped() {
         // ESC followed by something other than a backslash abandons the OSC.
-        assert_eq!(
-            scan(&[b"\x1b]9;lost\x1b[0m\x1b]9;kept\x07"]),
-            [title("kept")]
-        );
-        assert_eq!(
-            scan(&[b"\x1b]9;restarted\x1b]9;second\x07"]),
-            [title("second")]
-        );
+        assert_eq!(scan(&[b"\x1b]9;lost\x1b[0m\x1b]9;kept\x07"]), [title("kept")]);
+        assert_eq!(scan(&[b"\x1b]9;restarted\x1b]9;second\x07"]), [title("second")]);
         let mut huge = b"\x1b]9;".to_vec();
         huge.extend(std::iter::repeat_n(b'x', MAX_PAYLOAD + 10));
         huge.push(0x07);

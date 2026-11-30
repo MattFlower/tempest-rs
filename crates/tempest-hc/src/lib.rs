@@ -1,0 +1,558 @@
+//! A client for herdr-core (`hc`), the daemon that hosts Tempest's
+//! terminals so they outlive the app. See `docs/herdr-core-spike.md` for why.
+//!
+//! One connection carries everything: JSON-RPC calls on channel 0, and one
+//! further channel per attached terminal for its raw bytes. A reader thread
+//! owns the receiving side and hands replies, stream bytes and events to
+//! whoever is waiting for them. Calls block, so make them off the main
+//! thread; writing to an attached terminal does not wait for anything.
+
+mod wire;
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use wire::{CLOSE, CREDIT, DATA, FOCUS, RESIZE};
+
+/// How long a call waits for its reply.
+const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Debug, thiserror::Error, PartialEq)]
+pub enum HcError {
+    /// `hc` is not installed, or its core could not be started or reached.
+    #[error("herdr-core is unavailable: {0}")]
+    Unavailable(String),
+    /// The connection to the core was lost.
+    #[error("the connection to herdr-core was lost")]
+    Disconnected,
+    #[error("herdr-core did not answer {0} in time")]
+    Timeout(String),
+    /// The core refused the call. `kind` is its stable error kind, such as
+    /// `not_found` or `blocked`.
+    #[error("{message}")]
+    Refused { kind: String, message: String },
+}
+
+impl HcError {
+    /// The core's stable name for a refusal, if this is one.
+    pub fn kind(&self) -> Option<&str> {
+        match self {
+            HcError::Refused { kind, .. } => Some(kind),
+            _ => None,
+        }
+    }
+}
+
+/// A status a program reported through OSC 7501.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Status {
+    /// idle, working, done, blocked or error.
+    pub state: String,
+    /// permission, question or auth, when blocked and the program said.
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub progress: Option<u8>,
+    #[serde(default)]
+    pub app: String,
+    #[serde(default)]
+    pub msg: String,
+}
+
+/// What runs in a terminal's foreground right now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Foreground {
+    pub pid: u32,
+    pub name: String,
+    #[serde(default)]
+    pub cwd: String,
+}
+
+/// A terminal as the core describes it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct HcTerminal {
+    /// `t7`, the name to use in every other call.
+    pub address: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// `live` or `finished`.
+    pub state: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub status: Option<Status>,
+    /// Goes up each time the program stops working: a turn ended.
+    #[serde(default)]
+    pub turn: u64,
+    /// When the status last changed, in milliseconds since the epoch.
+    #[serde(default)]
+    pub status_ms: Option<u64>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub foreground: Option<Foreground>,
+    #[serde(default)]
+    pub created_ms: u64,
+}
+
+impl HcTerminal {
+    pub fn is_live(&self) -> bool {
+        self.state == "live"
+    }
+}
+
+/// What to start.
+#[derive(Clone, Debug, Default)]
+pub struct RunParams {
+    /// Program and arguments. Empty starts the machine's shell.
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    /// Laid over the core's own login environment.
+    pub env: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, String>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Receives an attached terminal's stream. Called on the reader thread, so
+/// both methods must return quickly.
+pub trait AttachSink: Send + 'static {
+    /// The first paint, then the program's raw output.
+    fn data(&mut self, bytes: &[u8]);
+    /// The stream is over. `reason` is the core's, such as
+    /// `{"reason":"exited","exit_code":0}`; null if the connection dropped.
+    fn closed(&mut self, reason: Value);
+}
+
+/// A change the core announced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HcEvent {
+    pub seq: u64,
+    /// created, finished, removed, status, turn, title, labels, size,
+    /// foreground, lost, restarted, keep or doc.
+    pub kind: String,
+    pub terminal: Option<String>,
+    pub data: Value,
+}
+
+/// What an event subscriber is told.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HcNotice {
+    Event(HcEvent),
+    /// The subscriber fell behind, or the connection dropped: everything it
+    /// knows may be stale and should be listed again.
+    Resync,
+}
+
+type EventHandler = Box<dyn FnMut(HcNotice) + Send>;
+
+enum Pending {
+    Call(mpsc::Sender<Result<Value, HcError>>),
+    /// An attach, whose sink must be in place before the reply is handed
+    /// back, because stream frames may follow it in the same read.
+    Attach(mpsc::Sender<Result<Value, HcError>>, Box<dyn AttachSink>),
+}
+
+struct Inner {
+    writer: Mutex<UnixStream>,
+    pending: Mutex<HashMap<u64, Pending>>,
+    streams: Mutex<HashMap<u32, Box<dyn AttachSink>>>,
+    events: Mutex<Option<EventHandler>>,
+    next_id: AtomicU64,
+    closed: AtomicBool,
+}
+
+impl Inner {
+    fn send(&self, frame: &[u8]) -> Result<(), HcError> {
+        self.writer.lock().write_all(frame).map_err(|_| HcError::Disconnected)
+    }
+
+    /// Fail everything that is waiting; the connection is gone.
+    fn fail_all(&self) {
+        self.closed.store(true, Ordering::Release);
+        for (_, pending) in self.pending.lock().drain() {
+            match pending {
+                Pending::Call(reply) => drop(reply.send(Err(HcError::Disconnected))),
+                Pending::Attach(reply, _) => drop(reply.send(Err(HcError::Disconnected))),
+            }
+        }
+        for (_, mut sink) in self.streams.lock().drain() {
+            sink.closed(Value::Null);
+        }
+        if let Some(handler) = self.events.lock().as_mut() {
+            handler(HcNotice::Resync);
+        }
+    }
+
+    fn handle_message(&self, message: Value) {
+        if let Some(id) = message.get("id").and_then(Value::as_u64) {
+            let Some(pending) = self.pending.lock().remove(&id) else {
+                return;
+            };
+            let result = match message.get("error") {
+                Some(error) => Err(HcError::Refused {
+                    kind: error["data"]["kind"].as_str().unwrap_or("error").to_owned(),
+                    message: error["message"]
+                        .as_str()
+                        .unwrap_or("herdr-core refused the call")
+                        .to_owned(),
+                }),
+                None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+            };
+            match pending {
+                Pending::Call(reply) => drop(reply.send(result)),
+                Pending::Attach(reply, sink) => {
+                    if let Some(channel) = result.as_ref().ok().and_then(|r| r["channel"].as_u64())
+                    {
+                        self.streams.lock().insert(channel as u32, sink);
+                    }
+                    let _ = reply.send(result);
+                }
+            }
+            return;
+        }
+        let notice = match message.get("method").and_then(Value::as_str) {
+            Some("event") => {
+                let params = &message["params"];
+                HcNotice::Event(HcEvent {
+                    seq: params["seq"].as_u64().unwrap_or(0),
+                    kind: params["type"].as_str().unwrap_or_default().to_owned(),
+                    terminal: params["terminal"].as_str().map(str::to_owned),
+                    data: params.get("data").cloned().unwrap_or(Value::Null),
+                })
+            }
+            Some("missed") => HcNotice::Resync,
+            _ => return,
+        };
+        if let Some(handler) = self.events.lock().as_mut() {
+            handler(notice);
+        }
+    }
+
+    fn read_loop(&self, mut reader: BufReader<UnixStream>) {
+        while let Some(frame) = wire::read_frame(&mut reader) {
+            match (frame.channel, frame.kind) {
+                (0, DATA) => {
+                    if let Ok(message) = serde_json::from_slice(&frame.payload) {
+                        self.handle_message(message);
+                    }
+                }
+                (channel, DATA) => {
+                    if let Some(sink) = self.streams.lock().get_mut(&channel) {
+                        sink.data(&frame.payload);
+                    }
+                    // Tell the core these bytes are consumed, so it keeps sending.
+                    let consumed = (frame.payload.len() as u32).to_le_bytes();
+                    if self.send(&wire::frame(channel, CREDIT, &consumed)).is_err() {
+                        break;
+                    }
+                }
+                (channel, CLOSE) => {
+                    if let Some(mut sink) = self.streams.lock().remove(&channel) {
+                        sink.closed(serde_json::from_slice(&frame.payload).unwrap_or(Value::Null));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.fail_all();
+    }
+}
+
+/// The state directory core uses for a session.
+fn state_dir(session: &str) -> PathBuf {
+    let home = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
+    });
+    home.join("herdr-core").join(session)
+}
+
+/// Where core listens for a session, by its documented rules: `HC_SOCKET`
+/// if set; else under `$XDG_RUNTIME_DIR/herdr-core/`; else under
+/// `/run/user/<uid>/herdr-core/` if that exists; else in the state directory.
+pub fn socket_path(session: &str) -> PathBuf {
+    if let Some(explicit) = std::env::var_os("HC_SOCKET").filter(|path| !path.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    let name = format!("{session}.sock");
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(runtime).join("herdr-core").join(name);
+    }
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let run_user = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+    if run_user.is_dir() {
+        return run_user.join("herdr-core").join(name);
+    }
+    state_dir(session).join(name)
+}
+
+/// A connection to a core. Cheap to clone.
+#[derive(Clone)]
+pub struct HcClient {
+    inner: Arc<Inner>,
+}
+
+impl HcClient {
+    /// Connect to the core for `session`, starting it with `hc server start`
+    /// if nothing is listening. `hc_path` is the `hc` binary.
+    pub fn connect(session: &str, hc_path: &Path) -> Result<HcClient, HcError> {
+        let socket = socket_path(session);
+        if let Ok(client) = Self::connect_socket(&socket) {
+            return Ok(client);
+        }
+        let started = Command::new(hc_path)
+            .args(["server", "start"])
+            .env("HC_SESSION", session)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| {
+                HcError::Unavailable(format!("cannot run {}: {error}", hc_path.display()))
+            })?;
+        if !started.status.success() {
+            let detail = String::from_utf8_lossy(&started.stderr).trim().to_owned();
+            return Err(HcError::Unavailable(format!("hc server start failed: {detail}")));
+        }
+        // The core may still be binding its socket.
+        let mut last = HcError::Unavailable("no socket".into());
+        for _ in 0..50 {
+            match Self::connect_socket(&socket) {
+                Ok(client) => return Ok(client),
+                Err(error) => last = error,
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(last)
+    }
+
+    /// Connect to a core that is already listening on `socket`.
+    pub fn connect_socket(socket: &Path) -> Result<HcClient, HcError> {
+        let unavailable =
+            |error: std::io::Error| HcError::Unavailable(format!("{}: {error}", socket.display()));
+        let mut stream = UnixStream::connect(socket).map_err(unavailable)?;
+        // The connection starts in plain mode, one JSON message per line;
+        // hello switches it to frames after its reply.
+        let hello =
+            json!({ "jsonrpc": "2.0", "id": 0, "method": "hello", "params": { "framed": true } });
+        stream.write_all(format!("{hello}\n").as_bytes()).map_err(unavailable)?;
+        stream.set_read_timeout(Some(CALL_TIMEOUT)).map_err(unavailable)?;
+        let mut reader = BufReader::new(stream.try_clone().map_err(unavailable)?);
+        let mut line = String::new();
+        reader.read_line(&mut line).map_err(unavailable)?;
+        let reply: Value = serde_json::from_str(&line)
+            .map_err(|_| HcError::Unavailable("herdr-core sent an unreadable hello".into()))?;
+        if reply["result"]["framed"] != true {
+            return Err(HcError::Unavailable(format!("herdr-core refused framed mode: {reply}")));
+        }
+        stream.set_read_timeout(None).map_err(unavailable)?;
+
+        let inner = Arc::new(Inner {
+            writer: Mutex::new(stream),
+            pending: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+            events: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+        });
+        let for_reader = inner.clone();
+        std::thread::Builder::new()
+            .name("hc-reader".into())
+            .spawn(move || for_reader.read_loop(reader))
+            .map_err(unavailable)?;
+        Ok(HcClient { inner })
+    }
+
+    /// Whether the connection is still up.
+    pub fn is_connected(&self) -> bool {
+        !self.inner.closed.load(Ordering::Acquire)
+    }
+
+    fn start_call(
+        &self,
+        method: &str,
+        params: Value,
+        pending: impl FnOnce(mpsc::Sender<Result<Value, HcError>>) -> Pending,
+    ) -> Result<Value, HcError> {
+        if !self.is_connected() {
+            return Err(HcError::Disconnected);
+        }
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply, wait) = mpsc::channel();
+        self.inner.pending.lock().insert(id, pending(reply));
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        if let Err(error) = self.inner.send(&wire::frame(0, DATA, message.to_string().as_bytes())) {
+            self.inner.pending.lock().remove(&id);
+            return Err(error);
+        }
+        match wait.recv_timeout(CALL_TIMEOUT) {
+            Ok(result) => result,
+            Err(_) => {
+                self.inner.pending.lock().remove(&id);
+                Err(HcError::Timeout(method.to_owned()))
+            }
+        }
+    }
+
+    /// Call any API method and wait for its result.
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, HcError> {
+        self.start_call(method, params, Pending::Call)
+    }
+
+    fn terminal(value: Value) -> Result<HcTerminal, HcError> {
+        serde_json::from_value(value).map_err(|error| HcError::Refused {
+            kind: "unreadable".into(),
+            message: format!("herdr-core sent a terminal this version cannot read: {error}"),
+        })
+    }
+
+    /// Start a program in a new terminal and return at once.
+    pub fn run(&self, params: RunParams) -> Result<HcTerminal, HcError> {
+        let mut request = json!({
+            "argv": params.argv,
+            "env": params.env,
+            "labels": params.labels,
+            // Tempest decides what belongs together; nothing is anyone's child.
+            "no_parent": true,
+            // A finished terminal is of no further use to us.
+            "rm": true,
+        });
+        if let Some(cwd) = params.cwd {
+            request["cwd"] = Value::from(cwd);
+        }
+        if params.cols > 0 && params.rows > 0 {
+            request["size"] = json!({ "cols": params.cols, "rows": params.rows });
+        }
+        Self::terminal(self.call("terminal.run", request)?)
+    }
+
+    /// Live terminals carrying all of `labels`.
+    pub fn list(&self, labels: &BTreeMap<String, String>) -> Result<Vec<HcTerminal>, HcError> {
+        let result = self.call("terminal.list", json!({ "labels": labels }))?;
+        let terminals =
+            result.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(terminals.into_iter().filter_map(|terminal| Self::terminal(terminal).ok()).collect())
+    }
+
+    pub fn get(&self, terminal: &str) -> Result<HcTerminal, HcError> {
+        Self::terminal(self.call("terminal.get", json!({ "terminal": terminal }))?)
+    }
+
+    /// End a terminal's program.
+    pub fn kill(&self, terminal: &str) -> Result<(), HcError> {
+        self.call("terminal.kill", json!({ "terminal": terminal })).map(drop)
+    }
+
+    /// Set labels; an empty value removes one.
+    pub fn label(&self, terminal: &str, labels: &BTreeMap<String, String>) -> Result<(), HcError> {
+        self.call("terminal.label", json!({ "terminal": terminal, "labels": labels })).map(drop)
+    }
+
+    /// The screen plus `lines` of history, as text.
+    pub fn read(&self, terminal: &str, lines: u32) -> Result<String, HcError> {
+        let result = self.call("terminal.read", json!({ "terminal": terminal, "lines": lines }))?;
+        Ok(result["text"].as_str().unwrap_or_default().to_owned())
+    }
+
+    /// Open a terminal's stream. The sink first receives a repaint of the
+    /// screen with up to `history` lines above it, then the live output.
+    pub fn attach(
+        &self,
+        terminal: &str,
+        cols: u16,
+        rows: u16,
+        history: u32,
+        sink: Box<dyn AttachSink>,
+    ) -> Result<Attachment, HcError> {
+        let params =
+            json!({ "terminal": terminal, "cols": cols, "rows": rows, "history": history });
+        let result =
+            self.start_call("terminal.attach", params, |reply| Pending::Attach(reply, sink))?;
+        let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
+        Ok(Attachment { inner: self.inner.clone(), channel, detached: AtomicBool::new(false) })
+    }
+
+    /// Hear about every change to terminals carrying all of `labels`.
+    /// Returns the terminals as they are now. One subscription per client.
+    pub fn subscribe(
+        &self,
+        labels: &BTreeMap<String, String>,
+        handler: impl FnMut(HcNotice) + Send + 'static,
+    ) -> Result<Vec<HcTerminal>, HcError> {
+        *self.inner.events.lock() = Some(Box::new(handler));
+        let result = self.call("events.subscribe", json!({ "labels": labels }))?;
+        let terminals =
+            result.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(terminals.into_iter().filter_map(|terminal| Self::terminal(terminal).ok()).collect())
+    }
+
+    /// Stop the core and everything it hosts. For tests and scratch sessions.
+    pub fn stop_server(&self) -> Result<(), HcError> {
+        self.call("server.stop", json!({})).map(drop)
+    }
+}
+
+/// An open stream to a terminal. Dropping it detaches; the program runs on.
+pub struct Attachment {
+    inner: Arc<Inner>,
+    channel: u32,
+    detached: AtomicBool,
+}
+
+impl Attachment {
+    /// Send bytes to the program, as typed.
+    pub fn write(&self, bytes: &[u8]) {
+        let _ = self.inner.send(&wire::frame(self.channel, DATA, bytes));
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let mut payload = cols.to_le_bytes().to_vec();
+        payload.extend_from_slice(&rows.to_le_bytes());
+        let _ = self.inner.send(&wire::frame(self.channel, RESIZE, &payload));
+    }
+
+    /// Tell the core whether this viewer has keyboard focus.
+    pub fn focus(&self, focused: bool) {
+        let _ = self.inner.send(&wire::frame(self.channel, FOCUS, &[focused as u8]));
+    }
+
+    /// Stop viewing. The sink hears nothing more.
+    pub fn detach(&self) {
+        if !self.detached.swap(true, Ordering::AcqRel) {
+            self.inner.streams.lock().remove(&self.channel);
+            let _ = self.inner.send(&wire::frame(self.channel, CLOSE, &[]));
+        }
+    }
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+/// Find the `hc` binary on a search path.
+pub fn find_hc(search_path: &str) -> Option<PathBuf> {
+    search_path
+        .split(':')
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(dir).join("hc"))
+        .find(|candidate| candidate.is_file())
+}

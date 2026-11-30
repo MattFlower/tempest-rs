@@ -49,17 +49,9 @@ pub struct DaemonInfo {
 pub fn daemon_dir(tempest_dir: &Path, channel: &str) -> PathBuf {
     let safe: String = channel
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
-    tempest_dir
-        .join("daemon")
-        .join(if safe.is_empty() { "dev" } else { &safe })
+    tempest_dir.join("daemon").join(if safe.is_empty() { "dev" } else { &safe })
 }
 
 pub fn fallback_socket_dir() -> PathBuf {
@@ -97,11 +89,7 @@ pub fn daemon_paths(dir: &Path, build: &str) -> DaemonPaths {
 /// daemon's own executable.
 pub fn daemon_build(protocol: u32, executable: &[u8]) -> String {
     let digest = Sha256::digest(executable);
-    let hex: String = digest
-        .iter()
-        .take(6)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hex: String = digest.iter().take(6).map(|byte| format!("{byte:02x}")).collect();
     format!("p{protocol}-{hex}")
 }
 
@@ -129,10 +117,7 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     if metadata.mode() & 0o077 != 0 {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         if std::fs::symlink_metadata(dir)?.mode() & 0o077 != 0 {
-            return Err(refuse(format!(
-                "Directory permissions are not 0700: {}",
-                dir.display()
-            )));
+            return Err(refuse(format!("Directory permissions are not 0700: {}", dir.display())));
         }
     }
     Ok(())
@@ -200,10 +185,7 @@ mod tests {
         // The other files stay with the data.
         assert!(paths.info_path.starts_with(&deep));
         // Two directories never share a socket.
-        let other = daemon_paths(
-            &PathBuf::from(format!("/tmp/{}", "y".repeat(120))),
-            "p1-abc",
-        );
+        let other = daemon_paths(&PathBuf::from(format!("/tmp/{}", "y".repeat(120))), "p1-abc");
         assert_ne!(paths.socket_path, other.socket_path);
     }
 
@@ -238,10 +220,7 @@ mod tests {
     fn pids_and_info_files() {
         assert!(is_pid_alive(std::process::id()));
         assert!(!is_pid_alive(0));
-        assert!(
-            is_pid_alive(1),
-            "launchd belongs to root, which still counts"
-        );
+        assert!(is_pid_alive(1), "launchd belongs to root, which still counts");
 
         let scratch = tempfile::tempdir().unwrap();
         // tempest2's info file is read as it is.
@@ -259,10 +238,8 @@ mod tests {
         std::fs::write(scratch.path().join("ptyd-broken.json"), "{").unwrap();
         std::fs::write(scratch.path().join("unrelated.json"), "{}").unwrap();
         let found = list_daemons(scratch.path());
-        let summary: Vec<(u32, &str)> = found
-            .iter()
-            .map(|(_, info)| (info.pid, info.socket_path.as_str()))
-            .collect();
+        let summary: Vec<(u32, &str)> =
+            found.iter().map(|(_, info)| (info.pid, info.socket_path.as_str())).collect();
         assert_eq!(summary, [(7, "/s"), (8, "/n")]);
         assert!(list_daemons(&scratch.path().join("missing")).is_empty());
     }

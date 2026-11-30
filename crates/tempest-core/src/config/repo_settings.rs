@@ -90,11 +90,8 @@ impl RepoSettings {
     fn from_value(raw: &Value) -> Option<RepoSettings> {
         let mut settings: RepoSettings = serde_json::from_value(raw.clone()).ok()?;
         // These two are read leniently, like their global counterparts.
-        settings.formatting = settings
-            .unknown
-            .remove("formatting")
-            .as_ref()
-            .and_then(normalize_formatting);
+        settings.formatting =
+            settings.unknown.remove("formatting").as_ref().and_then(normalize_formatting);
         settings.editor_save_actions = settings
             .unknown
             .remove("editorSaveActions")
@@ -127,10 +124,7 @@ impl RepoSettingsStore {
 
     /// Settings for a repository; defaults if it has none or they are unreadable.
     pub fn get(&self, repo_path: &str) -> RepoSettings {
-        self.entries
-            .get(repo_path)
-            .and_then(RepoSettings::from_value)
-            .unwrap_or_default()
+        self.entries.get(repo_path).and_then(RepoSettings::from_value).unwrap_or_default()
     }
 
     pub fn set(&mut self, repo_path: &str, settings: &RepoSettings) {
@@ -175,14 +169,8 @@ mod tests {
         assert_eq!(a.prepare_script, "bun install");
         let script = &a.custom_scripts.as_ref().unwrap()[0];
         assert_eq!(script.run_mode, Some(ScriptRunMode::BottomPane));
-        assert_eq!(
-            script.parameters.as_ref().unwrap()[0].display_name,
-            "Environment"
-        );
-        assert_eq!(
-            a.package_script_run_mode.as_ref().unwrap()["dev"],
-            ScriptRunMode::BottomPane
-        );
+        assert_eq!(script.parameters.as_ref().unwrap()[0].display_name, "Environment");
+        assert_eq!(a.package_script_run_mode.as_ref().unwrap()["dev"], ScriptRunMode::BottomPane);
         assert_eq!(a.disable_lsp, Some(true));
         assert_eq!(a.formatting.as_ref().unwrap().format_on_save, Some(true));
         assert_eq!(a.formatting.as_ref().unwrap().timeout_ms, None);
@@ -201,10 +189,7 @@ mod tests {
         let on_disk = read_json(&paths.repo_settings_file()).unwrap();
         assert_eq!(on_disk["/repo/broken"], json!({ "prepareScript": 42 }));
         assert_eq!(on_disk["/repo/a"]["fromTheFuture"], json!({ "x": 1 }));
-        assert_eq!(
-            on_disk["/repo/a"]["formatting"],
-            json!({ "formatOnSave": true })
-        );
+        assert_eq!(on_disk["/repo/a"]["formatting"], json!({ "formatOnSave": true }));
     }
 
     #[test]

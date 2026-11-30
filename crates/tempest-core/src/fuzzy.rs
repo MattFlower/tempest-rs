@@ -13,10 +13,7 @@ pub struct FuzzyMatch {
 /// and in a shorter label all count for more.
 pub fn fuzzy_match(query: &str, label: &str) -> Option<FuzzyMatch> {
     if query.is_empty() {
-        return Some(FuzzyMatch {
-            indices: Vec::new(),
-            score: 0,
-        });
+        return Some(FuzzyMatch { indices: Vec::new(), score: 0 });
     }
     let label_chars: Vec<char> = label.chars().collect();
     let mut wanted = query.chars().flat_map(char::to_lowercase).peekable();
@@ -45,11 +42,7 @@ pub fn fuzzy_match(query: &str, label: &str) -> Option<FuzzyMatch> {
             score += 30;
         }
     }
-    score += 20
-        * indices
-            .windows(2)
-            .filter(|pair| pair[1] == pair[0] + 1)
-            .count() as i32;
+    score += 20 * indices.windows(2).filter(|pair| pair[1] == pair[0] + 1).count() as i32;
     score += (50 - label_chars.len() as i32).max(0);
     Some(FuzzyMatch { indices, score })
 }
@@ -66,13 +59,7 @@ mod tests {
     fn matches_subsequences_case_insensitively() {
         assert_eq!(fuzzy_match("sp", "Split Pane").unwrap().indices, [0, 1]);
         assert_eq!(fuzzy_match("SPN", "Split Pane").unwrap().indices, [0, 1, 8]);
-        assert_eq!(
-            fuzzy_match("", "anything"),
-            Some(FuzzyMatch {
-                indices: vec![],
-                score: 0
-            })
-        );
+        assert_eq!(fuzzy_match("", "anything"), Some(FuzzyMatch { indices: vec![], score: 0 }));
         assert_eq!(fuzzy_match("xyz", "Split Pane"), None);
         assert_eq!(fuzzy_match("pane split", "Split Pane"), None);
     }

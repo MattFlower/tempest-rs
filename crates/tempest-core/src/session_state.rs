@@ -133,9 +133,7 @@ impl SessionState {
         let is_known_path = |path: &str| {
             known.iter().any(|workspace| {
                 path == *workspace
-                    || path
-                        .strip_prefix(workspace)
-                        .is_some_and(|rest| rest.starts_with('/'))
+                    || path.strip_prefix(workspace).is_some_and(|rest| rest.starts_with('/'))
             })
         };
         let is_known_cursor = |cursor: &str| {
@@ -151,12 +149,9 @@ impl SessionState {
         };
 
         let mut filtered = self.clone();
-        filtered
-            .workspaces
-            .retain(|path, _| known.contains(path.as_str()));
-        filtered.selected_workspace_path = filtered
-            .selected_workspace_path
-            .filter(|path| known.contains(path.as_str()));
+        filtered.workspaces.retain(|path, _| known.contains(path.as_str()));
+        filtered.selected_workspace_path =
+            filtered.selected_workspace_path.filter(|path| known.contains(path.as_str()));
         if let Some(hidden) = &mut filtered.hidden_workspace_paths {
             hidden.retain(|path| known.contains(path.as_str()));
         }
@@ -167,10 +162,7 @@ impl SessionState {
             if let Some(expanded) = &mut file_tree.expanded_dirs {
                 expanded.retain(|path| is_known_path(path));
             }
-            file_tree.cursor = file_tree
-                .cursor
-                .take()
-                .filter(|cursor| is_known_cursor(cursor));
+            file_tree.cursor = file_tree.cursor.take().filter(|cursor| is_known_cursor(cursor));
         }
         filtered
     }
@@ -197,11 +189,7 @@ impl SessionStateStore {
     }
 
     pub fn at(file: impl Into<PathBuf>) -> Self {
-        Self {
-            file: file.into(),
-            state: None,
-            dirty: false,
-        }
+        Self { file: file.into(), state: None, dirty: false }
     }
 
     /// The file this store reads and writes.
@@ -245,10 +233,7 @@ impl SessionStateStore {
 
         let mut recent = state.recent_files_by_workspace.take().unwrap_or_default();
         for (path, workspace) in &mut state.workspaces {
-            if let Some(legacy) = workspace
-                .recent_files
-                .take()
-                .filter(|files| !files.is_empty())
+            if let Some(legacy) = workspace.recent_files.take().filter(|files| !files.is_empty())
                 && !recent.contains_key(path)
             {
                 recent.insert(path.clone(), legacy);
@@ -257,11 +242,7 @@ impl SessionStateStore {
         }
         state.recent_files_by_workspace = (!recent.is_empty()).then_some(recent);
 
-        if state
-            .selected_workspace_path
-            .as_deref()
-            .is_some_and(|path| !exists(path))
-        {
+        if state.selected_workspace_path.as_deref().is_some_and(|path| !exists(path)) {
             state.selected_workspace_path = None;
             cleaned = true;
         }
@@ -287,10 +268,7 @@ impl SessionStateStore {
 
     pub fn save_pane_state(&mut self, workspace_path: &str, pane_tree: PaneNodeState) {
         let state = self.ensure();
-        let pr_state = state
-            .workspaces
-            .get(workspace_path)
-            .and_then(|ws| ws.pr_state.clone());
+        let pr_state = state.workspaces.get(workspace_path).and_then(|ws| ws.pr_state.clone());
         state.workspaces.insert(
             workspace_path.to_owned(),
             WorkspacePaneState {
@@ -304,14 +282,7 @@ impl SessionStateStore {
     }
 
     pub fn pane_state(&self, workspace_path: &str) -> Option<&PaneNodeState> {
-        Some(
-            &self
-                .state
-                .as_ref()?
-                .workspaces
-                .get(workspace_path)?
-                .pane_tree,
-        )
+        Some(&self.state.as_ref()?.workspaces.get(workspace_path)?.pane_tree)
     }
 
     /// Every workspace's saved layout.
@@ -330,22 +301,14 @@ impl SessionStateStore {
     }
 
     pub fn pr_state(&self, workspace_path: &str) -> Option<&OpenPrState> {
-        self.state
-            .as_ref()?
-            .workspaces
-            .get(workspace_path)?
-            .pr_state
-            .as_ref()
+        self.state.as_ref()?.workspaces.get(workspace_path)?.pr_state.as_ref()
     }
 
     pub fn record_recent_file(&mut self, workspace_path: &str, file_path: &str) {
         if file_path.is_empty() {
             return;
         }
-        let recent = self
-            .ensure()
-            .recent_files_by_workspace
-            .get_or_insert_with(BTreeMap::new);
+        let recent = self.ensure().recent_files_by_workspace.get_or_insert_with(BTreeMap::new);
         let files = recent.entry(workspace_path.to_owned()).or_default();
         files.retain(|existing| existing != file_path);
         files.insert(0, file_path.to_owned());
@@ -355,12 +318,7 @@ impl SessionStateStore {
     pub fn recent_files(&self, workspace_path: &str) -> &[String] {
         self.state
             .as_ref()
-            .and_then(|state| {
-                state
-                    .recent_files_by_workspace
-                    .as_ref()?
-                    .get(workspace_path)
-            })
+            .and_then(|state| state.recent_files_by_workspace.as_ref()?.get(workspace_path))
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
@@ -401,11 +359,8 @@ impl SessionStateStore {
 
     pub fn set_workspace_hidden(&mut self, workspace_path: &str, hidden: bool) {
         let was_dirty = self.dirty;
-        let changed = Self::set_membership(
-            &mut self.ensure().hidden_workspace_paths,
-            workspace_path,
-            hidden,
-        );
+        let changed =
+            Self::set_membership(&mut self.ensure().hidden_workspace_paths, workspace_path, hidden);
         self.dirty = was_dirty || changed;
     }
 
@@ -465,10 +420,7 @@ impl SessionStateStore {
             if let Some(terminal_id) = &tab.terminal_id
                 && let Some(scrollback) = tab.scrollback_content.take()
             {
-                let entry = InlineScrollback {
-                    scrollback,
-                    cwd: tab.shell_cwd.clone(),
-                };
+                let entry = InlineScrollback { scrollback, cwd: tab.shell_cwd.clone() };
                 extracted.insert(terminal_id.clone(), entry);
             }
         });
@@ -532,9 +484,7 @@ impl SessionStateStore {
 
     fn rename_corrupt_file(&self) {
         let timestamp = now_iso().replace(':', "-");
-        let corrupt = self
-            .file
-            .with_file_name(format!("session-state.{timestamp}.corrupt"));
+        let corrupt = self.file.with_file_name(format!("session-state.{timestamp}.corrupt"));
         let _ = std::fs::rename(&self.file, corrupt);
     }
 }
@@ -561,9 +511,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            Self {
-                dir: tempfile::tempdir().unwrap(),
-            }
+            Self { dir: tempfile::tempdir().unwrap() }
         }
         fn store(&self) -> SessionStateStore {
             SessionStateStore::at(self.dir.path().join("session-state.json"))
@@ -604,17 +552,10 @@ mod tests {
         let filtered = state.filtered_for_known_workspaces(["/ws/a"]);
         assert_eq!(filtered.workspaces.keys().collect::<Vec<_>>(), ["/ws/a"]);
         assert_eq!(filtered.selected_workspace_path, None);
-        assert_eq!(
-            filtered.hidden_workspace_paths.as_deref(),
-            Some(&["/ws/a".to_owned()][..])
-        );
+        assert_eq!(filtered.hidden_workspace_paths.as_deref(), Some(&["/ws/a".to_owned()][..]));
         let file_tree = filtered.file_tree.unwrap();
         assert_eq!(file_tree.expanded_workspace_paths.unwrap(), ["/ws/a"]);
-        assert_eq!(
-            file_tree.expanded_dirs.unwrap(),
-            ["/ws/a/src"],
-            "/ws/ab is not under /ws/a"
-        );
+        assert_eq!(file_tree.expanded_dirs.unwrap(), ["/ws/a/src"], "/ws/ab is not under /ws/a");
         assert_eq!(file_tree.cursor, None);
         assert_eq!(state, original);
     }
@@ -633,22 +574,10 @@ mod tests {
             assert_eq!(filtered.selected_workspace_path.as_deref(), Some("/ws/a"));
             filtered.file_tree.unwrap().cursor
         };
-        assert_eq!(
-            with_cursor("dir:/ws/a/src").as_deref(),
-            Some("dir:/ws/a/src")
-        );
-        assert_eq!(
-            with_cursor("workspace:/ws/a").as_deref(),
-            Some("workspace:/ws/a")
-        );
-        assert_eq!(
-            with_cursor("repo:anything").as_deref(),
-            Some("repo:anything")
-        );
-        assert_eq!(
-            with_cursor("/ws/a/README.md").as_deref(),
-            Some("/ws/a/README.md")
-        );
+        assert_eq!(with_cursor("dir:/ws/a/src").as_deref(), Some("dir:/ws/a/src"));
+        assert_eq!(with_cursor("workspace:/ws/a").as_deref(), Some("workspace:/ws/a"));
+        assert_eq!(with_cursor("repo:anything").as_deref(), Some("repo:anything"));
+        assert_eq!(with_cursor("/ws/a/README.md").as_deref(), Some("/ws/a/README.md"));
         assert_eq!(with_cursor("file:/elsewhere/x"), None);
     }
 
@@ -674,11 +603,8 @@ mod tests {
     #[test]
     fn hidden_workspaces_persist_follow_renames_and_drop_when_gone() {
         let fixture = Fixture::new();
-        let (old, new, doomed) = (
-            fixture.workspace("old"),
-            fixture.workspace("new"),
-            fixture.workspace("doomed"),
-        );
+        let (old, new, doomed) =
+            (fixture.workspace("old"), fixture.workspace("new"), fixture.workspace("doomed"));
         let mut store = fixture.store();
         store.set_workspace_hidden(&old, true);
         store.set_workspace_hidden(&doomed, true);
@@ -690,10 +616,7 @@ mod tests {
         std::fs::remove_dir(&doomed).unwrap();
         let mut store = fixture.reloaded();
         let state = store.state().unwrap();
-        assert_eq!(
-            state.hidden_workspace_paths.as_deref(),
-            Some(&[new.clone()][..])
-        );
+        assert_eq!(state.hidden_workspace_paths.as_deref(), Some(&[new.clone()][..]));
         assert_eq!(state.selected_workspace_path.as_deref(), Some(new.as_str()));
         assert_eq!(state.workspaces[&new].workspace_path, new);
         assert!(store.is_dirty(), "the stale entry still needs writing out");
@@ -741,18 +664,12 @@ mod tests {
         assert_eq!(extracted.len(), 2);
         assert_eq!(
             extracted["t1"],
-            InlineScrollback {
-                scrollback: "one".into(),
-                cwd: Some("/tmp".into())
-            }
+            InlineScrollback { scrollback: "one".into(), cwd: Some("/tmp".into()) }
         );
         assert_eq!(extracted["t2"].cwd, None);
         assert!(store.is_dirty());
         assert!(store.extract_inline_scrollback().is_empty());
-        assert_eq!(
-            store.terminal_ids().into_iter().collect::<Vec<_>>(),
-            ["t1", "t2"]
-        );
+        assert_eq!(store.terminal_ids().into_iter().collect::<Vec<_>>(), ["t1", "t2"]);
     }
 
     #[test]
@@ -814,11 +731,7 @@ mod tests {
                 },
             },
         });
-        std::fs::write(
-            fixture.dir.path().join("session-state.json"),
-            file.to_string(),
-        )
-        .unwrap();
+        std::fs::write(fixture.dir.path().join("session-state.json"), file.to_string()).unwrap();
 
         let mut store = fixture.reloaded();
         assert_eq!(store.recent_files(&workspace), ["/old/a", "/old/b"]);
@@ -834,10 +747,7 @@ mod tests {
 
         // Saving a layout keeps the PR and the recent files.
         store.save_pane_state(&workspace, leaf(json!([shell("t9")])));
-        assert_eq!(
-            store.pr_state(&workspace).unwrap().bookmark_name.as_deref(),
-            Some("feature")
-        );
+        assert_eq!(store.pr_state(&workspace).unwrap().bookmark_name.as_deref(), Some("feature"));
         store.save_pr_state(&workspace, None);
         store.flush().unwrap();
         let store = fixture.reloaded();
@@ -862,9 +772,7 @@ mod tests {
 
         store.update_shell_cwds(&HashMap::from([("t1".to_owned(), "/somewhere".to_owned())]));
         assert_eq!(
-            store.pane_state("/ws").unwrap().tabs()[0]
-                .shell_cwd
-                .as_deref(),
+            store.pane_state("/ws").unwrap().tabs()[0].shell_cwd.as_deref(),
             Some("/somewhere")
         );
     }
@@ -874,11 +782,7 @@ mod tests {
         let fixture = Fixture::new();
         let file = fixture.dir.path().join("session-state.json");
 
-        std::fs::write(
-            &file,
-            json!({ "version": 99, "workspaces": {} }).to_string(),
-        )
-        .unwrap();
+        std::fs::write(&file, json!({ "version": 99, "workspaces": {} }).to_string()).unwrap();
         assert!(fixture.store().load().is_none());
         assert!(file.exists(), "a newer version's file is left alone");
 
@@ -905,11 +809,7 @@ mod tests {
                 "/broken": { "workspacePath": "/broken", "paneTree": { "type": "mystery" } },
             },
         });
-        std::fs::write(
-            fixture.dir.path().join("session-state.json"),
-            file.to_string(),
-        )
-        .unwrap();
+        std::fs::write(fixture.dir.path().join("session-state.json"), file.to_string()).unwrap();
         let mut store = fixture.reloaded();
         assert_eq!(store.state().unwrap().workspaces.len(), 1);
         store.set_repo_collapsed("r", true);

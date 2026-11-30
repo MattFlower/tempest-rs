@@ -57,14 +57,8 @@ pub fn detect_vcs(
         resolver: resolver.clone(),
     };
     match detect_vcs_type(repo_path).map_err(|error| VcsError::new(error.to_string()))? {
-        VcsType::Jj => Ok(Box::new(JjProvider::new(
-            repo_path,
-            tool("jj", &config.jj_path),
-        ))),
-        VcsType::Git => Ok(Box::new(GitProvider::new(
-            repo_path,
-            tool("git", &config.git_path),
-        ))),
+        VcsType::Jj => Ok(Box::new(JjProvider::new(repo_path, tool("jj", &config.jj_path)))),
+        VcsType::Git => Ok(Box::new(GitProvider::new(repo_path, tool("git", &config.git_path)))),
     }
 }
 
@@ -155,11 +149,7 @@ pub(crate) struct Output {
 
 impl Tool {
     pub fn new(binary: &str, configured: Option<String>, resolver: PathResolver) -> Self {
-        Self {
-            binary: binary.to_owned(),
-            configured,
-            resolver,
-        }
+        Self { binary: binary.to_owned(), configured, resolver }
     }
 
     /// Run to completion, whatever the exit status.
@@ -296,19 +286,11 @@ mod tests {
         let output = " a.rs | 4 ++--\n b.rs | 9 +++++++++\n 2 files changed, 11 insertions(+), 2 deletions(-)\n";
         assert_eq!(
             parse_diff_stat_summary(output),
-            DiffStats {
-                additions: 11,
-                deletions: 2,
-                files_changed: 2
-            }
+            DiffStats { additions: 11, deletions: 2, files_changed: 2 }
         );
         assert_eq!(
             parse_diff_stat_summary(" 1 file changed, 1 insertion(+)"),
-            DiffStats {
-                additions: 1,
-                deletions: 0,
-                files_changed: 1
-            }
+            DiffStats { additions: 1, deletions: 0, files_changed: 1 }
         );
         assert_eq!(parse_diff_stat_summary(""), DiffStats::default());
         assert_eq!(

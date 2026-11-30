@@ -15,10 +15,7 @@ pub struct GitProvider {
 
 impl GitProvider {
     pub fn new(repo_path: &Path, git: Tool) -> Self {
-        Self {
-            repo_path: repo_path.to_owned(),
-            git,
-        }
+        Self { repo_path: repo_path.to_owned(), git }
     }
 
     fn run(&self, args: &[&str], cwd: &Path) -> Result<String, VcsError> {
@@ -78,11 +75,7 @@ impl VcsProvider for GitProvider {
         if path == self.repo_path {
             return Err(VcsError::new("Cannot archive main worktree"));
         }
-        self.run(
-            &["worktree", "remove", "--force", path_str(path)],
-            &self.repo_path,
-        )
-        .map(drop)
+        self.run(&["worktree", "remove", "--force", path_str(path)], &self.repo_path).map(drop)
     }
 
     fn rename_workspace(
@@ -91,11 +84,8 @@ impl VcsProvider for GitProvider {
         _new_name: &str,
         new_path: &Path,
     ) -> Result<(), VcsError> {
-        self.run(
-            &["worktree", "move", path_str(path), path_str(new_path)],
-            &self.repo_path,
-        )
-        .map(drop)
+        self.run(&["worktree", "move", path_str(path), path_str(new_path)], &self.repo_path)
+            .map(drop)
     }
 
     fn bookmark_name(&self, workspace_path: &Path) -> Result<Option<String>, VcsError> {
@@ -107,8 +97,7 @@ impl VcsProvider for GitProvider {
 
     fn diff_stats(&self, workspace_path: &Path) -> Result<DiffStats, VcsError> {
         let base = self.base_branch(workspace_path);
-        self.run(&["diff", "--stat", base], workspace_path)
-            .map(|out| parse_diff_stat_summary(&out))
+        self.run(&["diff", "--stat", base], workspace_path).map(|out| parse_diff_stat_summary(&out))
     }
 
     fn branch_health(&self, workspace_path: &Path) -> Option<BranchHealth> {
@@ -118,35 +107,22 @@ impl VcsProvider for GitProvider {
         }
         let base = self.base_branch(workspace_path);
         // Exit 1 means the base is not an ancestor of HEAD.
-        Some(
-            match self.run(
-                &["merge-base", "--is-ancestor", base, "HEAD"],
-                workspace_path,
-            ) {
-                Ok(_) => BranchHealth::Ok,
-                Err(_) => BranchHealth::NeedsRebase,
-            },
-        )
+        Some(match self.run(&["merge-base", "--is-ancestor", base, "HEAD"], workspace_path) {
+            Ok(_) => BranchHealth::Ok,
+            Err(_) => BranchHealth::NeedsRebase,
+        })
     }
 
     fn list_branches(&self) -> Result<Vec<String>, VcsError> {
         // Full ref names: the short form of `refs/remotes/origin/HEAD` is
         // "origin/HEAD" or just "origin", depending on the Git version.
         let refs = self.run(
-            &[
-                "for-each-ref",
-                "--format=%(refname)",
-                "refs/heads/",
-                "refs/remotes/",
-            ],
+            &["for-each-ref", "--format=%(refname)", "refs/heads/", "refs/remotes/"],
             &self.repo_path,
         )?;
         // Worktree directory names stand in for the branches already checked out.
-        let taken: HashSet<String> = self
-            .list_workspaces(Path::new(""))?
-            .into_iter()
-            .map(|entry| entry.name)
-            .collect();
+        let taken: HashSet<String> =
+            self.list_workspaces(Path::new(""))?.into_iter().map(|entry| entry.name).collect();
 
         let mut seen = HashSet::new();
         let mut branches: Vec<String> = refs
@@ -172,8 +148,7 @@ impl VcsProvider for GitProvider {
 
     fn is_branch_pushed(&self, branch: &str) -> bool {
         let reference = format!("refs/remotes/origin/{branch}");
-        self.run(&["rev-parse", "--verify", &reference], &self.repo_path)
-            .is_ok()
+        self.run(&["rev-parse", "--verify", &reference], &self.repo_path).is_ok()
     }
 }
 
@@ -186,10 +161,7 @@ pub fn parse_worktree_list(output: &str) -> Vec<WorkspaceEntry> {
         .filter(|block| !block.trim().is_empty())
         .enumerate()
         .filter_map(|(index, block)| {
-            let path = block
-                .lines()
-                .find_map(|line| line.strip_prefix("worktree "))
-                .unwrap_or("");
+            let path = block.lines().find_map(|line| line.strip_prefix("worktree ")).unwrap_or("");
             if index == 0 {
                 return Some(WorkspaceEntry {
                     name: "default".to_owned(),
@@ -213,10 +185,8 @@ mod tests {
     fn parses_the_worktree_list() {
         let output = "worktree /code/app\nHEAD abc\nbranch refs/heads/main\n\nworktree /ws/code-app/feature-x\nHEAD def\nbranch refs/heads/some/other-branch\n\nworktree /ws/code-app/detached\nHEAD 123\ndetached\n\n";
         let entries = parse_worktree_list(output);
-        let summary: Vec<(&str, &str)> = entries
-            .iter()
-            .map(|e| (e.name.as_str(), e.path.to_str().unwrap()))
-            .collect();
+        let summary: Vec<(&str, &str)> =
+            entries.iter().map(|e| (e.name.as_str(), e.path.to_str().unwrap())).collect();
         assert_eq!(
             summary,
             [
@@ -236,42 +206,21 @@ mod tests {
         let workspaces = root.join("workspaces");
         std::fs::create_dir_all(&workspaces).unwrap();
 
-        sh(
-            &repo,
-            "git branch existing && git branch zebra && git branch Apple",
-        );
-        assert_eq!(
-            git.list_branches().unwrap(),
-            ["Apple", "existing", "main", "zebra"]
-        );
+        sh(&repo, "git branch existing && git branch zebra && git branch Apple");
+        assert_eq!(git.list_branches().unwrap(), ["Apple", "existing", "main", "zebra"]);
 
         let feature = workspaces.join("feature");
-        git.create_workspace("feature", &feature, None, false)
-            .unwrap();
+        git.create_workspace("feature", &feature, None, false).unwrap();
         let reused = workspaces.join("reused");
-        git.create_workspace("reused", &reused, Some("existing"), true)
-            .unwrap();
+        git.create_workspace("reused", &reused, Some("existing"), true).unwrap();
 
-        let names: Vec<String> = git
-            .list_workspaces(&workspaces)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.name)
-            .collect();
+        let names: Vec<String> =
+            git.list_workspaces(&workspaces).unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["default", "feature", "reused"]);
-        assert_eq!(
-            git.bookmark_name(&feature).unwrap().as_deref(),
-            Some("feature")
-        );
-        assert_eq!(
-            git.bookmark_name(&reused).unwrap().as_deref(),
-            Some("existing")
-        );
+        assert_eq!(git.bookmark_name(&feature).unwrap().as_deref(), Some("feature"));
+        assert_eq!(git.bookmark_name(&reused).unwrap().as_deref(), Some("existing"));
         // "feature" is now both a branch and a worktree name, so it is not offered.
-        assert_eq!(
-            git.list_branches().unwrap(),
-            ["Apple", "existing", "main", "zebra"]
-        );
+        assert_eq!(git.list_branches().unwrap(), ["Apple", "existing", "main", "zebra"]);
 
         // Uncommitted and committed work both count against main.
         assert_eq!(git.diff_stats(&feature).unwrap(), DiffStats::default());
@@ -281,26 +230,16 @@ mod tests {
         );
         assert_eq!(
             git.diff_stats(&feature).unwrap(),
-            DiffStats {
-                additions: 3,
-                deletions: 0,
-                files_changed: 2
-            }
+            DiffStats { additions: 3, deletions: 0, files_changed: 2 }
         );
         assert_eq!(git.branch_health(&feature), Some(BranchHealth::Ok));
-        sh(
-            &repo,
-            "echo main-only > main.txt && git add . && git commit -q -m third",
-        );
+        sh(&repo, "echo main-only > main.txt && git add . && git commit -q -m third");
         assert_eq!(git.branch_health(&feature), Some(BranchHealth::NeedsRebase));
         sh(
             &feature,
             "git stash -q && echo conflict > main.txt && git add . && git commit -q -m clash && (git merge main -q -m merge || true)",
         );
-        assert_eq!(
-            git.branch_health(&feature),
-            Some(BranchHealth::HasConflicts)
-        );
+        assert_eq!(git.branch_health(&feature), Some(BranchHealth::HasConflicts));
         sh(&feature, "git merge --abort");
 
         sh(&feature, "git checkout -q --detach");
@@ -320,9 +259,7 @@ mod tests {
         );
 
         assert!(!git.is_branch_pushed("main"));
-        let error = git
-            .create_workspace("reused", &reused, Some("existing"), true)
-            .unwrap_err();
+        let error = git.create_workspace("reused", &reused, Some("existing"), true).unwrap_err();
         assert!(error.0.starts_with("git worktree add "), "{error}");
         assert!(error.0.contains("failed (exit "), "{error}");
     }

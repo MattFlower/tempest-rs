@@ -1,9 +1,10 @@
 //! Language servers: starting them, speaking their protocol, and keeping
 //! them told about the files open in the editor. No UI dependency.
 //!
-//! Ported from Tempest 2's `src/bun/lsp/`. So far: the wire format and the
-//! record of open documents.
+//! Ported from Tempest 2's `src/bun/lsp/`.
 
 pub mod documents;
+pub mod install;
 pub mod jsonrpc;
+pub mod recipes;
 pub mod server;

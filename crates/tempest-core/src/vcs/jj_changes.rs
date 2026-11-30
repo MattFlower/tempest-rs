@@ -1,0 +1,612 @@
+//! Jujutsu, for the VCS view: the log with its graph, making and
+//! reshaping changes, bookmarks, and what a change did to its files.
+//!
+//! Every function runs `jj` and blocks.
+
+use std::path::Path;
+
+use super::git_changes::{ChangeType, FileDiff};
+use super::{Tool, VcsError};
+use crate::files::infer_language;
+
+/// One revision in the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revision {
+    pub change_id: String,
+    pub commit_id: String,
+    /// The description's first line.
+    pub description: String,
+    pub author: String,
+    pub email: String,
+    /// As jj words it: "3 hours ago".
+    pub timestamp: String,
+    pub bookmarks: Vec<String>,
+    /// The workspaces whose working copy this is.
+    pub working_copies: Vec<String>,
+    /// This workspace's working copy.
+    pub is_working_copy: bool,
+    pub is_empty: bool,
+    pub is_immutable: bool,
+    /// The graph drawn before the revision on its own line.
+    pub node_graph_prefix: String,
+    /// The graph-only lines that follow it, down to the next revision.
+    pub trailing_graph_lines: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Log {
+    pub revisions: Vec<Revision>,
+    /// The change this workspace is on, if it is in the log.
+    pub current_change_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub change_type: ChangeType,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bookmark {
+    pub name: String,
+    /// `None` for a local bookmark.
+    pub remote: Option<String>,
+    pub is_tracked: bool,
+}
+
+/// One line per revision, between marker characters, so the graph jj
+/// draws before it can be told apart from the fields.
+const LOG_TEMPLATE: &str = concat!(
+    r#""\x02" ++ "#,
+    r#"change_id.short() ++ "\x00" ++ "#,
+    r#"commit_id.short() ++ "\x00" ++ "#,
+    r#"description.first_line() ++ "\x00" ++ "#,
+    r#"author.name() ++ "\x00" ++ "#,
+    r#"author.email() ++ "\x00" ++ "#,
+    r#"author.timestamp().ago() ++ "\x00" ++ "#,
+    r#"bookmarks.map(|b| b.name()).join(",") ++ "\x00" ++ "#,
+    // Not `working_copies()`: that is empty in a repository with a
+    // single workspace, and names other workspaces' copies too.
+    r#"if(self.current_working_copy(), "true", "false") ++ "\x00" ++ "#,
+    r#"if(self.empty(), "true", "false") ++ "\x00" ++ "#,
+    r#"if(self.immutable(), "true", "false") ++ "\x03""#,
+);
+
+/// What the log shows unless told otherwise: this branch of work, back
+/// to where it left trunk.
+pub const DEFAULT_REVSET: &str = "heads(::@ & ::trunk())..@";
+
+const BOOKMARK_TEMPLATE: &str =
+    r#"name ++ "\x00" ++ if(remote, remote, "") ++ "\x00" ++ if(tracked, "true", "false") ++ "\n""#;
+
+/// Each workspace's name and the change it is on, from `jj workspace list`
+/// (`name: changeid commitid description`).
+pub fn parse_workspace_list(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (name, rest) = line.split_once(':')?;
+            let change_id = rest.split_whitespace().next()?;
+            let name = name.trim();
+            (!name.is_empty()).then(|| (name.to_owned(), change_id.to_owned()))
+        })
+        .collect()
+}
+
+/// Read `jj log` output made with [`LOG_TEMPLATE`], graph and all.
+/// `workspaces` are names and change ids, matched by prefix: the two
+/// commands abbreviate ids to different lengths.
+pub fn parse_log(output: &str, workspaces: &[(String, String)]) -> Log {
+    let mut log = Log::default();
+    let mut trailing: Vec<String> = Vec::new();
+    for line in output.split('\n') {
+        let fields = line.find('\u{2}').and_then(|start| {
+            let end = line.find('\u{3}').filter(|end| *end > start)?;
+            Some((&line[..start], &line[start + 1..end]))
+        });
+        let Some((graph, data)) = fields else {
+            trailing.push(line.to_owned());
+            continue;
+        };
+        // The graph lines gathered so far belong to the revision before.
+        match log.revisions.last_mut() {
+            Some(previous) => previous.trailing_graph_lines = std::mem::take(&mut trailing),
+            None => trailing.clear(),
+        }
+        let parts: Vec<&str> = data.split('\0').collect();
+        if parts.len() < 10 {
+            continue;
+        }
+        let change_id = parts[0].to_owned();
+        let revision = Revision {
+            commit_id: parts[1].to_owned(),
+            description: parts[2].to_owned(),
+            author: parts[3].to_owned(),
+            email: parts[4].to_owned(),
+            timestamp: parts[5].to_owned(),
+            bookmarks: parts[6]
+                .split(',')
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            working_copies: workspaces
+                .iter()
+                .filter(|(_, id)| change_id.starts_with(id.as_str()) || id.starts_with(&change_id))
+                .map(|(name, _)| name.clone())
+                .collect(),
+            is_working_copy: parts[7] == "true",
+            is_empty: parts[8] == "true",
+            is_immutable: parts[9].trim() == "true",
+            node_graph_prefix: graph.to_owned(),
+            trailing_graph_lines: Vec::new(),
+            change_id,
+        };
+        if revision.is_working_copy {
+            log.current_change_id = revision.change_id.clone();
+        }
+        log.revisions.push(revision);
+    }
+    // The split leaves an empty piece after the final newline.
+    while trailing.last().is_some_and(String::is_empty) {
+        trailing.pop();
+    }
+    if let Some(last) = log.revisions.last_mut() {
+        last.trailing_graph_lines = trailing;
+    }
+    log
+}
+
+/// Read `jj diff --summary`: `M path`, `A path`, `D path`, `R {old => new}`.
+pub fn parse_changed_files(output: &str) -> Vec<ChangedFile> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            let (status, path) = line.split_once(' ')?;
+            let change_type = match status {
+                "A" => ChangeType::Added,
+                "D" => ChangeType::Deleted,
+                "R" => ChangeType::Renamed,
+                "C" => ChangeType::Copied,
+                _ => ChangeType::Modified,
+            };
+            Some(ChangedFile { path: path.trim().to_owned(), change_type })
+        })
+        .collect()
+}
+
+/// Read `jj bookmark list` output made with [`BOOKMARK_TEMPLATE`]. A
+/// bookmark listed locally and on a remote is kept once, as the local one.
+pub fn parse_bookmarks(output: &str) -> Vec<Bookmark> {
+    let mut bookmarks: Vec<Bookmark> = Vec::new();
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let mut parts = line.split('\0');
+        let (Some(name), Some(remote), Some(tracked)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let bookmark = Bookmark {
+            name: name.to_owned(),
+            remote: (!remote.is_empty()).then(|| remote.to_owned()),
+            is_tracked: tracked.trim() == "true",
+        };
+        match bookmarks.iter_mut().find(|existing| existing.name == bookmark.name) {
+            Some(existing) if existing.remote.is_some() && bookmark.remote.is_none() => {
+                *existing = bookmark
+            }
+            Some(_) => {}
+            None => bookmarks.push(bookmark),
+        }
+    }
+    bookmarks
+}
+
+/// Jujutsu for one workspace.
+pub struct JjChanges<'a> {
+    tool: &'a Tool,
+    workspace: &'a Path,
+}
+
+impl<'a> JjChanges<'a> {
+    pub fn new(tool: &'a Tool, workspace: &'a Path) -> Self {
+        Self { tool, workspace }
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, VcsError> {
+        self.tool.run(args, self.workspace)
+    }
+
+    /// Run something whose failure is a message for the user.
+    fn op(&self, args: &[&str]) -> Result<(), String> {
+        let output = self.tool.output(args, self.workspace).map_err(|error| error.0)?;
+        if output.code != 0 {
+            return Err(output.stderr.trim().to_owned());
+        }
+        Ok(())
+    }
+
+    /// The log for a revset, with the graph jj draws for it.
+    pub fn log(&self, revset: Option<&str>) -> Result<Log, VcsError> {
+        let revset = revset.filter(|revset| !revset.trim().is_empty()).unwrap_or(DEFAULT_REVSET);
+        let output = self.run(&["log", "--color=never", "-r", revset, "-T", LOG_TEMPLATE])?;
+        // Without the workspace list the log is still worth showing.
+        let workspaces = self
+            .run(&["workspace", "list"])
+            .map(|list| parse_workspace_list(&list))
+            .unwrap_or_default();
+        Ok(parse_log(&output, &workspaces))
+    }
+
+    /// Start a new change on top of the given revisions (or of this one).
+    pub fn new_change(&self, parents: &[String]) -> Result<(), String> {
+        let mut args = vec!["new"];
+        args.extend(parents.iter().map(String::as_str));
+        self.op(&args)
+    }
+
+    pub fn fetch(&self, remote: Option<&str>, all_remotes: bool) -> Result<(), String> {
+        let mut args = vec!["git", "fetch"];
+        match remote {
+            _ if all_remotes => args.push("--all-remotes"),
+            Some(remote) => args.extend(["--remote", remote]),
+            None => {}
+        }
+        self.op(&args)
+    }
+
+    pub fn push(&self, bookmark: Option<&str>, all_tracked: bool) -> Result<(), String> {
+        let mut args = vec!["git", "push"];
+        match bookmark {
+            _ if all_tracked => args.push("--all"),
+            Some(bookmark) => args.extend(["-b", bookmark]),
+            None => {}
+        }
+        self.op(&args)
+    }
+
+    pub fn undo(&self) -> Result<(), String> {
+        self.op(&["undo"])
+    }
+
+    pub fn describe(&self, revision: &str, description: &str) -> Result<(), String> {
+        self.op(&["describe", revision, "-m", description])
+    }
+
+    pub fn abandon(&self, revision: &str) -> Result<(), String> {
+        self.op(&["abandon", revision])
+    }
+
+    /// Make a revision the working copy.
+    pub fn edit(&self, revision: &str) -> Result<(), String> {
+        self.op(&["edit", revision])
+    }
+
+    pub fn rebase(&self, revision: &str, destination: &str) -> Result<(), String> {
+        self.op(&["rebase", "-r", revision, "-d", destination])
+    }
+
+    /// Point a bookmark at a revision, and optionally track it on origin.
+    pub fn set_bookmark(&self, revision: &str, name: &str, track: bool) -> Result<(), String> {
+        self.op(&["bookmark", "set", name, "-r", revision])?;
+        if track {
+            // A bookmark the remote does not have yet cannot be tracked;
+            // it will be once it is pushed.
+            match self.op(&["bookmark", "track", &format!("{name}@origin")]) {
+                Err(error)
+                    if !error.contains("not found")
+                        && !error.contains("No such")
+                        && !error.contains("doesn't exist") =>
+                {
+                    return Err(error);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Take a file's contents in one revision from another.
+    pub fn restore(&self, target: &str, source: &str, file_path: &str) -> Result<(), String> {
+        self.op(&["restore", "--from", source, "--to", target, file_path])
+    }
+
+    /// The files a revision changed.
+    pub fn changed_files(&self, revision: &str) -> Result<Vec<ChangedFile>, VcsError> {
+        self.run(&["diff", "--summary", "-r", revision]).map(|out| parse_changed_files(&out))
+    }
+
+    /// The files that differ between two revisions.
+    pub fn range_changed_files(&self, from: &str, to: &str) -> Result<Vec<ChangedFile>, VcsError> {
+        self.run(&["diff", "--summary", "--from", from, "--to", to])
+            .map(|out| parse_changed_files(&out))
+    }
+
+    /// A file as it is in a revision; empty if it is not there.
+    fn show(&self, revision: &str, file_path: &str) -> String {
+        match self.tool.output(&["file", "show", "-r", revision, "--", file_path], self.workspace) {
+            Ok(output) if output.code == 0 => output.stdout,
+            _ => String::new(),
+        }
+    }
+
+    fn diff_between(&self, from: &str, to: &str, file_path: &str) -> FileDiff {
+        FileDiff {
+            original_content: self.show(from, file_path),
+            modified_content: self.show(to, file_path),
+            file_path: file_path.to_owned(),
+            language: infer_language(file_path),
+        }
+    }
+
+    /// A file's two sides in a revision: its parent's, and its own.
+    pub fn file_diff(&self, revision: &str, file_path: &str) -> FileDiff {
+        self.diff_between(&format!("{revision}-"), revision, file_path)
+    }
+
+    /// A file's two sides between two revisions.
+    pub fn range_file_diff(&self, from: &str, to: &str, file_path: &str) -> FileDiff {
+        self.diff_between(from, to, file_path)
+    }
+
+    /// What restoring a file would do: as it is in the target, and as the
+    /// source would make it.
+    pub fn restore_preview(&self, target: &str, source: &str, file_path: &str) -> FileDiff {
+        self.diff_between(target, source, file_path)
+    }
+
+    /// Local and remote bookmarks, each name once.
+    pub fn bookmarks(&self) -> Vec<Bookmark> {
+        self.run(&["bookmark", "list", "--all-remotes", "-T", BOOKMARK_TEMPLATE])
+            .map(|out| parse_bookmarks(&out))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PathResolver;
+    use std::process::Command;
+
+    #[test]
+    fn the_log_is_parsed_with_its_graph() {
+        let row = |graph: &str, fields: &[&str]| format!("{graph}\u{2}{}\u{3}", fields.join("\0"));
+        let output = [
+            row(
+                "@  ",
+                &[
+                    "kkmpptxz",
+                    "aaa111",
+                    "Work in progress",
+                    "Ann",
+                    "ann@example.com",
+                    "2 minutes ago",
+                    "",
+                    "true",
+                    "false",
+                    "false",
+                ],
+            ),
+            "│".to_owned(),
+            row(
+                "○  ",
+                &[
+                    "zzzzyyyy",
+                    "bbb222",
+                    "Add the thing",
+                    "Ann",
+                    "ann@example.com",
+                    "1 hour ago",
+                    "feature,wip",
+                    "false",
+                    "false",
+                    "false",
+                ],
+            ),
+            "│ ~  (elided revisions)".to_owned(),
+            "├─╯".to_owned(),
+            row(
+                "◆  ",
+                &[
+                    "qqqqqqqq",
+                    "ccc333",
+                    "",
+                    "Bob",
+                    "bob@example.com",
+                    "2 days ago",
+                    "main",
+                    "false",
+                    "true",
+                    "true",
+                ],
+            ),
+            "│".to_owned(),
+            "~".to_owned(),
+            String::new(),
+        ]
+        .join("\n");
+        let workspaces = vec![
+            ("default".to_owned(), "kkmpptxzrsvw".to_owned()),
+            ("other".to_owned(), "zzzz".to_owned()),
+        ];
+        let log = parse_log(&output, &workspaces);
+        assert_eq!(log.current_change_id, "kkmpptxz");
+        assert_eq!(log.revisions.len(), 3);
+
+        let top = &log.revisions[0];
+        assert_eq!(
+            (top.node_graph_prefix.as_str(), top.description.as_str()),
+            ("@  ", "Work in progress")
+        );
+        assert!(top.is_working_copy && !top.is_empty && !top.is_immutable);
+        assert_eq!(top.working_copies, ["default"], "ids of different lengths match by prefix");
+        assert_eq!(top.trailing_graph_lines, ["│"]);
+
+        let middle = &log.revisions[1];
+        assert_eq!(middle.bookmarks, ["feature", "wip"]);
+        assert_eq!(middle.working_copies, ["other"]);
+        assert_eq!(middle.trailing_graph_lines, ["│ ~  (elided revisions)", "├─╯"]);
+
+        let bottom = &log.revisions[2];
+        assert!(bottom.is_immutable && bottom.is_empty && bottom.description.is_empty());
+        assert_eq!(bottom.bookmarks, ["main"]);
+        assert_eq!(bottom.trailing_graph_lines, ["│", "~"]);
+        assert_eq!(parse_log("", &[]), Log::default());
+    }
+
+    #[test]
+    fn summaries_workspaces_and_bookmarks_are_parsed() {
+        let files =
+            parse_changed_files("M src/a.rs\nA new file.rs\nD gone.rs\nR {old => new}.rs\n\n");
+        let shown: Vec<String> =
+            files.iter().map(|file| format!("{:?} {}", file.change_type, file.path)).collect();
+        assert_eq!(
+            shown,
+            [
+                "Modified src/a.rs",
+                "Added new file.rs",
+                "Deleted gone.rs",
+                "Renamed {old => new}.rs"
+            ]
+        );
+
+        let workspaces = parse_workspace_list(
+            "default: kkmpptxz aaa111 (no description set)\nfix-login: zzzzyyyy bbb222 Fix: the login\n",
+        );
+        assert_eq!(
+            workspaces,
+            [
+                ("default".to_owned(), "kkmpptxz".to_owned()),
+                ("fix-login".to_owned(), "zzzzyyyy".to_owned())
+            ]
+        );
+
+        let bookmarks = parse_bookmarks(
+            "main\0origin\0true\nmain\0\0false\nfeature\0\0false\nremote-only\0origin\0false\n",
+        );
+        assert_eq!(
+            bookmarks,
+            [
+                Bookmark { name: "main".into(), remote: None, is_tracked: false },
+                Bookmark { name: "feature".into(), remote: None, is_tracked: false },
+                Bookmark {
+                    name: "remote-only".into(),
+                    remote: Some("origin".into()),
+                    is_tracked: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_real_repository_is_logged_changed_and_undone() {
+        let resolver = PathResolver::default();
+        if resolver.resolve("jj", None).is_err() {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let jj = |args: &[&str]| {
+            let done = Command::new("jj")
+                .args(args)
+                .current_dir(root)
+                .env("JJ_USER", "Tester")
+                .env("JJ_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                done.status.success(),
+                "jj {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+        };
+        jj(&["git", "init", "--colocate"]);
+        let tool = Tool::new("jj", None, resolver);
+        let changes = JjChanges::new(&tool, root);
+
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        changes.describe("@", "First change").unwrap();
+        changes.new_change(&[]).unwrap();
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(root.join("b.txt"), "new\n").unwrap();
+
+        let log = changes.log(Some("all()")).unwrap();
+        let first = log
+            .revisions
+            .iter()
+            .find(|revision| revision.description == "First change")
+            .unwrap()
+            .clone();
+        let current =
+            log.revisions.iter().find(|revision| revision.is_working_copy).unwrap().clone();
+        assert_eq!(log.current_change_id, current.change_id);
+        assert_eq!(current.working_copies, ["default"]);
+        assert!(current.node_graph_prefix.contains('@'));
+        assert!(!current.is_empty && current.description.is_empty());
+        assert!(log.revisions.last().unwrap().is_immutable, "the root commit");
+
+        // What the working copy changed, and the two sides of one file.
+        let mut files = changes.changed_files("@").unwrap();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            files,
+            [
+                ChangedFile { path: "a.txt".into(), change_type: ChangeType::Modified },
+                ChangedFile { path: "b.txt".into(), change_type: ChangeType::Added },
+            ]
+        );
+        let diff = changes.file_diff("@", "a.txt");
+        assert_eq!(
+            (diff.original_content.as_str(), diff.modified_content.as_str()),
+            ("one\n", "one\ntwo\n")
+        );
+        let added = changes.file_diff("@", "b.txt");
+        assert_eq!(
+            (added.original_content.as_str(), added.modified_content.as_str()),
+            ("", "new\n")
+        );
+        let range = changes.range_changed_files(&first.change_id, "@").unwrap();
+        assert_eq!(range.len(), 2);
+        assert_eq!(
+            changes.range_file_diff(&first.change_id, "@", "a.txt").modified_content,
+            "one\ntwo\n"
+        );
+
+        // Bookmarks.
+        changes.set_bookmark(&first.change_id, "feature", false).unwrap();
+        assert_eq!(
+            changes.bookmarks(),
+            [Bookmark { name: "feature".into(), remote: None, is_tracked: false }]
+        );
+        let log = changes.log(Some("all()")).unwrap();
+        assert_eq!(
+            log.revisions.iter().find(|r| r.change_id == first.change_id).unwrap().bookmarks,
+            ["feature"]
+        );
+
+        // Restoring a file from the parent, with a preview of what it will do.
+        let preview = changes.restore_preview("@", &first.change_id, "a.txt");
+        assert_eq!(
+            (preview.original_content.as_str(), preview.modified_content.as_str()),
+            ("one\ntwo\n", "one\n")
+        );
+        changes.restore("@", &first.change_id, "a.txt").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+        changes.undo().unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\ntwo\n");
+
+        // Editing an earlier change, and coming back.
+        changes.edit(&first.change_id).unwrap();
+        assert!(!root.join("b.txt").exists());
+        changes.edit(&current.change_id).unwrap();
+        assert!(root.join("b.txt").exists());
+
+        // Abandoning the working copy leaves a fresh empty one on its parent.
+        changes.abandon("@").unwrap();
+        assert!(!root.join("b.txt").exists());
+        // Failures carry jj's own words.
+        assert!(changes.edit("no-such-revision").unwrap_err().contains("no-such-revision"));
+        assert!(changes.log(Some("this is not a revset(")).is_err());
+    }
+}

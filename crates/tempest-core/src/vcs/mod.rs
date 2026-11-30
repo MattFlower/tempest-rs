@@ -7,6 +7,7 @@
 mod git;
 pub mod git_changes;
 mod jj;
+pub mod jj_changes;
 
 pub use git::{GitProvider, parse_worktree_list};
 pub use jj::{JjProvider, parse_workspace_name};

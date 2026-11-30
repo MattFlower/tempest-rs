@@ -1,0 +1,752 @@
+//! What a session has done so far, read from its transcript: the files
+//! it changed, the pages it showed, the pull requests it opened, what it
+//! looked up, and how full its context window is. This is what the
+//! Session panel shows.
+
+pub mod baseline;
+pub mod claude;
+pub mod codex;
+pub mod service;
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
+
+use indexmap::IndexMap;
+use regex::Regex;
+use serde_json::{Map, Value};
+
+/// What takes up room in a context window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContextKey {
+    System,
+    Attachments,
+    User,
+    Assistant,
+    ToolCalls,
+    ToolResults,
+}
+
+impl ContextKey {
+    pub const ALL: [ContextKey; 6] = [
+        ContextKey::System,
+        ContextKey::Attachments,
+        ContextKey::User,
+        ContextKey::Assistant,
+        ContextKey::ToolCalls,
+        ContextKey::ToolResults,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ContextKey::System => "System prompt & tools",
+            ContextKey::Attachments => "Memory & reminders",
+            ContextKey::User => "User messages",
+            ContextKey::Assistant => "Assistant messages",
+            ContextKey::ToolCalls => "Tool calls",
+            ContextKey::ToolResults => "Tool results",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub edits: u32,
+    pub added: u32,
+    pub removed: u32,
+    pub last_at: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtifactKind {
+    /// Tempest's `show_webpage`, `show_markdown` and `show_mermaid_diagram`.
+    Webpage,
+    Markdown,
+    Mermaid,
+    /// Claude Code's Artifact tool.
+    Published,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Artifact {
+    /// The page, diagram or markdown id, once known.
+    pub id: Option<String>,
+    pub kind: ArtifactKind,
+    pub title: String,
+    /// The rendered file (shown) or the local source (published).
+    pub file_path: Option<String>,
+    /// Where a published artifact is.
+    pub url: Option<String>,
+    pub updates: u32,
+    pub last_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PullRequest {
+    pub url: String,
+    pub repo: String,
+    pub number: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    Fetch,
+    Search,
+}
+
+/// Something the session looked up: a page it fetched or a search it ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub target: String,
+    pub kind: SourceKind,
+    pub count: u32,
+    pub last_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceEdit {
+    pub old_text: String,
+    pub new_text: String,
+    pub all: bool,
+}
+
+/// One change a session made to a file, kept so that the file as it was
+/// before the session can be worked out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileEditOp {
+    Replace(Vec<ReplaceEdit>),
+    /// The whole file was written. Whether that created it is learned
+    /// from the tool's result.
+    Write {
+        created: Option<bool>,
+    },
+    Create,
+    /// A change that cannot be undone from the transcript.
+    Opaque,
+}
+
+/// The oldest backup Claude kept of a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileBackup {
+    pub version: u64,
+    /// `None` when the file did not exist.
+    pub backup_file_name: Option<String>,
+}
+
+/// A tool call whose result has not been seen yet.
+struct PendingCall {
+    artifact_key: Option<String>,
+    /// The file and the op among its edits that a Write made.
+    write_op: Option<(String, usize)>,
+    creates_pr: bool,
+}
+
+static PR_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)").unwrap());
+static HTTP_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"https?://[^\s"'`<>\\)\]}]+"#).unwrap());
+static ARTIFACT_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:page_id|diagram_id|markdown_id)\W+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})").unwrap()
+});
+static PUBLISHED_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"https://claude\.ai/(?:code/)?artifact/[\w-]+").unwrap());
+static PATCH_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\*\*\* (Add|Update|Delete) File: (.+)$").unwrap());
+static GH_PR_CREATE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bgh\s+pr\s+create\b").unwrap());
+static WEB_RUN_QUERY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bq\\?"?\s*:\s*\\?"((?:[^"\\]|\\.)*)\\?""#).unwrap());
+static BROWSES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"navigate|fetch|browse|open_url|open_page|goto").unwrap());
+
+/// Everything gathered from a transcript, record by record.
+#[derive(Default)]
+pub struct Accumulator {
+    pub cwd: Option<String>,
+    pub git_branch: Option<String>,
+    pub is_worktree: Option<bool>,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub used_tokens: Option<u64>,
+    pub window_tokens: Option<u64>,
+    pub compactions: u32,
+    pub turns: u32,
+    pub tool_calls: u32,
+    pub additional_dirs: Vec<String>,
+    pub files: IndexMap<String, ChangedFile>,
+    pub artifacts: IndexMap<String, Artifact>,
+    pub pull_requests: IndexMap<String, PullRequest>,
+    pub sources: IndexMap<String, Source>,
+    pub edit_ops: IndexMap<String, Vec<FileEditOp>>,
+    pub file_backups: IndexMap<String, FileBackup>,
+    chars: [u64; 6],
+    pending: IndexMap<String, PendingCall>,
+    provisional_artifacts: u32,
+}
+
+impl Accumulator {
+    pub fn chars(&self, key: ContextKey) -> u64 {
+        self.chars[key as usize]
+    }
+
+    pub fn add_chars(&mut self, key: ContextKey, count: usize) {
+        self.chars[key as usize] += count as u64;
+    }
+
+    /// The conversation was summarized: only the system prompt remains.
+    pub fn compacted(&mut self) {
+        self.compactions += 1;
+        let system = self.chars(ContextKey::System);
+        self.chars = [0; 6];
+        self.chars[ContextKey::System as usize] = system;
+    }
+
+    pub fn add_directory(&mut self, dir: &str) {
+        let dir = dir.trim();
+        if dir.is_empty()
+            || self.cwd.as_deref() == Some(dir)
+            || self.additional_dirs.iter().any(|d| d == dir)
+        {
+            return;
+        }
+        self.additional_dirs.push(dir.to_owned());
+    }
+
+    /// A tool was called. `input` is its arguments: an object, or text.
+    pub fn tool_call(
+        &mut self,
+        id: Option<&str>,
+        name: &str,
+        input: &Value,
+        timestamp: Option<&str>,
+    ) {
+        self.tool_calls += 1;
+        let object = as_object(input);
+        let lower = name.to_lowercase();
+        let command = command_text(input);
+        let text = command.clone().or_else(|| input.as_str().map(str::to_owned));
+        let write_op = self.record_file_edits(&lower, object.as_ref(), text.as_deref(), timestamp);
+        self.record_sources(name, &lower, input, object.as_ref(), timestamp);
+        let artifact_key = self.record_artifact(&lower, object.as_ref(), id, timestamp);
+        let creates_pr = lower.contains("create_pull_request")
+            || command.as_deref().is_some_and(|command| GH_PR_CREATE.is_match(command));
+        if let Some(id) = id {
+            self.pending.insert(id.to_owned(), PendingCall { artifact_key, write_op, creates_pr });
+        }
+    }
+
+    /// A tool call's result arrived.
+    pub fn tool_result(&mut self, id: Option<&str>, text: &str) {
+        let Some(call) = id.and_then(|id| self.pending.shift_remove(id)) else {
+            return;
+        };
+        if call.creates_pr {
+            self.scan_pull_requests(text);
+        }
+        if let Some((path, index)) = &call.write_op
+            && let Some(FileEditOp::Write { created }) =
+                self.edit_ops.get_mut(path).and_then(|ops| ops.get_mut(*index))
+        {
+            if text.starts_with("File created successfully") {
+                *created = Some(true);
+            } else if text.contains("has been updated") || text.contains("has been overwritten") {
+                *created = Some(false);
+            }
+        }
+        let Some(key) = call.artifact_key else {
+            return;
+        };
+        let Some(artifact) = self.artifacts.get(&key).cloned() else {
+            return;
+        };
+        if artifact.kind == ArtifactKind::Published {
+            self.artifacts.shift_remove(&key);
+            // No link in the result: publishing failed or was refused.
+            let Some(url) = PUBLISHED_URL.find(text).map(|found| found.as_str().to_owned()) else {
+                return;
+            };
+            match self.artifacts.get_mut(&url) {
+                Some(existing) => {
+                    existing.updates += 1;
+                    existing.last_at = artifact.last_at.or(existing.last_at.take());
+                    existing.file_path = artifact.file_path.or(existing.file_path.take());
+                }
+                None => {
+                    self.artifacts.insert(url.clone(), Artifact { url: Some(url), ..artifact });
+                }
+            }
+        } else if artifact.id.is_none()
+            && let Some(found) = ARTIFACT_ID.captures(text)
+        {
+            let real_id = found[1].to_lowercase();
+            self.artifacts.shift_remove(&key);
+            match self.artifacts.get_mut(&real_id) {
+                Some(existing) => {
+                    existing.updates += 1;
+                    existing.title = artifact.title;
+                    existing.last_at = artifact.last_at.or(existing.last_at.take());
+                }
+                None => {
+                    self.artifacts
+                        .insert(real_id.clone(), Artifact { id: Some(real_id), ..artifact });
+                }
+            }
+        }
+    }
+
+    pub fn scan_pull_requests(&mut self, text: &str) {
+        for found in PR_URL.captures_iter(text) {
+            let url = found[0].to_owned();
+            self.pull_requests.entry(url.clone()).or_insert_with(|| PullRequest {
+                url,
+                repo: found[1].to_owned(),
+                number: found[2].parse().unwrap_or(0),
+            });
+        }
+    }
+
+    /// A path as an absolute one, taking it as relative to where the
+    /// session runs.
+    fn resolve_path(&self, path: &str) -> String {
+        match &self.cwd {
+            Some(cwd) if !Path::new(path).is_absolute() => {
+                let mut resolved = PathBuf::new();
+                for part in Path::new(cwd).join(path).components() {
+                    match part {
+                        Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        Component::CurDir => {}
+                        other => resolved.push(other),
+                    }
+                }
+                resolved.to_string_lossy().into_owned()
+            }
+            _ => path.to_owned(),
+        }
+    }
+
+    /// Count a change to a file. Returns its path and where the op is
+    /// among its edits.
+    fn touch_file(
+        &mut self,
+        path: &str,
+        added: u32,
+        removed: u32,
+        timestamp: Option<&str>,
+        op: FileEditOp,
+    ) -> (String, usize) {
+        let path = self.resolve_path(path.trim());
+        let file = self.files.entry(path.clone()).or_insert_with(|| ChangedFile {
+            path: path.clone(),
+            edits: 0,
+            added: 0,
+            removed: 0,
+            last_at: None,
+        });
+        file.edits += 1;
+        file.added += added;
+        file.removed += removed;
+        if let Some(timestamp) = timestamp {
+            file.last_at = Some(timestamp.to_owned());
+        }
+        let ops = self.edit_ops.entry(path.clone()).or_default();
+        ops.push(op);
+        (path, ops.len() - 1)
+    }
+
+    /// Note a backup Claude made of a file; the oldest is the one kept.
+    pub fn record_file_backup(
+        &mut self,
+        path: &str,
+        version: u64,
+        backup_file_name: Option<String>,
+    ) {
+        let path = self.resolve_path(path);
+        if self.file_backups.get(&path).is_none_or(|existing| version < existing.version) {
+            self.file_backups.insert(path, FileBackup { version, backup_file_name });
+        }
+    }
+
+    fn record_file_edits(
+        &mut self,
+        lower: &str,
+        object: Option<&Map<String, Value>>,
+        text: Option<&str>,
+        timestamp: Option<&str>,
+    ) -> Option<(String, usize)> {
+        let path =
+            object.and_then(|object| string_field(object, &["file_path", "path", "notebook_path"]));
+        if let (Some(path), Some(object)) = (path, object) {
+            let text_of = |keys: &[&str]| {
+                keys.iter()
+                    .find_map(|key| object.get(*key))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            match lower {
+                "edit" | "str_replace" | "str_replace_based_edit_tool" => {
+                    let old_text = text_of(&["old_string", "old_str"]);
+                    let new_text = text_of(&["new_string", "new_str"]);
+                    let all = object.get("replace_all") == Some(&Value::Bool(true));
+                    let (added, removed) = (line_count(&new_text), line_count(&old_text));
+                    let op = FileEditOp::Replace(vec![ReplaceEdit { old_text, new_text, all }]);
+                    self.touch_file(path, added, removed, timestamp, op);
+                    return None;
+                }
+                "multiedit" if object.get("edits").is_some_and(Value::is_array) => {
+                    let (mut added, mut removed, mut edits) = (0, 0, Vec::new());
+                    for edit in
+                        object["edits"].as_array().into_iter().flatten().filter_map(as_object)
+                    {
+                        let field = |key: &str| {
+                            edit.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
+                        };
+                        let (old_text, new_text) = (field("old_string"), field("new_string"));
+                        added += line_count(&new_text);
+                        removed += line_count(&old_text);
+                        let all = edit.get("replace_all") == Some(&Value::Bool(true));
+                        edits.push(ReplaceEdit { old_text, new_text, all });
+                    }
+                    self.touch_file(path, added, removed, timestamp, FileEditOp::Replace(edits));
+                    return None;
+                }
+                "write" | "create" => {
+                    let added = line_count(&text_of(&["content", "file_text"]));
+                    return Some(self.touch_file(
+                        path,
+                        added,
+                        0,
+                        timestamp,
+                        FileEditOp::Write { created: None },
+                    ));
+                }
+                "notebookedit" => {
+                    let added = line_count(&text_of(&["new_source"]));
+                    self.touch_file(path, added, 0, timestamp, FileEditOp::Opaque);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let patch = match (lower, text) {
+            ("apply_patch", None) => {
+                object.and_then(|object| string_field(object, &["input", "patch"]))
+            }
+            (_, text) => text,
+        };
+        if let Some(patch) = patch.filter(|patch| patch.contains("*** Begin Patch")) {
+            self.record_patch(patch, timestamp);
+        }
+        None
+    }
+
+    /// Count what an apply_patch did to each file it names.
+    fn record_patch(&mut self, patch: &str, timestamp: Option<&str>) {
+        struct Section {
+            path: String,
+            action: String,
+            added: u32,
+            removed: u32,
+            hunks: Vec<ReplaceEdit>,
+            old_lines: Vec<String>,
+            new_lines: Vec<String>,
+        }
+        impl Section {
+            fn end_hunk(&mut self) {
+                if !self.old_lines.is_empty() || !self.new_lines.is_empty() {
+                    self.hunks.push(ReplaceEdit {
+                        old_text: self.old_lines.join("\n"),
+                        new_text: self.new_lines.join("\n"),
+                        all: false,
+                    });
+                }
+                self.old_lines.clear();
+                self.new_lines.clear();
+            }
+        }
+        let finish = |this: &mut Self, section: Option<Section>| {
+            let Some(mut section) = section else {
+                return;
+            };
+            section.end_hunk();
+            let op = match section.action.as_str() {
+                "Add" => FileEditOp::Create,
+                "Delete" => FileEditOp::Opaque,
+                _ => FileEditOp::Replace(section.hunks),
+            };
+            this.touch_file(&section.path, section.added, section.removed, timestamp, op);
+        };
+        let mut current: Option<Section> = None;
+        for line in patch.split('\n') {
+            if let Some(header) = PATCH_FILE.captures(line) {
+                finish(self, current.take());
+                current = Some(Section {
+                    action: header[1].to_owned(),
+                    path: header[2].to_owned(),
+                    added: 0,
+                    removed: 0,
+                    hunks: Vec::new(),
+                    old_lines: Vec::new(),
+                    new_lines: Vec::new(),
+                });
+                continue;
+            }
+            let Some(section) = &mut current else {
+                continue;
+            };
+            if line.starts_with("*** End of File") {
+                continue;
+            }
+            if line.starts_with("*** ") {
+                // A moved file's hunks no longer describe this path.
+                if line.starts_with("*** Move to:") {
+                    section.hunks.clear();
+                }
+                continue;
+            }
+            if line.starts_with("@@") {
+                section.end_hunk();
+            } else if let Some(added) = line.strip_prefix('+') {
+                section.added += 1;
+                section.new_lines.push(added.to_owned());
+            } else if let Some(removed) = line.strip_prefix('-') {
+                section.removed += 1;
+                section.old_lines.push(removed.to_owned());
+            } else {
+                let context = line.strip_prefix(' ').unwrap_or(line);
+                section.old_lines.push(context.to_owned());
+                section.new_lines.push(context.to_owned());
+            }
+        }
+        finish(self, current);
+    }
+
+    fn add_source(&mut self, target: &str, kind: SourceKind, timestamp: Option<&str>) {
+        let cleaned = match kind {
+            SourceKind::Fetch => target.trim_end_matches(['.', ',', ';', ':']),
+            SourceKind::Search => target.trim(),
+        };
+        if cleaned.is_empty() {
+            return;
+        }
+        let key =
+            format!("{}:{cleaned}", if kind == SourceKind::Fetch { "fetch" } else { "search" });
+        let source = self.sources.entry(key).or_insert_with(|| Source {
+            target: cleaned.to_owned(),
+            kind,
+            count: 0,
+            last_at: None,
+        });
+        source.count += 1;
+        if let Some(timestamp) = timestamp {
+            source.last_at = Some(timestamp.to_owned());
+        }
+    }
+
+    fn record_sources(
+        &mut self,
+        name: &str,
+        lower: &str,
+        input: &Value,
+        object: Option<&Map<String, Value>>,
+        timestamp: Option<&str>,
+    ) {
+        let field =
+            |keys: &[&str]| object.and_then(|object| string_field(object, keys)).map(str::to_owned);
+        if name == "WebSearch" || lower == "web_search" || lower == "google_web_search" {
+            if let Some(query) = field(&["query", "q"]) {
+                self.add_source(&query, SourceKind::Search, timestamp);
+            }
+            return;
+        }
+        if name == "WebFetch" || lower == "web_fetch" {
+            if let Some(url) = field(&["url"]) {
+                self.add_source(&url, SourceKind::Fetch, timestamp);
+            }
+            return;
+        }
+        // Codex runs its web tool through a script: read the queries and
+        // addresses out of the text.
+        if let Some(raw) =
+            input.as_str().filter(|raw| raw.contains("web__run") || raw.contains("web.run"))
+        {
+            for found in WEB_RUN_QUERY.captures_iter(raw) {
+                let query = serde_json::from_str::<String>(&format!("\"{}\"", &found[1]))
+                    .unwrap_or_else(|_| found[1].to_owned());
+                self.add_source(&query, SourceKind::Search, timestamp);
+            }
+            for found in HTTP_URL.find_iter(raw) {
+                self.add_source(found.as_str(), SourceKind::Fetch, timestamp);
+            }
+            return;
+        }
+        if BROWSES.is_match(lower)
+            && let Some(url) = field(&["url", "uri"])
+            && (url.starts_with("http://") || url.starts_with("https://"))
+        {
+            self.add_source(&url, SourceKind::Fetch, timestamp);
+        }
+    }
+
+    /// Note a page shown or published. Returns the key to finish it
+    /// under when the call's result says what it became.
+    fn record_artifact(
+        &mut self,
+        lower: &str,
+        object: Option<&Map<String, Value>>,
+        call_id: Option<&str>,
+        timestamp: Option<&str>,
+    ) -> Option<String> {
+        let field =
+            |keys: &[&str]| object.and_then(|object| string_field(object, keys)).map(str::to_owned);
+        let last_at = timestamp.map(str::to_owned);
+        let provisional_key = |this: &mut Self| match call_id {
+            Some(id) => format!("call:{id}"),
+            None => {
+                this.provisional_artifacts += 1;
+                format!("call:{}", this.provisional_artifacts - 1)
+            }
+        };
+        if lower == "artifact" {
+            let object = object?;
+            let file_path = field(&["file_path"])?;
+            let publishes = field(&["action"]).is_none_or(|action| action == "publish");
+            if !publishes || object.get("asset") == Some(&Value::Bool(true)) {
+                return None;
+            }
+            let title = field(&["title"]).unwrap_or_else(|| {
+                let name = file_path.rsplit('/').next().unwrap_or(&file_path);
+                name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_owned()
+            });
+            let key = provisional_key(self);
+            self.artifacts.insert(
+                key.clone(),
+                Artifact {
+                    id: None,
+                    kind: ArtifactKind::Published,
+                    title,
+                    file_path: Some(file_path),
+                    url: None,
+                    updates: 1,
+                    last_at,
+                },
+            );
+            return call_id.map(|_| key);
+        }
+        let kind = if lower.ends_with("show_webpage") {
+            ArtifactKind::Webpage
+        } else if lower.ends_with("show_markdown") {
+            ArtifactKind::Markdown
+        } else if lower.ends_with("show_mermaid_diagram") {
+            ArtifactKind::Mermaid
+        } else {
+            return None;
+        };
+        let title = field(&["title"]).unwrap_or_else(|| {
+            match kind {
+                ArtifactKind::Webpage => "Webpage",
+                ArtifactKind::Mermaid => "Diagram",
+                _ => "Document",
+            }
+            .to_owned()
+        });
+        // An update names the page it replaces.
+        if let Some(id) =
+            field(&["page_id", "diagram_id", "markdown_id"]).map(|id| id.to_lowercase())
+        {
+            match self.artifacts.get_mut(&id) {
+                Some(existing) => {
+                    existing.updates += 1;
+                    existing.title = title;
+                    if last_at.is_some() {
+                        existing.last_at = last_at;
+                    }
+                }
+                None => {
+                    self.artifacts.insert(
+                        id.clone(),
+                        Artifact {
+                            id: Some(id),
+                            kind,
+                            title,
+                            file_path: None,
+                            url: None,
+                            updates: 1,
+                            last_at,
+                        },
+                    );
+                }
+            }
+            return None;
+        }
+        let key = provisional_key(self);
+        self.artifacts.insert(
+            key.clone(),
+            Artifact { id: None, kind, title, file_path: None, url: None, updates: 1, last_at },
+        );
+        Some(key)
+    }
+}
+
+/// A value as an object: it is one, or it is text holding one.
+pub(crate) fn as_object(value: &Value) -> Option<Map<String, Value>> {
+    match value {
+        Value::Object(object) => Some(object.clone()),
+        Value::String(text) if text.starts_with('{') => match serde_json::from_str(text) {
+            Ok(Value::Object(object)) => Some(object),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The first of these keys that holds a string with something in it.
+fn string_field<'a>(object: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| object.get(*key)?.as_str().filter(|text| !text.is_empty()))
+}
+
+/// The command a shell tool was given: a string, or its words.
+pub(crate) fn command_text(input: &Value) -> Option<String> {
+    let object = as_object(input)?;
+    match object.get("command").or_else(|| object.get("cmd"))? {
+        Value::String(command) => Some(command.clone()),
+        Value::Array(words) => {
+            Some(words.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+        }
+        _ => None,
+    }
+}
+
+fn line_count(text: &str) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let lines = text.split('\n').count();
+    (if text.ends_with('\n') { lines - 1 } else { lines }) as u32
+}
+
+/// The text in a value, wherever transcripts put it: a string, a list
+/// of parts, or an object with `text`, `content` or `output`.
+pub(crate) fn flatten_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts.iter().map(flatten_text).collect::<Vec<_>>().join("\n"),
+        Value::Object(object) => match object.get("text") {
+            Some(Value::String(text)) => text.clone(),
+            _ => object
+                .get("content")
+                .or_else(|| object.get("output"))
+                .map(flatten_text)
+                .unwrap_or_default(),
+        },
+        _ => String::new(),
+    }
+}
+
+/// The length JavaScript gives a string, which is what token estimates
+/// were tuned on.
+pub(crate) fn length(text: &str) -> usize {
+    text.encode_utf16().count()
+}

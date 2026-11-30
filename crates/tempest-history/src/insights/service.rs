@@ -1,0 +1,1013 @@
+//! Finding a session's transcript and keeping what was read from it, so
+//! that asking again reads only what was appended since.
+
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tempest_core::agents::claude_project_dir_name;
+use tempest_core::config::{AppConfig, PathResolver};
+
+use super::baseline::undo_edits;
+use super::{
+    Accumulator, Artifact, ArtifactKind, ChangedFile, ContextKey, PullRequest, Source, as_object,
+    claude, codex, length,
+};
+use crate::antigravity::transcript_paths_for;
+use crate::claude_cache::file_stamp;
+use crate::codex::{is_compressed_rollout, is_rollout_file, read_rollout_text};
+use crate::lru::Lru;
+use crate::provider::Aggregator;
+
+const CHARS_PER_TOKEN: f64 = 4.0;
+const MAX_CACHED: usize = 24;
+/// How long a transcript that was not found is not looked for again.
+const MISS_TIME: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AgentKind {
+    Claude,
+    Codex,
+    Pi,
+    Antigravity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub workspace_path: String,
+    pub agent_kind: Option<AgentKind>,
+    /// Claude, Codex, Antigravity: the session's id. Pi: its file.
+    pub session_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextCategory {
+    pub key: ContextKey,
+    pub label: &'static str,
+    pub tokens: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextUsage {
+    /// Tokens in the window as of the latest model call.
+    pub used_tokens: u64,
+    pub window_tokens: u64,
+    /// Estimated from character counts and scaled to `used_tokens`.
+    pub categories: Vec<ContextCategory>,
+    pub compactions: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Machine {
+    pub hostname: String,
+    pub user: String,
+    pub platform: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Insights {
+    pub agent_kind: Option<AgentKind>,
+    pub session_id: Option<String>,
+    pub transcript_path: Option<String>,
+    pub title: Option<String>,
+    pub machine: Machine,
+    pub cwd: String,
+    pub git_branch: Option<String>,
+    pub is_worktree: Option<bool>,
+    pub additional_directories: Vec<String>,
+    pub model: Option<String>,
+    pub context: Option<ContextUsage>,
+    /// Most recently changed first, as are artifacts and sources.
+    pub files: Vec<ChangedFile>,
+    pub artifacts: Vec<Artifact>,
+    pub pull_requests: Vec<PullRequest>,
+    pub sources: Vec<Source>,
+    pub turns: u32,
+    pub tool_calls: u32,
+}
+
+/// A file as it was before a session changed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Baseline {
+    /// Exactly as it was when the session began; empty if the session created it.
+    SessionStart(String),
+    /// The last committed version, which may include others' changes.
+    Commit(String),
+    Unknown,
+}
+
+struct CachedParse {
+    kind: AgentKind,
+    acc: Accumulator,
+    /// How far into the file has been read.
+    offset: u64,
+    size: u64,
+    mtime: u64,
+}
+
+/// Where the rendered file of a shown page is, by its kind and id.
+pub type ArtifactFile = Box<dyn Fn(ArtifactKind, &str) -> Option<String> + Send>;
+
+pub struct Service {
+    claude_dir: PathBuf,
+    codex_dir: PathBuf,
+    antigravity_brain: PathBuf,
+    artifact_file: Option<ArtifactFile>,
+    cache: Lru<CachedParse>,
+    transcript_paths: HashMap<(AgentKind, String), String>,
+    misses: HashMap<(AgentKind, String), Instant>,
+}
+
+impl Service {
+    /// `claude_dir` is `~/.claude`, `codex_dir` is `~/.codex`, and
+    /// `antigravity_brain` is `~/.gemini/antigravity-cli/brain`.
+    pub fn new(claude_dir: PathBuf, codex_dir: PathBuf, antigravity_brain: PathBuf) -> Self {
+        Self {
+            claude_dir,
+            codex_dir,
+            antigravity_brain,
+            artifact_file: None,
+            cache: Lru::new(MAX_CACHED),
+            transcript_paths: HashMap::new(),
+            misses: HashMap::new(),
+        }
+    }
+
+    pub fn with_artifact_files(mut self, artifact_file: ArtifactFile) -> Self {
+        self.artifact_file = Some(artifact_file);
+        self
+    }
+
+    fn transcript_for(&mut self, request: &Request) -> Option<(AgentKind, String)> {
+        let (kind, id) = (request.agent_kind?, request.session_id.as_deref()?);
+        Some((kind, self.resolve_transcript(kind, id, &request.workspace_path)?))
+    }
+
+    /// What a session has done. Without a session, or when its
+    /// transcript cannot be read, only the basics.
+    pub fn insights(&mut self, aggregator: &mut Aggregator, request: &Request) -> Insights {
+        let transcript = self.transcript_for(request);
+        let path = transcript.as_ref().map(|(_, path)| path.clone());
+        let parsed = transcript.and_then(|(kind, path)| self.parse(aggregator, kind, &path));
+        let acc = parsed.as_ref().and_then(|path| self.cache.get(path)).map(|entry| &entry.acc);
+        build(request, path, acc, self.artifact_file.as_ref())
+    }
+
+    /// A file as it was before the session touched it: from Claude's own
+    /// backup, else by undoing the session's edits, else the last commit.
+    pub fn file_baseline(
+        &mut self,
+        aggregator: &mut Aggregator,
+        request: &Request,
+        file_path: &str,
+        config: &AppConfig,
+        resolver: &PathResolver,
+    ) -> Baseline {
+        let parsed = self
+            .transcript_for(request)
+            .and_then(|(kind, path)| self.parse(aggregator, kind, &path));
+        if let Some(acc) =
+            parsed.as_ref().and_then(|path| self.cache.get(path)).map(|entry| &entry.acc)
+        {
+            let backup = acc.file_backups.get(file_path).filter(|backup| backup.version == 1);
+            if let (Some(backup), Some(AgentKind::Claude), Some(session)) =
+                (backup, request.agent_kind, &request.session_id)
+            {
+                match &backup.backup_file_name {
+                    None => return Baseline::SessionStart(String::new()),
+                    Some(name) => {
+                        let file = self.claude_dir.join("file-history").join(session).join(name);
+                        if let Ok(bytes) = std::fs::read(file) {
+                            return Baseline::SessionStart(
+                                String::from_utf8_lossy(&bytes).into_owned(),
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(ops) = acc.edit_ops.get(file_path).filter(|ops| !ops.is_empty()) {
+                let current = std::fs::read(file_path)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default();
+                if let Some(before) = undo_edits(&current, ops) {
+                    return Baseline::SessionStart(before);
+                }
+            }
+        }
+        match tempest_core::vcs::committed_content(Path::new(file_path), config, resolver) {
+            Some(committed) => Baseline::Commit(committed),
+            None => Baseline::Unknown,
+        }
+    }
+
+    /// The transcript of a session, if it can be found.
+    pub fn resolve_transcript(
+        &mut self,
+        kind: AgentKind,
+        session_id: &str,
+        workspace_path: &str,
+    ) -> Option<String> {
+        let key = (kind, session_id.to_owned());
+        if let Some(known) = self.transcript_paths.get(&key).filter(|path| Path::new(path).exists())
+        {
+            return Some(known.clone());
+        }
+        if self.misses.get(&key).is_some_and(|missed| missed.elapsed() < MISS_TIME) {
+            return None;
+        }
+        let found = match kind {
+            AgentKind::Pi => Path::new(session_id).exists().then(|| session_id.to_owned()),
+            AgentKind::Claude => self.find_claude_transcript(session_id, workspace_path),
+            AgentKind::Codex => self.find_codex_rollout(session_id),
+            AgentKind::Antigravity => {
+                let paths = transcript_paths_for(session_id, &self.antigravity_brain);
+                [paths.full, paths.truncated]
+                    .into_iter()
+                    .find(|path| path.exists())
+                    .map(|path| path.to_string_lossy().into_owned())
+            }
+        };
+        match &found {
+            Some(path) => {
+                self.transcript_paths.insert(key.clone(), path.clone());
+                self.misses.remove(&key);
+            }
+            None => {
+                self.misses.insert(key, Instant::now());
+            }
+        }
+        found
+    }
+
+    fn find_claude_transcript(&self, session_id: &str, workspace_path: &str) -> Option<String> {
+        // An id is a file name here: nothing that could leave the directory.
+        if session_id.is_empty()
+            || !session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return None;
+        }
+        let projects = self.claude_dir.join("projects");
+        let file = format!("{session_id}.jsonl");
+        let own = projects.join(claude_project_dir_name(workspace_path)).join(&file);
+        if own.exists() {
+            return Some(own.to_string_lossy().into_owned());
+        }
+        // The workspace may have been renamed since: look in every project.
+        std::fs::read_dir(&projects)
+            .ok()?
+            .flatten()
+            .map(|dir| dir.path().join(&file))
+            .find(|candidate| candidate.exists())
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+
+    /// The newest rollout whose name holds the session's id.
+    fn find_codex_rollout(&self, session_id: &str) -> Option<String> {
+        if session_id.is_empty() {
+            return None;
+        }
+        let newest_first = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names.reverse();
+            names
+        };
+        let root = self.codex_dir.join("sessions");
+        for year in newest_first(&root) {
+            for month in newest_first(&root.join(&year)) {
+                for day in newest_first(&root.join(&year).join(&month)) {
+                    let dir = root.join(&year).join(&month).join(&day);
+                    let hits: Vec<String> = newest_first(&dir)
+                        .into_iter()
+                        .filter(|name| is_rollout_file(name) && name.contains(session_id))
+                        .collect();
+                    // The plain one is quicker to read than the compressed.
+                    let chosen =
+                        hits.iter().find(|name| !is_compressed_rollout(name)).or(hits.first());
+                    if let Some(name) = chosen {
+                        return Some(dir.join(name).to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Read a transcript, or what was added to it since it was last
+    /// read. Returns the cache key to find the result under.
+    fn parse(
+        &mut self,
+        aggregator: &mut Aggregator,
+        kind: AgentKind,
+        path: &str,
+    ) -> Option<String> {
+        let (mtime, size) = file_stamp(Path::new(path))?;
+        let known = self.cache.remove(path).filter(|entry| entry.kind == kind);
+        if let Some(entry) =
+            known.as_ref().filter(|entry| entry.size == size && entry.mtime == mtime)
+        {
+            let _ = entry;
+            self.cache.insert(path.to_owned(), known?);
+            return Some(path.to_owned());
+        }
+        // Claude and Codex append to their files, so only the new lines
+        // need reading. A file that shrank was rewritten.
+        let incremental =
+            matches!(kind, AgentKind::Claude | AgentKind::Codex) && !is_compressed_rollout(path);
+        let mut entry =
+            known.filter(|entry| incremental && size >= entry.offset).unwrap_or_else(|| {
+                CachedParse { kind, acc: Accumulator::default(), offset: 0, size: 0, mtime: 0 }
+            });
+        let ingest = if kind == AgentKind::Claude { claude::ingest } else { codex::ingest };
+        let take = |acc: &mut Accumulator, line: &str| {
+            if let Ok(record) = serde_json::from_str::<Value>(line) {
+                ingest(acc, &record);
+            }
+        };
+        if incremental {
+            entry.offset = read_appended_lines(Path::new(path), entry.offset, size, |line| {
+                take(&mut entry.acc, line)
+            })?;
+        } else if kind == AgentKind::Codex {
+            let text = read_rollout_text(Path::new(path)).ok()?;
+            text.lines()
+                .filter(|line| !line.is_empty())
+                .for_each(|line| take(&mut entry.acc, line));
+            entry.offset = size;
+        } else {
+            ingest_messages(&mut entry.acc, aggregator, path);
+            entry.offset = size;
+        }
+        entry.size = size;
+        entry.mtime = mtime;
+        self.cache.insert(path.to_owned(), entry);
+        Some(path.to_owned())
+    }
+}
+
+/// For agents whose transcripts are only read as messages: count the
+/// turns and take in the tool calls.
+fn ingest_messages(acc: &mut Accumulator, aggregator: &mut Aggregator, path: &str) {
+    for message in aggregator.messages(path) {
+        match message.kind.as_str() {
+            "user" => {
+                acc.turns += 1;
+                acc.add_chars(ContextKey::User, length(&message.text));
+            }
+            "assistant" => {
+                acc.add_chars(ContextKey::Assistant, length(&message.text));
+                acc.scan_pull_requests(&message.text);
+                for call in &message.tool_calls {
+                    let raw = call.input.clone().map(Value::String).unwrap_or(Value::Null);
+                    let input = as_object(&raw).map(Value::Object).unwrap_or(raw);
+                    acc.tool_call(None, &call.tool, &input, message.timestamp.as_deref());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Hand each whole line between `offset` and `size` to `on_line`, and
+/// return where the last whole line ended. A line still being written
+/// waits for its end.
+fn read_appended_lines(
+    path: &Path,
+    offset: u64,
+    size: u64,
+    mut on_line: impl FnMut(&str),
+) -> Option<u64> {
+    if size <= offset {
+        return Some(offset);
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::with_capacity((size - offset) as usize);
+    file.take(size - offset).read_to_end(&mut bytes).ok()?;
+    let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
+        return Some(offset);
+    };
+    for line in bytes[..end].split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+        on_line(&String::from_utf8_lossy(line));
+    }
+    Some(offset + end as u64 + 1)
+}
+
+/// How the context window is filled. Each kind of content is estimated
+/// from its length and the estimates are fitted to the total the model
+/// reported; what they do not account for is the system prompt.
+pub fn context_usage(kind: Option<AgentKind>, acc: &Accumulator) -> Option<ContextUsage> {
+    let used = acc.used_tokens.filter(|used| *used > 0)?;
+    let estimate = |key: ContextKey| (acc.chars(key) as f64 / CHARS_PER_TOKEN).round();
+    let conversation = &ContextKey::ALL[1..];
+    let total: f64 = ContextKey::ALL.iter().map(|key| estimate(*key)).sum();
+    let scale = if total > used as f64 { used as f64 / total } else { 1.0 };
+    let mut tokens: Vec<(ContextKey, u64)> =
+        conversation.iter().map(|key| (*key, (estimate(*key) * scale).round() as u64)).collect();
+    let explained: u64 = tokens.iter().map(|(_, tokens)| tokens).sum();
+    tokens.insert(0, (ContextKey::System, used.saturating_sub(explained)));
+    let window_tokens = acc.window_tokens.or_else(|| {
+        (kind == Some(AgentKind::Claude))
+            .then(|| claude::context_window(acc.model.as_deref(), Some(used)))
+    })?;
+    Some(ContextUsage {
+        used_tokens: used,
+        window_tokens,
+        categories: tokens
+            .into_iter()
+            .filter(|(_, tokens)| *tokens > 0)
+            .map(|(key, tokens)| ContextCategory { key, label: key.label(), tokens })
+            .collect(),
+        compactions: acc.compactions,
+    })
+}
+
+fn build(
+    request: &Request,
+    transcript_path: Option<String>,
+    acc: Option<&Accumulator>,
+    artifact_file: Option<&ArtifactFile>,
+) -> Insights {
+    fn recent_first<T>(items: &mut [T], last_at: impl Fn(&T) -> &Option<String>) {
+        items.sort_by(|a, b| last_at(b).cmp(last_at(a)));
+    }
+    let mut files: Vec<ChangedFile> =
+        acc.map(|acc| acc.files.values().cloned().collect()).unwrap_or_default();
+    recent_first(&mut files, |file| &file.last_at);
+    // A page whose id never arrived was not shown.
+    let mut artifacts: Vec<Artifact> = acc
+        .into_iter()
+        .flat_map(|acc| acc.artifacts.values())
+        .filter(|artifact| artifact.kind == ArtifactKind::Published || artifact.id.is_some())
+        .map(|artifact| match (&artifact.id, artifact.kind) {
+            (_, ArtifactKind::Published) | (None, _) => artifact.clone(),
+            (Some(id), kind) => Artifact {
+                file_path: artifact_file.and_then(|file| file(kind, id)),
+                ..artifact.clone()
+            },
+        })
+        .collect();
+    recent_first(&mut artifacts, |artifact| &artifact.last_at);
+    let mut sources: Vec<Source> =
+        acc.map(|acc| acc.sources.values().cloned().collect()).unwrap_or_default();
+    recent_first(&mut sources, |source| &source.last_at);
+    let cwd = acc.and_then(|acc| acc.cwd.clone());
+    Insights {
+        agent_kind: request.agent_kind,
+        session_id: request.session_id.clone(),
+        transcript_path,
+        title: acc.and_then(|acc| acc.title.clone()),
+        machine: machine().clone(),
+        additional_directories: acc
+            .map(|acc| {
+                acc.additional_dirs
+                    .iter()
+                    .filter(|dir| Some(*dir) != cwd.as_ref())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+        cwd: cwd.unwrap_or_else(|| request.workspace_path.clone()),
+        git_branch: acc.and_then(|acc| acc.git_branch.clone()),
+        is_worktree: acc.and_then(|acc| acc.is_worktree),
+        model: acc.and_then(|acc| acc.model.clone()),
+        context: acc.and_then(|acc| context_usage(request.agent_kind, acc)),
+        files,
+        artifacts,
+        pull_requests: acc
+            .map(|acc| acc.pull_requests.values().cloned().collect())
+            .unwrap_or_default(),
+        sources,
+        turns: acc.map_or(0, |acc| acc.turns),
+        tool_calls: acc.map_or(0, |acc| acc.tool_calls),
+    }
+}
+
+/// This computer, as the panel names it. Asked once.
+fn machine() -> &'static Machine {
+    static MACHINE: OnceLock<Machine> = OnceLock::new();
+    MACHINE.get_or_init(|| {
+        let run = |program: &str, args: &[&str]| {
+            std::process::Command::new(program)
+                .args(args)
+                .output()
+                .ok()
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                .unwrap_or_default()
+        };
+        let hostname = run("hostname", &[]);
+        let release = run("uname", &["-r"]);
+        let system = if cfg!(target_os = "macos") {
+            format!("macOS (Darwin {release})")
+        } else {
+            format!("{} {release}", std::env::consts::OS)
+        };
+        Machine {
+            hostname: hostname.strip_suffix(".local").unwrap_or(&hostname).to_owned(),
+            user: std::env::var("USER").unwrap_or_default(),
+            platform: format!("{system} · {}", std::env::consts::ARCH),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::insights::{FileEditOp, SourceKind};
+    use serde_json::json;
+    use std::io::Write;
+
+    fn assistant(content: Value, usage: Option<Value>) -> Value {
+        let mut record = json!({"type": "assistant", "timestamp": "2026-11-29T10:00:00Z",
+                                "message": {"model": "claude-opus-5-5", "content": content}});
+        if let Some(usage) = usage {
+            record["message"]["usage"] = usage;
+        }
+        record
+    }
+
+    fn tool_use(id: &str, name: &str, input: Value) -> Value {
+        json!({"type": "tool_use", "id": id, "name": name, "input": input})
+    }
+
+    fn tool_result(id: &str, content: &str) -> Value {
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": content}]}})
+    }
+
+    fn claude_acc(records: &[Value]) -> Accumulator {
+        let mut acc = Accumulator::default();
+        records.iter().for_each(|record| claude::ingest(&mut acc, record));
+        acc
+    }
+
+    const MARKDOWN_ID: &str = "1fabbd5c-62c8-40fe-82d7-9d68c781cbc2";
+
+    #[test]
+    fn a_claude_transcript_yields_its_environment_and_what_it_made() {
+        let acc = claude_acc(&[
+            json!({"type": "user", "cwd": "/repo", "gitBranch": "feature", "message": {"content": "Fix the bug"}}),
+            json!({"type": "attachment", "attachment": {"type": "environment", "snapshot":
+                {"workingDirectory": "/repo", "isWorktree": true, "additionalWorkingDirectories": ["/docs", {"path": "/repo"}]}},
+                "rendered": [{"content": "x".repeat(400)}]}),
+            json!({"type": "user", "message": {"content": "<command-name>/add-dir</command-name>\n<command-args>/extra</command-args>"}}),
+            assistant(
+                json!([
+                    tool_use(
+                        "e1",
+                        "Edit",
+                        json!({"file_path": "src/a.ts", "old_string": "a\nb", "new_string": "a\nb\nc"})
+                    ),
+                    tool_use(
+                        "w1",
+                        "Write",
+                        json!({"file_path": "/repo/b.md", "content": "one\ntwo\n"})
+                    ),
+                    tool_use(
+                        "f1",
+                        "WebFetch",
+                        json!({"url": "https://example.com/docs", "prompt": "?"})
+                    ),
+                    tool_use("s1", "WebSearch", json!({"query": "bun zstd"})),
+                    tool_use(
+                        "m1",
+                        "mcp__tempest__show_markdown",
+                        json!({"title": "Design", "markdown": "# hi"})
+                    ),
+                    tool_use("p1", "Bash", json!({"command": "gh pr create --fill"})),
+                    tool_use("a1", "Artifact", json!({"file_path": "/tmp/report.html"})),
+                ]),
+                Some(
+                    json!({"input_tokens": 10, "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 90, "output_tokens": 100}),
+                ),
+            ),
+            tool_result(
+                "m1",
+                &format!("Markdown displayed. markdown_id: {MARKDOWN_ID} — pass this back"),
+            ),
+            tool_result("p1", "https://github.com/owner/repo/pull/42\n"),
+            tool_result(
+                "a1",
+                "Published /tmp/report.html at https://claude.ai/artifact/AbC123 (Version 1)",
+            ),
+            tool_result("w1", "File created successfully at: /repo/b.md"),
+            assistant(
+                json!([tool_use(
+                    "m2",
+                    "mcp__tempest__show_markdown",
+                    json!({"title": "Design v2", "markdown_id": MARKDOWN_ID, "markdown": "#"})
+                )]),
+                None,
+            ),
+            json!({"type": "custom-title", "customTitle": "Bug hunt"}),
+        ]);
+        assert_eq!(
+            (acc.cwd.as_deref(), acc.git_branch.as_deref()),
+            (Some("/repo"), Some("feature"))
+        );
+        assert_eq!((acc.is_worktree, acc.title.as_deref()), (Some(true), Some("Bug hunt")));
+        assert_eq!(acc.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(acc.additional_dirs, ["/docs", "/extra"]);
+        assert_eq!((acc.turns, acc.tool_calls, acc.used_tokens), (1, 8, Some(5200)));
+        assert_eq!(acc.chars(ContextKey::Attachments), 400);
+
+        let edited = &acc.files["/repo/src/a.ts"];
+        assert_eq!((edited.edits, edited.added, edited.removed), (1, 3, 2));
+        assert_eq!(edited.last_at.as_deref(), Some("2026-11-29T10:00:00Z"));
+        let written = &acc.files["/repo/b.md"];
+        assert_eq!((written.added, written.removed), (2, 0));
+        // The result said the Write made the file.
+        assert_eq!(acc.edit_ops["/repo/b.md"], [FileEditOp::Write { created: Some(true) }]);
+
+        let sources: Vec<(SourceKind, &str)> =
+            acc.sources.values().map(|s| (s.kind, s.target.as_str())).collect();
+        assert_eq!(
+            sources,
+            [(SourceKind::Fetch, "https://example.com/docs"), (SourceKind::Search, "bun zstd")]
+        );
+        assert_eq!(acc.artifacts.len(), 2);
+        let markdown = acc.artifacts.values().find(|a| a.kind == ArtifactKind::Markdown).unwrap();
+        assert_eq!(
+            (markdown.id.as_deref(), markdown.title.as_str(), markdown.updates),
+            (Some(MARKDOWN_ID), "Design v2", 2)
+        );
+        let published = acc.artifacts.values().find(|a| a.kind == ArtifactKind::Published).unwrap();
+        assert_eq!(
+            (published.url.as_deref(), published.title.as_str()),
+            (Some("https://claude.ai/artifact/AbC123"), "report")
+        );
+        let prs: Vec<&PullRequest> = acc.pull_requests.values().collect();
+        assert_eq!(
+            prs,
+            [&PullRequest {
+                url: "https://github.com/owner/repo/pull/42".into(),
+                repo: "owner/repo".into(),
+                number: 42
+            }]
+        );
+    }
+
+    #[test]
+    fn what_does_not_count_is_left_out() {
+        // A link from a command that did not create a pull request.
+        let acc = claude_acc(&[
+            assistant(json!([tool_use("b", "Bash", json!({"command": "gh pr list"}))]), None),
+            tool_result("b", "https://github.com/o/r/pull/1"),
+        ]);
+        assert!(acc.pull_requests.is_empty());
+        // A subagent's work.
+        let mut side = assistant(
+            json!([tool_use("x", "Write", json!({"file_path": "/a", "content": ""}))]),
+            None,
+        );
+        side["isSidechain"] = json!(true);
+        assert!(claude_acc(&[side]).files.is_empty());
+        // A publish that was refused, and an asset upload.
+        let acc = claude_acc(&[
+            assistant(
+                json!([
+                    tool_use("a", "Artifact", json!({"file_path": "/x.html"})),
+                    tool_use("u", "Artifact", json!({"file_path": "/i.png", "asset": true}))
+                ]),
+                None,
+            ),
+            tool_result("a", "Publishing was refused."),
+        ]);
+        assert!(acc.artifacts.is_empty());
+        // Compaction empties the conversation and keeps the counters.
+        let mut acc =
+            claude_acc(&[json!({"type": "user", "message": {"content": "x".repeat(4000)}})]);
+        acc.add_chars(ContextKey::System, 10);
+        claude::ingest(&mut acc, &json!({"type": "system", "subtype": "compact_boundary"}));
+        assert_eq!((acc.chars(ContextKey::User), acc.chars(ContextKey::System)), (0, 10));
+        assert_eq!((acc.compactions, acc.turns), (1, 1));
+    }
+
+    #[test]
+    fn claudes_oldest_backup_of_a_file_is_kept() {
+        let backup = |version: u64, name: Value| {
+            json!({"type": "file-history-snapshot", "snapshot": {"trackedFileBackups": {
+            "src/a.ts": {"version": version, "backupFileName": name, "realParentDir": "/repo/src"}}}})
+        };
+        let acc = claude_acc(&[
+            backup(2, json!("abc@v2")),
+            backup(1, json!("abc@v1")),
+            backup(3, json!("abc@v3")),
+        ]);
+        assert_eq!(
+            acc.file_backups["/repo/src/a.ts"],
+            crate::insights::FileBackup { version: 1, backup_file_name: Some("abc@v1".into()) }
+        );
+        let created = claude_acc(&[
+            json!({"type": "file-history-snapshot", "snapshot": {"trackedFileBackups": {"/n.ts": {"version": 1, "backupFileName": null}}}}),
+        ]);
+        assert_eq!(created.file_backups["/n.ts"].backup_file_name, None);
+    }
+
+    #[test]
+    fn a_codex_rollout_yields_its_model_patches_and_searches() {
+        let patch = "*** Begin Patch\n*** Update File: src/x.ts\n@@\n-old\n+new\n+more\n keep\n*** Add File: y.md\n+hello\n*** End Patch";
+        let records = [
+            json!({"type": "session_meta", "payload": {"cwd": "/work", "git": {"branch": "main"}, "runtime_workspace_roots": ["/work", "/other"], "base_instructions": {"text": "sys"}}}),
+            json!({"type": "turn_context", "payload": {"cwd": "/work", "model": "gpt-6"}}),
+            json!({"type": "event_msg", "payload": {"type": "user_message", "message": "hi"}}),
+            json!({"type": "response_item", "timestamp": "t1", "payload": {"type": "custom_tool_call", "call_id": "c1", "name": "apply_patch", "input": patch}}),
+            json!({"type": "response_item", "payload": {"type": "function_call", "call_id": "c2", "name": "shell", "arguments": "{\"command\": [\"bash\", \"-lc\", \"gh pr create -f\"]}"}}),
+            json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c2", "output": "https://github.com/a/b/pull/7"}}),
+            json!({"type": "response_item", "payload": {"type": "web_search_call", "action": {"type": "search", "query": "zstd frames"}}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>x</environment_context>"}]}}),
+            json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 9000, "output_tokens": 100}, "model_context_window": 258400}}}),
+        ];
+        let mut acc = Accumulator::default();
+        records.iter().for_each(|record| codex::ingest(&mut acc, record));
+        assert_eq!(
+            (acc.model.as_deref(), acc.git_branch.as_deref()),
+            (Some("gpt-6"), Some("main"))
+        );
+        assert_eq!(acc.additional_dirs, ["/other"]);
+        assert_eq!((acc.used_tokens, acc.window_tokens, acc.turns), (Some(9100), Some(258_400), 1));
+        assert_eq!(acc.chars(ContextKey::System), 3);
+        assert!(acc.chars(ContextKey::Attachments) > 0 && acc.chars(ContextKey::User) == 0);
+        let updated = &acc.files["/work/src/x.ts"];
+        assert_eq!(
+            (updated.added, updated.removed, updated.last_at.as_deref()),
+            (2, 1, Some("t1"))
+        );
+        assert_eq!((acc.files["/work/y.md"].added, acc.files["/work/y.md"].removed), (1, 0));
+        assert_eq!(acc.pull_requests.keys().collect::<Vec<_>>(), ["https://github.com/a/b/pull/7"]);
+        assert_eq!(
+            acc.sources.values().map(|s| s.target.as_str()).collect::<Vec<_>>(),
+            ["zstd frames"]
+        );
+        // The patch's hunks undo to the text that was there.
+        assert_eq!(
+            undo_edits("new\nmore\nkeep\nrest", &acc.edit_ops["/work/src/x.ts"]).as_deref(),
+            Some("old\nkeep\nrest")
+        );
+        assert_eq!(acc.edit_ops["/work/y.md"], [FileEditOp::Create]);
+    }
+
+    #[test]
+    fn the_window_is_split_to_match_the_reported_total() {
+        let mut acc = Accumulator { used_tokens: Some(10_000), ..Default::default() };
+        acc.add_chars(ContextKey::User, 4000);
+        acc.add_chars(ContextKey::ToolResults, 8000);
+        let usage = context_usage(Some(AgentKind::Claude), &acc).unwrap();
+        assert_eq!(usage.window_tokens, 200_000);
+        assert_eq!(usage.categories.iter().map(|c| c.tokens).sum::<u64>(), 10_000);
+        // What the conversation does not account for is the system prompt.
+        assert_eq!(
+            (usage.categories[0].key, usage.categories[0].tokens),
+            (ContextKey::System, 7000)
+        );
+        assert_eq!(usage.categories[0].label, "System prompt & tools");
+
+        // An estimate above the total is scaled down to it.
+        let mut over = Accumulator { used_tokens: Some(1000), ..Default::default() };
+        over.add_chars(ContextKey::ToolResults, 40_000);
+        let usage = context_usage(Some(AgentKind::Claude), &over).unwrap();
+        assert_eq!(usage.categories.iter().map(|c| c.tokens).sum::<u64>(), 1000);
+
+        let big = Accumulator { used_tokens: Some(350_000), ..Default::default() };
+        assert_eq!(context_usage(Some(AgentKind::Claude), &big).unwrap().window_tokens, 1_000_000);
+        assert_eq!(claude::context_window(Some("claude-opus-5-5[1M]"), Some(10)), 1_000_000);
+        // No reported total, or no known window: nothing to show.
+        assert_eq!(context_usage(Some(AgentKind::Claude), &Accumulator::default()), None);
+        assert_eq!(context_usage(Some(AgentKind::Pi), &big), None);
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self { dir: tempfile::tempdir().unwrap() }
+        }
+
+        fn service(&self) -> Service {
+            let root = self.dir.path();
+            Service::new(root.join("claude"), root.join("codex"), root.join("brain"))
+        }
+
+        fn claude_session(&self, project: &str, id: &str, records: &[Value]) -> PathBuf {
+            let dir = self.dir.path().join("claude/projects").join(project);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{id}.jsonl"));
+            let text: String = records.iter().map(|record| format!("{record}\n")).collect();
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    fn request(kind: AgentKind, id: Option<&str>, workspace: &str) -> Request {
+        Request {
+            workspace_path: workspace.into(),
+            agent_kind: Some(kind),
+            session_id: id.map(str::to_owned),
+        }
+    }
+
+    const SESSION: &str = "3a775b03-a148-4148-910b-ca3f6597109a";
+
+    #[test]
+    fn a_transcript_is_found_and_only_what_was_appended_is_read() {
+        let fixture = Fixture::new();
+        let file = fixture.claude_session(
+            "-ws-proj",
+            SESSION,
+            &[json!({"type": "user", "cwd": "/ws/proj", "message": {"content": "hello"}})],
+        );
+        let (mut service, mut aggregator) = (fixture.service(), Aggregator::default());
+        let ask = request(AgentKind::Claude, Some(SESSION), "/ws/proj");
+        let first = service.insights(&mut aggregator, &ask);
+        assert_eq!(first.transcript_path.as_deref(), Some(file.to_string_lossy().as_ref()));
+        assert_eq!((first.turns, first.files.len(), first.cwd.as_str()), (1, 0, "/ws/proj"));
+        assert!(!first.machine.hostname.is_empty());
+
+        // A line still being written waits for its end.
+        let edit = format!(
+            "{}\n",
+            assistant(
+                json!([tool_use(
+                    "w",
+                    "Write",
+                    json!({"file_path": "/ws/proj/n.ts", "content": "x"})
+                )]),
+                None
+            )
+        );
+        let mut append = std::fs::File::options().append(true).open(&file).unwrap();
+        append.write_all(&edit.as_bytes()[..20]).unwrap();
+        assert!(service.insights(&mut aggregator, &ask).files.is_empty());
+        append.write_all(&edit.as_bytes()[20..]).unwrap();
+        let second = service.insights(&mut aggregator, &ask);
+        assert_eq!(
+            second.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["/ws/proj/n.ts"]
+        );
+        assert_eq!(second.turns, 1, "the first line was not read twice");
+
+        // Found from another workspace too, and not at all by a name that is not an id.
+        assert!(
+            service
+                .insights(&mut aggregator, &request(AgentKind::Claude, Some(SESSION), "/renamed"))
+                .transcript_path
+                .is_some()
+        );
+        assert_eq!(service.resolve_transcript(AgentKind::Claude, "../x", "/ws/proj"), None);
+        // A file that was rewritten shorter is read afresh.
+        std::fs::write(
+            &file,
+            format!("{}\n", json!({"type": "user", "message": {"content": "again"}})),
+        )
+        .unwrap();
+        let third = service.insights(&mut aggregator, &ask);
+        assert_eq!((third.turns, third.files.len()), (1, 0));
+    }
+
+    #[test]
+    fn other_agents_and_no_session_at_all() {
+        let fixture = Fixture::new();
+        let id = "01a1c29b-39e3-7a03-aee0-b677795f610f";
+        let day = fixture.dir.path().join("codex/sessions/2026/11/09");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join(format!("rollout-2026-11-09T18-18-35-{id}.jsonl")),
+            format!(
+                "{}\n",
+                json!({"type": "turn_context", "payload": {"cwd": "/c", "model": "gpt-6"}})
+            ),
+        )
+        .unwrap();
+        let (mut service, mut aggregator) = (fixture.service(), Aggregator::default());
+        let codex = service.insights(&mut aggregator, &request(AgentKind::Codex, Some(id), "/c"));
+        assert_eq!((codex.model.as_deref(), codex.cwd.as_str()), (Some("gpt-6"), "/c"));
+
+        let none = service.insights(&mut aggregator, &request(AgentKind::Claude, None, "/ws"));
+        assert_eq!(
+            (none.cwd.as_str(), &none.context, &none.transcript_path),
+            ("/ws", &None, &None)
+        );
+        let missing = service
+            .insights(&mut aggregator, &request(AgentKind::Claude, Some("no-such-session"), "/ws"));
+        assert_eq!((missing.turns, missing.transcript_path), (0, None));
+
+        // Pi is read as messages, through its store.
+        let pi_dir = fixture.dir.path().join("pi/sessions/--ws--");
+        std::fs::create_dir_all(&pi_dir).unwrap();
+        let pi_file = pi_dir.join("s.jsonl");
+        let lines = [
+            json!({"type": "session", "cwd": "/ws"}),
+            json!({"type": "message", "message": {"role": "user", "content": "Edit it"}}),
+            json!({"type": "message", "timestamp": "t", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "Opened https://github.com/o/r/pull/9"},
+                {"type": "toolCall", "name": "write", "arguments": {"path": "/ws/a.rs", "content": "a\nb\n"}}]}}),
+        ];
+        std::fs::write(&pi_file, lines.iter().map(|l| format!("{l}\n")).collect::<String>())
+            .unwrap();
+        let resolver = PathResolver::default();
+        aggregator.register(Box::new(crate::pi_store::PiStore::new(
+            fixture.dir.path().join("pi/sessions"),
+            fixture.dir.path().join("pi-cache.json"),
+            &resolver,
+        )));
+        let pi = service.insights(
+            &mut aggregator,
+            &request(AgentKind::Pi, Some(&pi_file.to_string_lossy()), "/ws"),
+        );
+        assert_eq!((pi.turns, pi.tool_calls, pi.pull_requests.len()), (1, 1, 1));
+        assert_eq!((pi.files[0].path.as_str(), pi.files[0].added), ("/ws/a.rs", 2));
+    }
+
+    #[test]
+    fn shown_pages_need_their_id_and_get_their_file() {
+        let fixture = Fixture::new();
+        let (id, page) =
+            ("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "11111111-2222-3333-4444-555555555555");
+        fixture.claude_session(
+            "-p",
+            id,
+            &[
+                assistant(
+                    json!([
+                        tool_use(
+                            "t1",
+                            "mcp__tempest__show_webpage",
+                            json!({"title": "Mock", "html": "<p>"})
+                        ),
+                        tool_use(
+                            "t2",
+                            "mcp__tempest__show_webpage",
+                            json!({"title": "Pending", "html": "<p>"})
+                        ),
+                    ]),
+                    None,
+                ),
+                tool_result("t1", &format!("Webpage displayed. page_id: {page} — pass")),
+            ],
+        );
+        let wanted = page.to_owned();
+        let mut service = fixture.service().with_artifact_files(Box::new(move |kind, id| {
+            (kind == ArtifactKind::Webpage && id == wanted).then(|| "/previews/x.html".to_owned())
+        }));
+        let found = service
+            .insights(&mut Aggregator::default(), &request(AgentKind::Claude, Some(id), "/p"));
+        assert_eq!(found.artifacts.len(), 1, "the one whose result never came is dropped");
+        let artifact = &found.artifacts[0];
+        assert_eq!(
+            (artifact.title.as_str(), artifact.id.as_deref(), artifact.file_path.as_deref()),
+            ("Mock", Some(page), Some("/previews/x.html"))
+        );
+    }
+
+    #[test]
+    fn a_files_baseline_comes_from_the_best_source_there_is() {
+        let fixture = Fixture::new();
+        let work = fixture.dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let path = |name: &str| work.join(name).to_string_lossy().into_owned();
+        let (backed, edited, lost) = (path("backed.txt"), path("edited.txt"), path("lost.txt"));
+        std::fs::write(&backed, "after").unwrap();
+        std::fs::write(&edited, "one THREE").unwrap();
+        std::fs::write(&lost, "rewritten").unwrap();
+        fixture.claude_session(
+            "-w",
+            SESSION,
+            &[
+                json!({"type": "file-history-snapshot", "snapshot": {"trackedFileBackups": {(backed.as_str()): {"version": 1, "backupFileName": "h@v1"}}}}),
+                assistant(json!([
+                    tool_use("a", "Edit", json!({"file_path": backed, "old_string": "before", "new_string": "after"})),
+                    tool_use("b", "Edit", json!({"file_path": edited, "old_string": "two", "new_string": "THREE"})),
+                    tool_use("c", "Write", json!({"file_path": lost, "content": "rewritten"})),
+                ]), None),
+                tool_result("c", &format!("The file {lost} has been updated.")),
+            ],
+        );
+        let history = fixture.dir.path().join("claude/file-history").join(SESSION);
+        std::fs::create_dir_all(&history).unwrap();
+        std::fs::write(history.join("h@v1"), "exactly before").unwrap();
+
+        let (mut service, mut aggregator) = (fixture.service(), Aggregator::default());
+        let (config, resolver) = (AppConfig::default(), PathResolver::default());
+        let ask = request(AgentKind::Claude, Some(SESSION), "/w");
+        let mut baseline =
+            |file: &str| service.file_baseline(&mut aggregator, &ask, file, &config, &resolver);
+        // Claude's own first backup.
+        assert_eq!(baseline(&backed), Baseline::SessionStart("exactly before".into()));
+        // Else the session's edits, undone.
+        assert_eq!(baseline(&edited), Baseline::SessionStart("one two".into()));
+        // An overwrite cannot be undone, and nothing is committed here.
+        assert_eq!(baseline(&lost), Baseline::Unknown);
+        assert_eq!(baseline(&path("untouched.txt")), Baseline::Unknown);
+    }
+}

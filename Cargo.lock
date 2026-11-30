@@ -7296,6 +7296,8 @@ dependencies = [
 name = "tempest-history"
 version = "0.0.1"
 dependencies = [
+ "indexmap",
+ "regex",
  "ruzstd",
  "serde",
  "serde_json",

@@ -12,6 +12,7 @@ pub mod claude_cache;
 pub mod claude_store;
 pub mod codex;
 pub mod codex_store;
+pub mod insights;
 mod lru;
 pub mod message;
 pub mod pi;

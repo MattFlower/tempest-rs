@@ -27,6 +27,11 @@ impl<V> Lru<V> {
         self.prune();
     }
 
+    /// Take an entry out, to change it and put it back.
+    pub fn remove(&mut self, key: &str) -> Option<V> {
+        self.entries.remove(key).map(|(_, value)| value)
+    }
+
     /// Keep only the entries whose key passes.
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.entries.retain(|key, _| keep(key));

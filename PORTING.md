@@ -28,7 +28,7 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `src/bun/config/migrate.ts` (Swift-era migration) | | | dropped |
 | `src/bun/vcs/detector.ts`, `types.ts`, `git-provider.ts`, `jj-provider.ts`, `shared.ts` (diff stats) | `tempest-core::vcs` | 1 | ported at `5f8899d0` |
 | `src/bun/workspace-manager.ts` (repos, workspaces, settings, remotes, sidebar info) | `tempest-core::workspace` | 1 | ported at `5f8899d0` |
-| `src/bun/workspace-manager.ts` (custom, package, Maven and Gradle scripts) | | 6 | not started |
+| `src/bun/workspace-manager.ts` (custom, package, Maven and Gradle scripts) | `tempest-core::scripts` | 6 | in progress. Done: discovering package.json, Maven and Gradle scripts (same lists and rules; typed Gradle registrations are recognised too), and building a script's launch (login shell, `REMOTE_REPOS`, `WORKSPACE_NAME`, parameters). Not yet: running them from the UI (the Run pane and script buttons) |
 | `src/bun/session-state-manager.ts` | `tempest-core::session_state` | 1 | ported at `5f8899d0` |
 | `models/pane-node.ts`, `pane-tab.ts`, `default-pane.ts` | `tempest-core::pane` | 1 | ported at `5f8899d0` |
 | `src/bun/keychain.ts` | `tempest-core::secrets` | 1 | ported at `5f8899d0` |

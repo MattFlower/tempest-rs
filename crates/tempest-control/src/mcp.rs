@@ -1,0 +1,625 @@
+//! `tempest mcp`: Tempest's tools for agents, served over standard input
+//! and output as the Model Context Protocol asks (one JSON-RPC message per
+//! line). Each agent starts its own copy, which inherits the agent's
+//! environment and so knows who is calling.
+//!
+//! Agents launched in a sandbox cannot run the `tempest` command line, but
+//! they can call these.
+
+use std::io::{BufRead, Write};
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+use tempest_core::config::McpToolConfig;
+
+use crate::service::Control;
+use crate::types::{
+    AgentKind, ControlError, CreateWorkspaceParams, LaunchAgentParams, SendMessageParams,
+    WaitTarget,
+};
+
+const PROTOCOL_VERSION: &str = "2025-03-26";
+const DEFAULT_WAIT_SECONDS: f64 = 120.0;
+const MAX_WAIT_SECONDS: f64 = 300.0;
+
+pub const INSTRUCTIONS: &str = "You are running inside Tempest, a developer tool with a pane-based UI.
+
+Agent control & multi-agent coordination (works inside sandboxed shells without needing shell permissions):
+- Whenever the user asks to spawn or open a new session/tab, start work in a sibling workspace/worktree, or delegate to another coding agent (Claude, Codex, Pi, or Antigravity), prefer launch_agent or create_workspace over in-process subagents so the session is visible and interactive inside Tempest. Keep built-in subagents for quick internal read-only exploration.
+- launch_agent defaults to your current workspace and attaches your agent ID automatically so the spawned agent can reply back.
+- Use reply_to_agent to send results or clarifying questions back to the agent that launched or last messaged you.
+- Use send_agent_message to message any running coding-agent tab by ID. It never cuts into text the user is typing there, and it is refused (not typed) when the target is waiting at a permission prompt.
+- Use wait_for_agent to wait until a target agent finishes its turn (idle), requests approval (needs_input), sends you a reply (message), or exits (exited). Use wait_for=\"message\" to block for a reply from Pi or hookless agents.
+- Use read_agent_output to inspect the last N lines of a coding-agent tab's rendered terminal output.
+- Use get_agent_messages to read verbatim incoming agent messages from your own inbox (or another coding agent's inbox), including replies that scrolled past in the terminal.
+- Use list_agents, agent_whoami, list_repos, list_workspaces, and create_workspace to discover or create workspaces and sibling agents.
+
+When something would be clearer shown than described (a UI design, a layout, a diagram), use show_webpage with a complete HTML document; pass the returned page_id back to update the same page.";
+
+fn tool(
+    name: &str,
+    description: &str,
+    read_only: bool,
+    properties: Value,
+    required: &[&str],
+) -> Value {
+    let mut tool = json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        },
+    });
+    if read_only {
+        tool["annotations"] = json!({ "readOnlyHint": true });
+    }
+    tool
+}
+
+fn text(description: &str) -> Value {
+    json!({ "type": "string", "description": description })
+}
+
+fn flag(description: &str) -> Value {
+    json!({ "type": "boolean", "description": description })
+}
+
+fn agent_choice(description: &str) -> Value {
+    json!({ "type": "string", "enum": ["claude", "codex", "pi", "antigravity"], "description": description })
+}
+
+/// The tools on offer, given which ones the user has left enabled.
+pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
+    let enabled =
+        |setting: fn(&McpToolConfig) -> Option<bool>| config.and_then(setting) != Some(false);
+    let mut tools = Vec::new();
+    if enabled(|config| config.show_webpage) {
+        tools.push(tool(
+            "show_webpage",
+            "Show HTML content to the user in a browser. Prefer this over describing UI designs, layouts, or visual architecture in text. The response returns a page_id — pass it back as the page_id argument on a later call to update the same page in place instead of opening a new one.",
+            false,
+            json!({
+                "html": text("Complete HTML document content (should include <!DOCTYPE html> and all required tags)"),
+                "title": text("Title for the browser tab (e.g. 'Login Page Mockup', 'Architecture Diagram')"),
+                "page_id": text("Optional. Omit on the first call; pass the page_id returned by a previous call to update that page instead of creating a new one."),
+            }),
+            &["html", "title"],
+        ));
+    }
+    if !enabled(|config| config.agent_control) {
+        return tools;
+    }
+    tools.extend([
+        tool("list_repos", "List all source repositories configured in Tempest.", true, json!({}), &[]),
+        tool(
+            "list_workspaces",
+            "List Tempest workspaces, optionally filtered by repository ID or name.",
+            true,
+            json!({ "repo": text("Optional repository ID, name, or path to filter by.") }),
+            &[],
+        ),
+        tool(
+            "create_workspace",
+            "Create a new Tempest workspace (git worktree or jj workspace) and optionally launch a coding agent inside it.",
+            false,
+            json!({
+                "name": text("Name for the new workspace."),
+                "repo": text("Optional repository ID, name, or path. Defaults to your current workspace's repository."),
+                "branch": text("Optional base or existing branch name."),
+                "use_existing_branch": flag("When true, check out the existing branch instead of creating a new one."),
+                "agent": agent_choice("Optional coding agent to launch immediately in the new workspace."),
+                "prompt": text("Optional initial prompt for the launched agent (requires agent)."),
+                "model": text("Optional model name passed to the launched agent CLI."),
+                "effort": text("Optional reasoning/thinking effort level for the launched agent."),
+                "plan_mode": flag("Launch Claude in plan mode (claude only)."),
+                "label": text("Optional tab label for the launched agent."),
+                "focus": flag("When true, switch Tempest's UI focus to the new workspace/tab. Defaults to false (background)."),
+                "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
+            }),
+            &["name"],
+        ),
+        tool(
+            "launch_agent",
+            "Launch a coding agent (claude, codex, pi, or antigravity) in a new visible Tempest tab with full Tempest hooks, MCP tools, and keychain env vars. Defaults to your current workspace and attaches your agent ID so the launched agent can reply via reply_to_agent.",
+            false,
+            json!({
+                "agent": agent_choice("Coding agent to launch."),
+                "prompt": text("Optional initial prompt to send to the agent on startup."),
+                "workspace": text("Optional target workspace ID, name, repo/name, or path. Defaults to your current workspace."),
+                "model": text("Optional model flag passed to the agent CLI."),
+                "effort": text("Optional reasoning/thinking effort level."),
+                "plan_mode": flag("Start Claude in plan mode (claude only)."),
+                "label": text("Optional tab label."),
+                "focus": flag("When true, focus the newly opened tab. Defaults to false (background tab)."),
+                "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
+            }),
+            &["agent"],
+        ),
+        tool(
+            "list_agents",
+            "List coding-agent tabs in Tempest with live running state, activityState, activityCapabilities, parentAgentId, and lastSenderAgentId. Defaults to your current workspace unless all=true.",
+            true,
+            json!({
+                "workspace": text("Optional workspace ID, name, or path to filter by."),
+                "all": flag("When true, list agent tabs across all workspaces."),
+            }),
+            &[],
+        ),
+        tool(
+            "send_agent_message",
+            "Send a message to a running coding-agent tab by ID. The message is typed into the target's terminal, after any text the user is in the middle of typing there. If the target is waiting at a permission prompt (needs_input) the message is refused with an error instead of being typed into the prompt; wait and send again. Plain shell and editor tabs are refused.",
+            false,
+            json!({
+                "target_id": text("Target coding-agent ID."),
+                "message": text("Message text to deliver."),
+                "no_header": flag("Suppress the [Tempest message from ...] sender header."),
+            }),
+            &["target_id", "message"],
+        ),
+        tool(
+            "reply_to_agent",
+            "Reply directly to the coding agent that launched you or last sent you a message (lastSenderAgentId ?? parentAgentId). Preferred way for spawned workers to return results or ask clarifying questions — works inside sandboxed sessions without shell permissions.",
+            false,
+            json!({
+                "message": text("Reply message text."),
+                "no_header": flag("Suppress the [Tempest message from ...] sender header."),
+            }),
+            &["message"],
+        ),
+        tool(
+            "read_agent_output",
+            "Read the last N lines of rendered terminal output from a coding-agent tab (plain shell and editor tabs are refused).",
+            true,
+            json!({
+                "target_id": text("Target coding-agent ID."),
+                "lines": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Number of trailing lines to return (default 100, range 1-10000)." },
+            }),
+            &["target_id"],
+        ),
+        tool(
+            "wait_for_agent",
+            "Wait until a coding-agent tab finishes its turn (status='idle'), requests approval (status='needs_input'), sends you a reply (status='message'), exits (status='exited'), or times out (status='timeout'). Reports status='unsupported' honestly for agents without required activity hooks (use wait_for='message' or 'exit' for Pi or hookless agents).",
+            false,
+            json!({
+                "target_id": text("Target coding-agent ID to wait on."),
+                "wait_for": { "type": "string", "enum": ["any", "idle", "needs_input", "exit", "message"], "description": "Target state to wait for (default 'any'). Use 'message' to wait for a reply from Pi or hookless agents." },
+                "timeout_seconds": { "type": "number", "minimum": 1, "maximum": 300, "description": "Maximum seconds to wait before returning status='timeout' (default 120, max 300)." },
+            }),
+            &["target_id"],
+        ),
+        tool(
+            "get_agent_messages",
+            "Read verbatim incoming messages from an agent's Tempest inbox (defaults to your own inbox when target_id is omitted). Useful if a reply scrolled past or was lost or truncated in the terminal.",
+            true,
+            json!({
+                "target_id": text("Optional coding-agent ID. Defaults to your own agent ID when omitted."),
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum number of most-recent messages to return (default 50, range 1-100)." },
+                "pending_only": flag("When true, return only messages not yet delivered."),
+            }),
+            &[],
+        ),
+        tool(
+            "agent_whoami",
+            "Return your own Tempest agent ID, kind, workspace, parentAgentId, lastSenderAgentId, and activity capabilities.",
+            true,
+            json!({}),
+            &[],
+        ),
+    ]);
+    tools
+}
+
+/// The arguments of a tool call, read with the type each must have.
+struct Args<'a>(&'a Map<String, Value>);
+
+impl Args<'_> {
+    fn text(&self, key: &str) -> Result<Option<String>, ControlError> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(invalid(format!("Argument '{key}' must be a string"))),
+        }
+    }
+
+    fn flag(&self, key: &str) -> Result<bool, ControlError> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(flag)) => Ok(*flag),
+            Some(_) => Err(invalid(format!("Argument '{key}' must be a boolean"))),
+        }
+    }
+
+    fn number(&self, key: &str) -> Result<Option<f64>, ControlError> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .map(Some)
+                .ok_or_else(|| invalid(format!("Argument '{key}' must be a finite number"))),
+        }
+    }
+
+    fn integer(&self, key: &str) -> Result<Option<usize>, ControlError> {
+        match self.number(key)? {
+            None => Ok(None),
+            Some(number) if number.fract() == 0.0 && number >= 0.0 => Ok(Some(number as usize)),
+            Some(_) => Err(invalid(format!("Argument '{key}' must be an integer"))),
+        }
+    }
+
+    fn agent(&self, key: &str) -> Result<Option<AgentKind>, ControlError> {
+        match self.text(key)? {
+            None => Ok(None),
+            Some(name) => AgentKind::parse(&name).map(Some).ok_or_else(|| {
+                ControlError::new(
+                    400,
+                    "invalid_agent",
+                    format!("Unsupported agent '{name}'. Expected one of: claude, codex, pi, antigravity"),
+                )
+            }),
+        }
+    }
+}
+
+fn invalid(message: String) -> ControlError {
+    ControlError::new(400, "invalid_request", message)
+}
+
+fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.chars().enumerate().all(|(index, c)| match index {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+/// Write a page to the data directory and open it in the user's browser.
+/// The viewer panes (Phase 7) replace this.
+fn show_webpage(pages: &Path, args: &Args, open: bool) -> Result<String, ControlError> {
+    let html = args.text("html")?.ok_or_else(|| invalid("Argument 'html' is required".into()))?;
+    // Only an id of our own making is reused, so it cannot name another file.
+    let page_id = args
+        .text("page_id")?
+        .filter(|id| is_uuid(id))
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let file = pages.join(format!("{page_id}.html"));
+    let existed = file.is_file();
+    std::fs::create_dir_all(pages)
+        .and_then(|()| std::fs::write(&file, html))
+        .map_err(|error| ControlError::new(500, "page_write_failed", error.to_string()))?;
+    if open && !existed {
+        let _ = std::process::Command::new("/usr/bin/open").arg(&file).status();
+    }
+    let verb = if existed { "updated (reload it in the browser)" } else { "displayed" };
+    Ok(format!(
+        "Webpage {verb}. page_id: {page_id} — pass this back as page_id on a later call to update the same page instead of opening a new one."
+    ))
+}
+
+fn call_tool(
+    name: &str,
+    args: &Map<String, Value>,
+    connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+    pages: &Path,
+) -> Result<Value, ControlError> {
+    let args = Args(args);
+    let done = |value: Value| Ok(value);
+    match name {
+        "show_webpage" => done(Value::String(show_webpage(pages, &args, true)?)),
+        "list_repos" => done(json!({ "repos": connect()?.repos() })),
+        "list_workspaces" => {
+            done(json!({ "workspaces": connect()?.workspaces(args.text("repo")?.as_deref())? }))
+        }
+        "create_workspace" => {
+            let params = CreateWorkspaceParams {
+                name: args.text("name")?.unwrap_or_default(),
+                repo: args.text("repo")?,
+                caller_workspace: None,
+                cwd_fallback: None,
+                branch: args.text("branch")?,
+                use_existing_branch: args.flag("use_existing_branch")?,
+                agent: args.agent("agent")?,
+                prompt: args.text("prompt")?,
+                model: args.text("model")?,
+                effort: args.text("effort")?,
+                plan_mode: args.flag("plan_mode")?,
+                label: args.text("label")?,
+                focus: args.flag("focus")?,
+                from_agent_id: None,
+                no_header: args.flag("no_header")?,
+            };
+            done(serde_json::to_value(connect()?.create_workspace(params)?).unwrap_or_default())
+        }
+        "launch_agent" => {
+            let params = LaunchAgentParams {
+                agent: args.agent("agent")?,
+                prompt: args.text("prompt")?,
+                workspace: args.text("workspace")?,
+                cwd_fallback: None,
+                model: args.text("model")?,
+                effort: args.text("effort")?,
+                plan_mode: args.flag("plan_mode")?,
+                label: args.text("label")?,
+                focus: args.flag("focus")?,
+                from_agent_id: None,
+                no_header: args.flag("no_header")?,
+            };
+            done(json!({ "agent": connect()?.launch(params)? }))
+        }
+        "list_agents" => {
+            let workspace = args.text("workspace")?;
+            done(json!({ "agents": connect()?.agents(workspace.as_deref(), args.flag("all")?)? }))
+        }
+        "send_agent_message" => {
+            let params = SendMessageParams {
+                target_id: args.text("target_id")?.unwrap_or_default(),
+                message: args.text("message")?.unwrap_or_default(),
+                no_header: args.flag("no_header")?,
+                ..Default::default()
+            };
+            done(serde_json::to_value(connect()?.send(params)?).unwrap_or_default())
+        }
+        "reply_to_agent" => {
+            let message = args.text("message")?.unwrap_or_default();
+            if message.is_empty() {
+                return Err(invalid("Reply message cannot be empty".into()));
+            }
+            let sent = connect()?.reply(message, None, args.flag("no_header")?, false)?;
+            done(serde_json::to_value(sent).unwrap_or_default())
+        }
+        "read_agent_output" => {
+            let target = args.text("target_id")?.unwrap_or_default();
+            let lines = args.integer("lines")?.unwrap_or(100);
+            done(serde_json::to_value(connect()?.read(&target, lines)?).unwrap_or_default())
+        }
+        "wait_for_agent" => {
+            let target = args.text("target_id")?.unwrap_or_default();
+            let wait_for = match args.text("wait_for")? {
+                None => WaitTarget::Any,
+                Some(name) => WaitTarget::parse(&name.trim().to_lowercase()).ok_or_else(|| {
+                    invalid(format!(
+                        "Invalid wait_for '{name}'. Expected one of: any, idle, needs_input, exit, message"
+                    ))
+                })?,
+            };
+            let seconds = args
+                .number("timeout_seconds")?
+                .unwrap_or(DEFAULT_WAIT_SECONDS)
+                .clamp(1.0, MAX_WAIT_SECONDS);
+            let waited =
+                connect()?.wait(&target, wait_for, Some(Duration::from_secs_f64(seconds)))?;
+            done(serde_json::to_value(waited).unwrap_or_default())
+        }
+        "get_agent_messages" => {
+            let target = args.text("target_id")?;
+            let limit = args.integer("limit")?.or(Some(50));
+            let inbox =
+                connect()?.messages(target.as_deref(), limit, args.flag("pending_only")?)?;
+            done(serde_json::to_value(inbox).unwrap_or_default())
+        }
+        "agent_whoami" => done(serde_json::to_value(connect()?.whoami()?).unwrap_or_default()),
+        other => Err(ControlError::not_found("unknown_tool", format!("Unknown tool: {other}"))),
+    }
+}
+
+/// What the server needs from its surroundings.
+pub struct Server<'a> {
+    /// Which tools the user has left enabled.
+    pub config: Option<McpToolConfig>,
+    /// Where `show_webpage` keeps its pages.
+    pub pages: &'a Path,
+    pub connect: &'a mut dyn FnMut() -> Result<Control, ControlError>,
+}
+
+impl Server<'_> {
+    /// Answer one JSON-RPC message. Notifications get no answer.
+    pub fn handle(&mut self, message: &Value) -> Option<Value> {
+        let id = message.get("id").filter(|id| !id.is_null()).cloned();
+        let method = message["method"].as_str().unwrap_or_default();
+        let reply = |result: Value| Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+        let fail = |code: i64, text: String| {
+            Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": text } }))
+        };
+        // A message with no id is a notification and is never answered.
+        id.as_ref()?;
+        match method {
+            "initialize" => reply(json!({
+                "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "tempest", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": INSTRUCTIONS,
+            })),
+            "ping" => reply(json!({})),
+            "tools/list" => reply(json!({ "tools": tools(self.config.as_ref()) })),
+            "tools/call" => {
+                let name = message["params"]["name"].as_str().unwrap_or_default();
+                let offered = tools(self.config.as_ref()).iter().any(|tool| tool["name"] == name);
+                if !offered {
+                    return fail(-32602, format!("Unknown tool: {name}"));
+                }
+                let none = Map::new();
+                let args = message["params"]["arguments"].as_object().unwrap_or(&none);
+                let (text, failed) = match call_tool(name, args, self.connect, self.pages) {
+                    Ok(Value::String(text)) => (text, false),
+                    Ok(value) => (serde_json::to_string_pretty(&value).unwrap_or_default(), false),
+                    Err(error) => {
+                        let body = json!({
+                            "ok": false,
+                            "code": error.code,
+                            "error": error.message,
+                            "exitCode": error.exit_code,
+                        });
+                        (serde_json::to_string_pretty(&body).unwrap_or_default(), true)
+                    }
+                };
+                let mut result = json!({ "content": [{ "type": "text", "text": text }] });
+                if failed {
+                    result["isError"] = Value::Bool(true);
+                }
+                reply(result)
+            }
+            other => fail(-32601, format!("Method not found: {other}")),
+        }
+    }
+
+    /// Serve until the input closes.
+    pub fn serve(&mut self, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+        for line in input.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let answer = match serde_json::from_str::<Value>(&line) {
+                Ok(message) => self.handle(&message),
+                Err(error) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("Parse error: {error}") },
+                })),
+            };
+            if let Some(answer) = answer {
+                writeln!(output, "{answer}")?;
+                output.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serve(config: Option<McpToolConfig>, pages: &Path, lines: &[Value]) -> Vec<Value> {
+        let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let mut output = Vec::new();
+        let mut connect = || Err(ControlError::not_running());
+        let mut server = Server { config, pages, connect: &mut connect };
+        server.serve(input.as_bytes(), &mut output).unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn names(tools: &[Value]) -> Vec<&str> {
+        tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn the_handshake_and_tool_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let answers = serve(
+            None,
+            dir.path(),
+            &[
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }),
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+                json!({ "jsonrpc": "2.0", "id": "p", "method": "ping" }),
+                json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }),
+            ],
+        );
+        assert_eq!(answers.len(), 4, "the notification is not answered");
+        assert_eq!(answers[0]["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(answers[0]["result"]["serverInfo"]["name"], "tempest");
+        assert!(answers[0]["result"]["instructions"].as_str().unwrap().contains("launch_agent"));
+        let listed = answers[1]["result"]["tools"].as_array().unwrap();
+        assert_eq!(
+            names(listed),
+            [
+                "show_webpage",
+                "list_repos",
+                "list_workspaces",
+                "create_workspace",
+                "launch_agent",
+                "list_agents",
+                "send_agent_message",
+                "reply_to_agent",
+                "read_agent_output",
+                "wait_for_agent",
+                "get_agent_messages",
+                "agent_whoami"
+            ]
+        );
+        for tool in listed {
+            assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
+            assert!(tool["description"].as_str().unwrap().len() > 20);
+        }
+        assert_eq!(listed[1]["annotations"]["readOnlyHint"], true);
+        assert_eq!(listed[4]["inputSchema"]["required"], json!(["agent"]));
+        assert_eq!(answers[2], json!({ "jsonrpc": "2.0", "id": "p", "result": {} }));
+        assert_eq!(answers[3]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn settings_choose_which_tools_are_offered() {
+        let no_control = McpToolConfig { agent_control: Some(false), ..Default::default() };
+        assert_eq!(names(&tools(Some(&no_control))), ["show_webpage"]);
+        let no_pages = McpToolConfig { show_webpage: Some(false), ..Default::default() };
+        assert_eq!(tools(Some(&no_pages)).len(), 11);
+        assert!(!names(&tools(Some(&no_pages))).contains(&"show_webpage"));
+
+        // A tool that is switched off cannot be called either.
+        let dir = tempfile::tempdir().unwrap();
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "list_repos", "arguments": {} } });
+        let answers = serve(Some(no_control), dir.path(), &[call]);
+        assert_eq!(answers[0]["error"]["message"], "Unknown tool: list_repos");
+    }
+
+    #[test]
+    fn failures_come_back_as_tool_errors_not_protocol_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = |name: &str, arguments: Value| json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } });
+        let answers = serve(
+            None,
+            dir.path(),
+            &[
+                call("list_agents", json!({})),
+                call("launch_agent", json!({ "agent": "gemini" })),
+                call("read_agent_output", json!({ "target_id": 7 })),
+                call("wait_for_agent", json!({ "target_id": "a", "wait_for": "soon" })),
+                Value::String("not a request".into()),
+            ],
+        );
+        let body = |answer: &Value| -> Value {
+            assert_eq!(answer["result"]["isError"], true, "{answer}");
+            serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(body(&answers[0])["code"], "tempest_not_running");
+        assert_eq!(body(&answers[1])["code"], "invalid_agent");
+        assert_eq!(body(&answers[2])["error"], "Argument 'target_id' must be a string");
+        assert!(
+            body(&answers[3])["error"].as_str().unwrap().starts_with("Invalid wait_for 'soon'")
+        );
+        assert_eq!(answers.len(), 4, "a message with no id is not answered");
+    }
+
+    #[test]
+    fn a_page_is_written_and_updated_under_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = |arguments: Value| {
+            let arguments = arguments.as_object().unwrap().clone();
+            show_webpage(dir.path(), &Args(&arguments), false).unwrap()
+        };
+        let first = page(json!({ "html": "<p>one</p>", "title": "T" }));
+        let id = first.split("page_id: ").nth(1).unwrap().split(' ').next().unwrap().to_owned();
+        assert!(is_uuid(&id));
+        let file = dir.path().join(format!("{id}.html"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "<p>one</p>");
+
+        let second = page(json!({ "html": "<p>two</p>", "title": "T", "page_id": id }));
+        assert!(second.starts_with("Webpage updated"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "<p>two</p>");
+        // An id that is not one of ours gets a fresh page; it cannot name a file.
+        let third = page(json!({ "html": "x", "title": "T", "page_id": "../../etc/passwd" }));
+        assert!(third.starts_with("Webpage displayed"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}

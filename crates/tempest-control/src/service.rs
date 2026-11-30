@@ -151,8 +151,10 @@ pub struct Control {
     caller: Caller,
     /// `tempest-hook`, if it is installed beside this program.
     pub hook_binary: Option<PathBuf>,
-    /// Whether launched agents have Tempest's MCP tools, which changes how
-    /// a message tells them to reply.
+    /// The `tempest` binary, which agents run as their MCP server.
+    pub mcp_binary: Option<PathBuf>,
+    /// Whether agents have Tempest's MCP tools, which changes how a
+    /// message tells them to reply.
     pub mcp_hint: bool,
     /// How long one `terminal.wait` call may last.
     pub wait_slice: Duration,
@@ -168,6 +170,7 @@ impl Control {
             paths,
             caller,
             hook_binary: None,
+            mcp_binary: None,
             mcp_hint: false,
             wait_slice: Duration::from_secs(8),
             poll: Duration::from_millis(500),
@@ -476,6 +479,7 @@ impl Control {
         };
         let launcher = AgentLauncher {
             hook_binary: self.hook_binary.as_deref(),
+            mcp_binary: self.mcp_binary.as_deref(),
             secrets: Some(&keychain),
             codex_trust: Some(&probe),
             ..AgentLauncher::new(&config, &resolver, &self.paths)

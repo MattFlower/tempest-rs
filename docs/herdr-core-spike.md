@@ -118,3 +118,10 @@ Things the API docs do not make obvious, found while writing `tempest-hc`:
   extension reported the session file. All three showed `idle` at start.
 - Only the tab on screen starts its program: a tab opened behind another
   starts when it is first shown.
+- The `tempest` command line and `tempest mcp` reach herdr-core through
+  `HC_TERMINAL_SOCKET` when run inside a terminal. A real Claude launched
+  with `tempest agent launch` reported idle (`agent wait` exited 0) and
+  listed the `tempest` MCP server with its 12 tools; the app gave it a tab
+  when the core announced it.
+- `terminal.send` takes a few seconds by design (it waits for the keyboard
+  to be quiet), so `agent send` is not instant.

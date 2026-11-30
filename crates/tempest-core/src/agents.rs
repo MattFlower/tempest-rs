@@ -25,7 +25,9 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::config::{AppConfig, PathResolver, Paths, ResolveError, home_dir, write_atomic};
+use crate::config::{
+    AppConfig, McpToolConfig, PathResolver, Paths, ResolveError, home_dir, write_atomic,
+};
 use crate::secrets::SecretStore;
 
 /// The Keychain service holding the agents' environment variables, shared
@@ -44,6 +46,8 @@ pub struct AgentCommand {
     pub hooks_active: bool,
     /// Why not, when hooks were wanted and could not be set up.
     pub hooks_disabled_reason: Option<String>,
+    /// Whether the agent was given Tempest's MCP tools.
+    pub mcp_active: bool,
 }
 
 /// POSIX single-quote a string so a shell takes it as one word.
@@ -386,6 +390,7 @@ pub fn injection_sorts_after_workspace(injection_dir: &Path, workspace_path: &Pa
 fn write_antigravity_injection(
     injection_dir: &Path,
     hooks_json: Option<&str>,
+    mcp_json: Option<&str>,
 ) -> std::io::Result<()> {
     let agents = injection_dir.join(".agents");
     std::fs::create_dir_all(&agents)?;
@@ -393,7 +398,33 @@ fn write_antigravity_injection(
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     write_private(&agents.join("hooks.json"), hooks_json.unwrap_or("{}"))?;
-    write_private(&agents.join("mcp_config.json"), r#"{"mcpServers":{}}"#)
+    write_private(&agents.join("mcp_config.json"), mcp_json.unwrap_or(r#"{"mcpServers":{}}"#))
+}
+
+// --- MCP ---
+
+/// The name agents know Tempest's MCP server by.
+pub const MCP_SERVER_NAME: &str = "tempest";
+/// Longer than the longest `wait_for_agent` (300 s); Codex allows 60 s by default.
+const CODEX_MCP_TOOL_TIMEOUT_SEC: u32 = 360;
+
+/// The `mcpServers` document Claude and Antigravity read: Tempest's tools,
+/// served by `tempest mcp` as a child of the agent.
+pub fn mcp_servers_json(tempest_binary: &Path) -> String {
+    let servers = json!({
+        "mcpServers": {
+            MCP_SERVER_NAME: { "command": tempest_binary.to_string_lossy(), "args": ["mcp"] },
+        }
+    });
+    serde_json::to_string_pretty(&servers).expect("servers serialize")
+}
+
+/// The inline TOML for Codex's `-c mcp_servers.tempest=<value>`.
+pub fn codex_mcp_server_toml(tempest_binary: &Path) -> String {
+    format!(
+        "{{command={},args=[\"mcp\"],tool_timeout_sec={CODEX_MCP_TOOL_TIMEOUT_SEC}}}",
+        toml_string(&tempest_binary.to_string_lossy())
+    )
 }
 
 fn is_uuid(id: &str) -> bool {
@@ -509,6 +540,9 @@ pub struct AgentLauncher<'a> {
     /// Where the agents' environment variables are kept.
     pub secrets: Option<&'a dyn SecretStore>,
     pub codex_trust: Option<CodexTrustProbe<'a>>,
+    /// The `tempest` binary, which serves Tempest's MCP tools to agents
+    /// (`tempest mcp`). Without it agents run without those tools.
+    pub mcp_binary: Option<&'a Path>,
     /// Parent of Antigravity's injected directories; the system temporary
     /// directory unless set.
     pub antigravity_root: Option<&'a Path>,
@@ -523,8 +557,15 @@ impl<'a> AgentLauncher<'a> {
             hook_binary: None,
             secrets: None,
             codex_trust: None,
+            mcp_binary: None,
             antigravity_root: None,
         }
+    }
+
+    /// The MCP server to give an agent, unless the user has switched every
+    /// tool off.
+    fn mcp(&self) -> Option<&'a Path> {
+        self.mcp_binary.filter(|_| McpToolConfig::any_enabled(self.config.mcp_tools.as_ref()))
     }
 
     fn binary(&self, name: &str, configured: &Option<String>) -> Result<String, ResolveError> {
@@ -565,6 +606,14 @@ impl<'a> AgentLauncher<'a> {
         if let Some(settings) = &settings {
             parts.extend(["--settings".to_owned(), settings.to_string_lossy().into_owned()]);
         }
+        let mcp_config = self.mcp().and_then(|tempest| {
+            let text = mcp_servers_json(tempest);
+            let path = self.paths.root().join(format!("mcp-{}.json", &short_hash(&text)[..12]));
+            (path.exists() || write_atomic(&path, text.as_bytes()).is_ok()).then_some(path)
+        });
+        if let Some(mcp_config) = &mcp_config {
+            parts.extend(["--mcp-config".to_owned(), mcp_config.to_string_lossy().into_owned()]);
+        }
         if params.plan_mode {
             parts.extend(["--permission-mode".to_owned(), "plan".to_owned()]);
         }
@@ -579,6 +628,7 @@ impl<'a> AgentLauncher<'a> {
         Ok(AgentCommand {
             command: through_login_shell(&parts),
             hooks_active: settings.is_some(),
+            mcp_active: mcp_config.is_some(),
             ..Default::default()
         })
     }
@@ -595,12 +645,22 @@ impl<'a> AgentLauncher<'a> {
 
         let mut hooks_active = false;
         let mut hooks_disabled_reason = None;
+        let mut mcp_active = false;
         if let Some(hook) = self.hook_binary {
             // Codex skips a hook whose hash is not recorded as trusted. Ask
             // it for the hashes of ours and pass them back in the same override.
             let trust = self.codex_trust.and_then(|probe| {
                 probe(Path::new(&codex), &codex_hooks_toml(hook, None), &params.workspace_path)
             });
+            // An answer to the probe is also the evidence that this Codex is
+            // recent enough to take an MCP server from an override.
+            if let (Some(_), Some(tempest)) = (&trust, self.mcp()) {
+                parts.extend([
+                    "-c".to_owned(),
+                    format!("mcp_servers.{MCP_SERVER_NAME}={}", codex_mcp_server_toml(tempest)),
+                ]);
+                mcp_active = true;
+            }
             if codex_args_override_hooks(&user_args) {
                 hooks_disabled_reason = Some("codexArgs overrides Codex hooks".to_owned());
             } else if let Some(trust) = trust {
@@ -634,6 +694,7 @@ impl<'a> AgentLauncher<'a> {
             env: self.secret_env(&self.config.codex_env_var_names),
             hooks_active,
             hooks_disabled_reason,
+            mcp_active,
         })
     }
 
@@ -650,6 +711,7 @@ impl<'a> AgentLauncher<'a> {
 
         let mut hooks_active = false;
         let mut hooks_disabled_reason = None;
+        let mut mcp_active = false;
         if let Some(hook) = self.hook_binary {
             // agy takes hooks from `.agents/hooks.json` in any workspace
             // directory, including one added with `--add-dir`.
@@ -664,11 +726,16 @@ impl<'a> AgentLauncher<'a> {
                     "Antigravity hook directory sorts before workspace path; hooks were not injected"
                         .to_owned(),
                 );
-            } else if write_antigravity_injection(&injection, Some(&antigravity_hooks_json(hook)))
-                .is_ok()
+            } else if write_antigravity_injection(
+                &injection,
+                Some(&antigravity_hooks_json(hook)),
+                self.mcp().map(mcp_servers_json).as_deref(),
+            )
+            .is_ok()
             {
                 parts.extend(["--add-dir".to_owned(), injection.to_string_lossy().into_owned()]);
                 hooks_active = true;
+                mcp_active = self.mcp().is_some();
             } else {
                 hooks_disabled_reason =
                     Some("Failed to write Antigravity hook directory".to_owned());
@@ -688,6 +755,7 @@ impl<'a> AgentLauncher<'a> {
             env: self.secret_env(&self.config.antigravity_env_var_names),
             hooks_active,
             hooks_disabled_reason,
+            mcp_active,
         })
     }
 
@@ -1052,6 +1120,80 @@ mod tests {
             Some("codexArgs overrides Codex hooks")
         );
         assert!(!shell_line(&command).contains("tempest-hook"));
+    }
+
+    // --- MCP ---
+
+    const TEMPEST: &str = "/opt/tempest/tempest";
+
+    #[test]
+    fn agents_are_given_tempests_mcp_server() {
+        let fixture = Fixture::new();
+        let trusted = |_: &Path, _: &str, _: &str| Some(full_trust());
+        let late = fixture.dir.path().join("zzz");
+        let workspace = fixture.dir.path().join("aaa");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            mcp_binary: Some(Path::new(TEMPEST)),
+            codex_trust: Some(&trusted),
+            antigravity_root: Some(&late),
+            ..fixture.launcher()
+        };
+        let params = LaunchParams {
+            workspace_path: workspace.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        let claude = launcher.claude(&params).unwrap();
+        assert!(claude.mcp_active);
+        let config: Value = serde_json::from_slice(
+            &std::fs::read(value_after(shell_line(&claude), "--mcp-config")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["mcpServers"]["tempest"], json!({ "command": TEMPEST, "args": ["mcp"] }));
+
+        let codex = launcher.codex(&params).unwrap();
+        assert!(codex.mcp_active);
+        assert!(shell_line(&codex).contains(&format!(
+            "'-c' 'mcp_servers.tempest={{command=\"{TEMPEST}\",args=[\"mcp\"],tool_timeout_sec=360}}'"
+        )));
+
+        let agy = launcher.antigravity(&params).unwrap();
+        assert!(agy.mcp_active);
+        let injected = PathBuf::from(value_after(shell_line(&agy), "--add-dir"));
+        let config: Value = serde_json::from_slice(
+            &std::fs::read(injected.join(".agents/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["mcpServers"]["tempest"]["command"], TEMPEST);
+
+        // Pi takes no MCP servers.
+        assert!(!launcher.pi(&params).unwrap().mcp_active);
+    }
+
+    #[test]
+    fn no_mcp_server_when_every_tool_is_off_or_codex_cannot_be_probed() {
+        let mut fixture = Fixture::new();
+        let no_trust = |_: &Path, _: &str, _: &str| None;
+        let launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            mcp_binary: Some(Path::new(TEMPEST)),
+            codex_trust: Some(&no_trust),
+            ..fixture.launcher()
+        };
+        let codex = launcher.codex(&LaunchParams::default()).unwrap();
+        assert!(!codex.mcp_active && !shell_line(&codex).contains("mcp_servers"));
+
+        fixture.config.mcp_tools = Some(McpToolConfig {
+            show_webpage: Some(false),
+            show_mermaid_diagram: Some(false),
+            show_markdown: Some(false),
+            agent_control: Some(false),
+        });
+        let launcher = AgentLauncher { mcp_binary: Some(Path::new(TEMPEST)), ..fixture.launcher() };
+        let claude = launcher.claude(&LaunchParams::default()).unwrap();
+        assert!(!claude.mcp_active && !shell_line(&claude).contains("--mcp-config"));
     }
 
     // --- Secrets ---

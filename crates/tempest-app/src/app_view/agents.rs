@@ -564,8 +564,13 @@ fn build_command(
     let probe = |codex: &Path, hooks: &str, cwd: &str| {
         probe_codex_hook_trust(codex, hooks, cwd, resolver.search_path())
     };
+    // `tempest`, installed beside the hook helper, serves the MCP tools.
+    let tempest = hook_binary
+        .and_then(|hook| Some(hook.parent()?.join("tempest")))
+        .filter(|tempest| tempest.is_file());
     let launcher = AgentLauncher {
         hook_binary,
+        mcp_binary: tempest.as_deref(),
         secrets: Some(&keychain),
         codex_trust: Some(&probe),
         ..AgentLauncher::new(config, &resolver, paths)

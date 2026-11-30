@@ -48,8 +48,21 @@ fn main() {
         let caller = Caller::from_env(&|name| std::env::var(name).ok(), cwd.clone());
         let mut control = Control::new(connect_core()?, Paths::from_env(), caller);
         control.hook_binary = hook_binary();
+        // Agents this launches run this same program as their MCP server.
+        control.mcp_binary = std::env::current_exe().ok();
+        control.mcp_hint = control.mcp_binary.is_some();
         Ok(control)
     };
+    // `tempest mcp`: serve Tempest's tools to the agent that started this.
+    if args.first().map(String::as_str) == Some("mcp") {
+        let paths = Paths::from_env();
+        let config = tempest_core::config::AppConfig::load(&paths).mcp_tools;
+        let pages = paths.root().join("mcp-pages");
+        let mut server =
+            tempest_control::mcp::Server { config, pages: &pages, connect: &mut connect };
+        let served = server.serve(std::io::stdin().lock(), std::io::stdout().lock());
+        std::process::exit(if served.is_ok() { 0 } else { 1 });
+    }
     let (stdout, stderr, stdin) = (std::io::stdout(), std::io::stderr(), std::io::stdin());
     let mut io = Io { out: &mut stdout.lock(), err: &mut stderr.lock(), stdin: &mut stdin.lock() };
     let code = cli::run(&args, &mut io, &mut connect);

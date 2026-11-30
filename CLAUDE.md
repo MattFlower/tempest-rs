@@ -11,6 +11,7 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 - `crates/tempest-hc`: client for herdr-core (`hc`), which hosts terminals so they outlive the app. Its tests start a scratch core and are skipped without `hc`.
 - `crates/tempest-control`: agent control (launch, send, read, wait, inbox) carried out against herdr-core, and the `tempest` command line's parsing and output. No UI dependency, and no server: see PLAN.md Phase 4.
 - `crates/tempest-cli`: the `tempest` binary, a thin shell over `tempest-control`.
+- `crates/tempest-lsp`: language servers: wire format and open documents so far. No UI dependency.
 - `crates/tempest-hook`: the helper agents run from their hooks; reports status to herdr-core. The app looks for it beside its own executable, so build the whole workspace (`cargo build --release`), not just the app.
 - `crates/tempest-term`: PTY, terminal emulator, paint-ready snapshots. No UI dependency.
 - `crates/tempest-app`: the GPUI application. `examples/` holds the Phase 0 spikes.

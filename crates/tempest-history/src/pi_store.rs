@@ -16,7 +16,7 @@ use crate::provider::{
     HistoryProvider, ProviderId, Scope, SessionMessage, SessionSummary, edits_file,
     matching_first_prompt, newest_first,
 };
-use crate::ripgrep::Ripgrep;
+use crate::ripgrep::{Options, Ripgrep};
 
 /// How much of a session is read to find its first prompt.
 const HEAD_BYTES: u64 = 256 * 1024;
@@ -275,7 +275,7 @@ impl HistoryProvider for PiStore {
         };
         let mut found: Vec<SessionSummary> = self
             .searcher
-            .search_in(query, &dirs, "*.jsonl", false)
+            .search_in(query, &dirs, &Options { globs: &["*.jsonl"], ..Options::default() })
             .iter()
             .filter_map(|path| self.cache.session_by_file_path(path))
             .map(PiCachedSession::summary)

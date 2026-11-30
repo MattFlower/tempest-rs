@@ -3,6 +3,8 @@
 //!
 //! Everything here reads files and blocks; callers run it off the main thread.
 
+pub mod antigravity;
+pub mod antigravity_store;
 mod cache_file;
 pub mod claude;
 pub mod claude_cache;

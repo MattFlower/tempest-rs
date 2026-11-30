@@ -7,6 +7,17 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 use tempest_core::config::PathResolver;
 
+/// Which files a search looks in.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options<'a> {
+    /// Only files whose names match one of these.
+    pub globs: &'a [&'a str],
+    /// Look inside compressed files too.
+    pub search_zip: bool,
+    /// Look in hidden directories too.
+    pub hidden: bool,
+}
+
 /// Finds the session files that mention a query.
 pub struct Ripgrep {
     program: Option<PathBuf>,
@@ -29,18 +40,16 @@ impl Ripgrep {
     /// The files under `dir` matching `glob` that contain `query`, whatever
     /// its case. The query is a regular expression, as ripgrep reads it.
     pub fn search(&self, query: &str, dir: &Path, glob: &str) -> Vec<String> {
-        self.search_in(query, &[dir.to_path_buf()], glob, false)
+        self.search_in(
+            query,
+            &[dir.to_path_buf()],
+            &Options { globs: &[glob], ..Options::default() },
+        )
     }
 
     /// The same over several directories; those that do not exist are
-    /// left out. `search_zip` looks inside compressed files too.
-    pub fn search_in(
-        &self,
-        query: &str,
-        dirs: &[PathBuf],
-        glob: &str,
-        search_zip: bool,
-    ) -> Vec<String> {
+    /// left out.
+    pub fn search_in(&self, query: &str, dirs: &[PathBuf], options: &Options) -> Vec<String> {
         let Some(program) = &self.program else {
             return Vec::new();
         };
@@ -50,7 +59,10 @@ impl Ripgrep {
         }
         let mut command = Command::new(program);
         command.args(["--json", "-i", "--max-count", "3"]);
-        if search_zip {
+        if options.hidden {
+            command.arg("--hidden");
+        }
+        if options.search_zip {
             // ripgrep runs the decompressor it finds on the PATH, which an
             // app started from the Finder does not otherwise have.
             let own_dir = program.parent().map(|dir| dir.to_string_lossy().into_owned());
@@ -61,8 +73,11 @@ impl Ripgrep {
                 .join(":");
             command.arg("--search-zip").env("PATH", path);
         }
+        for glob in options.globs {
+            command.args(["--glob", glob]);
+        }
         let output = command
-            .args(["--glob", glob, "--"])
+            .arg("--")
             .arg(query)
             .args(dirs)
             .stdin(Stdio::null())

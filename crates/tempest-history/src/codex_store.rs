@@ -20,7 +20,7 @@ use crate::provider::{
     HistoryProvider, ProviderId, Scope, SessionMessage, SessionSummary, edits_file,
     matching_first_prompt, newest_first,
 };
-use crate::ripgrep::Ripgrep;
+use crate::ripgrep::{Options, Ripgrep};
 
 /// How much of a rollout is read to find its first prompt.
 const HEAD_BYTES: u64 = 256 * 1024;
@@ -335,7 +335,11 @@ impl HistoryProvider for CodexStore {
         };
         let mut found: Vec<SessionSummary> = self
             .searcher
-            .search_in(query, &dirs, ROLLOUT_GLOB, true)
+            .search_in(
+                query,
+                &dirs,
+                &Options { globs: &[ROLLOUT_GLOB], search_zip: true, hidden: false },
+            )
             .iter()
             .filter_map(|path| self.cache.session_by_file_path(path))
             // A date directory holds other workspaces' sessions too.

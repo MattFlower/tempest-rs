@@ -1,0 +1,806 @@
+//! Antigravity's past sessions: one directory per conversation under
+//! `~/.gemini/antigravity-cli/brain`, with what is known about each kept
+//! between runs.
+//!
+//! A transcript does not say where the session ran. Sessions started
+//! from Tempest report it through their hooks; for the rest it is read
+//! from the conversation's database.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+use tempest_core::config::PathResolver;
+use tempest_core::time::iso8601;
+
+use crate::antigravity::{
+    conversation_id_from_transcript_path, is_conversation_id, parse_file, parse_line,
+    transcript_paths_for,
+};
+use crate::claude_cache::{UNTITLED, file_stamp, read_head};
+use crate::message::MessageKind;
+use crate::provider::{
+    HistoryProvider, ProviderId, Scope, SessionMessage, SessionSummary, edits_file,
+    matching_first_prompt, newest_first,
+};
+use crate::ripgrep::{Options, Ripgrep};
+
+/// How much of a transcript is read to find its first prompt.
+const HEAD_BYTES: u64 = 256 * 1024;
+
+/// The directory Tempest gives Antigravity its hooks from. It shows up
+/// among a conversation's workspaces and is not the one that is wanted.
+const INJECTION_DIR_MARKER: &str = "/tempest-agy/";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityCachedSession {
+    pub conversation_id: String,
+    pub file_path: String,
+    pub file_mtime: u64,
+    pub file_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+}
+
+impl AntigravityCachedSession {
+    fn summary(&self) -> SessionSummary {
+        SessionSummary {
+            file_path: self.file_path.clone(),
+            first_prompt: self.first_prompt.clone().unwrap_or_else(|| UNTITLED.to_owned()),
+            created_at: self.created_at.clone(),
+            modified_at: self.modified_at.clone(),
+            git_branch: None,
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheFile {
+    #[serde(default)]
+    sessions: BTreeMap<String, AntigravityCachedSession>,
+    /// Conversation id to the workspace its hooks reported.
+    #[serde(default)]
+    hook_workspaces: BTreeMap<String, String>,
+}
+
+/// A transcript's first prompt and when it began.
+fn prompt_and_time(text: &str) -> (Option<String>, Option<String>) {
+    let mut created_at = None;
+    for line in text.split('\n').filter(|line| !line.trim().is_empty()) {
+        if created_at.is_none() {
+            created_at = serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|step| step.get("created_at")?.as_str().map(str::to_owned));
+        }
+        if let Some(message) = parse_line(line)
+            && message.kind == MessageKind::User
+            && message.text_content.is_some()
+        {
+            return (message.text_content, created_at);
+        }
+    }
+    (None, created_at)
+}
+
+/// The length written just before `end` as a protobuf varint of one or
+/// two bytes. Longer ones are not paths.
+fn varint_before(bytes: &[u8], end: usize) -> Option<usize> {
+    let last = *bytes.get(end.checked_sub(1)?)?;
+    if last >= 0x80 {
+        return None;
+    }
+    if end >= 2 && bytes[end - 2] >= 0x80 {
+        if end >= 3 && bytes[end - 3] >= 0x80 {
+            return None;
+        }
+        return Some(usize::from(bytes[end - 2] & 0x7f) | (usize::from(last) << 7));
+    }
+    Some(usize::from(last))
+}
+
+/// A `file://` URI's path, with its escapes decoded.
+fn path_of_file_uri(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    // What comes before the first slash is a host name.
+    let path = &rest[rest.find('/')?..];
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut raw = path.bytes();
+    while let Some(byte) = raw.next() {
+        if byte != b'%' {
+            bytes.push(byte);
+            continue;
+        }
+        let digits = [raw.next()?, raw.next()?];
+        let digits = std::str::from_utf8(&digits).ok()?;
+        bytes.push(u8::from_str_radix(digits, 16).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// The workspace in a conversation's metadata: the first length-prefixed
+/// `file://` URI in the blob that is not Tempest's own hooks directory.
+pub fn workspace_from_metadata_blob(blob: &[u8]) -> Option<String> {
+    const PREFIX: &[u8] = b"file://";
+    let mut from = 0;
+    while let Some(found) = blob[from..].windows(PREFIX.len()).position(|window| window == PREFIX) {
+        let start = from + found;
+        from = start + 1;
+        let Some(length) = varint_before(blob, start) else {
+            continue;
+        };
+        if length <= PREFIX.len() || start + length > blob.len() {
+            continue;
+        }
+        let Some(path) =
+            std::str::from_utf8(&blob[start..start + length]).ok().and_then(path_of_file_uri)
+        else {
+            continue;
+        };
+        if !path.starts_with('/') || path.contains(INJECTION_DIR_MARKER) {
+            continue;
+        }
+        let trimmed = if path.len() > 1 { path.trim_end_matches('/') } else { &path };
+        return Some(trimmed.to_owned());
+    }
+    None
+}
+
+/// Reads a conversation's workspace from its database, with the
+/// `sqlite3` command.
+#[derive(Clone)]
+pub struct MetadataDb {
+    program: Option<PathBuf>,
+}
+
+impl MetadataDb {
+    pub fn new(resolver: &PathResolver) -> Self {
+        let system = Path::new("/usr/bin/sqlite3");
+        let program = resolver
+            .resolve("sqlite3", None)
+            .ok()
+            .or_else(|| system.exists().then(|| system.to_path_buf()));
+        Self { program }
+    }
+
+    pub fn workspace(&self, db_path: &Path) -> Option<String> {
+        let program = self.program.as_ref()?;
+        if !db_path.exists() {
+            return None;
+        }
+        // If the database cannot be opened as it is (Antigravity has it
+        // locked, or its journal is missing), read the file as it stands.
+        let escaped =
+            db_path.to_string_lossy().replace('%', "%25").replace('?', "%3f").replace('#', "%23");
+        let immutable = format!("file:{escaped}?immutable=1");
+        [db_path.to_string_lossy().into_owned(), immutable].iter().find_map(|target| {
+            let output = Command::new(program)
+                .arg("-readonly")
+                .arg(target)
+                .arg("SELECT hex(data) FROM trajectory_metadata_blob WHERE id = 'main'")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let hex = String::from_utf8_lossy(&output.stdout);
+            let hex = hex.trim().as_bytes();
+            let blob: Option<Vec<u8>> = hex
+                .chunks(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+                .collect();
+            // A database that opened has the last word, workspace or not.
+            Some(workspace_from_metadata_blob(&blob?))
+        })?
+    }
+}
+
+pub struct AntigravityMetadataCache {
+    brain_dir: PathBuf,
+    conversations_dir: PathBuf,
+    cache_file: PathBuf,
+    db: MetadataDb,
+    entries: BTreeMap<String, AntigravityCachedSession>,
+    by_path: HashMap<String, String>,
+    hook_workspaces: BTreeMap<String, String>,
+    dirty: bool,
+}
+
+impl AntigravityMetadataCache {
+    /// `cli_root` is `~/.gemini/antigravity-cli`.
+    pub fn new(cli_root: &Path, cache_file: PathBuf, db: MetadataDb) -> Self {
+        Self {
+            brain_dir: cli_root.join("brain"),
+            conversations_dir: cli_root.join("conversations"),
+            cache_file,
+            db,
+            entries: BTreeMap::new(),
+            by_path: HashMap::new(),
+            hook_workspaces: BTreeMap::new(),
+            dirty: false,
+        }
+    }
+
+    pub fn brain_dir(&self) -> &Path {
+        &self.brain_dir
+    }
+
+    pub fn load(&mut self) {
+        let saved = std::fs::read(&self.cache_file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<CacheFile>(&bytes).ok());
+        if let Some(saved) = saved {
+            self.entries = saved.sessions;
+            self.hook_workspaces = saved.hook_workspaces;
+            self.index_paths();
+        }
+    }
+
+    pub fn save(&mut self) -> std::io::Result<()> {
+        let file = CacheFile {
+            sessions: self.entries.clone(),
+            hook_workspaces: self.hook_workspaces.clone(),
+        };
+        let text = serde_json::to_string_pretty(&file).map_err(std::io::Error::other)?;
+        tempest_core::config::write_atomic(&self.cache_file, text.as_bytes())?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Whether something was recorded since the last save.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn index_paths(&mut self) {
+        self.by_path =
+            self.entries.iter().map(|(id, entry)| (entry.file_path.clone(), id.clone())).collect();
+    }
+
+    /// Note where a conversation ran, as its hooks reported it. Returns
+    /// whether that was news.
+    pub fn record_workspace(&mut self, conversation_id: &str, workspace_path: &str) -> bool {
+        let id = conversation_id.to_ascii_lowercase();
+        if !is_conversation_id(&id) || workspace_path.is_empty() {
+            return false;
+        }
+        if self.hook_workspaces.get(&id).map(String::as_str) == Some(workspace_path) {
+            return false;
+        }
+        self.hook_workspaces.insert(id.clone(), workspace_path.to_owned());
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.workspace_path = Some(workspace_path.to_owned());
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Look for conversations with a transcript. One whose transcript is
+    /// as it was keeps what was known about it.
+    pub fn scan(&mut self) {
+        let Ok(names) = std::fs::read_dir(&self.brain_dir) else {
+            return;
+        };
+        let mut found = BTreeMap::new();
+        for name in names.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()) {
+            if !is_conversation_id(&name) {
+                continue;
+            }
+            let id = name.to_ascii_lowercase();
+            let paths = transcript_paths_for(&name, &self.brain_dir);
+            // The whole transcript if there is one.
+            let Some(path) = [&paths.full, &paths.truncated].into_iter().find(|path| path.exists())
+            else {
+                continue;
+            };
+            let Some((mtime, size)) = file_stamp(path) else {
+                continue;
+            };
+            let file_path = path.to_string_lossy().into_owned();
+            let hook_workspace = self.hook_workspaces.get(&id).cloned();
+            let existing = self.entries.get(&id);
+            let unchanged = existing.filter(|known| {
+                known.file_path == file_path && known.file_mtime == mtime && known.file_size == size
+            });
+            let entry = match unchanged {
+                Some(known) => AntigravityCachedSession {
+                    workspace_path: hook_workspace.or_else(|| known.workspace_path.clone()),
+                    ..known.clone()
+                },
+                None => {
+                    // The short transcript starts the same way and is quicker to read.
+                    let head_of = if paths.truncated.exists() { &paths.truncated } else { path };
+                    let head = read_head(head_of, HEAD_BYTES).unwrap_or_default();
+                    let (first_prompt, created_at) = prompt_and_time(&head);
+                    let workspace_path = hook_workspace
+                        .or_else(|| existing.and_then(|known| known.workspace_path.clone()))
+                        .or_else(|| {
+                            self.db.workspace(&self.conversations_dir.join(format!("{name}.db")))
+                        });
+                    AntigravityCachedSession {
+                        conversation_id: id.clone(),
+                        file_path,
+                        file_mtime: mtime,
+                        file_size: size,
+                        workspace_path,
+                        first_prompt,
+                        created_at,
+                        modified_at: Some(iso8601(mtime)),
+                    }
+                }
+            };
+            found.insert(id, entry);
+        }
+        self.entries = found;
+        self.index_paths();
+    }
+
+    fn in_scope<'a>(
+        &'a self,
+        scope: Scope,
+        workspace: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a AntigravityCachedSession> {
+        self.entries.values().filter(move |entry| match scope {
+            Scope::All => true,
+            Scope::Project => workspace.is_some() && entry.workspace_path.as_deref() == workspace,
+        })
+    }
+
+    /// Sessions, newest first. A project's are those that ran in it.
+    pub fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
+        let mut sessions: Vec<SessionSummary> =
+            self.in_scope(scope, workspace).map(AntigravityCachedSession::summary).collect();
+        newest_first(&mut sessions);
+        sessions
+    }
+
+    pub fn session_by_file_path(&self, path: &str) -> Option<&AntigravityCachedSession> {
+        self.entries.get(self.by_path.get(path)?)
+    }
+
+    pub fn session_by_conversation_id(&self, id: &str) -> Option<&AntigravityCachedSession> {
+        self.entries.get(&id.to_ascii_lowercase())
+    }
+}
+
+pub struct AntigravityStore {
+    cache: AntigravityMetadataCache,
+    searcher: Ripgrep,
+    initialized: bool,
+}
+
+impl AntigravityStore {
+    /// `cli_root` is `~/.gemini/antigravity-cli`.
+    pub fn new(cli_root: &Path, cache_file: PathBuf, resolver: &PathResolver) -> Self {
+        Self {
+            cache: AntigravityMetadataCache::new(cli_root, cache_file, MetadataDb::new(resolver)),
+            searcher: Ripgrep::new(resolver),
+            initialized: false,
+        }
+    }
+
+    /// Use this searcher, in place of the one found at construction.
+    pub fn with_searcher(mut self, searcher: Ripgrep) -> Self {
+        self.searcher = searcher;
+        self
+    }
+
+    /// Note where a conversation ran, as its hooks reported it.
+    pub fn record_workspace(&mut self, conversation_id: &str, workspace_path: &str) {
+        self.cache.record_workspace(conversation_id, workspace_path);
+    }
+
+    /// The id to give `agy --conversation` for a transcript.
+    pub fn resolve_conversation_id(&self, file_path: &str) -> Option<String> {
+        self.cache
+            .session_by_file_path(file_path)
+            .map(|session| session.conversation_id.clone())
+            .or_else(|| conversation_id_from_transcript_path(file_path, self.cache.brain_dir()))
+    }
+}
+
+impl HistoryProvider for AntigravityStore {
+    fn id(&self) -> ProviderId {
+        ProviderId::Antigravity
+    }
+
+    fn search_available(&self) -> bool {
+        self.searcher.is_available()
+    }
+
+    fn initialize(&mut self) {
+        if self.initialized {
+            return;
+        }
+        self.cache.load();
+        self.refresh();
+        self.initialized = true;
+    }
+
+    fn sessions(&mut self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
+        self.initialize();
+        self.cache.sessions(scope, workspace)
+    }
+
+    fn search(
+        &mut self,
+        query: &str,
+        scope: Scope,
+        workspace: Option<&str>,
+    ) -> Vec<SessionSummary> {
+        self.initialize();
+        if !self.searcher.is_available() {
+            return matching_first_prompt(self.cache.sessions(scope, workspace), query);
+        }
+        let brain = self.cache.brain_dir().to_path_buf();
+        let allowed: HashSet<&str> =
+            self.cache.in_scope(scope, workspace).map(|s| s.conversation_id.as_str()).collect();
+        let dirs: Vec<PathBuf> = match scope {
+            Scope::All => vec![brain.clone()],
+            Scope::Project => allowed.iter().map(|id| brain.join(id)).collect(),
+        };
+        // The transcripts are in a hidden directory.
+        let options = Options {
+            globs: &["transcript_full.jsonl", "transcript.jsonl"],
+            hidden: true,
+            search_zip: false,
+        };
+        let mut seen = HashSet::new();
+        let mut found: Vec<SessionSummary> = self
+            .searcher
+            .search_in(query, &dirs, &options)
+            .iter()
+            .filter_map(|path| conversation_id_from_transcript_path(path, &brain))
+            // A conversation's two transcripts both match; it is listed once.
+            .filter(|id| allowed.contains(id.as_str()) && seen.insert(id.clone()))
+            .filter_map(|id| self.cache.session_by_conversation_id(&id))
+            .map(AntigravityCachedSession::summary)
+            .collect();
+        newest_first(&mut found);
+        found
+    }
+
+    fn messages(&mut self, session_file: &str) -> Vec<SessionMessage> {
+        let parsed = parse_file(Path::new(session_file)).unwrap_or_default();
+        parsed.iter().map(SessionMessage::from).collect()
+    }
+
+    fn owns(&self, session_file: &str) -> bool {
+        conversation_id_from_transcript_path(session_file, self.cache.brain_dir()).is_some()
+    }
+
+    fn sessions_touching_file(
+        &mut self,
+        file_path: &str,
+        scope: Scope,
+        workspace: Option<&str>,
+    ) -> Vec<SessionSummary> {
+        self.initialize();
+        self.cache
+            .sessions(scope, workspace)
+            .into_iter()
+            .filter(|session| {
+                let messages = parse_file(Path::new(&session.file_path)).unwrap_or_default();
+                edits_file(&messages, file_path)
+            })
+            .collect()
+    }
+
+    fn refresh(&mut self) {
+        self.cache.scan();
+        let _ = self.cache.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const ID_A: &str = "0199aabb-ccdd-7eef-8011-223344556677";
+    const ID_B: &str = "0199aabb-ccdd-7eef-8011-2233445566aa";
+
+    /// A protobuf string field: a tag, a length, the bytes.
+    fn proto_string(value: &str, tag: u8) -> Vec<u8> {
+        let bytes = value.as_bytes();
+        let mut field = vec![tag];
+        if bytes.len() < 0x80 {
+            field.push(bytes.len() as u8);
+        } else {
+            field.extend([(bytes.len() & 0x7f) as u8 | 0x80, (bytes.len() >> 7) as u8]);
+        }
+        field.extend(bytes);
+        field
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self { dir: tempfile::tempdir().unwrap() }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.dir.path().join("antigravity-cli")
+        }
+
+        fn cache_file(&self) -> PathBuf {
+            self.dir.path().join("data/antigravity-history-cache.json")
+        }
+
+        fn cache(&self) -> AntigravityMetadataCache {
+            let db = MetadataDb::new(&PathResolver::default());
+            AntigravityMetadataCache::new(&self.root(), self.cache_file(), db)
+        }
+
+        fn store(&self) -> AntigravityStore {
+            AntigravityStore::new(&self.root(), self.cache_file(), &PathResolver::default())
+        }
+
+        /// Write a conversation's transcript and return its path.
+        fn transcript(&self, id: &str, file: &str, steps: &[Value]) -> String {
+            let dir = self.root().join("brain").join(id).join(".system_generated/logs");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(file);
+            let lines: Vec<String> = steps.iter().map(Value::to_string).collect();
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            path.to_string_lossy().into_owned()
+        }
+
+        /// Write a conversation's database holding this metadata. False
+        /// if there is no `sqlite3` to write it with.
+        fn metadata_db(&self, id: &str, blob: &[u8]) -> bool {
+            let dir = self.root().join("conversations");
+            std::fs::create_dir_all(&dir).unwrap();
+            let hex: String = blob.iter().map(|byte| format!("{byte:02x}")).collect();
+            let sql = format!(
+                "CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB); \
+                 INSERT INTO trajectory_metadata_blob VALUES ('main', x'{hex}');"
+            );
+            Command::new("sqlite3")
+                .arg(dir.join(format!("{id}.db")))
+                .arg(sql)
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+    }
+
+    fn user(text: &str) -> Value {
+        json!({"type": "USER_INPUT", "created_at": "2026-01-01T09:00:00Z", "content": format!("<USER_REQUEST>{text}</USER_REQUEST>")})
+    }
+
+    fn write(path: &str) -> Value {
+        json!({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "write_to_file", "args": {"TargetFile": path, "CodeContent": "x"}}]})
+    }
+
+    fn prompts(sessions: &[SessionSummary]) -> Vec<&str> {
+        let mut prompts: Vec<&str> = sessions.iter().map(|s| s.first_prompt.as_str()).collect();
+        prompts.sort_unstable();
+        prompts
+    }
+
+    #[test]
+    fn the_workspace_is_the_first_file_uri_in_the_metadata() {
+        let mut blob = proto_string("not a uri", 0x12);
+        blob.extend(proto_string("file:///Users/me/my%20app/", 0x0a));
+        blob.extend(proto_string("file:///Users/me/other", 0x0a));
+        assert_eq!(workspace_from_metadata_blob(&blob).as_deref(), Some("/Users/me/my app"));
+
+        // A length of two bytes.
+        let long = format!("/Users/me/{}", "deep/".repeat(40));
+        let blob = proto_string(&format!("file://{long}"), 0x0a);
+        assert_eq!(
+            workspace_from_metadata_blob(&blob).as_deref(),
+            Some(long.trim_end_matches('/'))
+        );
+
+        // Tempest's own hooks directory is passed over.
+        let mut blob = proto_string("file:///tmp/tempest-agy/abc/", 0x0a);
+        blob.extend(proto_string("file:///Users/me/app", 0x0a));
+        assert_eq!(workspace_from_metadata_blob(&blob).as_deref(), Some("/Users/me/app"));
+
+        // A URI with no length before it, or a wrong one, is not a field.
+        assert_eq!(workspace_from_metadata_blob(b"file:///loose"), None);
+        assert_eq!(workspace_from_metadata_blob(b"\x0a\x7ffile:///short"), None);
+        assert_eq!(workspace_from_metadata_blob(b""), None);
+        assert_eq!(
+            workspace_from_metadata_blob(&proto_string("file:///", 0x0a)).as_deref(),
+            Some("/")
+        );
+        assert_eq!(path_of_file_uri("file://host/a%2Fb?x#y").as_deref(), Some("/a/b"));
+        assert_eq!(path_of_file_uri("file:///bad%zz"), None);
+    }
+
+    #[test]
+    fn a_scan_indexes_conversations_with_transcripts() {
+        let fixture = Fixture::new();
+        let full = fixture.transcript(
+            ID_A,
+            "transcript_full.jsonl",
+            &[user("Fix the parser"), write("/ws/app/a.rs")],
+        );
+        fixture.transcript(ID_A, "transcript.jsonl", &[user("Fix the parser")]);
+        let short = fixture.transcript(
+            &ID_B.to_uppercase(),
+            "transcript.jsonl",
+            &[json!({"type": "TOOL_RESPONSE", "created_at": "2026-02-02T00:00:00Z"})],
+        );
+        fixture.transcript("not-a-conversation", "transcript.jsonl", &[user("ignored")]);
+        std::fs::create_dir_all(
+            fixture.root().join("brain").join("0199aabb-ccdd-7eef-8011-2233445566bb"),
+        )
+        .unwrap();
+        let has_db = fixture.metadata_db(ID_A, &proto_string("file:///ws/app", 0x0a));
+
+        let mut cache = fixture.cache();
+        cache.scan();
+        assert_eq!(cache.sessions(Scope::All, None).len(), 2);
+        // The whole transcript is the session's file.
+        let session = cache.session_by_file_path(&full).unwrap();
+        assert_eq!(session.conversation_id, ID_A);
+        assert_eq!(session.first_prompt.as_deref(), Some("Fix the parser"));
+        assert_eq!(session.created_at.as_deref(), Some("2026-01-01T09:00:00Z"));
+        assert!(session.modified_at.is_some());
+        if has_db {
+            assert_eq!(session.workspace_path.as_deref(), Some("/ws/app"));
+            assert_eq!(
+                prompts(&cache.sessions(Scope::Project, Some("/ws/app"))),
+                ["Fix the parser"]
+            );
+        } else {
+            eprintln!("skipped the database: sqlite3 is not installed");
+        }
+        // Ids are lower case whatever the directory's.
+        let other = cache.session_by_conversation_id(ID_B).unwrap();
+        assert_eq!(
+            (other.file_path.as_str(), other.first_prompt.as_deref()),
+            (short.as_str(), None)
+        );
+        assert_eq!(other.created_at.as_deref(), Some("2026-02-02T00:00:00Z"));
+        assert_eq!(cache.session_by_file_path(&short).unwrap().summary().first_prompt, UNTITLED);
+        assert!(cache.sessions(Scope::Project, None).is_empty());
+    }
+
+    #[test]
+    fn what_hooks_report_wins_and_is_kept() {
+        let fixture = Fixture::new();
+        fixture.transcript(ID_A, "transcript.jsonl", &[user("Hooked")]);
+        fixture.metadata_db(ID_A, &proto_string("file:///from/db", 0x0a));
+        let mut cache = fixture.cache();
+        cache.scan();
+        assert!(cache.record_workspace(&ID_A.to_uppercase(), "/from/hook"));
+        assert!(cache.is_dirty());
+        assert!(!cache.record_workspace(ID_A, "/from/hook"), "nothing new");
+        assert!(!cache.record_workspace("not-an-id", "/x"));
+        assert!(!cache.record_workspace(ID_A, ""));
+        assert_eq!(
+            cache.session_by_conversation_id(ID_A).unwrap().workspace_path.as_deref(),
+            Some("/from/hook")
+        );
+        // Reported before its transcript exists.
+        assert!(cache.record_workspace(ID_B, "/early"));
+        cache.save().unwrap();
+        assert!(!cache.is_dirty());
+
+        let mut restored = fixture.cache();
+        restored.load();
+        fixture.transcript(ID_B, "transcript.jsonl", &[user("Early")]);
+        restored.scan();
+        assert_eq!(
+            restored.session_by_conversation_id(ID_A).unwrap().workspace_path.as_deref(),
+            Some("/from/hook")
+        );
+        assert_eq!(prompts(&restored.sessions(Scope::Project, Some("/early"))), ["Early"]);
+    }
+
+    #[test]
+    fn the_store_owns_reads_and_finds_edits() {
+        let fixture = Fixture::new();
+        let path = fixture.transcript(
+            ID_A,
+            "transcript_full.jsonl",
+            &[user("Write a"), write("/ws/app/src/a.rs")],
+        );
+        fixture.transcript(ID_B, "transcript.jsonl", &[user("Write b"), write("/ws/other/b.rs")]);
+        let mut store = fixture.store();
+        store.record_workspace(ID_A, "/ws/app");
+        store.record_workspace(ID_B, "/ws/other");
+        assert_eq!(store.id(), ProviderId::Antigravity);
+        assert_eq!(store.sessions(Scope::All, None).len(), 2);
+        assert!(fixture.cache_file().exists());
+
+        assert!(store.owns(&path));
+        assert!(!store.owns("/elsewhere/transcript.jsonl"));
+        assert!(
+            !store.owns(&fixture.root().join("brain/notes/transcript.jsonl").to_string_lossy())
+        );
+        assert_eq!(store.resolve_conversation_id(&path).as_deref(), Some(ID_A));
+        assert_eq!(store.resolve_conversation_id("/elsewhere/transcript.jsonl"), None);
+
+        let messages = store.messages(&path);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            (messages[1].tool_calls[0].tool.as_str(), messages[1].tool_calls[0].summary.as_str()),
+            ("Write", "/ws/app/src/a.rs")
+        );
+        assert!(store.messages("/missing.jsonl").is_empty());
+
+        assert_eq!(
+            prompts(&store.sessions_touching_file("/ws/app/src/a.rs", Scope::All, None)),
+            ["Write a"]
+        );
+        assert_eq!(
+            prompts(&store.sessions_touching_file(
+                "/ws/other/b.rs",
+                Scope::Project,
+                Some("/ws/other")
+            )),
+            ["Write b"]
+        );
+        assert!(
+            store
+                .sessions_touching_file("/ws/other/b.rs", Scope::Project, Some("/ws/app"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_lists_each_conversation_once_within_scope() {
+        let fixture = Fixture::new();
+        // Both transcripts of one conversation match.
+        fixture.transcript(
+            ID_A,
+            "transcript_full.jsonl",
+            &[user("Fix the login"), write("/ws/app/auth.rs")],
+        );
+        fixture.transcript(
+            ID_A,
+            "transcript.jsonl",
+            &[user("Fix the login"), write("/ws/app/auth.rs")],
+        );
+        fixture.transcript(
+            ID_B,
+            "transcript.jsonl",
+            &[user("Tidy up"), write("/ws/other/auth.rs")],
+        );
+        let ready = |store: &mut AntigravityStore| {
+            store.record_workspace(ID_A, "/ws/app");
+            store.record_workspace(ID_B, "/ws/other");
+        };
+
+        let mut plain = fixture.store().with_searcher(Ripgrep::unavailable());
+        ready(&mut plain);
+        assert_eq!(prompts(&plain.search("LOGIN", Scope::All, None)), ["Fix the login"]);
+        assert!(plain.search("auth.rs", Scope::All, None).is_empty());
+
+        let mut store = fixture.store();
+        ready(&mut store);
+        if !store.search_available() {
+            eprintln!("skipped: rg is not installed");
+            return;
+        }
+        assert_eq!(
+            prompts(&store.search("auth.rs", Scope::All, None)),
+            ["Fix the login", "Tidy up"]
+        );
+        assert_eq!(
+            prompts(&store.search("auth.rs", Scope::Project, Some("/ws/app"))),
+            ["Fix the login"]
+        );
+        assert!(store.search("auth.rs", Scope::Project, Some("/ws/none")).is_empty());
+        assert!(store.search("auth.rs", Scope::Project, None).is_empty());
+    }
+}

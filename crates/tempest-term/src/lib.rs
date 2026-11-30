@@ -6,6 +6,7 @@
 //! snapshot when it paints. A terminal nobody paints costs parsing only.
 
 pub mod keys;
+pub mod mouse;
 pub mod palette;
 
 use std::io::{Read, Write};
@@ -15,7 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
@@ -291,8 +294,9 @@ impl Terminal {
         self.shared.bytes_read.load(Ordering::Relaxed)
     }
 
-    /// Send bytes to the program as if typed.
+    /// Send bytes to the program as if typed, and return to the live screen.
     pub fn write(&self, bytes: &[u8]) {
+        self.scroll(ScrollAmount::Bottom);
         {
             let mut pending = self.shared.pending_input.lock();
             if pending.is_none() {
@@ -327,6 +331,125 @@ impl Terminal {
         }
     }
 
+    // --- Scrollback ---
+
+    /// Move the view through the scrollback. Returns whether it moved.
+    pub fn scroll(&self, amount: ScrollAmount) -> bool {
+        let mut term = self.term.lock();
+        let before = term.grid().display_offset();
+        term.scroll_display(match amount {
+            ScrollAmount::Lines(lines) => Scroll::Delta(lines),
+            ScrollAmount::PageUp => Scroll::PageUp,
+            ScrollAmount::PageDown => Scroll::PageDown,
+            ScrollAmount::Top => Scroll::Top,
+            ScrollAmount::Bottom => Scroll::Bottom,
+        });
+        term.grid().display_offset() != before
+    }
+
+    // --- Selection ---
+
+    /// A viewport cell as a point in the grid, clamped to the screen.
+    fn grid_point(term: &Term<Listener>, cell: Cell) -> Point {
+        let row = (cell.row as usize).min(term.screen_lines().saturating_sub(1)) as i32;
+        let column = (cell.col as usize).min(term.columns().saturating_sub(1));
+        Point::new(
+            Line(row - term.grid().display_offset() as i32),
+            Column(column),
+        )
+    }
+
+    fn side(cell: Cell) -> Side {
+        if cell.right_half {
+            Side::Right
+        } else {
+            Side::Left
+        }
+    }
+
+    /// Start selecting at a cell.
+    pub fn start_selection(&self, cell: Cell, kind: SelectionKind) {
+        let mut term = self.term.lock();
+        let point = Self::grid_point(&term, cell);
+        let kind = match kind {
+            SelectionKind::Cells => SelectionType::Simple,
+            SelectionKind::Words => SelectionType::Semantic,
+            SelectionKind::Lines => SelectionType::Lines,
+        };
+        term.selection = Some(Selection::new(kind, point, Self::side(cell)));
+    }
+
+    /// Extend the selection to a cell.
+    pub fn update_selection(&self, cell: Cell) {
+        let mut term = self.term.lock();
+        let point = Self::grid_point(&term, cell);
+        if let Some(selection) = &mut term.selection {
+            selection.update(point, Self::side(cell));
+        }
+    }
+
+    pub fn clear_selection(&self) {
+        self.term.lock().selection = None;
+    }
+
+    /// The selected text, if anything is selected.
+    pub fn selection_text(&self) -> Option<String> {
+        self.term
+            .lock()
+            .selection_to_string()
+            .filter(|text| !text.is_empty())
+    }
+
+    // --- Mouse ---
+
+    /// Report a mouse event to the program if it asked for mouse events.
+    /// Returns false when it did not, so the UI can select text instead.
+    pub fn report_mouse(&self, event: mouse::MouseEvent) -> bool {
+        let mode = *self.term.lock().mode();
+        match mouse::encode(event, mode) {
+            Some(bytes) => {
+                self.shared.write(&bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Scroll by wheel: to the program if it tracks the mouse, as arrow keys
+    /// on the alternate screen, otherwise through the scrollback.
+    pub fn wheel(&self, lines: i32, cell: Cell, mods: keys::Mods) -> bool {
+        if lines == 0 {
+            return false;
+        }
+        let mode = *self.term.lock().mode();
+        let up = lines > 0;
+        let times = lines.unsigned_abs() as usize;
+        if mode.intersects(TermMode::MOUSE_MODE) && !mods.shift {
+            let event = mouse::MouseEvent {
+                kind: mouse::MouseKind::Wheel { up },
+                row: cell.row,
+                col: cell.col,
+                mods,
+            };
+            if let Some(bytes) = mouse::encode(event, mode) {
+                self.shared.write(&bytes.repeat(times));
+            }
+            return true;
+        }
+        if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && !mods.shift {
+            let key = keys::Key {
+                key: if up { "up" } else { "down" },
+                text: None,
+                mods: keys::Mods::default(),
+            };
+            if let Some(bytes) = keys::encode(key, mode.contains(TermMode::APP_CURSOR)) {
+                self.shared.write(&bytes.repeat(times));
+            }
+            return true;
+        }
+        self.scroll(ScrollAmount::Lines(lines))
+    }
+
     pub fn resize(&self, size: TermSize) {
         {
             let mut current = self.shared.size.lock();
@@ -351,6 +474,7 @@ impl Terminal {
         let rows = term.screen_lines();
         let display_offset = content.display_offset as i32;
         let colors = content.colors;
+        let selection = content.selection;
 
         let mut runs: Vec<Run> = Vec::with_capacity(rows * 4);
         let mut backgrounds: Vec<Background> = Vec::new();
@@ -380,6 +504,10 @@ impl Terminal {
             }
             if cell.flags.contains(Flags::DIM) {
                 fg = palette::dimmed(fg);
+            }
+            if selection.is_some_and(|range| range.contains(indexed.point)) {
+                fg = palette::SELECTION_FG;
+                bg = palette::SELECTION_BG;
             }
             let wide = cell.flags.contains(Flags::WIDE_CHAR);
             let width = if wide { 2 } else { 1 };
@@ -443,6 +571,7 @@ impl Terminal {
         let cursor_point = content.cursor.point;
         let cursor_row = cursor_point.line.0 + display_offset;
         let cursor = (content.cursor.shape != CursorShape::Hidden
+            && display_offset == 0
             && cursor_row >= 0
             && (cursor_row as usize) < rows)
             .then(|| Cursor {
@@ -471,9 +600,37 @@ impl Terminal {
             runs,
             backgrounds,
             cursor,
+            scrolled_back: display_offset as usize,
             echo_latency,
         }
     }
+}
+
+/// A cell of the visible screen, as the pointer sees it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cell {
+    pub row: u16,
+    pub col: u16,
+    /// The pointer is over the right half of the cell.
+    pub right_half: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollAmount {
+    /// Positive scrolls back into history.
+    Lines(i32),
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+/// What a selection grows by: single click, double click, triple click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionKind {
+    Cells,
+    Words,
+    Lines,
 }
 
 /// How a run of text is drawn.
@@ -521,6 +678,8 @@ pub struct Snapshot {
     pub runs: Vec<Run>,
     pub backgrounds: Vec<Background>,
     pub cursor: Option<Cursor>,
+    /// How many lines the view is scrolled back from the live screen.
+    pub scrolled_back: usize,
     /// Time from the oldest unreflected keystroke to this snapshot, when this
     /// is the first snapshot to include output produced after it.
     pub echo_latency: Option<Duration>,
@@ -614,6 +773,110 @@ mod tests {
             1
         );
         assert!(terminal.bytes_read() >= 40_000);
+    }
+
+    fn numbered_lines(extra: &str) -> SpawnOptions {
+        let script = format!("for i in $(seq 1 30); do echo line-$i{extra}; done; sleep 5");
+        SpawnOptions {
+            command: vec!["/bin/sh".into(), "-c".into(), script],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scrollback_and_selection() {
+        let (terminal, _events) =
+            Terminal::spawn(numbered_lines(" word"), TermSize::new(40, 5)).unwrap();
+        let live = wait_for(&terminal, "line-30");
+        assert_eq!(live.scrolled_back, 0);
+        assert!(live.cursor.is_some());
+
+        assert!(terminal.scroll(ScrollAmount::Lines(3)));
+        let back = terminal.snapshot();
+        assert_eq!(back.scrolled_back, 3);
+        assert!(back.cursor.is_none(), "no cursor while reading history");
+        assert!(back.runs.iter().any(|run| run.text.contains("line-24")));
+        assert!(terminal.scroll(ScrollAmount::Top));
+        assert!(
+            terminal
+                .snapshot()
+                .runs
+                .iter()
+                .any(|run| run.text == "line-1")
+        );
+        assert!(!terminal.scroll(ScrollAmount::Top), "already there");
+
+        // Select a word on the first visible row.
+        terminal.start_selection(
+            Cell {
+                row: 0,
+                col: 1,
+                right_half: false,
+            },
+            SelectionKind::Words,
+        );
+        assert_eq!(terminal.selection_text().as_deref(), Some("line-1"));
+        let selected: u16 = terminal
+            .snapshot()
+            .backgrounds
+            .iter()
+            .filter(|background| background.color == palette::SELECTION_BG)
+            .map(|background| background.cells)
+            .sum();
+        assert_eq!(selected, 6);
+
+        // Drag from the middle of one row into the next.
+        terminal.start_selection(
+            Cell {
+                row: 0,
+                col: 5,
+                right_half: false,
+            },
+            SelectionKind::Cells,
+        );
+        terminal.update_selection(Cell {
+            row: 1,
+            col: 5,
+            right_half: true,
+        });
+        assert_eq!(terminal.selection_text().as_deref(), Some("1 word\nline-2"));
+
+        terminal.start_selection(
+            Cell {
+                row: 2,
+                col: 0,
+                right_half: false,
+            },
+            SelectionKind::Lines,
+        );
+        assert_eq!(terminal.selection_text().as_deref(), Some("line-3 word\n"));
+        terminal.clear_selection();
+        assert_eq!(terminal.selection_text(), None);
+
+        // Typing returns to the live screen.
+        terminal.write(b"x");
+        assert_eq!(terminal.snapshot().scrolled_back, 0);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_history_unless_the_program_wants_it() {
+        let (terminal, _events) =
+            Terminal::spawn(numbered_lines(""), TermSize::new(40, 5)).unwrap();
+        wait_for(&terminal, "line-30");
+        assert!(terminal.wheel(2, Cell::default(), keys::Mods::default()));
+        assert_eq!(terminal.snapshot().scrolled_back, 2);
+        assert!(terminal.wheel(-2, Cell::default(), keys::Mods::default()));
+        assert_eq!(terminal.snapshot().scrolled_back, 0);
+        assert!(!terminal.wheel(0, Cell::default(), keys::Mods::default()));
+
+        // No mouse mode: clicks are not reported, so the UI selects text.
+        let click = mouse::MouseEvent {
+            kind: mouse::MouseKind::Press(mouse::Button::Left),
+            row: 0,
+            col: 0,
+            mods: keys::Mods::default(),
+        };
+        assert!(!terminal.report_mouse(click));
     }
 
     #[test]

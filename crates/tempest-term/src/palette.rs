@@ -7,6 +7,8 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 pub const DEFAULT_FG: u32 = 0xffffff;
 pub const DEFAULT_BG: u32 = 0x242424;
 pub const DEFAULT_CURSOR: u32 = 0xffffff;
+pub const SELECTION_BG: u32 = 0xffffff;
+pub const SELECTION_FG: u32 = 0x2e2e2e;
 
 const ANSI: [u32; 16] = [
     0x1d1f21, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6, 0x666666,

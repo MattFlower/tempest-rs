@@ -1,18 +1,40 @@
 //! Paints a [`Terminal`] and routes keys to it.
 
-use std::cell::RefCell;
+use std::cell::{Cell as StdCell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui_kit::{
-    App, Bounds, Context, FocusHandle, Font, FontStyle, FontWeight, Hsla, IntoElement,
-    KeyDownEvent, Pixels, Render, ShapedLine, SharedString, StrikethroughStyle, Task, TextAlign,
-    TextRun, UnderlineStyle, Window, canvas, div, fill, font, point, prelude::*, px, rgb, size,
+    App, Bounds, ClipboardItem, Context, FocusHandle, Font, FontStyle, FontWeight, Hsla,
+    IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    StrikethroughStyle, Task, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, font,
+    point, prelude::*, px, rgb, size,
 };
 use tempest_term::keys::{Key, Mods};
-use tempest_term::{Snapshot, TermSize, Terminal, TerminalEvent, palette};
+use tempest_term::mouse::{self, Button, MouseKind};
+use tempest_term::{
+    Cell, ScrollAmount, SelectionKind, Snapshot, TermSize, Terminal, TerminalEvent, palette,
+};
+
+/// Where the grid was last painted, for turning pointer positions into cells.
+#[derive(Clone, Copy)]
+struct GridLayout {
+    origin: Point<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+}
+
+fn button(button: MouseButton) -> Option<Button> {
+    match button {
+        MouseButton::Left => Some(Button::Left),
+        MouseButton::Middle => Some(Button::Middle),
+        MouseButton::Right => Some(Button::Right),
+        _ => None,
+    }
+}
 
 /// Counters the benchmarks read back.
 #[derive(Default)]
@@ -31,6 +53,13 @@ pub struct TerminalView {
     font_size: Pixels,
     stats: Rc<RefCell<PaintStats>>,
     exit_code: Option<Option<u32>>,
+    layout: Rc<StdCell<Option<GridLayout>>>,
+    /// A drag that is selecting text.
+    selecting: bool,
+    /// The button held down in a drag the program is being told about.
+    reported_button: Option<Button>,
+    last_reported_cell: Option<(u16, u16)>,
+    scroll_remainder: f32,
     _events: Task<()>,
 }
 
@@ -62,6 +91,11 @@ impl TerminalView {
             font_size: px(14.),
             stats: Rc::default(),
             exit_code: None,
+            layout: Rc::default(),
+            selecting: false,
+            reported_button: None,
+            last_reported_cell: None,
+            scroll_remainder: 0.,
             _events: task,
         }
     }
@@ -92,11 +126,32 @@ impl TerminalView {
                         self.terminal.paste(&text);
                     }
                 }
+                "c" => match self.terminal.selection_text() {
+                    Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                    None => return,
+                },
                 _ => return,
             }
             cx.stop_propagation();
             return;
         }
+        // Shift with the paging keys reads the scrollback, as in most terminals.
+        if modifiers.shift && !modifiers.control && !modifiers.alt {
+            let amount = match keystroke.key.as_str() {
+                "pageup" => Some(ScrollAmount::PageUp),
+                "pagedown" => Some(ScrollAmount::PageDown),
+                "home" => Some(ScrollAmount::Top),
+                "end" => Some(ScrollAmount::Bottom),
+                _ => None,
+            };
+            if let Some(amount) = amount {
+                self.terminal.scroll(amount);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        self.terminal.clear_selection();
         let key = Key {
             key: &keystroke.key,
             text: keystroke.key_char.as_deref(),
@@ -109,6 +164,126 @@ impl TerminalView {
         };
         if self.terminal.send_key(key) {
             cx.stop_propagation();
+        }
+    }
+
+    // --- Mouse ---
+
+    /// The cell under a window position, clamped to the grid.
+    fn cell_at(&self, position: Point<Pixels>) -> Cell {
+        let Some(layout) = self.layout.get() else {
+            return Cell::default();
+        };
+        let x = f32::from(position.x - layout.origin.x) / f32::from(layout.cell_width);
+        let y = f32::from(position.y - layout.origin.y) / f32::from(layout.line_height);
+        Cell {
+            row: y.max(0.) as u16,
+            col: x.max(0.) as u16,
+            right_half: x.max(0.).fract() >= 0.5,
+        }
+    }
+
+    fn mods(modifiers: Modifiers) -> Mods {
+        Mods {
+            control: modifiers.control,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+            platform: modifiers.platform,
+        }
+    }
+
+    fn report(&self, kind: MouseKind, position: Point<Pixels>, modifiers: Modifiers) -> bool {
+        let cell = self.cell_at(position);
+        self.terminal.report_mouse(mouse::MouseEvent {
+            kind,
+            row: cell.row,
+            col: cell.col,
+            mods: Self::mods(modifiers),
+        })
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        let Some(button) = button(event.button) else {
+            return;
+        };
+        if self.report(MouseKind::Press(button), event.position, event.modifiers) {
+            self.reported_button = Some(button);
+            return;
+        }
+        if button != Button::Left {
+            return;
+        }
+        let cell = self.cell_at(event.position);
+        if event.modifiers.shift && self.terminal.selection_text().is_some() {
+            self.terminal.update_selection(cell);
+        } else {
+            let kind = match event.click_count {
+                0 | 1 => SelectionKind::Cells,
+                2 => SelectionKind::Words,
+                _ => SelectionKind::Lines,
+            };
+            self.terminal.start_selection(cell, kind);
+        }
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selecting {
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.terminal.update_selection(self.cell_at(event.position));
+                cx.notify();
+            } else {
+                self.selecting = false;
+            }
+            return;
+        }
+        // Report each cell once, not every pixel of movement.
+        let cell = self.cell_at(event.position);
+        if self.last_reported_cell != Some((cell.row, cell.col)) {
+            self.last_reported_cell = Some((cell.row, cell.col));
+            self.report(
+                MouseKind::Move(self.reported_button),
+                event.position,
+                event.modifiers,
+            );
+        }
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(button) = self.reported_button.take() {
+            self.report(MouseKind::Release(button), event.position, event.modifiers);
+            return;
+        }
+        if std::mem::take(&mut self.selecting) {
+            // A click that selected nothing clears the selection.
+            if self.terminal.selection_text().is_none() {
+                self.terminal.clear_selection();
+            }
+            cx.notify();
+        }
+    }
+
+    fn scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let line_height = self
+            .layout
+            .get()
+            .map_or(px(17.), |layout| layout.line_height);
+        let lines = match event.delta {
+            ScrollDelta::Lines(lines) => lines.y,
+            ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / f32::from(line_height),
+        };
+        // Trackpads send many small deltas; carry the remainder between them.
+        self.scroll_remainder += lines;
+        let whole = self.scroll_remainder.trunc();
+        self.scroll_remainder -= whole;
+        let cell = self.cell_at(event.position);
+        if self
+            .terminal
+            .wheel(whole as i32, cell, Self::mods(event.modifiers))
+        {
+            cx.notify();
         }
     }
 }
@@ -148,6 +323,7 @@ struct Frame {
 impl Render for TerminalView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let terminal = self.terminal.clone();
+        let layout = self.layout.clone();
         let base_font = self.font.clone();
         let font_size = self.font_size;
         let stats = self.stats.clone();
@@ -170,6 +346,12 @@ impl Render for TerminalView {
                     cell_width: f32::from(cell_width).round() as u16,
                     cell_height: f32::from(line_height) as u16,
                 });
+
+                layout.set(Some(GridLayout {
+                    origin: bounds.origin,
+                    cell_width,
+                    line_height,
+                }));
 
                 let snapshot = terminal.snapshot();
                 let lines = snapshot
@@ -271,6 +453,14 @@ impl Render for TerminalView {
             .bg(rgb(palette::DEFAULT_BG))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
+            .on_scroll(cx.listener(Self::scroll_wheel))
             .child(grid)
     }
 }

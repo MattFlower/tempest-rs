@@ -98,3 +98,17 @@ Things the API docs do not make obvious, found while writing `tempest-hc`:
   viewer's emulator held before is replaced.
 - Tests start their own core under a scratch `XDG_STATE_HOME` in `/tmp`
   (socket paths must be short) and stop it at the end.
+
+## Phase 4 findings
+
+- Claude Code reports its own status through OSC 7501 (it shows up as
+  `app: claude-code`). `tempest-hook` reports as well, from the hooks, so
+  the two overlap. Both use the same words and the turn counter only moves
+  when an agent leaves `working`, so the overlap is harmless; the hooks are
+  still what carry the session id and transcript path.
+- A real Claude launched from the app reported `idle` at session start and
+  its session id arrived as the `tempest.session` label.
+- A core started from inside another Claude Code session inherits that
+  session's environment, and an agent launched in it then believes it is a
+  child session ("Transcript saving is off"). That is an artifact of
+  testing from within Claude Code, not of normal use.

@@ -41,9 +41,9 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `src/daemon/daemon.ts`, `main.ts`, `mode-tracker.ts`, `src/bun/pty-host.ts` (daemon side) | `crates/tempest-ptyd` | 3 | ported at `5f8899d0`, with integration tests against real daemons; **parked**, superseded by herdr-core |
 | `src/daemon/mcp-front-door.ts` | | 4 | dropped: a stdio MCP bridge replaces it |
 | `src/bun/pty-manager.ts`, `pty-daemon-client.ts`, `cli/sessions.ts` | `crates/tempest-hc`, `tempest-term::hosted`, `AppView` | 3 | in progress, reimplemented over herdr-core rather than ported (see `docs/herdr-core-spike.md`). Done: client, hosted terminals, reattach at launch, tabs for terminals that have none, views released when hidden, closing a tab ends its terminal, `sessionsOnQuit`. a program that ended while hidden shows its last screen and exit code, reconnecting after the core restarts. Not yet: the busy-session quit confirmation and quit menu items, `tempest sessions` (both with Phase 4's CLI and menus) |
-| `src/bun/session-manager.ts`, `session-id-lookup.ts`, `codex-session-watcher.ts` | | 4 | not started |
-| `src/bun/hooks/` | | 4 | not started |
-| `src/bun/attention/`, `native/macos-attention.m`, `sidebar/AttentionView.tsx` | | 4 | not started |
+| `src/bun/session-manager.ts`, `session-id-lookup.ts`, `codex-session-watcher.ts` | `tempest-core::agents`, `app_view/agents.rs` | 4 | in progress. Done: Claude command (resume, plan mode, model, effort, prompt), session-exists check, session id from hooks stored on the tab. Not yet: Pi, Codex, Antigravity, keychain env vars, MCP, batch commands, `TEMPEST_*` variables |
+| `src/bun/hooks/` | `crates/tempest-hook`, `tempest-core::agents` | 4 | in progress. Done: the hook helper (reports to herdr-core instead of a socket), Claude hook settings. Not yet: Codex and Antigravity hook configuration, the Pi extension, `tempest-channel` |
+| `src/bun/attention/`, `native/macos-attention.m`, `sidebar/AttentionView.tsx` | `app_view/agents.rs` | 4 | in progress. Done: activity dots on tabs and workspaces (needs input, done unseen, working, idle), with what the user has seen kept in herdr-core. Not yet: notifications, Dock badge, sound, mute, the Attention sidebar, next-waiting-agent |
 | `src/bun/mcp/` | | 4 | not started |
 | `src/bun/control/`, `src/cli/`, `terminal/AgentInboxBanner.tsx` | | 4 | not started |
 | `components/editor/`, `src/bun/editor/` | | 5 | not started |

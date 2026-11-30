@@ -12,6 +12,7 @@ mod agents;
 mod dialogs;
 mod files;
 mod find;
+mod history;
 mod vcs;
 
 use std::cell::RefCell;
@@ -60,6 +61,7 @@ const SCROLLBACK_LINES: usize = 200;
 pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "palette.toggle",
     "help.keymap",
+    "history",
     "palette.files",
     "find-in-files",
     "vcs-view",
@@ -299,6 +301,8 @@ pub struct AppView {
     jj_views: HashMap<String, Entity<crate::jj_view::JjView>>,
     /// Every agent's past sessions, for AI Context and the history viewer.
     history: crate::ai_context_view::History,
+    /// The Chat History view, shared by every history tab.
+    history_view: Option<Entity<crate::history_view::HistoryView>>,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
     /// The file tree of each workspace it has been shown for.
@@ -385,6 +389,7 @@ impl AppView {
             git_views: HashMap::new(),
             jj_views: HashMap::new(),
             history,
+            history_view: None,
             sidebar_mode: SidebarMode::Workspaces,
             file_trees: HashMap::new(),
             file_menu: None,
@@ -1238,25 +1243,8 @@ impl AppView {
     ) {
         match command_id {
             "palette.toggle" => self.toggle_palette(window, cx),
-            "help.keymap" => {
-                // One reference tab is enough: show it if it is already open.
-                let existing = self.current_tree().and_then(|(_, tree)| {
-                    tree.all_panes().into_iter().find_map(|pane| {
-                        let tab =
-                            pane.tabs.iter().find(|tab| tab.kind == PaneTabKind::KeymapHelp)?;
-                        Some((pane.id.clone(), tab.id.clone()))
-                    })
-                });
-                match existing {
-                    Some((pane_id, tab_id)) => self.select_tab(&pane_id, &tab_id, window, cx),
-                    None => {
-                        if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
-                            let tab = default_workspace_tab(Some(PaneTabKind::KeymapHelp));
-                            self.add_tab(&pane_id, tab, window, cx);
-                        }
-                    }
-                }
-            }
+            "help.keymap" => self.show_single_tab(PaneTabKind::KeymapHelp, window, cx),
+            "history" => self.show_single_tab(PaneTabKind::HistoryViewer, window, cx),
             "palette.files" => self.open_file_palette(None, window, cx),
             "find-in-files" => self.toggle_find(window, cx),
             "vcs-view" => self.toggle_vcs_view(window, cx),
@@ -2290,6 +2278,10 @@ impl AppView {
                 None => div().into_any_element(),
             },
             Some(tab) if tab.kind == PaneTabKind::KeymapHelp => self.render_keymap_help(),
+            Some(tab) if tab.kind == PaneTabKind::HistoryViewer => match &self.history_view {
+                Some(view) => view.clone().into_any_element(),
+                None => div().into_any_element(),
+            },
             Some(tab) => match self.terminal_for(tab, workspace_path, cx) {
                 Some(terminal) => terminal.into_any_element(),
                 None => div()
@@ -2375,6 +2367,7 @@ impl Render for AppView {
             self.select_tab(&pane_id, &tab_id, window, cx);
         }
         self.sync_editors(window, cx);
+        self.sync_history(window, cx);
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }

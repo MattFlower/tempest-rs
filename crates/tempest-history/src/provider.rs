@@ -141,6 +141,10 @@ pub trait HistoryProvider: Send {
 
     /// Scan again for new and changed sessions.
     fn refresh(&mut self);
+
+    /// What to give the agent to continue a session: Claude's session
+    /// id, Codex's, Antigravity's conversation id, Pi's session file.
+    fn resume_id(&self, session_file: &str) -> Option<String>;
 }
 
 /// Every provider there is, with messages routed to the one that owns a file.

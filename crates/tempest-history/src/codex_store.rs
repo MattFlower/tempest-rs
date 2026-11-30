@@ -380,6 +380,10 @@ impl HistoryProvider for CodexStore {
         self.cache.scan();
         let _ = self.cache.save();
     }
+
+    fn resume_id(&self, session_file: &str) -> Option<String> {
+        self.resolve_codex_session_id(session_file)
+    }
 }
 
 #[cfg(test)]

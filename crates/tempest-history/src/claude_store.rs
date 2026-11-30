@@ -229,6 +229,11 @@ impl HistoryProvider for ClaudeStore {
         // The cache is a convenience: failing to save it loses nothing.
         let _ = self.cache.save();
     }
+
+    fn resume_id(&self, session_file: &str) -> Option<String> {
+        let name = session_file.rsplit('/').next()?;
+        name.strip_suffix(".jsonl").filter(|id| !id.is_empty()).map(str::to_owned)
+    }
 }
 
 #[cfg(test)]

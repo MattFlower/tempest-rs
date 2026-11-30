@@ -10,6 +10,7 @@
 mod app_view;
 mod bench;
 mod editor_view;
+mod lsp;
 mod native;
 mod palette;
 mod terminal_view;
@@ -118,6 +119,10 @@ fn main() {
                 view.update(cx, |view, cx| view.run_command(id, window, cx));
             });
         });
-        cx.activate(true);
+        // Smoke tests run the app beside whatever the user is doing, and must
+        // not take the keyboard from them: TEMPEST_NO_ACTIVATE=1.
+        if std::env::var_os("TEMPEST_NO_ACTIVATE").is_none() {
+            cx.activate(true);
+        }
     });
 }

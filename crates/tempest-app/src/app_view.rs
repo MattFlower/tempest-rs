@@ -41,6 +41,7 @@ use tempest_term::osc::ProgressState;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
 
 use crate::editor_view::{EditorView, EditorViewEvent};
+use crate::lsp::{LspContext, LspNotice};
 use crate::palette::Palette;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
@@ -268,6 +269,10 @@ pub struct AppView {
     progress: HashMap<String, (ProgressState, u8)>,
     /// Move keyboard focus to the current tab on the next render.
     refocus: bool,
+    /// The language servers, once the settings are loaded.
+    lsp: Option<tempest_lsp::registry::Registry>,
+    /// Each server's state as last reported, by server id.
+    lsp_states: BTreeMap<String, tempest_lsp::registry::ServerState>,
     /// The built-in editors of open editor tabs, by tab id.
     editors: HashMap<String, Entity<EditorView>>,
     /// Each workspace's files as last listed, for "Go to File".
@@ -344,6 +349,8 @@ impl AppView {
             closed_terminals: Vec::new(),
             progress: HashMap::new(),
             refocus: false,
+            lsp: None,
+            lsp_states: BTreeMap::new(),
             editors: HashMap::new(),
             file_lists: HashMap::new(),
             quitting: false,
@@ -363,6 +370,7 @@ impl AppView {
         self.running = running;
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
+        self.start_lsp(cx);
         self.scrollback_store = Some(scrollback_store);
         self.saved_scrollback = scrollback;
         self.keybinding_overrides = manager.config().keybindings.clone();
@@ -433,6 +441,10 @@ impl AppView {
 
         // On quit, write the layout and every terminal's contents before exiting.
         cx.on_app_quit(|this, cx| {
+            // Language servers are children of this process; do not leave them.
+            if let Some(lsp) = this.lsp.clone() {
+                lsp.stop_all();
+            }
             let session = this.session.as_mut().and_then(SessionStateStore::take_pending_write);
             let scrollback = this.scrollback_job(cx);
             // With "keep", hosted terminals simply run on in herdr-core.
@@ -1368,6 +1380,73 @@ impl AppView {
         self.add_tab(&pane_id, tab, window, cx);
     }
 
+    /// How an editor in the current workspace reaches language servers:
+    /// nothing if they are switched off, globally or for the repository.
+    fn lsp_context(&self) -> Option<LspContext> {
+        let workspace_path = self.selected.clone()?;
+        if self.config.lsp_disabled == Some(true) {
+            return None;
+        }
+        let workspace = self
+            .workspaces
+            .values()
+            .flatten()
+            .find(|workspace| workspace.path == workspace_path)?;
+        let disabled = self.manager.as_ref().is_some_and(|manager| {
+            manager.lock().repo_settings(&workspace.repo_path).disable_lsp == Some(true)
+        });
+        if disabled {
+            return None;
+        }
+        Some(LspContext { registry: self.lsp.clone()?, workspace_path })
+    }
+
+    /// Start the language server registry and follow what it reports.
+    fn start_lsp(&mut self, cx: &mut Context<Self>) {
+        let (notices, mut heard) = futures::channel::mpsc::unbounded();
+        let search_path = PathResolver::default().search_path().to_owned();
+        let installer = tempest_lsp::install::Installer::new(
+            self.paths.root().join("lsp"),
+            search_path.clone(),
+        );
+        self.lsp = Some(tempest_lsp::registry::Registry::new(
+            tempest_lsp::recipes::RECIPES,
+            installer,
+            search_path,
+            Box::new(crate::lsp::Notices(notices)),
+        ));
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            while let Some(notice) = heard.next().await {
+                let alive = this.update(cx, |this, cx| match notice {
+                    LspNotice::State(state) => {
+                        if state.status == tempest_lsp::server::Status::Stopped {
+                            this.lsp_states.remove(&state.id);
+                        } else {
+                            this.lsp_states.insert(state.id.clone(), state);
+                        }
+                        cx.notify();
+                    }
+                    LspNotice::Diagnostics { uri, diagnostics } => {
+                        let editor = this
+                            .editors
+                            .values()
+                            .find(|editor| editor.read(cx).uri() == Some(uri.as_str()))
+                            .cloned();
+                        if let Some(editor) = editor {
+                            editor
+                                .update(cx, |editor, cx| editor.set_diagnostics(&diagnostics, cx));
+                        }
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Make sure every editor tab on screen has its editor, and let go of
     /// those whose tabs have closed.
     fn sync_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1395,9 +1474,18 @@ impl AppView {
                 continue;
             };
             let line = tab.editor_line_number;
-            let editor = cx.new(|cx| EditorView::new(PathBuf::from(path), line, window, cx));
-            // The tab's label shows whether there are unsaved changes.
-            cx.subscribe(&editor, |_, _, _: &EditorViewEvent, cx| cx.notify()).detach();
+            let lsp = self.lsp_context();
+            let editor = cx.new(|cx| EditorView::new(PathBuf::from(path), line, lsp, window, cx));
+            cx.subscribe_in(&editor, window, |this, _, event: &EditorViewEvent, window, cx| {
+                match event {
+                    // The tab's label shows whether there are unsaved changes.
+                    EditorViewEvent::DirtyChanged => cx.notify(),
+                    EditorViewEvent::OpenFile { path, line } => {
+                        this.open_file(&path.clone(), Some(*line), window, cx)
+                    }
+                }
+            })
+            .detach();
             self.editors.insert(tab.id, editor);
             self.refocus = true;
         }

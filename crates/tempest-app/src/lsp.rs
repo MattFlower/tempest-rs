@@ -1,0 +1,304 @@
+//! Language servers in the editor: keeping a server told about a file as
+//! it is edited, and asking it for hovers, definitions and completions.
+//!
+//! `tempest-lsp` does the talking; this adapts it to the editor
+//! component's provider traits. Requests block, so each runs on the
+//! background executor.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+use gpui_kit::component::input::{
+    CompletionProvider, DefinitionProvider, HoverProvider, Rope, RopeExt,
+};
+use gpui_kit::{App, Task, Window};
+use lsp_types::{CompletionContext, CompletionResponse, Hover, Location, LocationLink};
+use serde_json::{Value, json};
+use tempest_lsp::registry::{Registry, RegistryEvents, ServerState};
+
+/// What the language servers report, on its way to the main thread.
+pub enum LspNotice {
+    State(ServerState),
+    Diagnostics { uri: String, diagnostics: Value },
+}
+
+/// Passes the registry's reports, which arrive on its threads, into a
+/// channel the main view reads.
+pub struct Notices(pub futures::channel::mpsc::UnboundedSender<LspNotice>);
+
+impl RegistryEvents for Notices {
+    fn state(&self, state: ServerState) {
+        let _ = self.0.unbounded_send(LspNotice::State(state));
+    }
+
+    fn diagnostics(&self, uri: String, diagnostics: Value) {
+        let _ = self.0.unbounded_send(LspNotice::Diagnostics { uri, diagnostics });
+    }
+}
+
+/// What an editor needs to reach its file's language server.
+#[derive(Clone)]
+pub struct LspContext {
+    pub registry: Registry,
+    pub workspace_path: String,
+}
+
+/// How long a hover or definition may take before it is given up on.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One open file's link to its language server.
+pub struct DocumentSync {
+    registry: Registry,
+    workspace_path: String,
+    pub uri: String,
+    language_id: String,
+    version: Cell<i64>,
+    /// The editor's text has changed since the server was last told.
+    stale: Cell<bool>,
+}
+
+/// The `file://` URI of a path, as language servers name documents.
+pub fn file_uri(path: &str) -> String {
+    let mut uri = String::from("file://");
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                uri.push(byte as char)
+            }
+            other => uri.push_str(&format!("%{other:02X}")),
+        }
+    }
+    uri
+}
+
+/// The path a `file://` URI names, if it is one.
+pub fn uri_path(uri: &str) -> Option<String> {
+    let encoded = uri.strip_prefix("file://")?;
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let mut rest = encoded.as_bytes();
+    while let [first, tail @ ..] = rest {
+        if *first == b'%'
+            && let Some(hex) = tail.get(..2).and_then(|hex| std::str::from_utf8(hex).ok())
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            bytes.push(byte);
+            rest = &tail[2..];
+        } else {
+            bytes.push(*first);
+            rest = tail;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+impl DocumentSync {
+    /// Tell the language's server the file is open, starting the server
+    /// if need be. `None` when no server is known for the language.
+    pub fn open(
+        registry: Registry,
+        workspace_path: &str,
+        path: &str,
+        language_id: &str,
+        text: &str,
+    ) -> Option<Rc<DocumentSync>> {
+        let uri = file_uri(path);
+        if !registry.did_open(workspace_path, &uri, language_id, 1, text) {
+            return None;
+        }
+        Some(Rc::new(DocumentSync {
+            registry,
+            workspace_path: workspace_path.to_owned(),
+            uri,
+            language_id: language_id.to_owned(),
+            version: Cell::new(1),
+            stale: Cell::new(false),
+        }))
+    }
+
+    /// The text changed; the server is told at the next [`Self::flush`].
+    pub fn mark_changed(&self) {
+        self.stale.set(true);
+    }
+
+    /// Send the text to the server if it has changed since the last time.
+    /// The whole text goes each time, as in Tempest 2.
+    pub fn flush(&self, text: &str) {
+        if !self.stale.replace(false) {
+            return;
+        }
+        let version = self.version.get() + 1;
+        self.version.set(version);
+        self.registry.did_change(&self.workspace_path, &self.uri, &self.language_id, version, text);
+    }
+
+    /// The text was replaced wholesale (reloaded from disk).
+    pub fn replaced(&self, text: &str) {
+        self.stale.set(true);
+        self.flush(text);
+    }
+
+    /// Ask the server about a position, on a background thread.
+    fn request(
+        &self,
+        method: &'static str,
+        text: &Rope,
+        offset: usize,
+        extra: Value,
+        cx: &mut App,
+    ) -> Task<Result<Value>> {
+        // The answer must be about the text as it is now.
+        if self.stale.get() {
+            self.flush(&text.to_string());
+        }
+        let position = text.offset_to_position(offset);
+        let mut params = json!({
+            "textDocument": { "uri": self.uri },
+            "position": { "line": position.line, "character": position.character },
+        });
+        if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+            params.extend(extra.clone());
+        }
+        let (registry, workspace, language) =
+            (self.registry.clone(), self.workspace_path.clone(), self.language_id.clone());
+        cx.background_executor().spawn(async move {
+            match registry.request(&workspace, &language, method, params, REQUEST_TIMEOUT) {
+                // No server, or not ready yet: nothing to show.
+                None => Ok(Value::Null),
+                Some(answer) => answer.map_err(|error| anyhow!("{method}: {error}")),
+            }
+        })
+    }
+}
+
+impl Drop for DocumentSync {
+    fn drop(&mut self) {
+        self.registry.did_close(&self.workspace_path, &self.uri, &self.language_id);
+    }
+}
+
+/// `textDocument/definition` answers with one location, several, or links.
+/// The editor wants links.
+pub fn definition_links(answer: Value) -> Vec<LocationLink> {
+    let items = match answer {
+        Value::Null => return Vec::new(),
+        Value::Array(items) => items,
+        single => vec![single],
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            if item.get("targetUri").is_some() {
+                return serde_json::from_value::<LocationLink>(item).ok();
+            }
+            let location = serde_json::from_value::<Location>(item).ok()?;
+            Some(LocationLink {
+                origin_selection_range: None,
+                target_uri: location.uri,
+                target_range: location.range,
+                target_selection_range: location.range,
+            })
+        })
+        .collect()
+}
+
+/// The editor's providers, backed by a document's language server.
+pub struct Provider(pub Rc<DocumentSync>);
+
+impl HoverProvider for Provider {
+    fn hover(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Option<Hover>>> {
+        let answer = self.0.request("textDocument/hover", text, offset, Value::Null, cx);
+        cx.background_executor().spawn(async move {
+            // A hover the editor cannot read is no hover, not an error.
+            Ok(serde_json::from_value::<Option<Hover>>(answer.await?).unwrap_or(None))
+        })
+    }
+}
+
+impl DefinitionProvider for Provider {
+    fn definitions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<LocationLink>>> {
+        let answer = self.0.request("textDocument/definition", text, offset, Value::Null, cx);
+        cx.background_executor().spawn(async move { Ok(definition_links(answer.await?)) })
+    }
+}
+
+impl CompletionProvider for Provider {
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        trigger: CompletionContext,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<CompletionResponse>> {
+        let context = serde_json::to_value(&trigger).unwrap_or(Value::Null);
+        let answer = self.0.request(
+            "textDocument/completion",
+            text,
+            offset,
+            json!({ "context": context }),
+            cx,
+        );
+        cx.background_executor().spawn(async move {
+            let answer = answer.await?;
+            Ok(serde_json::from_value::<Option<CompletionResponse>>(answer)
+                .ok()
+                .flatten()
+                .unwrap_or(CompletionResponse::Array(Vec::new())))
+        })
+    }
+
+    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
+        // After a word character, or one of the usual member separators.
+        new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_and_uris_convert_both_ways() {
+        assert_eq!(file_uri("/ws/app/src/main.rs"), "file:///ws/app/src/main.rs");
+        assert_eq!(file_uri("/My Code/a+b/é.rs"), "file:///My%20Code/a%2Bb/%C3%A9.rs");
+        for path in ["/ws/app/src/main.rs", "/My Code/a+b/é.rs", "/100%/x"] {
+            assert_eq!(uri_path(&file_uri(path)).as_deref(), Some(path));
+        }
+        assert_eq!(uri_path("https://example.com/x"), None);
+        assert_eq!(
+            uri_path("file:///plain/%zz").as_deref(),
+            Some("/plain/%zz"),
+            "a stray % is kept"
+        );
+    }
+
+    #[test]
+    fn definitions_come_as_one_location_several_or_links() {
+        let range =
+            json!({ "start": { "line": 1, "character": 2 }, "end": { "line": 1, "character": 5 } });
+        let location = json!({ "uri": "file:///a.rs", "range": range });
+        assert!(definition_links(Value::Null).is_empty());
+        let one = definition_links(location.clone());
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].target_uri.as_str(), "file:///a.rs");
+        assert_eq!(one[0].target_selection_range.start.character, 2);
+        assert_eq!(definition_links(json!([location, location])).len(), 2);
+        let link = json!({ "targetUri": "file:///b.rs", "targetRange": range, "targetSelectionRange": range });
+        assert_eq!(definition_links(json!([link]))[0].target_uri.as_str(), "file:///b.rs");
+        assert!(definition_links(json!([{ "nonsense": true }])).is_empty());
+    }
+}

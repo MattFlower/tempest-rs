@@ -2,6 +2,7 @@
 //! small changes. Reading and writing the file happen off the main thread.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position};
@@ -12,6 +13,9 @@ use gpui_kit::{
 use tempest_core::config::write_atomic;
 use tempest_core::files::{infer_language, is_text};
 
+use serde_json::Value;
+
+use crate::lsp::{DocumentSync, LspContext, Provider, uri_path};
 use crate::theme;
 
 /// Files larger than this are not opened: the editor holds the whole text.
@@ -20,6 +24,8 @@ const MAX_BYTES: u64 = 20 * 1024 * 1024;
 pub enum EditorViewEvent {
     /// The file gained or lost unsaved changes.
     DirtyChanged,
+    /// Go to Definition led to another file.
+    OpenFile { path: String, line: u32 },
 }
 
 enum Content {
@@ -38,6 +44,12 @@ pub struct EditorView {
     disk: Option<SystemTime>,
     /// The file changed on disk while there were unsaved changes here.
     changed_on_disk: bool,
+    /// How to reach the file's language server, if servers are in use.
+    lsp: Option<LspContext>,
+    /// The link to that server, once the file is open and has one.
+    sync: Option<Rc<DocumentSync>>,
+    /// A change is waiting to be sent to the server.
+    sync_scheduled: bool,
     focus: FocusHandle,
     _changes: Option<Subscription>,
 }
@@ -63,6 +75,9 @@ fn modified(path: &PathBuf) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
 }
 
+/// How long after a change the language server is told of it.
+const SYNC_DELAY: Duration = Duration::from_millis(150);
+
 /// How often an open file is checked for changes made elsewhere: an agent
 /// in the next pane, usually.
 const DISK_CHECK: Duration = Duration::from_secs(1);
@@ -84,6 +99,7 @@ impl EditorView {
     pub fn new(
         path: PathBuf,
         line: Option<u32>,
+        lsp: Option<LspContext>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -122,6 +138,9 @@ impl EditorView {
             save_error: None,
             disk: None,
             changed_on_disk: false,
+            lsp,
+            sync: None,
+            sync_scheduled: false,
             focus: cx.focus_handle(),
             _changes: None,
         }
@@ -142,7 +161,17 @@ impl EditorView {
                 return;
             }
         };
-        let language = highlighter_language(&self.path.to_string_lossy());
+        let path = self.path.to_string_lossy().into_owned();
+        self.sync = self.lsp.as_ref().and_then(|lsp| {
+            DocumentSync::open(
+                lsp.registry.clone(),
+                &lsp.workspace_path,
+                &path,
+                infer_language(&path),
+                &text,
+            )
+        });
+        let language = highlighter_language(&path);
         let had_focus = self.focus.is_focused(window);
         let state = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -152,12 +181,41 @@ impl EditorView {
                 .default_value(text)
         });
         self._changes = Some(cx.subscribe(&state, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) && !this.dirty {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            this.schedule_sync(cx);
+            if !this.dirty {
                 this.dirty = true;
                 cx.emit(EditorViewEvent::DirtyChanged);
                 cx.notify();
             }
         }));
+        if let Some(sync) = &self.sync {
+            let provider = Rc::new(Provider(sync.clone()));
+            let own_uri = sync.uri.clone();
+            let view = cx.weak_entity();
+            state.update(cx, |state, _| {
+                let lsp = state.lsp_mut();
+                lsp.hover_provider = Some(provider.clone());
+                lsp.definition_provider = Some(provider.clone());
+                lsp.completion_provider = Some(provider);
+                // A definition in another file opens that file; one in this
+                // file is left to the editor, which jumps to it.
+                lsp.show_document = Some(Rc::new(move |params, _, cx| {
+                    let uri = params.uri.as_str();
+                    if uri == own_uri {
+                        return false;
+                    }
+                    let Some(path) = uri_path(uri) else {
+                        return false;
+                    };
+                    let line = params.selection.map_or(1, |range| range.start.line + 1);
+                    view.update(cx, |_, cx| cx.emit(EditorViewEvent::OpenFile { path, line }))
+                        .is_ok()
+                }));
+            });
+        }
         state.update(cx, |state, cx| {
             if let Some(line) = line.filter(|line| *line > 0) {
                 state.set_cursor_position(Position::new(line - 1, 0), window, cx);
@@ -167,6 +225,54 @@ impl EditorView {
         });
         self.content = Content::Ready(state);
         cx.notify();
+    }
+
+    /// Tell the language server about the change shortly, so a burst of
+    /// typing sends the text once rather than on every key.
+    fn schedule_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(sync) = &self.sync else {
+            return;
+        };
+        sync.mark_changed();
+        if std::mem::replace(&mut self.sync_scheduled, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SYNC_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_scheduled = false;
+                if let (Some(sync), Content::Ready(state)) = (&this.sync, &this.content) {
+                    sync.flush(&state.read(cx).value());
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The `file://` URI the language server knows this file by.
+    pub fn uri(&self) -> Option<&str> {
+        self.sync.as_ref().map(|sync| sync.uri.as_str())
+    }
+
+    /// Show what the language server found wrong with the file.
+    pub fn set_diagnostics(&mut self, diagnostics: &Value, cx: &mut Context<Self>) {
+        let Content::Ready(state) = &self.content else {
+            return;
+        };
+        state.update(cx, |state, cx| {
+            let text = state.text().clone();
+            if let Some(set) = state.diagnostics_mut() {
+                set.reset(&text);
+                for diagnostic in diagnostics.as_array().into_iter().flatten() {
+                    if let Ok(diagnostic) =
+                        serde_json::from_value::<lsp_types::Diagnostic>(diagnostic.clone())
+                    {
+                        set.push(diagnostic);
+                    }
+                }
+            }
+            cx.notify();
+        });
     }
 
     /// The file's write time was looked up. If it moved, show the new
@@ -205,6 +311,9 @@ impl EditorView {
                     }
                     let cursor = state.cursor_position();
                     let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
+                    if let Some(sync) = &this.sync {
+                        sync.replaced(&text);
+                    }
                     state.set_value(text, window, cx);
                     // Restoring the cursor takes focus; only keep it if it was here.
                     if focused {

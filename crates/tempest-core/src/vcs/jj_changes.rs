@@ -76,6 +76,33 @@ const LOG_TEMPLATE: &str = concat!(
 /// to where it left trunk.
 pub const DEFAULT_REVSET: &str = "heads(::@ & ::trunk())..@";
 
+/// The revset behind "Recent Revisions".
+pub const RECENT_REVSET: &str = "present(@) | ancestors(immutable_heads().., 2) | trunk()";
+
+/// Split a revset of the form `A..B` into its two ends, so that the
+/// range's combined changes can be shown. `B` defaults to `@`. `None`
+/// when the revset is not such a range (`::` and `...` are other things).
+pub fn parse_revset_bounds(revset: &str) -> Option<(String, String)> {
+    let trimmed = revset.trim();
+    let bytes = trimmed.as_bytes();
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'.' && bytes[index + 1] == b'.' {
+            if bytes.get(index + 2) == Some(&b'.') {
+                index += 3;
+                continue;
+            }
+            let from = trimmed[..index].trim();
+            let to = trimmed[index + 2..].trim();
+            if !from.is_empty() {
+                return Some((from.to_owned(), if to.is_empty() { "@" } else { to }.to_owned()));
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
 const BOOKMARK_TEMPLATE: &str =
     r#"name ++ "\x00" ++ if(remote, remote, "") ++ "\x00" ++ if(tracked, "true", "false") ++ "\n""#;
 
@@ -235,6 +262,12 @@ impl<'a> JjChanges<'a> {
             .map(|list| parse_workspace_list(&list))
             .unwrap_or_default();
         Ok(parse_log(&output, &workspaces))
+    }
+
+    /// A revision's whole description, not just its first line.
+    pub fn description(&self, revision: &str) -> Result<String, VcsError> {
+        self.run(&["log", "--no-graph", "--color=never", "-r", revision, "-T", "description"])
+            .map(|text| text.trim_end().to_owned())
     }
 
     /// Start a new change on top of the given revisions (or of this one).
@@ -455,6 +488,22 @@ mod tests {
     }
 
     #[test]
+    fn range_revsets_are_split_into_their_ends() {
+        let bounds = |revset: &str| parse_revset_bounds(revset);
+        let pair = |from: &str, to: &str| Some((from.to_owned(), to.to_owned()));
+        assert_eq!(bounds(DEFAULT_REVSET), pair("heads(::@ & ::trunk())", "@"));
+        assert_eq!(bounds(" main..feature "), pair("main", "feature"));
+        assert_eq!(bounds("trunk().."), pair("trunk()", "@"));
+        assert_eq!(bounds("::@"), None);
+        assert_eq!(bounds("a...b"), None);
+        assert_eq!(bounds("..@"), None);
+        assert_eq!(
+            bounds(RECENT_REVSET),
+            pair("present(@) | ancestors(immutable_heads()", ", 2) | trunk()")
+        );
+    }
+
+    #[test]
     fn summaries_workspaces_and_bookmarks_are_parsed() {
         let files =
             parse_changed_files("M src/a.rs\nA new file.rs\nD gone.rs\nR {old => new}.rs\n\n");
@@ -526,7 +575,8 @@ mod tests {
         let changes = JjChanges::new(&tool, root);
 
         std::fs::write(root.join("a.txt"), "one\n").unwrap();
-        changes.describe("@", "First change").unwrap();
+        changes.describe("@", "First change\n\nWith a body.").unwrap();
+        assert_eq!(changes.description("@").unwrap(), "First change\n\nWith a body.");
         changes.new_change(&[]).unwrap();
         std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
         std::fs::write(root.join("b.txt"), "new\n").unwrap();

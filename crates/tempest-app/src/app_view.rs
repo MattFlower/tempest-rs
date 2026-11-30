@@ -296,6 +296,7 @@ pub struct AppView {
     /// The workspaces showing their VCS view in place of their panes.
     vcs_mode: HashSet<String>,
     git_views: HashMap<String, Entity<crate::vcs_view::GitView>>,
+    jj_views: HashMap<String, Entity<crate::jj_view::JjView>>,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
     /// The file tree of each workspace it has been shown for.
@@ -379,6 +380,7 @@ impl AppView {
             find: None,
             vcs_mode: HashSet::new(),
             git_views: HashMap::new(),
+            jj_views: HashMap::new(),
             sidebar_mode: SidebarMode::Workspaces,
             file_trees: HashMap::new(),
             file_menu: None,

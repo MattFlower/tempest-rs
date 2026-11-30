@@ -40,14 +40,44 @@ enum BranchOp {
     Rebase,
 }
 
-struct ShownDiff {
-    path: String,
+pub(crate) struct ShownDiff {
+    pub path: String,
     rows: Rc<Vec<Row>>,
     pairs: Rc<Vec<(Option<Row>, Option<Row>)>>,
-    added: usize,
-    removed: usize,
+    pub added: usize,
+    pub removed: usize,
     /// Neither side could be read as text, or both are empty.
     empty: bool,
+}
+
+/// A diff laid out off the main thread, ready to be shown.
+pub(crate) struct DiffParts {
+    path: String,
+    rows: Vec<Row>,
+    pairs: Vec<(Option<Row>, Option<Row>)>,
+    empty: bool,
+}
+
+/// Lay out the two sides of a file. This is the slow part; run it in the background.
+pub(crate) fn lay_out(sides: FileDiff) -> DiffParts {
+    let rows = diff::unified(&sides.original_content, &sides.modified_content, diff::CONTEXT);
+    let pairs = diff::side_by_side(&rows);
+    let empty = sides.original_content.is_empty() && sides.modified_content.is_empty();
+    DiffParts { path: sides.file_path, rows, pairs, empty }
+}
+
+impl From<DiffParts> for ShownDiff {
+    fn from(parts: DiffParts) -> Self {
+        let (added, removed) = diff::totals(&parts.rows);
+        Self {
+            path: parts.path,
+            rows: Rc::new(parts.rows),
+            pairs: Rc::new(parts.pairs),
+            added,
+            removed,
+            empty: parts.empty,
+        }
+    }
 }
 
 pub struct GitView {
@@ -297,29 +327,15 @@ impl GitView {
         self.run(
             cx,
             move |git| {
-                let sides: FileDiff = match scope {
+                lay_out(match scope {
                     DiffScope::CurrentChange => git.file_diff(&path, staged),
                     _ => git.scoped_file_diff(scope, &path, commit.as_deref()),
-                };
-                let rows =
-                    diff::unified(&sides.original_content, &sides.modified_content, diff::CONTEXT);
-                let pairs = diff::side_by_side(&rows);
-                let empty = sides.original_content.is_empty() && sides.modified_content.is_empty();
-                (path, rows, pairs, empty)
+                })
             },
-            move |this, (path, rows, pairs, empty), _| {
-                if this.diff_request != request {
-                    return;
+            move |this, parts, _| {
+                if this.diff_request == request {
+                    this.diff = Some(parts.into());
                 }
-                let (added, removed) = diff::totals(&rows);
-                this.diff = Some(ShownDiff {
-                    path,
-                    rows: Rc::new(rows),
-                    pairs: Rc::new(pairs),
-                    added,
-                    removed,
-                    empty,
-                });
             },
         );
     }
@@ -489,26 +505,10 @@ impl GitView {
 
     // --- Rendering ---
 
-    fn button(
-        id: impl Into<SharedString>,
-        label: impl Into<SharedString>,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        div()
-            .id(id.into())
-            .px_2()
-            .py_0p5()
-            .rounded_sm()
-            .cursor_pointer()
-            .text_size(px(12.))
-            .text_color(theme::subtext())
-            .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
-            .child(label.into())
-    }
-
     fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let scope = |id: &'static str, label: &'static str, scope: DiffScope| {
             let on = self.scope == scope;
-            Self::button(id, label)
+            button(id, label)
                 .when(on, |button| button.bg(theme::surface1()).text_color(theme::text()))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope, cx)))
         };
@@ -542,83 +542,36 @@ impl GitView {
             .children(self.busy.map(|busy| {
                 div().px_2().text_size(px(12.)).text_color(theme::overlay()).child(busy)
             }))
-            .child(Self::button("git-fetch", "Fetch").on_click(cx.listener(|this, _, _, cx| {
+            .child(button("git-fetch", "Fetch").on_click(cx.listener(|this, _, _, cx| {
                 this.branch_op("Fetching…", "Fetched", cx, |git| git.fetch_all())
             })))
-            .child(Self::button("git-pull", "Pull").on_click(cx.listener(|this, _, _, cx| {
+            .child(button("git-pull", "Pull").on_click(cx.listener(|this, _, _, cx| {
                 this.branch_op("Pulling…", "Pulled", cx, |git| git.pull())
             })))
-            .child(Self::button("git-push", "Push").on_click(cx.listener(|this, _, _, cx| {
+            .child(button("git-push", "Push").on_click(cx.listener(|this, _, _, cx| {
                 this.branch_op("Pushing…", "Pushed", cx, |git| git.push())
             })))
             .child(
-                Self::button("git-merge", "Merge…")
+                button("git-merge", "Merge…")
                     .on_click(cx.listener(|this, _, _, cx| this.open_picker(BranchOp::Merge, cx))),
             )
             .child(
-                Self::button("git-rebase", "Rebase…")
+                button("git-rebase", "Rebase…")
                     .on_click(cx.listener(|this, _, _, cx| this.open_picker(BranchOp::Rebase, cx))),
             )
             .child(div().w(px(1.)).h(px(16.)).mx_1().bg(theme::surface1()))
             .child(
-                Self::button("diff-layout", if self.side_by_side { "Unified" } else { "Split" })
+                button("diff-layout", if self.side_by_side { "Unified" } else { "Split" })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.side_by_side = !this.side_by_side;
                         cx.notify();
                     })),
             )
             .child(
-                Self::button("git-refresh", "Refresh")
+                button("git-refresh", "Refresh")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
             .into_any_element()
-    }
-
-    fn section(title: String) -> gpui_kit::Div {
-        div()
-            .px_3()
-            .pt_2()
-            .pb_1()
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_size(px(11.))
-            .text_color(theme::overlay())
-            .child(title)
-    }
-
-    /// One file in a list: its change, its name, and the directory it is in.
-    fn file_row(
-        id: String,
-        path: &str,
-        change: ChangeType,
-        selected: bool,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let (name, dir) = split_path(path);
-        let (mark, color) = change_mark(change);
-        div()
-            .id(SharedString::from(id))
-            .mx_1()
-            .px_2()
-            .h(px(24.))
-            .flex()
-            .items_center()
-            .gap_2()
-            .rounded_sm()
-            .cursor_pointer()
-            .text_size(px(12.))
-            .when(selected, |row| row.bg(theme::surface1()))
-            .hover(|style| style.bg(theme::surface0()))
-            .child(div().w(px(10.)).flex_none().text_color(color).child(mark))
-            .child(div().flex_none().max_w(px(180.)).truncate().child(name.to_owned()))
-            .child(
-                div()
-                    .flex_1()
-                    .truncate()
-                    .text_size(px(11.))
-                    .text_color(theme::overlay())
-                    .child(dir.to_owned()),
-            )
     }
 
     fn render_working_files(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -643,7 +596,7 @@ impl GitView {
                 continue;
             }
             let title = format!("{} ({})", if staged { "STAGED" } else { "CHANGES" }, files.len());
-            let all = Self::button(
+            let all = button(
                 if staged { "unstage-all" } else { "stage-all" },
                 if staged { "Unstage All" } else { "Stage All" },
             )
@@ -653,14 +606,14 @@ impl GitView {
                     move |git| if staged { git.unstage_all() } else { git.stage_all() },
                 )
             }));
-            list = list.child(Self::section(title).child(all));
+            list = list.child(section(title).child(all));
             for file in files {
                 let selected = self.selected.as_ref() == Some(&(file.path.clone(), staged));
                 let id = format!("{}-{}", if staged { "staged" } else { "change" }, file.path);
                 let (select, toggle, revert, open) =
                     (file.path.clone(), file.path.clone(), file.path.clone(), file.path.clone());
                 list = list.child(
-                    Self::file_row(id.clone(), &file.path, file.change_type, selected)
+                    file_row(id.clone(), &file.path, file.change_type, selected)
                         .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
                             if event.click_count() > 1 {
                                 let full = this.workspace.join(&open);
@@ -819,7 +772,7 @@ impl GitView {
             column = column.child(commits);
         }
         let mut files = div().id("git-scoped-files").flex_1().overflow_y_scroll();
-        files = files.child(Self::section(self.summary.clone()));
+        files = files.child(section(self.summary.clone()));
         if self.scoped.is_empty() {
             files = files.child(
                 div().p_3().text_size(px(12.)).text_color(theme::overlay()).child("No files"),
@@ -829,74 +782,15 @@ impl GitView {
             let path = file.path.clone();
             let selected = self.scoped_selected.as_ref() == Some(&file.path);
             files = files.child(
-                Self::file_row(
-                    format!("scoped-{}", file.path),
-                    &file.path,
-                    file.change_type,
-                    selected,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.scoped_selected = Some(path.clone());
-                    this.load_diff(cx);
-                    cx.notify();
-                })),
+                file_row(format!("scoped-{}", file.path), &file.path, file.change_type, selected)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.scoped_selected = Some(path.clone());
+                        this.load_diff(cx);
+                        cx.notify();
+                    })),
             );
         }
         column.child(files).into_any_element()
-    }
-
-    fn render_diff(&self) -> AnyElement {
-        let message = |text: &'static str| {
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.))
-                .text_color(theme::overlay())
-                .child(text)
-                .into_any_element()
-        };
-        let Some(shown) = &self.diff else {
-            return message("Select a file to see its changes");
-        };
-        let header = div()
-            .h(px(28.))
-            .flex_none()
-            .px_3()
-            .flex()
-            .items_center()
-            .gap_3()
-            .border_b_1()
-            .border_color(theme::surface0())
-            .text_size(px(12.))
-            .child(div().truncate().child(shown.path.clone()))
-            .child(div().text_color(theme::green()).child(format!("+{}", shown.added)))
-            .child(div().text_color(theme::red()).child(format!("−{}", shown.removed)));
-        let body: AnyElement = if shown.rows.is_empty() {
-            message(if shown.empty { "Nothing to show for this file" } else { "No differences" })
-        } else if self.side_by_side {
-            let pairs = shown.pairs.clone();
-            uniform_list("diff-split", pairs.len(), move |range, _, _| {
-                range.map(|index| split_row(&pairs[index])).collect::<Vec<_>>()
-            })
-            .size_full()
-            .into_any_element()
-        } else {
-            let rows = shown.rows.clone();
-            uniform_list("diff-unified", rows.len(), move |range, _, _| {
-                range.map(|index| unified_row(&rows[index])).collect::<Vec<_>>()
-            })
-            .size_full()
-            .into_any_element()
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(div().flex_1().overflow_hidden().font_family("Menlo").child(body))
-            .into_any_element()
     }
 
     fn render_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -921,7 +815,7 @@ impl GitView {
             .bg(theme::surface0())
             .shadow_xl()
             .occlude()
-            .child(Self::section(title.to_uppercase()));
+            .child(section(title.to_uppercase()));
         for branch in branches.branches.iter().filter(|branch| !branch.is_current) {
             let name = branch.name.clone();
             list = list.child(
@@ -955,6 +849,124 @@ impl GitView {
         }
         Some(list.into_any_element())
     }
+}
+
+pub(crate) fn button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id.into())
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(theme::subtext())
+        .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
+        .child(label.into())
+}
+
+pub(crate) fn section(title: String) -> gpui_kit::Div {
+    div()
+        .px_3()
+        .pt_2()
+        .pb_1()
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_size(px(11.))
+        .text_color(theme::overlay())
+        .child(title)
+}
+
+/// One file in a list: its change, its name, and the directory it is in.
+pub(crate) fn file_row(
+    id: String,
+    path: &str,
+    change: ChangeType,
+    selected: bool,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let (name, dir) = split_path(path);
+    let (mark, color) = change_mark(change);
+    div()
+        .id(SharedString::from(id))
+        .mx_1()
+        .px_2()
+        .h(px(24.))
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .when(selected, |row| row.bg(theme::surface1()))
+        .hover(|style| style.bg(theme::surface0()))
+        .child(div().w(px(10.)).flex_none().text_color(color).child(mark))
+        .child(div().flex_none().max_w(px(180.)).truncate().child(name.to_owned()))
+        .child(
+            div()
+                .flex_1()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(theme::overlay())
+                .child(dir.to_owned()),
+        )
+}
+
+/// The diff viewer: a header, then the rows in one column or two.
+pub(crate) fn render_diff(shown: Option<&ShownDiff>, side_by_side: bool) -> AnyElement {
+    let message = |text: &'static str| {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.))
+            .text_color(theme::overlay())
+            .child(text)
+            .into_any_element()
+    };
+    let Some(shown) = shown else {
+        return message("Select a file to see its changes");
+    };
+    let header = div()
+        .h(px(28.))
+        .flex_none()
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_3()
+        .border_b_1()
+        .border_color(theme::surface0())
+        .text_size(px(12.))
+        .child(div().truncate().child(shown.path.clone()))
+        .child(div().text_color(theme::green()).child(format!("+{}", shown.added)))
+        .child(div().text_color(theme::red()).child(format!("−{}", shown.removed)));
+    let body: AnyElement = if shown.rows.is_empty() {
+        message(if shown.empty { "Nothing to show for this file" } else { "No differences" })
+    } else if side_by_side {
+        let pairs = shown.pairs.clone();
+        uniform_list("diff-split", pairs.len(), move |range, _, _| {
+            range.map(|index| split_row(&pairs[index])).collect::<Vec<_>>()
+        })
+        .size_full()
+        .into_any_element()
+    } else {
+        let rows = shown.rows.clone();
+        uniform_list("diff-unified", rows.len(), move |range, _, _| {
+            range.map(|index| unified_row(&rows[index])).collect::<Vec<_>>()
+        })
+        .size_full()
+        .into_any_element()
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(div().flex_1().overflow_hidden().font_family("Menlo").child(body))
+        .into_any_element()
 }
 
 fn line_number(line: Option<usize>) -> gpui_kit::Div {
@@ -1043,12 +1055,13 @@ impl Render for GitView {
             .bg(theme::base())
             .child(self.render_toolbar(cx))
             .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .overflow_hidden()
-                    .child(left)
-                    .child(div().flex_1().h_full().overflow_hidden().child(self.render_diff())),
+                div().flex_1().flex().overflow_hidden().child(left).child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(render_diff(self.diff.as_ref(), self.side_by_side)),
+                ),
             )
             .children(self.render_picker(cx))
             .children(self.toast.clone().map(|(text, is_error)| {

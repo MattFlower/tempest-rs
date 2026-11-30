@@ -9,11 +9,11 @@ use tempest_core::types::VcsType;
 use tempest_core::vcs::Tool;
 
 use super::AppView;
-use crate::theme;
+use crate::jj_view::{JjView, JjViewEvent};
 use crate::vcs_view::{GitView, GitViewEvent};
 
 impl AppView {
-    /// Which tool keeps the selected workspace's history.
+    /// Which tool keeps a workspace's history.
     fn workspace_vcs(&self, workspace_path: &str) -> VcsType {
         self.workspaces
             .values()
@@ -35,6 +35,14 @@ impl AppView {
         self.show_vcs_view(&path, window, cx);
     }
 
+    /// Leave the VCS view to show a file from it in the editor.
+    fn open_from_vcs(&mut self, file: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.selected.clone() {
+            self.vcs_mode.remove(&path);
+        }
+        self.open_file(file, None, None, window, cx);
+    }
+
     pub(super) fn show_vcs_view(
         &mut self,
         path: &str,
@@ -42,50 +50,57 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.vcs_mode.insert(path.to_owned());
-        if self.workspace_vcs(path) == VcsType::Git {
-            match self.git_views.get(path) {
-                // Coming back to it: what it shows may be stale.
+        let workspace = PathBuf::from(path);
+        let resolver = PathResolver::default();
+        // Coming back to a view, what it shows may be stale.
+        match self.workspace_vcs(path) {
+            VcsType::Git => match self.git_views.get(path) {
                 Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
                 None => {
-                    let tool =
-                        Tool::new("git", self.config.git_path.clone(), PathResolver::default());
-                    let workspace = PathBuf::from(path);
+                    let tool = Tool::new("git", self.config.git_path.clone(), resolver);
                     let view = cx.new(|cx| GitView::new(workspace, tool, window, cx));
                     cx.subscribe_in(&view, window, |this, _, event: &GitViewEvent, window, cx| {
                         let GitViewEvent::OpenFile(file) = event;
-                        if let Some(path) = this.selected.clone() {
-                            this.vcs_mode.remove(&path);
-                        }
-                        this.open_file(file, None, None, window, cx);
+                        this.open_from_vcs(file, window, cx);
                     })
                     .detach();
                     self.git_views.insert(path.to_owned(), view);
                 }
-            }
+            },
+            VcsType::Jj => match self.jj_views.get(path) {
+                Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
+                None => {
+                    let tool = Tool::new("jj", self.config.jj_path.clone(), resolver);
+                    let view = cx.new(|cx| JjView::new(workspace, tool, window, cx));
+                    cx.subscribe_in(&view, window, |this, _, event: &JjViewEvent, window, cx| {
+                        let JjViewEvent::OpenFile(file) = event;
+                        this.open_from_vcs(file, window, cx);
+                    })
+                    .detach();
+                    self.jj_views.insert(path.to_owned(), view);
+                }
+            },
         }
         cx.notify();
     }
 
     pub(super) fn refresh_vcs_view(&mut self, cx: &mut Context<Self>) {
-        let view = self.selected.as_ref().and_then(|path| self.git_views.get(path)).cloned();
-        if let Some(view) = view {
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        if let Some(view) = self.git_views.get(&path).cloned() {
+            view.update(cx, |view, cx| view.refresh(cx));
+        }
+        if let Some(view) = self.jj_views.get(&path).cloned() {
             view.update(cx, |view, cx| view.refresh(cx));
         }
     }
 
     pub(super) fn render_vcs_view(&self, path: &str) -> AnyElement {
-        match self.git_views.get(path) {
-            Some(view) if self.workspace_vcs(path) == VcsType::Git => {
-                view.clone().into_any_element()
-            }
-            _ => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(theme::overlay())
-                .child("The Jujutsu view is not available in this build yet.")
-                .into_any_element(),
+        match self.workspace_vcs(path) {
+            VcsType::Git => self.git_views.get(path).cloned().map(IntoElement::into_any_element),
+            VcsType::Jj => self.jj_views.get(path).cloned().map(IntoElement::into_any_element),
         }
+        .unwrap_or_else(|| div().into_any_element())
     }
 }

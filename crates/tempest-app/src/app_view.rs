@@ -57,6 +57,8 @@ const SCROLLBACK_LINES: usize = 200;
 pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "palette.toggle",
     "palette.files",
+    "open-with-neovim",
+    "open-with-monaco",
     "attention.next",
     "notifications.toggle-silence",
     "new-claude",
@@ -504,7 +506,15 @@ impl AppView {
                 Some((path, line)) if line.parse::<u32>().is_ok() => (path, line.parse().ok()),
                 _ => (target.as_str(), None),
             };
-            self.open_file(path, line, window, cx);
+            // The built-in editor, whatever the settings: this hook is mostly
+            // for testing it. TEMPEST_OPEN_WITH=default follows the settings,
+            // and =neovim uses the terminal editor.
+            let editor = match std::env::var("TEMPEST_OPEN_WITH").as_deref() {
+                Ok("default") => None,
+                Ok("neovim") => Some(EditorType::Neovim),
+                _ => Some(EditorType::BuiltIn),
+            };
+            self.open_file(path, line, editor, window, cx);
         }
         cx.notify();
     }
@@ -1176,7 +1186,9 @@ impl AppView {
     ) {
         match command_id {
             "palette.toggle" => self.toggle_palette(window, cx),
-            "palette.files" => self.open_file_palette(window, cx),
+            "palette.files" => self.open_file_palette(None, window, cx),
+            "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
+            "open-with-monaco" => self.open_file_palette(Some(EditorType::BuiltIn), window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),
             "notifications.toggle-silence" => self.toggle_silence(cx),
             "new-shell" => {
@@ -1266,7 +1278,12 @@ impl AppView {
     }
 
     /// "Go to File": the palette, choosing among the workspace's files.
-    fn open_file_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_file_palette(
+        &mut self,
+        editor: Option<EditorType>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(root) = self.selected.clone() else {
             return;
         };
@@ -1274,6 +1291,7 @@ impl AppView {
         let known = self.file_lists.get(&root).cloned();
         let list = crate::palette::FileList {
             root: root.clone(),
+            editor,
             loading: known.is_none(),
             files: known.unwrap_or_default(),
         };
@@ -1334,7 +1352,7 @@ impl AppView {
             match chosen {
                 Some(file) => {
                     let path = format!("{}/{file}", list.root.trim_end_matches('/'));
-                    self.open_file(&path, None, window, cx);
+                    self.open_file(&path, None, list.editor, window, cx);
                 }
                 None => self.focus_current_tab(window, cx),
             }
@@ -1352,21 +1370,46 @@ impl AppView {
 
     // --- Editor tabs ---
 
-    /// Show a file in the built-in editor: its tab if it has one in this
-    /// workspace, else a new tab in the current pane.
+    /// Whether files open in the built-in editor when nothing says
+    /// otherwise. As in tempest2: only if the `editor` setting is "monaco";
+    /// the default is the terminal editor, `nvim`.
+    fn builtin_editor_is_default(&self) -> bool {
+        self.config.editor.as_deref() == Some("monaco")
+    }
+
+    /// Whether a tab shows its file in the built-in editor rather than in
+    /// a terminal editor such as Neovim.
+    fn is_builtin_editor(&self, tab: &PaneTab) -> bool {
+        tab.kind == PaneTabKind::Editor
+            && match tab.editor_type {
+                Some(kind) => kind == EditorType::BuiltIn,
+                None => self.builtin_editor_is_default(),
+            }
+    }
+
+    /// Show a file: its tab if it has one in this workspace, else a new
+    /// tab in the current pane. `editor` chooses between the built-in
+    /// editor and the terminal one; `None` follows the settings.
     pub(crate) fn open_file(
         &mut self,
         path: &str,
         line: Option<u32>,
+        editor: Option<EditorType>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let builtin = match editor {
+            Some(kind) => kind == EditorType::BuiltIn,
+            None => self.builtin_editor_is_default(),
+        };
         let Some((_, tree)) = self.current_tree() else {
             return;
         };
         let existing = tree.all_panes().into_iter().find_map(|pane| {
             let tab = pane.tabs.iter().find(|tab| {
-                is_builtin_editor(tab) && tab.editor_file_path.as_deref() == Some(path)
+                tab.kind == PaneTabKind::Editor
+                    && self.is_builtin_editor(tab) == builtin
+                    && tab.editor_file_path.as_deref() == Some(path)
             })?;
             Some((pane.id.clone(), tab.id.clone()))
         });
@@ -1381,7 +1424,13 @@ impl AppView {
         let mut tab = PaneTab::new(PaneTabKind::Editor, name);
         tab.editor_file_path = Some(path.to_owned());
         tab.editor_line_number = line;
-        tab.editor_type = Some(EditorType::BuiltIn);
+        if builtin {
+            tab.editor_type = Some(EditorType::BuiltIn);
+        } else {
+            // A terminal editor runs in a terminal of its own.
+            tab.editor_type = Some(EditorType::Neovim);
+            tab.terminal_id = Some(uuid::Uuid::new_v4().to_string());
+        }
         self.add_tab(&pane_id, tab, window, cx);
     }
 
@@ -1544,7 +1593,7 @@ impl AppView {
             .values()
             .flat_map(PaneNode::all_panes)
             .flat_map(|pane| pane.tabs.iter())
-            .filter(|tab| is_builtin_editor(tab))
+            .filter(|tab| self.is_builtin_editor(tab))
             .map(|tab| tab.id.clone())
             .collect();
         self.editors.retain(|tab_id, _| open.contains(tab_id));
@@ -1553,7 +1602,7 @@ impl AppView {
                 .all_panes()
                 .into_iter()
                 .filter_map(|pane| pane.selected_tab())
-                .filter(|tab| is_builtin_editor(tab) && !self.editors.contains_key(&tab.id))
+                .filter(|tab| self.is_builtin_editor(tab) && !self.editors.contains_key(&tab.id))
                 .cloned()
                 .collect(),
             None => Vec::new(),
@@ -1571,9 +1620,13 @@ impl AppView {
                 match event {
                     // The tab's label shows whether there are unsaved changes.
                     EditorViewEvent::DirtyChanged => cx.notify(),
-                    EditorViewEvent::OpenFile { path, line } => {
-                        this.open_file(&path.clone(), Some(*line), window, cx)
-                    }
+                    EditorViewEvent::OpenFile { path, line } => this.open_file(
+                        &path.clone(),
+                        Some(*line),
+                        Some(EditorType::BuiltIn),
+                        window,
+                        cx,
+                    ),
                 }
             })
             .detach();
@@ -2050,7 +2103,7 @@ impl AppView {
         );
 
         let content: AnyElement = match pane.selected_tab() {
-            Some(tab) if is_builtin_editor(tab) => match self.editors.get(&tab.id) {
+            Some(tab) if self.is_builtin_editor(tab) => match self.editors.get(&tab.id) {
                 Some(editor) => div()
                     .size_full()
                     .flex()
@@ -2094,12 +2147,6 @@ impl AppView {
             .child(tab_bar)
             .child(div().flex_1().overflow_hidden().pl_2().pt_1().child(content))
     }
-}
-
-/// Whether a tab shows a file in the built-in editor (rather than in a
-/// terminal editor such as Neovim).
-fn is_builtin_editor(tab: &PaneTab) -> bool {
-    tab.kind == PaneTabKind::Editor && tab.editor_type == Some(EditorType::BuiltIn)
 }
 
 /// A tree with one tab closed. The last tab takes its pane with it, and the

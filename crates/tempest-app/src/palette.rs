@@ -15,6 +15,8 @@ use crate::theme;
 pub struct FileList {
     /// The workspace they are in.
     pub root: String,
+    /// Which editor the chosen file opens in; `None` follows the settings.
+    pub editor: Option<tempest_core::pane::EditorType>,
     /// Paths relative to the workspace.
     pub files: Arc<Vec<String>>,
     /// The workspace is still being read.
@@ -33,7 +35,13 @@ pub struct Palette {
 
 impl Palette {
     pub fn new(files: Option<FileList>, window: &mut Window, cx: &mut App) -> Self {
-        let placeholder = if files.is_some() { "Go to file…" } else { "Type a command…" };
+        use tempest_core::pane::EditorType;
+        let placeholder = match files.as_ref().map(|list| list.editor) {
+            Some(Some(EditorType::Neovim)) => "Open with Neovim…",
+            Some(Some(EditorType::BuiltIn)) => "Open with the built-in editor…",
+            Some(None) => "Go to file…",
+            None => "Type a command…",
+        };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         Self { input, selected: 0, files }
     }

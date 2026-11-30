@@ -16,6 +16,7 @@ tempest-core = { version = "0.0.1", path = "../tempest-core" }
 tempest-hc = { version = "0.0.1", path = "../tempest-hc" }
 tempest-lsp = { version = "0.0.1", path = "../tempest-lsp" }
 tempest-term = { version = "0.0.1", path = "../tempest-term" }
+uuid = { version = "1.29.3", features = ["v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

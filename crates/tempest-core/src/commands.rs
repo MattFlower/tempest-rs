@@ -53,6 +53,10 @@ pub const COMMANDS: &[Command] = &[
     command("palette.files", "Go to File", Palette, Some("cmd+p"), false),
     command("find-in-files", "Find in Files", Palette, Some("cmd+shift+f"), false),
     command("palette.recent-files", "Open Recent File", Palette, Some("cmd+e"), false),
+    // Palette-only in tempest2; listed here so they can be found and bound.
+    command("open-with-neovim", "Open with Neovim", Palette, None, false),
+    // The id keeps tempest2's name for the built-in editor.
+    command("open-with-monaco", "Open with Built-in Editor", Palette, None, false),
     command("new-claude", "Claude", Tabs, Some("cmd+t"), true),
     command("new-pi", "Pi", Tabs, None, true),
     command("new-codex", "Codex", Tabs, None, true),

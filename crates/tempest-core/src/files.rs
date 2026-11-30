@@ -114,6 +114,41 @@ pub fn infer_language(path: &str) -> &'static str {
     }
 }
 
+/// The command that opens a file in the user's editor (`nvim`, `hx`,
+/// `code`...), at a line if one is given. Terminal editors run through a
+/// login shell so the user's profile applies; the editor's name and the
+/// path are passed as arguments, never pasted into the script.
+pub fn editor_command(editor: &str, file_path: &str, line: Option<u32>) -> Vec<String> {
+    let line = line.filter(|line| *line > 0);
+    let plus_line = || match line {
+        Some(line) => vec![format!("+{line}"), file_path.to_owned()],
+        None => vec![file_path.to_owned()],
+    };
+    let colon_line = || match line {
+        Some(line) => vec![format!("{file_path}:{line}")],
+        None => vec![file_path.to_owned()],
+    };
+    // Whether it runs in the terminal, and how it takes a line number.
+    let (in_terminal, args) = match editor {
+        "hx" => (true, colon_line()),
+        "zed" => (false, colon_line()),
+        "code" => (
+            false,
+            match line {
+                Some(line) => vec!["--goto".to_owned(), format!("{file_path}:{line}")],
+                None => vec![file_path.to_owned()],
+            },
+        ),
+        // nvim, vim, nano, micro, emacs, and anything unknown.
+        _ => (true, plus_line()),
+    };
+    if !in_terminal {
+        return std::iter::once(editor.to_owned()).chain(args).collect();
+    }
+    let script = r#"editor="$1"; shift; exec "$editor" "$@""#;
+    ["/bin/zsh", "-lic", script, "_", editor].into_iter().map(str::to_owned).chain(args).collect()
+}
+
 /// Whether bytes look like text an editor can show: valid UTF-8 with no
 /// NUL bytes.
 pub fn is_text(bytes: &[u8]) -> bool {
@@ -169,6 +204,51 @@ mod tests {
         assert_eq!(infer_language("run.zsh"), "shell");
         assert_eq!(infer_language("LICENSE"), "plaintext");
         assert_eq!(infer_language("archive.xyz"), "plaintext");
+    }
+
+    #[test]
+    fn editor_commands() {
+        let terminal = |editor: &str, args: &[&str]| -> Vec<String> {
+            ["/bin/zsh", "-lic", r#"editor="$1"; shift; exec "$editor" "$@""#, "_", editor]
+                .iter()
+                .chain(args)
+                .map(|part| part.to_string())
+                .collect()
+        };
+        assert_eq!(
+            editor_command("nvim", "/path/to/file.ts", None),
+            terminal("nvim", &["/path/to/file.ts"])
+        );
+        assert_eq!(
+            editor_command("nvim", "/path/to/file.ts", Some(42)),
+            terminal("nvim", &["+42", "/path/to/file.ts"])
+        );
+        // A path is an argument, so quotes in it need no escaping.
+        assert_eq!(
+            editor_command("nvim", "/tmp/O'Brien.ts", None),
+            terminal("nvim", &["/tmp/O'Brien.ts"])
+        );
+        assert_eq!(
+            editor_command("vim", "/file.ts", Some(10)),
+            terminal("vim", &["+10", "/file.ts"])
+        );
+        assert_eq!(editor_command("hx", "/file.ts", Some(10)), terminal("hx", &["/file.ts:10"]));
+        assert_eq!(editor_command("hx", "/file.ts", None), terminal("hx", &["/file.ts"]));
+        assert_eq!(
+            editor_command("nano", "/file.ts", Some(5)),
+            terminal("nano", &["+5", "/file.ts"])
+        );
+        assert_eq!(editor_command("code", "/file.ts", Some(10)), ["code", "--goto", "/file.ts:10"]);
+        assert_eq!(editor_command("code", "/file.ts", None), ["code", "/file.ts"]);
+        assert_eq!(editor_command("zed", "/file.ts", Some(10)), ["zed", "/file.ts:10"]);
+        assert_eq!(
+            editor_command("my-editor", "/file.ts", Some(10)),
+            terminal("my-editor", &["+10", "/file.ts"])
+        );
+        assert_eq!(
+            editor_command("my-editor", "/file.ts", None),
+            terminal("my-editor", &["/file.ts"])
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ use tempest_core::agents::{
 };
 use tempest_core::attention::{Activity, Effect, Subject, describe_busy, elapsed, is_shell_name};
 use tempest_core::config::{AppConfig, NotificationsConfig, PathResolver, Paths, SessionsOnQuit};
+use tempest_core::files::editor_command;
 use tempest_core::pane::PaneTab;
 use tempest_core::pane::default_workspace_tab;
 use tempest_core::secrets::MacKeychain;
@@ -732,6 +733,18 @@ impl AppView {
             PaneTabKind::Codex => "codex",
             PaneTabKind::Pi => "pi",
             PaneTabKind::Antigravity => "antigravity",
+            // A file in the user's terminal editor.
+            PaneTabKind::Editor => {
+                let path = tab.editor_file_path.as_deref()?;
+                let editor = self
+                    .config
+                    .editor
+                    .as_deref()
+                    .filter(|editor| !editor.is_empty() && *editor != "monaco")
+                    .unwrap_or("nvim");
+                let command = editor_command(editor, path, tab.editor_line_number);
+                return Some((AgentCommand { command, ..Default::default() }, "editor"));
+            }
             _ => return None,
         };
         // Already running in the core: it is attached to, not started.

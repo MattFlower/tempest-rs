@@ -58,6 +58,7 @@ const SCROLLBACK_LINES: usize = 200;
 /// keybindings stay stable; the rest arrive with their features.
 pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "palette.toggle",
+    "help.keymap",
     "palette.files",
     "find-in-files",
     "open-with-neovim",
@@ -1223,6 +1224,25 @@ impl AppView {
     ) {
         match command_id {
             "palette.toggle" => self.toggle_palette(window, cx),
+            "help.keymap" => {
+                // One reference tab is enough: show it if it is already open.
+                let existing = self.current_tree().and_then(|(_, tree)| {
+                    tree.all_panes().into_iter().find_map(|pane| {
+                        let tab =
+                            pane.tabs.iter().find(|tab| tab.kind == PaneTabKind::KeymapHelp)?;
+                        Some((pane.id.clone(), tab.id.clone()))
+                    })
+                });
+                match existing {
+                    Some((pane_id, tab_id)) => self.select_tab(&pane_id, &tab_id, window, cx),
+                    None => {
+                        if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
+                            let tab = default_workspace_tab(Some(PaneTabKind::KeymapHelp));
+                            self.add_tab(&pane_id, tab, window, cx);
+                        }
+                    }
+                }
+            }
             "palette.files" => self.open_file_palette(None, window, cx),
             "find-in-files" => self.toggle_find(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
@@ -1509,6 +1529,67 @@ impl AppView {
             tab.terminal_id = Some(uuid::Uuid::new_v4().to_string());
         }
         self.add_tab(&pane_id, tab, window, cx);
+    }
+
+    /// The keymap reference: every command and the keys that run it, with
+    /// the user's own bindings applied.
+    fn render_keymap_help(&self) -> AnyElement {
+        use tempest_core::commands::{COMMANDS, CommandCategory, effective_keystroke_for};
+        use tempest_core::keystroke::format_keystroke;
+        let mut page = div()
+            .id("keymap-help")
+            .size_full()
+            .overflow_y_scroll()
+            .px_8()
+            .py_6()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(div().text_size(px(18.)).child("Keyboard Shortcuts"));
+        for category in CommandCategory::ALL {
+            let commands: Vec<_> =
+                COMMANDS.iter().filter(|command| command.category == category).collect();
+            if commands.is_empty() {
+                continue;
+            }
+            let mut section = div().flex().flex_col().max_w(px(560.)).child(
+                div()
+                    .pb_1()
+                    .text_size(px(11.))
+                    .text_color(theme::overlay())
+                    .child(category.title().to_uppercase()),
+            );
+            for command in commands {
+                let keys = effective_keystroke_for(command.id, self.keybinding_overrides.as_ref())
+                    .map(format_keystroke);
+                // What this build cannot do yet is listed, dimmed.
+                let available = is_available(command.id);
+                section = section.child(
+                    div()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme::surface0())
+                        .text_size(px(13.))
+                        .text_color(if available { theme::text() } else { theme::overlay() })
+                        .child(command.label)
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(if keys.is_some() {
+                                    theme::subtext()
+                                } else {
+                                    theme::overlay()
+                                })
+                                .child(keys.unwrap_or_else(|| "—".to_owned())),
+                        ),
+                );
+            }
+            page = page.child(section);
+        }
+        page.into_any_element()
     }
 
     /// How an editor in the current workspace reaches language servers:
@@ -2192,6 +2273,7 @@ impl AppView {
                     .into_any_element(),
                 None => div().into_any_element(),
             },
+            Some(tab) if tab.kind == PaneTabKind::KeymapHelp => self.render_keymap_help(),
             Some(tab) => match self.terminal_for(tab, workspace_path, cx) {
                 Some(terminal) => terminal.into_any_element(),
                 None => div()

@@ -23,6 +23,38 @@ pub enum CommandCategory {
     Help,
 }
 
+impl CommandCategory {
+    /// Every category, in the order the keymap reference lists them.
+    pub const ALL: [CommandCategory; 10] = [
+        CommandCategory::Palette,
+        CommandCategory::Tabs,
+        CommandCategory::Panes,
+        CommandCategory::View,
+        CommandCategory::Workspace,
+        CommandCategory::Repo,
+        CommandCategory::Claude,
+        CommandCategory::Github,
+        CommandCategory::App,
+        CommandCategory::Help,
+    ];
+
+    /// The heading a category is listed under.
+    pub fn title(self) -> &'static str {
+        match self {
+            CommandCategory::Palette => "Palette",
+            CommandCategory::Tabs => "Tabs",
+            CommandCategory::Panes => "Panes",
+            CommandCategory::View => "View",
+            CommandCategory::Workspace => "Workspace",
+            CommandCategory::Repo => "Repository",
+            CommandCategory::Claude => "Claude",
+            CommandCategory::Github => "GitHub",
+            CommandCategory::App => "App",
+            CommandCategory::Help => "Help",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Command {
     pub id: &'static str,

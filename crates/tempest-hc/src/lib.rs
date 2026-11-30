@@ -458,8 +458,6 @@ impl HcClient {
             "labels": params.labels,
             // Tempest decides what belongs together; nothing is anyone's child.
             "no_parent": true,
-            // A finished terminal is of no further use to us.
-            "rm": true,
         });
         if let Some(cwd) = params.cwd {
             request["cwd"] = Value::from(cwd);
@@ -472,7 +470,21 @@ impl HcClient {
 
     /// Live terminals carrying all of `labels`.
     pub fn list(&self, labels: &BTreeMap<String, String>) -> Result<Vec<HcTerminal>, HcError> {
-        let result = self.call("terminal.list", json!({ "labels": labels }))?;
+        self.list_matching(labels, false)
+    }
+
+    /// Terminals carrying all of `labels`, finished ones included. A
+    /// finished terminal keeps its last screen until it is removed.
+    pub fn list_all(&self, labels: &BTreeMap<String, String>) -> Result<Vec<HcTerminal>, HcError> {
+        self.list_matching(labels, true)
+    }
+
+    fn list_matching(
+        &self,
+        labels: &BTreeMap<String, String>,
+        all: bool,
+    ) -> Result<Vec<HcTerminal>, HcError> {
+        let result = self.call("terminal.list", json!({ "labels": labels, "all": all }))?;
         let terminals =
             result.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
         Ok(terminals.into_iter().filter_map(|terminal| Self::terminal(terminal).ok()).collect())
@@ -484,9 +496,16 @@ impl HcClient {
 
     /// End a terminal's program.
     pub fn kill(&self, terminal: &str) -> Result<(), HcError> {
-        // A terminal that is already gone counts as done: ours are removed
-        // the moment they exit, which can beat the reply.
+        // A terminal that is already gone or finished counts as done.
         match self.call("terminal.kill", json!({ "terminal": terminal })) {
+            Err(error) if !matches!(error.kind(), Some("not_found" | "finished")) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Forget a finished terminal and its saved screen.
+    pub fn remove(&self, terminal: &str) -> Result<(), HcError> {
+        match self.call("terminal.rm", json!({ "terminal": terminal })) {
             Err(error) if error.kind() != Some("not_found") => Err(error),
             _ => Ok(()),
         }

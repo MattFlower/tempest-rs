@@ -31,7 +31,7 @@ use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::SessionStateStore;
 use tempest_core::types::PaneTabKind;
 use tempest_core::workspace::{SidebarInfo, SourceRepo, Workspace, WorkspaceManager};
-use tempest_hc::HcTerminal;
+use tempest_hc::{HcNotice, HcTerminal};
 use tempest_term::hosted::{self, OpenSpec, SessionHost};
 use tempest_term::osc::ProgressState;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
@@ -155,6 +155,11 @@ fn load(paths: Paths) -> Loaded {
     let host = connect_session_host();
     // What is still running from last time, by the terminal id its tab uses.
     let running = host.as_ref().and_then(|host| host.hosted().ok()).unwrap_or_default();
+    // Programs that ended and whose tabs are gone leave nothing worth keeping.
+    if let Some(host) = &host {
+        let referenced = session.terminal_ids();
+        let _ = host.purge_finished(&|id| referenced.contains(id));
+    }
     Loaded { manager, session, scrollback_store, scrollback, host, running }
 }
 
@@ -199,6 +204,8 @@ pub struct AppView {
     /// Every terminal id a tab in an opened workspace refers to.
     tab_terminals: HashSet<String>,
     sessions_on_quit: SessionsOnQuit,
+    /// The connection to herdr-core dropped and is being re-established.
+    reconnecting: bool,
     repos: Vec<SourceRepo>,
     workspaces: HashMap<String, Vec<Workspace>>,
     sidebar_info: HashMap<String, SidebarInfo>,
@@ -256,6 +263,7 @@ impl AppView {
             running: BTreeMap::new(),
             tab_terminals: HashSet::new(),
             sessions_on_quit: SessionsOnQuit::Keep,
+            reconnecting: false,
             repos: Vec::new(),
             workspaces: HashMap::new(),
             sidebar_info: HashMap::new(),
@@ -353,6 +361,7 @@ impl AppView {
             }
         });
         self._tasks.push(autosave);
+        self.watch_session_host(cx);
 
         // On quit, write the layout and every terminal's contents before exiting.
         cx.on_app_quit(|this, cx| {
@@ -585,6 +594,74 @@ impl AppView {
         })
     }
 
+    /// Follow herdr-core's events. For now this is only how the app learns
+    /// that the connection dropped; agent status arrives the same way.
+    fn watch_session_host(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let (notices, mut heard) = futures::channel::mpsc::unbounded();
+        cx.spawn(async move |this, cx| {
+            let subscribed = cx
+                .background_executor()
+                .spawn(async move {
+                    host.subscribe(move |notice| drop(notices.unbounded_send(notice))).is_ok()
+                })
+                .await;
+            if !subscribed {
+                let _ = this.update(cx, |this, cx| this.session_host_lost(cx));
+                return;
+            }
+            use futures::StreamExt;
+            while let Some(notice) = heard.next().await {
+                let lost = matches!(notice, HcNotice::Resync)
+                    && this
+                        .read_with(cx, |this, _| {
+                            this.host.as_ref().is_some_and(|host| !host.is_connected())
+                        })
+                        .unwrap_or(true);
+                if lost {
+                    let _ = this.update(cx, |this, cx| this.session_host_lost(cx));
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// herdr-core went away (stopped, restarted or crashed). The programs
+    /// may well still be running under its holder. Keep trying to get back
+    /// to them; views are rebuilt, and so reattached, once connected.
+    fn session_host_lost(&mut self, cx: &mut Context<Self>) {
+        if self.reconnecting {
+            return;
+        }
+        self.reconnecting = true;
+        self.terminals.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let host = cx.background_executor().spawn(async { connect_session_host() }).await;
+                let Some(host) = host else {
+                    if this.update(cx, |_, _| ()).is_err() {
+                        return;
+                    }
+                    continue;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.host = Some(host);
+                    this.reconnecting = false;
+                    this.refocus = true;
+                    this.watch_session_host(cx);
+                    cx.notify();
+                });
+                return;
+            }
+        })
+        .detach();
+    }
+
     /// Hosted terminals that are not on screen need no emulator here: the
     /// core keeps their screens and repaints on attach. Let their views go.
     fn release_hidden_terminals(&mut self) {
@@ -679,7 +756,7 @@ impl AppView {
         workspace_path: &str,
         cx: &mut Context<Self>,
     ) -> Option<Entity<TerminalView>> {
-        if tab.kind != PaneTabKind::Shell {
+        if tab.kind != PaneTabKind::Shell || self.reconnecting {
             return None;
         }
         let id = tab.terminal_id.clone()?;
@@ -1429,7 +1506,11 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .text_color(theme::overlay())
-                    .child(format!("{} tabs are not available in this build yet.", tab.label))
+                    .child(if self.reconnecting {
+                        "Reconnecting to herdr-core…".to_owned()
+                    } else {
+                        format!("{} tabs are not available in this build yet.", tab.label)
+                    })
                     .into_any_element(),
             },
             None => div().into_any_element(),

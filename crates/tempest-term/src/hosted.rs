@@ -121,6 +121,19 @@ impl SessionHost {
         BTreeMap::from([(LABEL_OWNER.to_owned(), "1".to_owned())])
     }
 
+    /// Hear about every change to Tempest's terminals, and when the
+    /// connection is lost. See [`HcClient::subscribe`].
+    pub fn subscribe(
+        &self,
+        handler: impl FnMut(tempest_hc::HcNotice) + Send + 'static,
+    ) -> Result<Vec<HcTerminal>, HcError> {
+        self.client.subscribe(&Self::ours(), handler)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.client.is_connected()
+    }
+
     /// Tempest's live terminals, by the terminal id their tab uses.
     pub fn hosted(&self) -> Result<BTreeMap<String, HcTerminal>, HcError> {
         Ok(self
@@ -133,7 +146,10 @@ impl SessionHost {
 
     fn find(&self, terminal_id: &str) -> Result<Option<HcTerminal>, HcError> {
         let labels = BTreeMap::from([(LABEL_TERMINAL.to_owned(), terminal_id.to_owned())]);
-        Ok(self.client.list(&labels)?.into_iter().next())
+        let mut found = self.client.list_all(&labels)?;
+        // Should an id ever have a finished terminal and a live one, the live one is it.
+        found.sort_by_key(|terminal| !terminal.is_live());
+        Ok(found.into_iter().next())
     }
 
     /// A terminal for a tab: the running one if the core has it, otherwise
@@ -189,6 +205,13 @@ impl SessionHost {
                 })?
             }
         };
+        if !terminal.is_live() {
+            // It ended while nobody was looking. Show what it left on screen.
+            let last = self.client.read(&terminal.address, ATTACH_HISTORY)?;
+            feeder.feed(last.trim_end().replace('\n', "\r\n").as_bytes());
+            feeder.exited(terminal.exit_code.map(|code| code as u32));
+            return Ok(());
+        }
         // The view may have been resized while this was under way.
         let size = backend.0.lock().size.unwrap_or(size);
         let sink = Box::new(Sink(feeder.clone()));
@@ -213,17 +236,47 @@ impl SessionHost {
 
     /// End a tab's program, if it is still running.
     pub fn close(&self, terminal_id: &str) -> Result<(), HcError> {
-        match self.find(terminal_id)? {
-            Some(terminal) => self.client.kill(&terminal.address),
-            None => Ok(()),
+        let labels = BTreeMap::from([(LABEL_TERMINAL.to_owned(), terminal_id.to_owned())]);
+        for terminal in self.client.list_all(&labels)? {
+            self.end(&terminal)?;
         }
+        Ok(())
+    }
+
+    /// End a terminal's program and forget its record. The record cannot go
+    /// until the program has, which takes a moment after the kill.
+    fn end(&self, terminal: &HcTerminal) -> Result<(), HcError> {
+        if terminal.is_live() {
+            self.client.kill(&terminal.address)?;
+        }
+        for _ in 0..40 {
+            match self.client.remove(&terminal.address) {
+                Ok(()) => return Ok(()),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+        self.client.remove(&terminal.address)
+    }
+
+    /// Forget finished terminals no tab refers to any more. `kept` holds the
+    /// terminal ids tabs still use.
+    pub fn purge_finished(&self, kept: &dyn Fn(&str) -> bool) -> Result<usize, HcError> {
+        let mut purged = 0;
+        for terminal in self.client.list_all(&Self::ours())? {
+            let referenced = terminal.labels.get(LABEL_TERMINAL).is_some_and(|id| kept(id));
+            if !terminal.is_live() && !referenced {
+                self.client.remove(&terminal.address)?;
+                purged += 1;
+            }
+        }
+        Ok(purged)
     }
 
     /// End every terminal of Tempest's. Returns how many there were.
     pub fn close_all(&self) -> Result<usize, HcError> {
         let hosted = self.hosted()?;
         for terminal in hosted.values() {
-            self.client.kill(&terminal.address)?;
+            self.end(terminal)?;
         }
         Ok(hosted.len())
     }
@@ -372,6 +425,51 @@ mod tests {
             }
         });
         assert_eq!(exit, Some(3));
+    }
+
+    #[test]
+    fn a_program_that_ended_while_hidden_shows_its_last_screen() {
+        let Some(scratch) = Scratch::start("hidden") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let host = &scratch.host;
+        let (terminal, _events) =
+            host.open(spec(ID, "echo last-words; read line; exit 7"), TermSize::new(100, 30));
+        wait_for(&terminal, "last-words");
+        // Hide it, then let the program end with nobody attached.
+        drop(terminal);
+        let address = host.hosted().unwrap()[ID].address.clone();
+        host.client()
+            .call("terminal.keys", serde_json::json!({ "terminal": address, "keys": ["enter"] }))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !host.hosted().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the program never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Shown again: its final output and exit code, not a new program.
+        let (again, events) =
+            host.open(spec(ID, "echo WRONG-PROGRAM; sleep 30"), TermSize::new(100, 30));
+        wait_for(&again, "last-words");
+        let exit = futures::executor::block_on(async {
+            use futures::StreamExt;
+            let mut events = events;
+            loop {
+                match events.next().await {
+                    Some(TerminalEvent::Exit(code)) => break code,
+                    Some(_) => {}
+                    None => panic!("no exit was reported"),
+                }
+            }
+        });
+        assert_eq!(exit, Some(7));
+
+        // A finished terminal no tab uses is cleared away; one in use is kept.
+        assert_eq!(host.purge_finished(&|id| id == ID).unwrap(), 0);
+        assert_eq!(host.purge_finished(&|_| false).unwrap(), 1);
+        assert!(host.client().list_all(&BTreeMap::new()).unwrap().is_empty());
     }
 
     #[test]

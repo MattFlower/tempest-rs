@@ -190,6 +190,40 @@ impl Tool {
     }
 }
 
+/// A file as it was in the last commit, for showing what has changed in
+/// it since. `Some("")` for a file the commit does not have (it is new);
+/// `None` when the file is in no repository or the version control tool
+/// could not answer.
+pub fn committed_content(
+    file: &Path,
+    config: &AppConfig,
+    resolver: &PathResolver,
+) -> Option<String> {
+    let dir = file.parent()?;
+    let name = file.file_name()?.to_string_lossy().into_owned();
+    // The nearest repository above the file decides which tool to ask.
+    let vcs = dir.ancestors().find_map(|dir| detect_vcs_type(dir).ok())?;
+    let (tool, args): (Tool, Vec<String>) = match vcs {
+        VcsType::Jj => (
+            Tool::new("jj", config.jj_path.clone(), resolver.clone()),
+            // `@-` is the commit the working copy sits on.
+            vec!["file".into(), "show".into(), "-r".into(), "@-".into(), "--".into(), name],
+        ),
+        VcsType::Git => (
+            Tool::new("git", config.git_path.clone(), resolver.clone()),
+            vec!["show".into(), format!("HEAD:./{name}")],
+        ),
+    };
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = tool.output(&args, dir).ok()?;
+    if output.code == 0 {
+        return Some(output.stdout);
+    }
+    // Not in the commit: the whole file is new.
+    let absent = ["does not exist in", "exists on disk, but not in", "No such path"];
+    absent.iter().any(|marker| output.stderr.contains(marker)).then(String::new)
+}
+
 /// Read the totals from the last line of `diff --stat` output, e.g.
 /// ` 3 files changed, 10 insertions(+), 2 deletions(-)`.
 pub fn parse_diff_stat_summary(output: &str) -> DiffStats {
@@ -297,5 +331,53 @@ mod tests {
             parse_diff_stat_summary("0 files changed, 0 insertions(+), 0 deletions(-)"),
             DiffStats::default()
         );
+    }
+}
+
+#[cfg(test)]
+mod committed_tests {
+    use super::*;
+
+    #[test]
+    fn the_committed_version_of_a_file_is_read_from_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let done = Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(
+                done.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a.txt"), "committed\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "first",
+        ]);
+        std::fs::write(repo.join("src/a.txt"), "edited\n").unwrap();
+        std::fs::write(repo.join("src/new.txt"), "new\n").unwrap();
+
+        let (config, resolver) = (AppConfig::default(), PathResolver::default());
+        let read = |path: &str| committed_content(&repo.join(path), &config, &resolver);
+        assert_eq!(read("src/a.txt").as_deref(), Some("committed\n"));
+        assert_eq!(read("src/new.txt").as_deref(), Some(""), "a file the commit lacks is new");
+        // Outside any repository there is nothing to compare with.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("x"), "").unwrap();
+        // (The temporary directory may itself sit inside a repository on
+        // some machines; only assert when it does not.)
+        if outside.path().ancestors().all(|dir| detect_vcs_type(dir).is_err()) {
+            assert_eq!(committed_content(&outside.path().join("x"), &config, &resolver), None);
+        }
     }
 }

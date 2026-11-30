@@ -10,6 +10,7 @@ pub mod files;
 pub mod formatters;
 pub mod fuzzy;
 pub mod keystroke;
+pub mod line_changes;
 pub mod pane;
 pub mod scrollback_store;
 pub mod secrets;

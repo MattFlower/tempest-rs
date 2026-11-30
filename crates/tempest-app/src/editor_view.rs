@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position};
+use gpui_kit::component::input::{
+    Editor, EditorState, GutterDecoration, GutterDecorationCollection, InputEvent,
+    OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position,
+    RopeExt,
+};
 use gpui_kit::{
     Context, Entity, EventEmitter, FocusHandle, IntoElement, KeyDownEvent, Render, Subscription,
     Task, Window, div, prelude::*, px,
@@ -14,6 +18,8 @@ use tempest_core::config::{AppConfig, PathResolver, RepoSettings, write_atomic};
 use tempest_core::editorconfig;
 use tempest_core::files::{infer_language, is_text};
 use tempest_core::formatters::{self, FormatContext, FormatResult, Formatters};
+use tempest_core::line_changes::{ChangeKind, compute_line_changes, summarize};
+use tempest_core::vcs::committed_content;
 
 use serde_json::Value;
 
@@ -66,6 +72,15 @@ pub struct EditorView {
     sync: Option<Rc<DocumentSync>>,
     /// A change is waiting to be sent to the server.
     sync_scheduled: bool,
+    /// The file as of the last commit; `None` outside a repository.
+    baseline: Option<String>,
+    /// Lines added and removed since that commit.
+    changes: (usize, usize),
+    /// The marks for changed lines, in the gutter and on the scrollbar.
+    gutter: GutterDecorationCollection,
+    ruler: OverviewRulerDecorationCollection,
+    /// The marks are due to be recomputed.
+    marks_scheduled: bool,
     focus: FocusHandle,
     _changes: Option<Subscription>,
 }
@@ -90,6 +105,9 @@ fn highlighter_language(path: &str) -> &'static str {
 fn modified(path: &PathBuf) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
 }
+
+/// How long after a change the changed-line marks are recomputed.
+const MARKS_DELAY: Duration = Duration::from_millis(250);
 
 /// How long after a change the language server is told of it.
 const SYNC_DELAY: Duration = Duration::from_millis(150);
@@ -159,6 +177,11 @@ impl EditorView {
             lsp,
             sync: None,
             sync_scheduled: false,
+            baseline: None,
+            changes: (0, 0),
+            gutter: GutterDecorationCollection::default(),
+            ruler: OverviewRulerDecorationCollection::default(),
+            marks_scheduled: false,
             focus: cx.focus_handle(),
             _changes: None,
         }
@@ -203,6 +226,7 @@ impl EditorView {
                 return;
             }
             this.schedule_sync(cx);
+            this.schedule_marks(cx);
             if !this.dirty {
                 this.dirty = true;
                 cx.emit(EditorViewEvent::DirtyChanged);
@@ -241,8 +265,128 @@ impl EditorView {
                 state.focus(window, cx);
             }
         });
+        self.gutter = state
+            .update(cx, |state, cx| state.create_gutter_decorations_collection(Vec::new(), cx));
+        self.ruler = state.update(cx, |state, cx| {
+            state.create_overview_ruler_decorations_collection(Vec::new(), cx)
+        });
         self.content = Content::Ready(state);
+        self.refresh_baseline(cx);
         cx.notify();
+    }
+
+    /// Read the file's last committed version again, then mark what
+    /// differs from it. Called when the file is opened, saved or reloaded:
+    /// a commit made meanwhile changes what counts as changed.
+    fn refresh_baseline(&mut self, cx: &mut Context<Self>) {
+        let path = self.path.clone();
+        let config = self.format.as_ref().map(|format| format.config.clone()).unwrap_or_default();
+        cx.spawn(async move |this, cx| {
+            let baseline = cx
+                .background_executor()
+                .spawn(async move { committed_content(&path, &config, &PathResolver::default()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.baseline = baseline;
+                this.mark_changes(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Mark the changed lines shortly, so typing does not diff on every key.
+    fn schedule_marks(&mut self, cx: &mut Context<Self>) {
+        if self.baseline.is_none() || std::mem::replace(&mut self.marks_scheduled, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MARKS_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                this.marks_scheduled = false;
+                this.mark_changes(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Show, in the gutter and on the scrollbar, the lines that differ
+    /// from the last commit.
+    fn mark_changes(&mut self, cx: &mut Context<Self>) {
+        let (Some(baseline), Content::Ready(state)) = (self.baseline.clone(), &self.content) else {
+            self.gutter.clear(cx);
+            self.ruler.clear(cx);
+            return;
+        };
+        let current = state.read(cx).value().to_string();
+        cx.spawn(async move |this, cx| {
+            let compared = current.clone();
+            let changes = cx
+                .background_executor()
+                .spawn(async move { compute_line_changes(&baseline, &compared) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Content::Ready(state) = &this.content else {
+                    return;
+                };
+                // The text moved on while the diff ran: a newer one follows.
+                if state.read(cx).value().as_ref() != current {
+                    return;
+                }
+                let text = state.read(cx).text().clone();
+                let line_start = |line: usize| {
+                    text.position_to_offset(&Position::new(line.saturating_sub(1) as u32, 0))
+                };
+                let marks: Vec<(std::ops::Range<usize>, gpui_kit::Hsla)> = changes
+                    .iter()
+                    .map(|change| match change.kind {
+                        // An empty range marks the boundary the lines were removed at.
+                        ChangeKind::Deleted => {
+                            let at = line_start(change.start_line);
+                            (at..at, theme::red())
+                        }
+                        kind => {
+                            let start = line_start(change.start_line);
+                            // Up to and including the first character of the last line.
+                            let end = (line_start(change.end_line) + 1).min(text.len()).max(start);
+                            let color = if kind == ChangeKind::Added {
+                                theme::green()
+                            } else {
+                                theme::blue()
+                            };
+                            (start..end, color)
+                        }
+                    })
+                    .collect();
+                this.gutter.set(
+                    marks
+                        .iter()
+                        .map(|(range, color)| {
+                            GutterDecoration::new(range.clone()).with_color(*color)
+                        })
+                        .collect(),
+                    cx,
+                );
+                this.ruler.set(
+                    marks
+                        .iter()
+                        .map(|(range, color)| {
+                            OverviewRulerDecoration::new(range.clone())
+                                .with_lane(OverviewRulerLane::Left)
+                                .with_color(*color)
+                        })
+                        .collect(),
+                    cx,
+                );
+                this.changes = summarize(&changes);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Lines added and removed since the last commit.
+    pub fn change_summary(&self) -> (usize, usize) {
+        self.changes
     }
 
     /// Tell the language server about the change shortly, so a burst of
@@ -342,6 +486,7 @@ impl EditorView {
                 if std::mem::take(&mut this.dirty) {
                     cx.emit(EditorViewEvent::DirtyChanged);
                 }
+                this.refresh_baseline(cx);
                 cx.notify();
             });
         })
@@ -475,6 +620,7 @@ impl EditorView {
                             this.replace_text(&text, window, cx);
                             this.dirty = false;
                         }
+                        this.refresh_baseline(cx);
                         cx.emit(EditorViewEvent::DirtyChanged);
                         true
                     }

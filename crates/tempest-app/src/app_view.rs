@@ -1987,6 +1987,25 @@ impl AppView {
                             .map(|_| div().text_color(theme::subtext()).child("●")),
                     )
                     .child(tab.label.clone())
+                    // What the file has gained and lost since the last commit.
+                    .children(
+                        self.editors
+                            .get(&tab.id)
+                            .map(|editor| editor.read(cx).change_summary())
+                            .filter(|summary| *summary != (0, 0))
+                            .map(|(added, removed)| {
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .text_size(px(10.))
+                                    .child(
+                                        div().text_color(theme::green()).child(format!("+{added}")),
+                                    )
+                                    .child(
+                                        div().text_color(theme::red()).child(format!("−{removed}")),
+                                    )
+                            }),
+                    )
                     .children(tab.terminal_id.as_ref().and_then(|id| self.progress.get(id)).map(
                         |(state, value)| {
                             let (text, color) = match state {

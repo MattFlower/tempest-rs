@@ -22,9 +22,11 @@ use serde_json::{Value, json};
 use tempest_proto::frame::{self, Frame, FrameDecoder};
 use tempest_ptyd::server::{Daemon, DaemonOptions};
 
+type Input = Box<dyn FnMut(&[u8])>;
+
 /// A hosted terminal: write bytes in, get chunks of output out.
 struct Session {
-    input: Box<dyn FnMut(&[u8])>,
+    input: Input,
     output: Receiver<Vec<u8>>,
     /// Keeps whatever must outlive the session (daemon, child) alive.
     _keep: Box<dyn std::any::Any>,

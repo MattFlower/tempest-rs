@@ -1,0 +1,421 @@
+//! The command registry: every command's id, label, category and default
+//! keybinding, plus the lookup from keystrokes to commands with the user's
+//! overrides applied. Running a command is the application's job.
+//!
+//! Ids match tempest2, because they are the keys of `keybindings` in
+//! `config.json`.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::keystroke::parse_keystroke;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandCategory {
+    Palette,
+    Tabs,
+    Panes,
+    View,
+    Workspace,
+    Repo,
+    Claude,
+    Github,
+    App,
+    Help,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Command {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub category: CommandCategory,
+    pub default_keybinding: Option<&'static str>,
+    /// The palette can open this in a new pane to the left or right.
+    pub can_open_as_pane: bool,
+}
+
+const fn command(
+    id: &'static str,
+    label: &'static str,
+    category: CommandCategory,
+    default_keybinding: Option<&'static str>,
+    can_open_as_pane: bool,
+) -> Command {
+    Command {
+        id,
+        label,
+        category,
+        default_keybinding,
+        can_open_as_pane,
+    }
+}
+
+use CommandCategory::*;
+
+/// Every command, in palette order. tempest2's "Toggle Progress View" and
+/// "Toggle Developer Tools" are absent: the first feature is dropped and the
+/// second has nothing to inspect.
+pub const COMMANDS: &[Command] = &[
+    command(
+        "palette.toggle",
+        "Show Command Palette",
+        Palette,
+        Some("cmd+shift+p"),
+        false,
+    ),
+    command("palette.files", "Go to File", Palette, Some("cmd+p"), false),
+    command(
+        "find-in-files",
+        "Find in Files",
+        Palette,
+        Some("cmd+shift+f"),
+        false,
+    ),
+    command(
+        "palette.recent-files",
+        "Open Recent File",
+        Palette,
+        Some("cmd+e"),
+        false,
+    ),
+    command("new-claude", "Claude", Tabs, Some("cmd+t"), true),
+    command("new-pi", "Pi", Tabs, None, true),
+    command("new-codex", "Codex", Tabs, None, true),
+    command("new-antigravity", "Antigravity", Tabs, None, true),
+    command("new-shell", "New Shell Tab", Tabs, Some("cmd+enter"), true),
+    command("new-browser", "Browser", Tabs, Some("cmd+shift+b"), true),
+    command("history", "Chat History", Tabs, Some("cmd+shift+h"), true),
+    command("pr-dashboard", "Code Review Tab", Tabs, None, true),
+    command("close-tab", "Close Tab", Tabs, Some("cmd+w"), false),
+    command("split-pane", "Split Pane", Panes, Some("cmd+d"), false),
+    command("focus-next", "Focus Next Pane", Panes, Some("cmd+]"), false),
+    command(
+        "focus-prev",
+        "Focus Previous Pane",
+        Panes,
+        Some("cmd+["),
+        false,
+    ),
+    command(
+        "focus-left",
+        "Focus Pane Left",
+        Panes,
+        Some("cmd+alt+left"),
+        false,
+    ),
+    command(
+        "focus-right",
+        "Focus Pane Right",
+        Panes,
+        Some("cmd+alt+right"),
+        false,
+    ),
+    command(
+        "toggle-maximize",
+        "Toggle Maximize Pane",
+        Panes,
+        Some("cmd+shift+enter"),
+        false,
+    ),
+    command(
+        "reset-ratios",
+        "Reset Pane Sizes",
+        Panes,
+        Some("cmd+shift+="),
+        false,
+    ),
+    command(
+        "sidebar.workspaces",
+        "Show Workspaces",
+        View,
+        Some("cmd+1"),
+        false,
+    ),
+    command("sidebar.files", "Show Files", View, Some("cmd+2"), false),
+    command(
+        "session-panel.toggle",
+        "Toggle Session Panel",
+        View,
+        Some("cmd+alt+b"),
+        false,
+    ),
+    command(
+        "sidebar.attention",
+        "Show Attention List",
+        View,
+        None,
+        false,
+    ),
+    command(
+        "attention.next",
+        "Go to Next Agent Needing Attention",
+        View,
+        Some("cmd+shift+a"),
+        false,
+    ),
+    command(
+        "notifications.toggle-silence",
+        "Toggle Silence All Notifications",
+        App,
+        None,
+        false,
+    ),
+    // The id predates the rename from "Dashboard"; kept so custom keybindings survive.
+    command(
+        "dashboard-view",
+        "Toggle Code Review View",
+        View,
+        Some("cmd+4"),
+        false,
+    ),
+    command("vcs-view", "Toggle VCS View", View, Some("cmd+5"), false),
+    command(
+        "vcs.refresh",
+        "Refresh VCS View",
+        View,
+        Some("cmd+r"),
+        false,
+    ),
+    command("terminal-view", "Terminal View", View, None, false),
+    command("add-repo", "Add Repository", Repo, None, false),
+    command("clone-repo", "Add Remote Repository", Repo, None, false),
+    command("open-plan", "Open Current Plan", Claude, None, true),
+    command(
+        "open-user-claude-settings",
+        "Open User Claude Settings",
+        Claude,
+        None,
+        true,
+    ),
+    command(
+        "open-workspace-claude-settings",
+        "Open Workspace Claude Settings",
+        Claude,
+        None,
+        true,
+    ),
+    command(
+        "open-repo-in-browser",
+        "Open Repo in Browser",
+        Github,
+        None,
+        true,
+    ),
+    command(
+        "view-pr-in-browser",
+        "View PR in Browser",
+        Github,
+        None,
+        true,
+    ),
+    command("toggle-sidebar", "Toggle Sidebar", App, None, false),
+    command("help.keymap", "Keyboard Shortcuts", Help, None, true),
+];
+
+pub fn get_command(id: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|command| command.id == id)
+}
+
+/// User overrides: command id → keystroke, or `None` to unbind the default.
+pub type KeybindingOverrides = BTreeMap<String, Option<String>>;
+
+/// The keystroke a command answers to once overrides are applied.
+pub fn effective_keystroke_for<'a>(
+    command_id: &str,
+    overrides: Option<&'a KeybindingOverrides>,
+) -> Option<&'a str> {
+    let command = get_command(command_id)?;
+    match overrides.and_then(|overrides| overrides.get(command_id)) {
+        Some(overridden) => overridden.as_deref(),
+        None => command.default_keybinding,
+    }
+}
+
+/// What a key press means given the bindings and any pending chord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyOutcome {
+    /// Not a binding; let the key through.
+    Unbound,
+    /// The first chord of a sequence; wait for the second.
+    Pending,
+    /// Run this command.
+    Run(&'static str),
+    /// The second chord matched nothing. The key is swallowed all the same.
+    Aborted,
+}
+
+/// Keystroke lookup tables. When a chord is both a binding of its own and
+/// the start of a sequence, the sequence wins.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keymap {
+    exact: HashMap<String, &'static str>,
+    prefix: HashMap<String, HashMap<String, &'static str>>,
+    pending: Option<String>,
+}
+
+impl Keymap {
+    pub fn new(overrides: Option<&KeybindingOverrides>) -> Self {
+        let mut keymap = Keymap::default();
+        for command in COMMANDS {
+            let Some(stroke) = effective_keystroke_for(command.id, overrides) else {
+                continue;
+            };
+            // Later commands win a shared keystroke. Sequences longer than
+            // two chords are not supported.
+            match parse_keystroke(stroke).as_slice() {
+                [only] => {
+                    keymap.exact.insert(only.clone(), command.id);
+                }
+                [first, second] => {
+                    keymap
+                        .prefix
+                        .entry(first.clone())
+                        .or_default()
+                        .insert(second.clone(), command.id);
+                }
+                _ => {}
+            }
+        }
+        keymap
+    }
+
+    /// The first chord waiting for its second, if any.
+    pub fn pending(&self) -> Option<&str> {
+        self.pending.as_deref()
+    }
+
+    /// Forget a pending chord, as when its timeout passes.
+    pub fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
+    /// Feed one normalized chord.
+    pub fn press(&mut self, chord: &str) -> KeyOutcome {
+        if let Some(first) = self.pending.take() {
+            return match self
+                .prefix
+                .get(&first)
+                .and_then(|seconds| seconds.get(chord))
+            {
+                Some(id) => KeyOutcome::Run(id),
+                None => KeyOutcome::Aborted,
+            };
+        }
+        if self.prefix.contains_key(chord) {
+            self.pending = Some(chord.to_owned());
+            return KeyOutcome::Pending;
+        }
+        match self.exact.get(chord) {
+            Some(id) => KeyOutcome::Run(id),
+            None => KeyOutcome::Unbound,
+        }
+    }
+}
+
+/// How long a first chord waits for its second.
+pub const CHORD_TIMEOUT_MS: u64 = 1200;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keystroke::is_valid_keystroke;
+
+    fn overrides(entries: &[(&str, Option<&str>)]) -> KeybindingOverrides {
+        entries
+            .iter()
+            .map(|(id, stroke)| (id.to_string(), stroke.map(str::to_owned)))
+            .collect()
+    }
+
+    #[test]
+    fn the_registry_is_well_formed() {
+        let mut ids = std::collections::HashSet::new();
+        let mut strokes = std::collections::HashMap::new();
+        for command in COMMANDS {
+            assert!(ids.insert(command.id), "duplicate id {}", command.id);
+            if let Some(stroke) = command.default_keybinding {
+                assert!(
+                    is_valid_keystroke(stroke),
+                    "{} has an invalid default",
+                    command.id
+                );
+                assert_eq!(
+                    strokes.insert(stroke, command.id),
+                    None,
+                    "{stroke} is bound twice"
+                );
+            }
+        }
+        assert_eq!(get_command("split-pane").unwrap().label, "Split Pane");
+        assert!(get_command("toggle-progress-view").is_none());
+    }
+
+    #[test]
+    fn defaults_dispatch() {
+        let mut keymap = Keymap::new(None);
+        assert_eq!(keymap.press("cmd+d"), KeyOutcome::Run("split-pane"));
+        assert_eq!(keymap.press("cmd+shift+="), KeyOutcome::Run("reset-ratios"));
+        assert_eq!(keymap.press("cmd+z"), KeyOutcome::Unbound);
+        assert_eq!(keymap.press("a"), KeyOutcome::Unbound);
+    }
+
+    #[test]
+    fn overrides_rebind_and_unbind() {
+        let overrides = overrides(&[
+            ("split-pane", Some("Cmd+Shift+D")),
+            ("close-tab", None),
+            ("new-pi", Some("cmd+alt+p")),
+            ("not-a-command", Some("cmd+9")),
+            ("history", Some("not a keystroke")),
+        ]);
+        let mut keymap = Keymap::new(Some(&overrides));
+        assert_eq!(keymap.press("cmd+d"), KeyOutcome::Unbound);
+        assert_eq!(keymap.press("cmd+shift+d"), KeyOutcome::Run("split-pane"));
+        assert_eq!(keymap.press("cmd+w"), KeyOutcome::Unbound);
+        assert_eq!(keymap.press("cmd+alt+p"), KeyOutcome::Run("new-pi"));
+        assert_eq!(keymap.press("cmd+9"), KeyOutcome::Unbound);
+        assert_eq!(
+            keymap.press("cmd+shift+h"),
+            KeyOutcome::Unbound,
+            "an invalid override unbinds"
+        );
+
+        assert_eq!(
+            effective_keystroke_for("split-pane", Some(&overrides)),
+            Some("Cmd+Shift+D")
+        );
+        assert_eq!(effective_keystroke_for("close-tab", Some(&overrides)), None);
+        assert_eq!(effective_keystroke_for("close-tab", None), Some("cmd+w"));
+        assert_eq!(effective_keystroke_for("nope", None), None);
+    }
+
+    #[test]
+    fn chord_sequences() {
+        let overrides = overrides(&[
+            ("toggle-sidebar", Some("cmd+k cmd+s")),
+            ("help.keymap", Some("cmd+k cmd+h")),
+            // cmd+k alone is shadowed by the sequences that start with it.
+            ("new-codex", Some("cmd+k")),
+            ("new-pi", Some("cmd+k cmd+s cmd+x")),
+        ]);
+        let mut keymap = Keymap::new(Some(&overrides));
+
+        assert_eq!(keymap.press("cmd+k"), KeyOutcome::Pending);
+        assert_eq!(keymap.pending(), Some("cmd+k"));
+        assert_eq!(keymap.press("cmd+s"), KeyOutcome::Run("toggle-sidebar"));
+        assert_eq!(keymap.pending(), None);
+
+        assert_eq!(keymap.press("cmd+k"), KeyOutcome::Pending);
+        assert_eq!(keymap.press("cmd+h"), KeyOutcome::Run("help.keymap"));
+
+        // A second chord that matches nothing is swallowed, even if it is
+        // bound on its own.
+        assert_eq!(keymap.press("cmd+k"), KeyOutcome::Pending);
+        assert_eq!(keymap.press("cmd+d"), KeyOutcome::Aborted);
+        assert_eq!(keymap.press("cmd+d"), KeyOutcome::Run("split-pane"));
+
+        // After the timeout the first chord is forgotten.
+        assert_eq!(keymap.press("cmd+k"), KeyOutcome::Pending);
+        keymap.clear_pending();
+        assert_eq!(keymap.press("cmd+s"), KeyOutcome::Unbound);
+    }
+}

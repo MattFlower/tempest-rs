@@ -9,6 +9,7 @@
 
 mod app_view;
 mod bench;
+mod palette;
 mod terminal_view;
 mod theme;
 
@@ -51,15 +52,8 @@ fn main() {
     gpui_kit::application().run(|cx: &mut App| {
         gpui_kit::init(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        // Provisional bindings; the command registry and tempest2's keymap replace these.
-        cx.bind_keys([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-t", NewShellTab, None),
-            KeyBinding::new("cmd-w", CloseTab, None),
-            KeyBinding::new("cmd-d", SplitPane, None),
-            KeyBinding::new("cmd-shift-]", NextTab, None),
-            KeyBinding::new("cmd-shift-[", PreviousTab, None),
-        ]);
+        // Everything else goes through Tempest's own keymap; see AppView::on_key.
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
 
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
         let options = WindowOptions {

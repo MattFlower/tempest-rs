@@ -8,16 +8,21 @@
 //! workspaces never restarts one; a terminal that is not rendered costs
 //! parsing only.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::component::input::InputEvent;
 use gpui_kit::{
-    AnyElement, Context, Entity, FocusHandle, IntoElement, Render, SharedString, Task, Window, div,
-    prelude::*, px, relative,
+    AnyElement, Context, CursorStyle, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
+    MouseMoveEvent, PathPromptOptions, Pixels, Render, SharedString, Task, Window, anchored,
+    canvas, deferred, div, point, prelude::*, px, relative,
 };
 use parking_lot::Mutex;
+use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome, KeybindingOverrides, Keymap};
 use tempest_core::config::{PathResolver, Paths, write_atomic};
 use tempest_core::pane::{Pane, PaneNode, PaneTab, default_workspace_tab};
 use tempest_core::session_state::SessionStateStore;
@@ -25,11 +30,69 @@ use tempest_core::types::PaneTabKind;
 use tempest_core::workspace::{SidebarInfo, SourceRepo, Workspace, WorkspaceManager};
 use tempest_term::{SpawnOptions, TermSize, Terminal};
 
+use crate::palette::Palette;
 use crate::terminal_view::TerminalView;
-use crate::{CloseTab, NewShellTab, NextTab, PreviousTab, SplitPane, theme};
+use crate::theme;
 
 const SIDEBAR_REFRESH: Duration = Duration::from_secs(15);
 const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// Commands this build can run. The registry lists every command so that
+/// keybindings stay stable; the rest arrive with their features.
+const AVAILABLE_COMMANDS: &[&str] = &[
+    "palette.toggle",
+    "new-shell",
+    "close-tab",
+    "split-pane",
+    "focus-next",
+    "focus-prev",
+    "focus-left",
+    "focus-right",
+    "toggle-maximize",
+    "reset-ratios",
+    "sidebar.workspaces",
+    "toggle-sidebar",
+    "add-repo",
+];
+
+fn is_available(command_id: &str) -> bool {
+    AVAILABLE_COMMANDS.contains(&command_id)
+}
+
+/// The normalized chord for a key press, in the registry's spelling.
+fn chord_from_event(event: &KeyDownEvent) -> Option<String> {
+    let keystroke = &event.keystroke;
+    let modifiers = keystroke.modifiers;
+    // Bindings name the unshifted key, whatever the platform reports.
+    let key = match keystroke.key.as_str() {
+        "+" => "=",
+        "_" => "-",
+        "{" => "[",
+        "}" => "]",
+        "|" => "\\",
+        ":" => ";",
+        "\"" => "'",
+        "<" => ",",
+        ">" => ".",
+        "?" => "/",
+        "~" => "`",
+        other => other,
+    };
+    tempest_core::keystroke::chord(
+        &key.to_lowercase(),
+        modifiers.platform,
+        modifiers.control,
+        modifiers.alt,
+        modifiers.shift,
+    )
+}
+
+/// A divider being dragged.
+struct DividerDrag {
+    split_id: String,
+    index: usize,
+    last_x: Pixels,
+}
 
 /// What the background load hands back.
 struct Loaded {
@@ -78,6 +141,17 @@ pub struct AppView {
     terminals: HashMap<String, Entity<TerminalView>>,
     /// A session write is already on its way.
     save_scheduled: bool,
+    keybinding_overrides: Option<KeybindingOverrides>,
+    keymap: Keymap,
+    /// Bumped on every chord start, so a stale timeout does nothing.
+    chord_generation: u64,
+    palette: Option<Palette>,
+    sidebar_visible: bool,
+    /// The pane shown alone, by workspace path.
+    maximized_panes: HashMap<String, String>,
+    divider_drag: Option<DividerDrag>,
+    /// Width of each split as last painted, to turn drag distances into ratios.
+    split_widths: Rc<RefCell<HashMap<String, Pixels>>>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -109,12 +183,22 @@ impl AppView {
             focused_panes: HashMap::new(),
             terminals: HashMap::new(),
             save_scheduled: false,
+            keybinding_overrides: None,
+            keymap: Keymap::new(None),
+            chord_generation: 0,
+            palette: None,
+            sidebar_visible: true,
+            maximized_panes: HashMap::new(),
+            divider_drag: None,
+            split_widths: Rc::default(),
             _tasks: vec![load_task],
         }
     }
 
     fn finish_loading(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
         let Loaded { manager, session } = loaded;
+        self.keybinding_overrides = manager.config().keybindings.clone();
+        self.keymap = Keymap::new(self.keybinding_overrides.as_ref());
         self.repos = manager.repos();
         for repo in &self.repos {
             self.workspaces
@@ -175,6 +259,15 @@ impl AppView {
             }
         });
         self._tasks.push(refresh);
+
+        // Development aid: run commands at startup, e.g.
+        // TEMPEST_RUN_COMMANDS=split-pane,palette.toggle, to script a
+        // state for screenshots and smoke tests.
+        if let Ok(commands) = std::env::var("TEMPEST_RUN_COMMANDS") {
+            for command_id in commands.split(',').filter(|id| !id.is_empty()) {
+                self.run_command(command_id, window, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -314,6 +407,9 @@ impl AppView {
     }
 
     fn focus_current_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            return;
+        }
         let target = self.selected.clone().and_then(|path| {
             let tab = self.current_pane()?.selected_tab()?.clone();
             self.terminal_for(&tab, &path, cx)
@@ -401,35 +497,148 @@ impl AppView {
         self.set_tree(tree, window, cx);
     }
 
-    fn cycle_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(pane) = self.current_pane() else {
+    // --- Keys and commands ---
+
+    /// Every key press passes through here before anything inside the
+    /// window sees it, so Tempest's shortcuts win over a focused terminal.
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() && self.palette_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let Some(chord) = chord_from_event(event) else {
             return;
         };
-        let count = pane.tabs.len() as isize;
-        let current = pane
-            .tabs
-            .iter()
-            .position(|tab| Some(&tab.id) == pane.selected_tab_id.as_ref())
-            .unwrap_or(0) as isize;
-        let next = &pane.tabs[(current + step).rem_euclid(count.max(1)) as usize];
-        let (pane_id, tab_id) = (pane.id.clone(), next.id.clone());
-        self.select_tab(&pane_id, &tab_id, window, cx);
-    }
-
-    // --- Actions ---
-
-    fn new_shell_tab(&mut self, _: &NewShellTab, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
-            self.add_tab(
-                &pane_id,
-                default_workspace_tab(Some(PaneTabKind::Shell)),
-                window,
-                cx,
-            );
+        match self.keymap.press(&chord) {
+            KeyOutcome::Unbound => {}
+            KeyOutcome::Aborted => cx.stop_propagation(),
+            KeyOutcome::Pending => {
+                cx.stop_propagation();
+                self.chord_generation += 1;
+                let generation = self.chord_generation;
+                cx.spawn(async move |this, cx| {
+                    let timeout = Duration::from_millis(CHORD_TIMEOUT_MS);
+                    cx.background_executor().timer(timeout).await;
+                    let _ = this.update(cx, |this, _| {
+                        if this.chord_generation == generation {
+                            this.keymap.clear_pending();
+                        }
+                    });
+                })
+                .detach();
+            }
+            KeyOutcome::Run(command_id) => {
+                cx.stop_propagation();
+                self.run_command(command_id, window, cx);
+            }
         }
     }
 
-    fn close_current_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_command(&mut self, command_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match command_id {
+            "palette.toggle" => self.toggle_palette(window, cx),
+            "new-shell" => {
+                if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
+                    let tab = default_workspace_tab(Some(PaneTabKind::Shell));
+                    self.add_tab(&pane_id, tab, window, cx);
+                }
+            }
+            "close-tab" => self.close_current_tab(window, cx),
+            "split-pane" => self.split_pane(window, cx),
+            "focus-next" | "focus-right" => self.focus_adjacent_pane(1, window, cx),
+            "focus-prev" | "focus-left" => self.focus_adjacent_pane(-1, window, cx),
+            "toggle-maximize" => self.toggle_maximize(window, cx),
+            "reset-ratios" => {
+                if let Some((_, tree)) = self.current_tree() {
+                    let tree = tree.resetting_ratios();
+                    self.set_tree(tree, window, cx);
+                }
+            }
+            "sidebar.workspaces" => {
+                self.sidebar_visible = true;
+                cx.notify();
+            }
+            "toggle-sidebar" => {
+                self.sidebar_visible = !self.sidebar_visible;
+                cx.notify();
+            }
+            "add-repo" => self.add_repo(cx),
+            // Commands whose features are not ported yet.
+            _ => {}
+        }
+    }
+
+    // --- Palette ---
+
+    fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            self.focus_current_tab(window, cx);
+            cx.notify();
+            return;
+        }
+        let palette = Palette::new(window, cx);
+        cx.subscribe_in(
+            &palette.input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(palette) = &mut this.palette {
+                        palette.selected = 0;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.run_palette_selection(window, cx),
+                _ => {}
+            },
+        )
+        .detach();
+        palette
+            .input
+            .update(cx, |input, cx| input.focus(window, cx));
+        self.palette = Some(palette);
+        cx.notify();
+    }
+
+    /// Keys the palette handles itself. Returns whether the key was taken.
+    fn palette_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(palette) = &mut self.palette else {
+            return false;
+        };
+        let count = palette.matches(&is_available, cx).len();
+        match event.keystroke.key.as_str() {
+            "escape" => self.toggle_palette(window, cx),
+            "down" => palette.move_selection(1, count),
+            "up" => palette.move_selection(-1, count),
+            "enter" => self.run_palette_selection(window, cx),
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    fn run_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.take() else {
+            return;
+        };
+        let chosen = palette
+            .matches(&is_available, cx)
+            .get(palette.selected)
+            .map(|command| command.id);
+        self.focus_current_tab(window, cx);
+        if let Some(command_id) = chosen {
+            self.run_command(command_id, window, cx);
+        }
+        cx.notify();
+    }
+
+    // --- Pane commands ---
+
+    fn close_current_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pane) = self.current_pane() else {
             return;
         };
@@ -439,7 +648,7 @@ impl AppView {
         }
     }
 
-    fn split_pane(&mut self, _: &SplitPane, window: &mut Window, cx: &mut Context<Self>) {
+    fn split_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, tree)) = self.current_tree() else {
             return;
         };
@@ -449,8 +658,124 @@ impl AppView {
         let path = path.to_owned();
         let new_pane = Pane::new(Some(default_workspace_tab(Some(PaneTabKind::Shell))));
         let tree = tree.adding_pane(&new_pane, &anchor);
-        self.focused_panes.insert(path, new_pane.id.clone());
+        self.focused_panes.insert(path.clone(), new_pane.id.clone());
+        self.maximized_panes.remove(&path);
         self.set_tree(tree, window, cx);
+    }
+
+    fn focus_adjacent_pane(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, tree)) = self.current_tree() else {
+            return;
+        };
+        // With one pane maximized there is nowhere to go.
+        if self.maximized_panes.contains_key(path) {
+            return;
+        }
+        let panes = tree.all_panes();
+        let current = self.current_pane().map(|pane| pane.id.as_str());
+        let index = panes
+            .iter()
+            .position(|pane| Some(pane.id.as_str()) == current)
+            .unwrap_or(0);
+        let next = panes[(index as isize + step).rem_euclid(panes.len() as isize) as usize]
+            .id
+            .clone();
+        let path = path.to_owned();
+        self.focused_panes.insert(path, next);
+        self.focus_current_tab(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_maximize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        if self.maximized_panes.remove(&path).is_none()
+            && let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone())
+        {
+            self.maximized_panes.insert(path, pane_id);
+        }
+        self.focus_current_tab(window, cx);
+        cx.notify();
+    }
+
+    fn add_repo(&mut self, cx: &mut Context<Self>) {
+        let Some(manager) = self.manager.clone() else {
+            return;
+        };
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Add Repository".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let added = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut manager = manager.lock();
+                    let repo = manager.add_repo(&path.to_string_lossy())?;
+                    let workspaces = manager.workspaces(&repo.id);
+                    Ok::<_, tempest_core::vcs::VcsError>((repo, workspaces))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // A folder that is not a repository is ignored, as in tempest2.
+                if let Ok((repo, workspaces)) = added {
+                    if !this.repos.iter().any(|existing| existing.id == repo.id) {
+                        this.repos.push(repo.clone());
+                    }
+                    this.workspaces.insert(repo.id, workspaces);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    // --- Dividers ---
+
+    fn drag_divider(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = &mut self.divider_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_divider_drag(cx);
+            return;
+        }
+        let width = self
+            .split_widths
+            .borrow()
+            .get(&drag.split_id)
+            .copied()
+            .unwrap_or(px(0.));
+        if width <= px(0.) {
+            return;
+        }
+        let delta = f32::from(event.position.x - drag.last_x) / f32::from(width);
+        drag.last_x = event.position.x;
+        let (split_id, index) = (drag.split_id.clone(), drag.index);
+        if let Some(path) = self.selected.clone()
+            && let Some(tree) = self.trees.get(&path)
+        {
+            let tree = tree.dragging_divider(&split_id, index, delta as f64);
+            self.trees.insert(path, tree);
+            cx.notify();
+        }
+    }
+
+    fn end_divider_drag(&mut self, cx: &mut Context<Self>) {
+        if self.divider_drag.take().is_some()
+            && let Some(path) = self.selected.clone()
+        {
+            self.save_tree(&path, cx);
+        }
     }
 
     fn toggle_repo(&mut self, repo_id: &str, cx: &mut Context<Self>) {
@@ -609,25 +934,61 @@ impl AppView {
                 .render_pane(pane, workspace_path, cx)
                 .into_any_element(),
             PaneNode::Split {
-                children, ratios, ..
+                id,
+                children,
+                ratios,
             } => {
-                let mut row = div().size_full().flex();
+                let widths = self.split_widths.clone();
+                let split_id = id.clone();
+                // Remember how wide this split is, for divider drags.
+                let measure = canvas(
+                    move |bounds, _, _| {
+                        widths.borrow_mut().insert(split_id, bounds.size.width);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full();
+                let mut row = div().relative().size_full().flex().child(measure);
                 for (index, child) in children.iter().enumerate() {
                     let ratio = ratios
                         .get(index)
                         .copied()
                         .unwrap_or(1. / children.len() as f64);
+                    if index > 0 {
+                        let split_id = id.clone();
+                        row = row.child(
+                            div()
+                                .id(SharedString::from(format!("divider-{id}-{index}")))
+                                .h_full()
+                                .w(px(5.))
+                                .flex_none()
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .bg(theme::crust())
+                                .hover(|style| style.bg(theme::surface1()))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(
+                                        move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                                            this.divider_drag = Some(DividerDrag {
+                                                split_id: split_id.clone(),
+                                                index: index - 1,
+                                                last_x: event.position.x,
+                                            });
+                                            cx.stop_propagation();
+                                        },
+                                    ),
+                                ),
+                        );
+                    }
                     row = row.child(
                         div()
                             .h_full()
                             .flex_basis(relative(ratio as f32))
                             .flex_grow(1.)
                             .flex_shrink(1.)
-                            .min_w(px(120.))
+                            .min_w(px(60.))
                             .overflow_hidden()
-                            .when(index > 0, |cell| {
-                                cell.border_l_1().border_color(theme::surface0())
-                            })
                             .child(self.render_node(child, workspace_path, cx)),
                     );
                 }
@@ -752,12 +1113,22 @@ fn new_workspace_tree() -> PaneNode {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let main: AnyElement = match self
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self
             .current_tree()
-            .map(|(path, tree)| (path.to_owned(), tree.clone()))
-        {
-            Some((path, tree)) => self.render_node(&tree, &path, cx),
+            .map(|(path, tree)| (path.to_owned(), tree.clone()));
+        let main: AnyElement = match current {
+            Some((path, tree)) => {
+                let maximized = self
+                    .maximized_panes
+                    .get(&path)
+                    .and_then(|id| tree.find_pane(id))
+                    .cloned();
+                match maximized {
+                    Some(pane) => self.render_pane(&pane, &path, cx).into_any_element(),
+                    None => self.render_node(&tree, &path, cx),
+                }
+            }
             None => div()
                 .size_full()
                 .flex()
@@ -772,20 +1143,33 @@ impl Render for AppView {
                 .into_any_element(),
         };
 
+        let palette = self.palette.as_ref().map(|palette| {
+            let matches = palette.matches(&is_available, cx);
+            let left = (window.viewport_size().width - px(560.)) / 2.;
+            deferred(
+                anchored()
+                    .position(point(left, px(90.)))
+                    .child(palette.render(&matches, self.keybinding_overrides.as_ref())),
+            )
+            .with_priority(1)
+        });
+
         div()
             .size_full()
             .flex()
             .bg(theme::base())
             .text_color(theme::text())
             .track_focus(&self.focus)
-            .on_action(cx.listener(Self::new_shell_tab))
-            .on_action(cx.listener(Self::close_current_tab))
-            .on_action(cx.listener(Self::split_pane))
-            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle_tab(1, window, cx)))
-            .on_action(
-                cx.listener(|this, _: &PreviousTab, window, cx| this.cycle_tab(-1, window, cx)),
+            .capture_key_down(cx.listener(Self::on_key))
+            .on_mouse_move(cx.listener(Self::drag_divider))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_divider_drag(cx)),
             )
-            .child(self.render_sidebar(cx))
+            .when(self.sidebar_visible, |root| {
+                root.child(self.render_sidebar(cx))
+            })
             .child(div().flex_1().h_full().overflow_hidden().child(main))
+            .children(palette)
     }
 }

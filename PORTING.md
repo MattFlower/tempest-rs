@@ -32,8 +32,10 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `src/bun/session-state-manager.ts` | `tempest-core::session_state` | 1 | ported at `5f8899d0` |
 | `models/pane-node.ts`, `pane-tab.ts`, `default-pane.ts` | `tempest-core::pane` | 1 | ported at `5f8899d0` |
 | `src/bun/keychain.ts` | `tempest-core::secrets` | 1 | ported at `5f8899d0` |
-| `components/layout/`, `chrome/`, `sidebar/` (repos, workspaces, activity bar) | `crates/tempest-app/src/app_view.rs` | 2 | in progress: sidebar, tabs, side-by-side splits, session restore. Not yet: dividers you can drag, drag-and-drop, context menus, new/rename/archive workspace dialogs, toolbar, view-mode bar, activity bar |
-| `commands/registry.ts`, `keybindings/`, `components/palette/` | | 2 | not started |
+| `components/layout/`, `chrome/`, `sidebar/` (repos, workspaces, activity bar) | `crates/tempest-app/src/app_view.rs` | 2 | in progress: sidebar, tabs, splits with draggable dividers, maximize, session restore. Not yet: drag-and-drop, context menus, new/rename/archive workspace dialogs, toolbar, view-mode bar, activity bar |
+| `commands/registry.ts`, `keybindings/keystroke.ts`, `keybindings/dispatcher.ts`, `palette/fuzzy-match.ts` | `tempest-core::{commands, keystroke, fuzzy}`, `AppView::on_key` | 2 | ported at `5f8899d0`. Commands run only once their feature exists; see `AVAILABLE_COMMANDS` |
+| `components/palette/CommandPalette.tsx` | `crates/tempest-app/src/palette.rs` | 2 | in progress: command mode. Not yet: file mode, open-in-pane with ←/→, match highlighting, mouse |
+| `components/palette/RecentFilesPalette.tsx`, `CreateClaudeSettingsDialog.tsx` | | 5 | not started |
 | `src/bun/scrollback-store.ts`, `state/scrollback-autosave.ts` | | 2 | not started |
 | `src/daemon/`, `pty-manager.ts`, `pty-daemon-client.ts`, `cli/sessions.ts` | | 3 | not started |
 | `src/bun/session-manager.ts`, `session-id-lookup.ts`, `codex-session-watcher.ts` | | 4 | not started |
@@ -79,4 +81,5 @@ Places where tempest3 does not do what tempest2 does. Everything else is meant t
 | Git branch list | Short ref names; `origin/HEAD` shows up as a branch called `origin` on current Git | Full ref names, with `HEAD` pointers skipped | Fixes a stray entry. Branches on remotes other than origin keep the remote's name. |
 | Remote slugs | Two regexes over `git remote -v` | Hand-written parser, same results for SSH and HTTPS URLs | No regex dependency yet. |
 | VCS commands | Inherit the app's environment | `PATH` is set to the login shell's path | Hooks and credential helpers resolve the same way as in a terminal. |
+| Commands | Includes Toggle Progress View (⌘3) and Toggle Developer Tools (⌘⌥I) | Both absent | The Progress view is dropped, and there is no webview to inspect. Overrides for those ids in `config.json` are ignored. |
 | Keychain | `security` CLI | Same | The plan said `security-framework`; items tempest2 created are owned by the CLI, so the API would prompt for access. |

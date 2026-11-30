@@ -131,6 +131,9 @@ pub enum PaneNode {
     },
 }
 
+/// The narrowest a pane can be dragged, as a share of its split.
+pub const MIN_RATIO: f64 = 0.05;
+
 fn even_ratios(count: usize) -> Vec<f64> {
     vec![1. / count as f64; count]
 }
@@ -344,6 +347,52 @@ impl PaneNode {
                 selected_tab_id,
             }
         })
+    }
+
+    /// The ratios of a split anywhere in the tree.
+    pub fn split_ratios(&self, split_id: &str) -> Option<&[f64]> {
+        match self {
+            PaneNode::Leaf(_) => None,
+            PaneNode::Split { id, ratios, .. } if id == split_id => Some(ratios),
+            PaneNode::Split { children, .. } => children
+                .iter()
+                .find_map(|child| child.split_ratios(split_id)),
+        }
+    }
+
+    /// Move the divider after child `index` of a split by `delta` (a share of
+    /// the split's width), keeping both neighbours at least [`MIN_RATIO`] wide.
+    pub fn dragging_divider(&self, split_id: &str, index: usize, delta: f64) -> PaneNode {
+        let Some(ratios) = self.split_ratios(split_id) else {
+            return self.clone();
+        };
+        if index + 1 >= ratios.len() {
+            return self.clone();
+        }
+        let mut ratios = ratios.to_vec();
+        let mut left = ratios[index] + delta;
+        let mut right = ratios[index + 1] - delta;
+        if left < MIN_RATIO {
+            right -= MIN_RATIO - left;
+            left = MIN_RATIO;
+        }
+        if right < MIN_RATIO {
+            left -= MIN_RATIO - right;
+            right = MIN_RATIO;
+        }
+        ratios[index] = left;
+        ratios[index + 1] = right;
+        self.with_ratios(split_id, &ratios)
+    }
+
+    /// Give the children of the top-level split equal widths.
+    pub fn resetting_ratios(&self) -> PaneNode {
+        match self {
+            PaneNode::Split { id, children, .. } => {
+                self.with_ratios(id, &even_ratios(children.len()))
+            }
+            PaneNode::Leaf(_) => self.clone(),
+        }
     }
 
     pub fn with_ratios(&self, split_id: &str, new_ratios: &[f64]) -> PaneNode {
@@ -968,6 +1017,47 @@ mod tests {
         };
         assert_eq!(ratios, [0.5, 0.5]);
         assert!(matches!(&children[1], PaneNode::Split { ratios, .. } if ratios == &[0.9, 0.1]));
+    }
+
+    #[test]
+    fn dragging_a_divider_moves_width_between_neighbours_and_clamps() {
+        let root = PaneNode::split(
+            vec![
+                PaneNode::Leaf(pane(&["a"])),
+                PaneNode::Leaf(pane(&["b"])),
+                PaneNode::Leaf(pane(&["c"])),
+            ],
+            Some(vec![0.25, 0.25, 0.5]),
+        );
+        let PaneNode::Split { id, .. } = &root else {
+            panic!()
+        };
+        let ratios = |node: &PaneNode| node.split_ratios(id).unwrap().to_vec();
+        let close = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+
+        assert!(close(
+            &ratios(&root.dragging_divider(id, 0, 0.1)),
+            &[0.35, 0.15, 0.5]
+        ));
+        assert!(close(
+            &ratios(&root.dragging_divider(id, 1, -0.1)),
+            &[0.25, 0.15, 0.6]
+        ));
+        // Dragging too far stops at the minimum width, and the sum is kept.
+        assert!(close(
+            &ratios(&root.dragging_divider(id, 0, 0.9)),
+            &[0.45, 0.05, 0.5]
+        ));
+        assert!(close(
+            &ratios(&root.dragging_divider(id, 0, -0.9)),
+            &[0.05, 0.45, 0.5]
+        ));
+        assert_eq!(root.dragging_divider(id, 2, 0.1), root);
+        assert_eq!(root.dragging_divider("missing", 0, 0.1), root);
+        assert!(close(
+            &ratios(&root.resetting_ratios()),
+            &[1. / 3., 1. / 3., 1. / 3.]
+        ));
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod attention;
 pub mod commands;
 pub mod config;
 pub mod editorconfig;
+pub mod file_tree;
 pub mod files;
 pub mod formatters;
 pub mod fuzzy;

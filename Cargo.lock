@@ -7257,6 +7257,8 @@ name = "tempest-core"
 version = "0.0.1"
 dependencies = [
  "humantime",
+ "ignore",
+ "notify",
  "serde",
  "serde_json",
  "sha2 0.11.3",

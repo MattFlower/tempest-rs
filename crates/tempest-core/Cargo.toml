@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 humantime = "2.4.0"
+ignore = "0.4.35"
+notify = "9.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.3"

@@ -1,0 +1,117 @@
+//! Searching inside session files with ripgrep.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+use tempest_core::config::PathResolver;
+
+/// Finds the session files that mention a query.
+pub struct Ripgrep {
+    program: Option<PathBuf>,
+}
+
+impl Ripgrep {
+    pub fn new(resolver: &PathResolver) -> Self {
+        Self { program: resolver.resolve("rg", None).ok() }
+    }
+
+    /// A searcher that finds nothing, as when ripgrep is not installed.
+    pub fn unavailable() -> Self {
+        Self { program: None }
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.program.is_some()
+    }
+
+    /// The files under `dir` matching `glob` that contain `query`, whatever
+    /// its case. The query is a regular expression, as ripgrep reads it.
+    pub fn search(&self, query: &str, dir: &Path, glob: &str) -> Vec<String> {
+        let Some(program) = &self.program else {
+            return Vec::new();
+        };
+        if !dir.exists() {
+            return Vec::new();
+        }
+        let output = Command::new(program)
+            .args(["--json", "-i", "--max-count", "3", "--glob", glob, "--"])
+            .arg(query)
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        match output {
+            Ok(output) => parse_matches(&String::from_utf8_lossy(&output.stdout)),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// The files named in ripgrep's `--json` output, each once, in order.
+pub fn parse_matches(output: &str) -> Vec<String> {
+    let paths: BTreeSet<String> = output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .filter(|record| record.get("type").and_then(Value::as_str) == Some("match"))
+        .filter_map(|record| {
+            let path = record.get("data")?.get("path")?.get("text")?.as_str()?;
+            (!path.is_empty()).then(|| path.to_owned())
+        })
+        .collect();
+    paths.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn found(path: &str) -> String {
+        json!({"type": "match", "data": {"path": {"text": path}, "lines": {"text": "x"}}})
+            .to_string()
+    }
+
+    #[test]
+    fn matches_name_their_files_once_each_in_order() {
+        assert!(parse_matches("").is_empty());
+        assert_eq!(parse_matches(&found("/a/s.jsonl")), ["/a/s.jsonl"]);
+        let output = [
+            json!({"type": "begin", "data": {"path": {"text": "/ignored.jsonl"}}}).to_string(),
+            found("/z/last.jsonl"),
+            found("/a/first.jsonl"),
+            "{broken".to_owned(),
+            String::new(),
+            found("/a/first.jsonl"),
+            json!({"type": "match", "data": {}}).to_string(),
+            json!({"type": "match", "data": {"path": {"text": 3}}}).to_string(),
+            json!({"type": "end", "data": {"path": {"text": "/ignored.jsonl"}}}).to_string(),
+            json!({"type": "summary", "data": {}}).to_string(),
+        ]
+        .join("\n");
+        assert_eq!(parse_matches(&output), ["/a/first.jsonl", "/z/last.jsonl"]);
+    }
+
+    #[test]
+    fn files_are_searched_whatever_the_query_looks_like() {
+        let ripgrep = Ripgrep::new(&PathResolver::default());
+        if !ripgrep.is_available() {
+            eprintln!("skipped: rg is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one.jsonl"), "{\"text\": \"run --dangerous now\"}\n")
+            .unwrap();
+        std::fs::write(dir.path().join("two.jsonl"), "{\"text\": \"nothing here\"}\n").unwrap();
+        std::fs::write(dir.path().join("three.txt"), "--dangerous\n").unwrap();
+        // A query that starts with a dash is a pattern, not a flag.
+        let hits = ripgrep.search("--dangerous", dir.path(), "*.jsonl");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].ends_with("one.jsonl"));
+        assert_eq!(ripgrep.search("NOTHING", dir.path(), "*.jsonl").len(), 1, "case is ignored");
+        assert!(ripgrep.search("absent", dir.path(), "*.jsonl").is_empty());
+        assert!(ripgrep.search("x", &dir.path().join("missing"), "*.jsonl").is_empty());
+        assert!(Ripgrep::unavailable().search("nothing", dir.path(), "*.jsonl").is_empty());
+    }
+}

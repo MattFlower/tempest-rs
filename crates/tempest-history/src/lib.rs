@@ -1,7 +1,17 @@
 //! Past agent sessions: reading the transcripts that Claude, Codex, Pi
 //! and Antigravity leave on disk. No UI dependency.
+//!
+//! Everything here reads files and blocks; callers run it off the main thread.
 
 pub mod claude;
+pub mod claude_cache;
+pub mod claude_store;
+mod lru;
 pub mod message;
+pub mod provider;
+pub mod ripgrep;
 
 pub use message::{MessageKind, ParsedMessage, ToolCall};
+pub use provider::{
+    Aggregator, HistoryProvider, ProviderId, Scope, SessionMessage, SessionSummary, ToolCallInfo,
+};

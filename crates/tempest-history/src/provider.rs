@@ -1,0 +1,165 @@
+//! What every source of past sessions offers, and one place to ask them all.
+
+use serde::{Deserialize, Serialize};
+
+use crate::message::ParsedMessage;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderId {
+    Claude,
+    Codex,
+    Pi,
+    Antigravity,
+}
+
+/// Which sessions to list: every one, or those of one workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Project,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub file_path: String,
+    pub first_prompt: String,
+    /// ISO 8601.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallInfo {
+    pub tool: String,
+    /// Such as the file read or the command run.
+    pub summary: String,
+    /// The whole input, as JSON.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    pub input_param_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMessage {
+    /// `user`, `assistant` or `system`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: String,
+    pub tool_calls: Vec<ToolCallInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+}
+
+impl From<&ParsedMessage> for SessionMessage {
+    fn from(message: &ParsedMessage) -> Self {
+        Self {
+            kind: message.kind.as_str().to_owned(),
+            text: message.text_content.clone().unwrap_or_default(),
+            tool_calls: message
+                .tool_calls
+                .iter()
+                .map(|call| ToolCallInfo {
+                    tool: call.name.clone(),
+                    summary: call.input_summary.clone(),
+                    input: call.full_input.clone(),
+                    input_param_count: call.input_param_count,
+                })
+                .collect(),
+            timestamp: message.timestamp.clone(),
+        }
+    }
+}
+
+/// Newest first, by when each was last changed.
+pub(crate) fn newest_first(sessions: &mut [SessionSummary]) {
+    sessions.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+}
+
+/// One agent's past sessions.
+pub trait HistoryProvider: Send {
+    fn id(&self) -> ProviderId;
+
+    /// Whether [`HistoryProvider::search`] looks inside sessions, rather
+    /// than only at their first prompts.
+    fn search_available(&self) -> bool;
+
+    /// Load what was cached and scan for what is new. Safe to call again.
+    fn initialize(&mut self);
+
+    /// `workspace` is an absolute path; it matters for [`Scope::Project`].
+    fn sessions(&mut self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary>;
+
+    fn search(&mut self, query: &str, scope: Scope, workspace: Option<&str>)
+    -> Vec<SessionSummary>;
+
+    fn messages(&mut self, session_file: &str) -> Vec<SessionMessage>;
+
+    /// Whether a session file is one of this provider's.
+    fn owns(&self, session_file: &str) -> bool;
+
+    /// The sessions in which the agent edited or wrote this file.
+    fn sessions_touching_file(
+        &mut self,
+        file_path: &str,
+        scope: Scope,
+        workspace: Option<&str>,
+    ) -> Vec<SessionSummary>;
+
+    /// Scan again for new and changed sessions.
+    fn refresh(&mut self);
+}
+
+/// Every provider there is, with messages routed to the one that owns a file.
+#[derive(Default)]
+pub struct Aggregator {
+    providers: Vec<Box<dyn HistoryProvider>>,
+}
+
+impl Aggregator {
+    /// Add a provider, in place of any other with the same id.
+    pub fn register(&mut self, provider: Box<dyn HistoryProvider>) {
+        self.providers.retain(|existing| existing.id() != provider.id());
+        self.providers.push(provider);
+    }
+
+    pub fn provider(&mut self, id: ProviderId) -> Option<&mut (dyn HistoryProvider + 'static)> {
+        self.providers.iter_mut().find(|provider| provider.id() == id).map(Box::as_mut)
+    }
+
+    pub fn providers(&mut self) -> impl Iterator<Item = &mut (dyn HistoryProvider + 'static)> {
+        self.providers.iter_mut().map(Box::as_mut)
+    }
+
+    /// A session's messages, from whichever provider owns the file. A file
+    /// nobody owns is tried as a Claude session.
+    pub fn messages(&mut self, session_file: &str) -> Vec<SessionMessage> {
+        let owner =
+            self.providers.iter().position(|provider| provider.owns(session_file)).or_else(|| {
+                self.providers.iter().position(|provider| provider.id() == ProviderId::Claude)
+            });
+        match owner {
+            Some(index) => self.providers[index].messages(session_file),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn initialize_all(&mut self) {
+        for provider in &mut self.providers {
+            provider.initialize();
+        }
+    }
+
+    pub fn refresh_all(&mut self) {
+        for provider in &mut self.providers {
+            provider.refresh();
+        }
+    }
+}

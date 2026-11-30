@@ -20,6 +20,7 @@ pub mod scripts;
 pub mod scrollback_store;
 pub mod secrets;
 pub mod session_state;
+pub mod time;
 pub mod types;
 pub mod vcs;
 pub mod vim;

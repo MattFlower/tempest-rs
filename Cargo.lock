@@ -7286,7 +7286,9 @@ dependencies = [
 name = "tempest-history"
 version = "0.0.1"
 dependencies = [
+ "serde",
  "serde_json",
+ "tempest-core",
  "tempfile",
 ]
 

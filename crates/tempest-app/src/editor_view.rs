@@ -10,6 +10,7 @@ use gpui_kit::component::input::{
     OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position,
     RopeExt,
 };
+use gpui_kit::component::input::{GoToDefinition, Redo, Search, Undo};
 use gpui_kit::{
     Context, Entity, EventEmitter, FocusHandle, IntoElement, KeyDownEvent, Render, Subscription,
     Task, Window, div, prelude::*, px,
@@ -20,6 +21,7 @@ use tempest_core::files::{infer_language, is_text};
 use tempest_core::formatters::{self, FormatContext, FormatResult, Formatters};
 use tempest_core::line_changes::{ChangeKind, compute_line_changes, summarize};
 use tempest_core::vcs::committed_content;
+use tempest_core::vim;
 
 use serde_json::Value;
 
@@ -81,6 +83,8 @@ pub struct EditorView {
     ruler: OverviewRulerDecorationCollection,
     /// The marks are due to be recomputed.
     marks_scheduled: bool,
+    /// Vim keys, when the settings ask for them.
+    vim: Option<vim::Vim>,
     focus: FocusHandle,
     _changes: Option<Subscription>,
 }
@@ -105,6 +109,9 @@ fn highlighter_language(path: &str) -> &'static str {
 fn modified(path: &PathBuf) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
 }
+
+/// How many lines `ctrl-d` and its kin take a page to be.
+const VIM_PAGE_LINES: usize = 40;
 
 /// How long after a change the changed-line marks are recomputed.
 const MARKS_DELAY: Duration = Duration::from_millis(250);
@@ -171,6 +178,10 @@ impl EditorView {
             content: Content::Loading,
             dirty: false,
             notice: None,
+            vim: format
+                .as_ref()
+                .is_some_and(|format| format.config.monaco_vim_mode == Some(true))
+                .then(vim::Vim::new),
             format,
             disk: None,
             changed_on_disk: false,
@@ -572,6 +583,10 @@ impl EditorView {
         if let Some(sync) = &self.sync {
             sync.replaced(text);
         }
+        // Offsets Vim remembers mean nothing in the new text.
+        if let Some(vim) = &mut self.vim {
+            vim.interrupt();
+        }
         state.update(cx, |state, cx| {
             if state.value().as_ref() == text {
                 return;
@@ -681,7 +696,86 @@ impl EditorView {
         if keystroke.key == "f" && modifiers.shift && modifiers.alt && !modifiers.platform {
             self.format_document(window, cx);
             cx.stop_propagation();
+            return;
         }
+        if !modifiers.platform && !modifiers.alt && self.vim_key(event, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Give a key to the Vim layer, if it is on and the text has the
+    /// keyboard. Returns whether Vim took the key.
+    fn vim_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(vim), Content::Ready(state)) = (&mut self.vim, &self.content) else {
+            return false;
+        };
+        // The search field, when open, takes its own keys.
+        if !gpui_kit::Focusable::focus_handle(state.read(cx), cx).is_focused(window) {
+            return false;
+        }
+        let keystroke = &event.keystroke;
+        let typed = keystroke.key_char.as_deref().and_then(|text| {
+            let mut chars = text.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        });
+        let inserting = vim.mode() == vim::Mode::Insert;
+        let key = if keystroke.modifiers.control {
+            // Control with a letter: the letter names the command.
+            let mut letters = keystroke.key.chars();
+            match (letters.next(), letters.next()) {
+                (Some(letter), None) => vim::Key::ctrl(letter),
+                _ => return false,
+            }
+        } else {
+            match keystroke.key.as_str() {
+                "escape" => vim::Key::named("escape"),
+                // Outside insert mode these move rather than edit.
+                "enter" if !inserting => vim::Key::char('j'),
+                "backspace" if !inserting => vim::Key::char('h'),
+                "delete" if !inserting => vim::Key::char('x'),
+                "tab" if !inserting => return true,
+                name => match typed {
+                    Some(c) => vim::Key::char(c),
+                    None => vim::Key::named(name),
+                },
+            }
+        };
+        let (text, cursor) = {
+            let state = state.read(cx);
+            (state.value().to_string(), state.cursor())
+        };
+        let outcome = vim.key(key, &text, cursor, VIM_PAGE_LINES);
+        let state = state.clone();
+        for effect in outcome.effects {
+            match effect {
+                vim::Effect::Edit { range, text } => state.update(cx, |state, cx| {
+                    state.set_selected_range(range, cx);
+                    state.replace(text, window, cx);
+                }),
+                vim::Effect::Cursor(at) => {
+                    state.update(cx, |state, cx| state.set_selected_range(at..at, cx))
+                }
+                vim::Effect::Select { anchor, head } => state.update(cx, |state, cx| {
+                    let range = anchor.min(head)..anchor.max(head);
+                    state.set_selected_range_with_direction(range, head < anchor, cx);
+                }),
+                vim::Effect::Undo => window.dispatch_action(Box::new(Undo), cx),
+                vim::Effect::Redo => window.dispatch_action(Box::new(Redo), cx),
+                vim::Effect::Search => window.dispatch_action(Box::new(Search), cx),
+                vim::Effect::GoToDefinition => window.dispatch_action(Box::new(GoToDefinition), cx),
+                // The editor follows the cursor, which moves with the page.
+                vim::Effect::Scroll(_) => {}
+            }
+        }
+        if outcome.handled {
+            cx.notify();
+        }
+        outcome.handled
     }
 }
 
@@ -747,6 +841,24 @@ impl Render for EditorView {
                     )))
             }))
             .child(div().flex_1().overflow_hidden().child(body))
+            .children(self.vim.as_ref().map(|vim| {
+                let (word, color) = match vim.mode() {
+                    vim::Mode::Normal => ("NORMAL", theme::subtext()),
+                    vim::Mode::Insert => ("INSERT", theme::green()),
+                    vim::Mode::Visual => ("VISUAL", theme::blue()),
+                    vim::Mode::VisualLine => ("V-LINE", theme::blue()),
+                };
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_0p5()
+                    .flex()
+                    .gap_3()
+                    .text_size(px(10.))
+                    .bg(theme::crust())
+                    .child(div().text_color(color).child(word))
+                    .child(div().text_color(theme::overlay()).child(vim.pending_keys()))
+            }))
             .children(self.notice.clone().map(|error| {
                 div()
                     .px_3()
@@ -830,6 +942,89 @@ mod tests {
         let (_, note) = EditorView::prepared("x".into(), &plain, Some(&settings(true)), false);
         assert_eq!(note.as_deref(), Some("No formatter available for plaintext."));
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// Open `contents` in an editor with Vim keys, in a test window, and
+    /// wait for it to load.
+    fn vim_editor<'a>(
+        cx: &'a mut gpui_kit::TestAppContext,
+        name: &str,
+        contents: &str,
+    ) -> (PathBuf, Entity<EditorView>, &'a mut gpui_kit::VisualTestContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = std::env::temp_dir().join(format!("tempest-vim-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, contents).unwrap();
+        let settings = FormatSettings {
+            config: AppConfig { monaco_vim_mode: Some(true), ..Default::default() },
+            repo: None,
+            workspace_path: dir.to_string_lossy().into_owned(),
+        };
+        let path = file.clone();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(path, None, None, Some(settings), window, cx)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| matches!(view.content, Content::Ready(_))) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the file did not load");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        view.update_in(cx, |view, window, cx| view.focus(window, cx));
+        cx.run_until_parked();
+        (file, view, cx)
+    }
+
+    fn text_of(view: &Entity<EditorView>, cx: &mut gpui_kit::VisualTestContext) -> String {
+        view.read_with(cx, |view, cx| match &view.content {
+            Content::Ready(state) => state.read(cx).value().to_string(),
+            _ => String::new(),
+        })
+    }
+
+    #[gpui_kit::test]
+    fn vim_keys_edit_the_text_in_the_editor(cx: &mut gpui_kit::TestAppContext) {
+        let (file, view, cx) = vim_editor(cx, "edit", "foo bar baz\nsecond line\n");
+        let mode = |view: &Entity<EditorView>, cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| view.vim.as_ref().unwrap().mode())
+        };
+        assert_eq!(mode(&view, cx), vim::Mode::Normal);
+
+        // Normal mode: keys are commands, not text.
+        cx.simulate_keystrokes("w d w");
+        assert_eq!(text_of(&view, cx), "foo baz\nsecond line\n");
+        assert!(view.read_with(cx, |view, _| view.is_dirty()));
+        cx.simulate_keystrokes("j d d");
+        assert_eq!(text_of(&view, cx), "foo baz\n");
+
+        // Insert mode: keys are typed by the editor, and escape leaves it.
+        cx.simulate_keystrokes("shift-a");
+        assert_eq!(mode(&view, cx), vim::Mode::Insert);
+        cx.simulate_input("!");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(mode(&view, cx), vim::Mode::Normal);
+        assert_eq!(text_of(&view, cx), "foo baz!\n");
+
+        // Visual mode selects in the editor, and an operator acts on it.
+        cx.simulate_keystrokes("0 v e");
+        let selected = view.read_with(cx, |view, cx| match &view.content {
+            Content::Ready(state) => state.read(cx).selected_text().to_string(),
+            _ => String::new(),
+        });
+        assert_eq!(selected, "foo");
+        cx.simulate_keystrokes("d");
+        assert_eq!(text_of(&view, cx), " baz!\n");
+
+        // Undo goes through the editor's own history.
+        cx.simulate_keystrokes("u");
+        assert_eq!(text_of(&view, cx), "foo baz!\n");
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(file.parent().unwrap());
     }
 
     #[test]

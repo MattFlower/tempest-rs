@@ -285,6 +285,8 @@ pub struct AppView {
     file_lists: HashMap<String, Arc<Vec<String>>>,
     /// A quit is being confirmed, so a second request changes nothing.
     quitting: bool,
+    /// The editors, terminals and file managers found on this machine.
+    installed_apps: Vec<&'static tempest_core::open_in::App>,
     /// Find in Files, when it is open.
     find: Option<find::FindPanel>,
     /// What the sidebar shows.
@@ -366,6 +368,7 @@ impl AppView {
             editors: HashMap::new(),
             file_lists: HashMap::new(),
             quitting: false,
+            installed_apps: Vec::new(),
             find: None,
             sidebar_mode: SidebarMode::Workspaces,
             file_trees: HashMap::new(),
@@ -386,6 +389,15 @@ impl AppView {
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
         self.start_lsp(cx);
+        // Which apps a workspace can be opened in; looked up once, off this thread.
+        cx.spawn(async move |this, cx| {
+            let apps = cx
+                .background_executor()
+                .spawn(async { tempest_core::open_in::installed(&PathResolver::default()) })
+                .await;
+            let _ = this.update(cx, |this, _| this.installed_apps = apps);
+        })
+        .detach();
         self.scrollback_store = Some(scrollback_store);
         self.saved_scrollback = scrollback;
         self.keybinding_overrides = manager.config().keybindings.clone();
@@ -1402,6 +1414,38 @@ impl AppView {
     }
 
     // --- Editor tabs ---
+
+    /// Open a workspace's directory in another app.
+    pub(crate) fn open_workspace_in(
+        &mut self,
+        app_id: &str,
+        workspace_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use tempest_core::open_in::{Open, open_command};
+        match open_command(app_id, workspace_path) {
+            Some(Open::Spawn(command)) => {
+                std::thread::spawn(move || {
+                    if let Some((program, arguments)) = command.split_first() {
+                        let _ = std::process::Command::new(program)
+                            .args(arguments)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                });
+            }
+            // A terminal program gets a tab in that workspace, opened on its directory.
+            Some(Open::InTerminal(_)) => {
+                self.select_workspace(workspace_path, window, cx);
+                self.open_file(workspace_path, None, Some(EditorType::Neovim), window, cx);
+            }
+            None => {}
+        }
+        cx.notify();
+    }
 
     /// Whether files open in the built-in editor when nothing says
     /// otherwise. As in tempest2: only if the `editor` setting is "monaco";

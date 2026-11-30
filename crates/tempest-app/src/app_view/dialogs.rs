@@ -488,6 +488,27 @@ impl AppView {
                 this.context_menu = None;
                 cx.notify();
             }));
+        // Open the workspace's directory in whatever is installed.
+        for app in &self.installed_apps {
+            let (id, target) = (app.id, menu.workspace.path.clone());
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("menu-open-{id}")))
+                    .px_3()
+                    .py_1p5()
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface1()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.open_workspace_in(id, &target, window, cx);
+                    }))
+                    .child(format!("Open in {}", app.name)),
+            );
+        }
+        if !self.installed_apps.is_empty() {
+            list = list.child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
+        }
         let mute_target = menu.workspace.path.clone();
         let mute_label = if self.is_workspace_muted(&mute_target) {
             "Unmute Notifications"

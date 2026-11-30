@@ -13,6 +13,7 @@ pub mod formatters;
 pub mod fuzzy;
 pub mod keystroke;
 pub mod line_changes;
+pub mod open_in;
 pub mod pane;
 pub mod scripts;
 pub mod scrollback_store;

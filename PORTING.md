@@ -54,6 +54,7 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `src/bun/find-in-files/`, `components/find-in-files/` | `tempest-core::find_in_files`, `app_view/find.rs` | 6 | done, pending a look at the panel on screen (the screen was locked when it was built): ripgrep search with the same flags and limits, tested against real ripgrep; a panel (⇧⌘F) that searches as you type, with case and regex toggles, arrow keys and Enter to open the match at its line |
 | `components/runpane/`, `layout/Script*.tsx`, custom/package/Maven/Gradle scripts | | 6 | not started |
 | `components/settings/`, `onboarding/`, `help/` | | 6 | not started |
+| `src/bun/editor/open-in.ts`, the Open In menu | `tempest-core::open_in`, `app_view/dialogs.rs` | 6 | done: the same list of editors, terminals and file managers, detected by bundle or binary; a workspace's context menu offers "Open in …" for each one installed (Neovim opens in a terminal tab) |
 | `components/footer/`, `usage/`, `src/bun/usage/` | | 6 | not started |
 | `components/browser/`, `src/bun/browser/` | | 7 | not started |
 | `components/markdown/`, `src/bun/markdown/`, `mcp/mermaid-html-builder.ts`, `components/image/` | | 7 | not started |

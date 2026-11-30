@@ -1,23 +1,45 @@
 //! Launching coding agents: the command line for each, and the settings
 //! that make them report to Tempest through `tempest-hook`.
 //!
-//! Only Claude is ported so far. Its integration is a `--settings` file
-//! whose hooks run the helper; nothing is written to the user's own Claude
-//! configuration.
+//! Each agent takes its hooks differently, and none of it touches the
+//! user's own configuration:
+//!
+//! - Claude: a `--settings` file.
+//! - Codex: `-c hooks=…` overrides, with the trust hashes Codex itself
+//!   reports for them.
+//! - Antigravity: `.agents/hooks.json` in a private directory passed with
+//!   `--add-dir`.
+//! - Pi: an extension loaded with `-e`.
+//!
+//! Building a command can run a subprocess (the Codex probe) and read the
+//! Keychain, so do it off the main thread.
 
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::{AppConfig, PathResolver, Paths, ResolveError, home_dir, write_atomic};
+use crate::secrets::SecretStore;
 
 /// A command ready to run in a terminal.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentCommand {
     pub command: Vec<String>,
+    /// Extra environment for the program: secrets from the Keychain, and
+    /// what the Pi extension needs. Kept out of the command line, which is
+    /// visible to other processes and recorded by the session daemon.
+    pub env: BTreeMap<String, String>,
     /// Whether the agent will report its activity through hooks.
     pub hooks_active: bool,
+    /// Why not, when hooks were wanted and could not be set up.
+    pub hooks_disabled_reason: Option<String>,
 }
 
 /// POSIX single-quote a string so a shell takes it as one word.
@@ -39,10 +61,31 @@ fn through_login_shell(parts: &[String]) -> Vec<String> {
     vec!["/bin/zsh".to_owned(), "-lic".to_owned(), format!("exec {}", quoted.join(" "))]
 }
 
+/// A TOML basic string. JSON's string escapes are a subset of TOML's.
+fn toml_string(value: &str) -> String {
+    Value::from(value).to_string()
+}
+
+fn short_hash(text: &str) -> String {
+    Sha256::digest(text.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    std::fs::write(path, contents)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+// --- Claude ---
+
 /// The Claude settings that route its hook events to `tempest-hook`.
 pub fn claude_hook_settings(hook_binary: &Path) -> Value {
     let binary = shell_escape_if_needed(&hook_binary.to_string_lossy());
-    let entry = |event: &str, matcher: &str| json!({ "matcher": matcher, "hooks": [{ "type": "command", "command": format!("{binary} {event} claude") }] });
+    let entry = |event: &str, matcher: &str| {
+        json!({
+            "matcher": matcher,
+            "hooks": [{ "type": "command", "command": format!("{binary} {event} claude") }],
+        })
+    };
     json!({
         "hooks": {
             "SessionStart": [entry("session_start", "")],
@@ -63,9 +106,7 @@ pub fn claude_hook_settings(hook_binary: &Path) -> Value {
 /// settings share one file. Returns its path.
 fn write_settings_file(paths: &Paths, settings: &Value) -> std::io::Result<PathBuf> {
     let text = serde_json::to_string_pretty(settings).expect("settings serialize");
-    let digest = Sha256::digest(text.as_bytes());
-    let hash: String = digest.iter().take(6).map(|byte| format!("{byte:02x}")).collect();
-    let path = paths.root().join(format!("settings-{hash}.json"));
+    let path = paths.root().join(format!("settings-{}.json", &short_hash(&text)[..12]));
     if !path.exists() {
         write_atomic(&path, text.as_bytes())?;
     }
@@ -89,17 +130,339 @@ fn claude_session_exists_in(projects: &Path, session_id: &str, workspace_path: &
         .unwrap_or(false)
 }
 
+// --- Codex ---
+
+/// Codex hook event → the event `tempest-hook` reports, with a matcher for
+/// some. `SessionStart` also fires for compact, clear and fork; a mid-turn
+/// compaction must not make a working tab look idle. `PostToolUse` and
+/// `PreModelRequest` are the only signals that a permission prompt is over.
+/// An Esc interrupt ends the turn without a `Stop`.
+pub const CODEX_HOOK_EVENTS: [(&str, &str, Option<&str>); 9] = [
+    ("SessionStart", "session_start", Some("^(startup|resume)$")),
+    ("SessionEnd", "session_end", None),
+    ("UserPromptSubmit", "user_prompt", None),
+    ("PreToolUse", "pre_tool_use", None),
+    ("PermissionRequest", "permission_request", None),
+    ("PostToolUse", "post_tool_use", None),
+    ("PreModelRequest", "model_request", None),
+    ("Stop", "stop", None),
+    ("Interrupt", "stop", None),
+];
+
+/// The trust key and hash Codex computed for each of our hooks.
+pub type CodexHookTrust = BTreeMap<String, String>;
+
+/// True when the user's own Codex arguments define hooks with `-c hooks…`.
+/// Theirs would change the hashes we had trusted, so ours would be skipped.
+pub fn codex_args_override_hooks(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(index, arg)| {
+        let value = if arg == "-c" || arg == "--config" {
+            args.get(index + 1).map(String::as_str)
+        } else {
+            arg.strip_prefix("--config=")
+        };
+        value.is_some_and(|value| {
+            value
+                .strip_prefix("hooks")
+                .is_some_and(|rest| rest.trim_start().starts_with(['.', '=']))
+        })
+    })
+}
+
+/// The inline TOML for `-c hooks=<value>`. With `trust`, the matching
+/// `state.<key>.trusted_hash` entries are included so Codex runs the hooks.
+pub fn codex_hooks_toml(hook_binary: &Path, trust: Option<&CodexHookTrust>) -> String {
+    let binary = shell_escape_if_needed(&hook_binary.to_string_lossy());
+    let mut entries: Vec<String> = CODEX_HOOK_EVENTS
+        .iter()
+        .map(|(codex_event, event, matcher)| {
+            // Codex clamps these two to three seconds and warns above that.
+            let timeout = if matches!(*codex_event, "SessionEnd" | "Interrupt") { 3 } else { 10 };
+            let matcher =
+                matcher.map(|m| format!("matcher={},", toml_string(m))).unwrap_or_default();
+            let command = toml_string(&format!("{binary} {event} codex"));
+            format!(
+                "{codex_event}=[{{{matcher}hooks=[{{type=\"command\",command={command},timeout={timeout}}}]}}]"
+            )
+        })
+        .collect();
+    if let Some(trust) = trust.filter(|trust| !trust.is_empty()) {
+        let state: Vec<String> = trust
+            .iter()
+            .map(|(key, hash)| {
+                format!("{}={{trusted_hash={}}}", toml_string(key), toml_string(hash))
+            })
+            .collect();
+        entries.push(format!("state={{{}}}", state.join(",")));
+    }
+    format!("{{{}}}", entries.join(","))
+}
+
+/// Read the key and hash of each session-flag hook from a `hooks/list`
+/// response. All or nothing: partial trust would leave a tab stuck in
+/// whatever state the last trusted hook reported.
+pub fn parse_hooks_list_trust(response: &Value) -> Option<CodexHookTrust> {
+    let mut trust = CodexHookTrust::new();
+    for entry in response["result"]["data"].as_array()? {
+        for hook in entry["hooks"].as_array().into_iter().flatten() {
+            if hook["source"] != "sessionFlags" {
+                continue;
+            }
+            if let (Some(key), Some(hash)) = (hook["key"].as_str(), hook["currentHash"].as_str()) {
+                trust.insert(key.to_owned(), hash.to_owned());
+            }
+        }
+    }
+    (trust.len() == CODEX_HOOK_EVENTS.len()).then_some(trust)
+}
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Ask Codex (`codex app-server`, `hooks/list`) for the trust key and hash
+/// of every hook `hooks_toml` defines. The key and hash are Codex
+/// internals, so we ask rather than re-implement them. `None` when Codex is
+/// too old, does not answer in time, or does not cover every hook; the
+/// caller then launches without hooks.
+fn run_codex_trust_probe(
+    codex: &Path,
+    hooks_toml: &str,
+    cwd: &str,
+    search_path: &str,
+) -> Option<CodexHookTrust> {
+    let mut child = Command::new(codex)
+        .args(["app-server", "-c", &format!("hooks={hooks_toml}")])
+        .current_dir(cwd)
+        .env("PATH", search_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    for message in [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "clientInfo": { "name": "tempest", "version": "0" } } }),
+        json!({ "jsonrpc": "2.0", "method": "initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "hooks/list", "params": { "cwds": [cwd] } }),
+    ] {
+        stdin.write_all(format!("{message}\n").as_bytes()).ok()?;
+    }
+    stdin.flush().ok()?;
+
+    // Read on another thread, so a Codex that never answers can be given up on.
+    let (answer, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(message) = serde_json::from_str::<Value>(&line)
+                && message["id"] == 2
+            {
+                let _ = answer.send(parse_hooks_list_trust(&message));
+                return;
+            }
+        }
+        let _ = answer.send(None);
+    });
+    let trust = wait.recv_timeout(PROBE_TIMEOUT).ok().flatten();
+    let _ = child.kill();
+    let _ = child.wait();
+    trust
+}
+
+/// [`run_codex_trust_probe`], remembered per Codex binary and hook
+/// definition. The hashes change only with one of those. Failures are not
+/// remembered, so the next launch tries again.
+pub fn probe_codex_hook_trust(
+    codex: &Path,
+    hooks_toml: &str,
+    cwd: &str,
+    search_path: &str,
+) -> Option<CodexHookTrust> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CodexHookTrust>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let modified = std::fs::canonicalize(codex)
+        .and_then(|real| Ok((real.metadata()?.modified()?, real)))
+        .ok()
+        .and_then(|(time, real)| {
+            let since = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+            Some(format!("{}\0{}\0{hooks_toml}", real.display(), since.as_nanos()))
+        });
+    if let Some(key) = &modified
+        && let Some(found) = cache.lock().ok()?.get(key)
+    {
+        return Some(found.clone());
+    }
+    let trust = run_codex_trust_probe(codex, hooks_toml, cwd, search_path)?;
+    if let (Some(key), Ok(mut cache)) = (modified, cache.lock()) {
+        cache.insert(key, trust.clone());
+    }
+    Some(trust)
+}
+
+// --- Antigravity ---
+
+/// agy hook event → the event `tempest-hook` reports. `PreToolUse` is
+/// deliberately absent: its handlers must return a permission decision.
+pub const ANTIGRAVITY_HOOK_EVENTS: [(&str, &str); 3] =
+    [("SessionStart", "session_start"), ("PreInvocation", "user_prompt"), ("Stop", "stop")];
+
+/// The contents of `.agents/hooks.json`.
+pub fn antigravity_hooks_json(hook_binary: &Path) -> String {
+    let binary = shell_escape_if_needed(&hook_binary.to_string_lossy());
+    let handlers: serde_json::Map<String, Value> = ANTIGRAVITY_HOOK_EVENTS
+        .iter()
+        .map(|(agy_event, event)| {
+            // The trailing "antigravity" makes the helper print the `{}`
+            // reply agy requires of every hook.
+            let command = format!("exec {binary} {event} antigravity");
+            (
+                agy_event.to_string(),
+                json!([{ "type": "command", "command": command, "timeout": 10 }]),
+            )
+        })
+        .collect();
+    serde_json::to_string_pretty(&json!({ "tempest": handlers })).expect("hooks serialize")
+}
+
+/// True when every spelling of `injection_dir` (as given and with links
+/// resolved) sorts after every spelling of `workspace_path`. agy sorts its
+/// workspace directories by path and works in the first, so the injected
+/// directory must come after the real workspace.
+pub fn injection_sorts_after_workspace(injection_dir: &Path, workspace_path: &Path) -> bool {
+    let variants = |path: &Path| {
+        let mut all = vec![path.to_owned()];
+        if let Ok(real) = path.canonicalize()
+            && real != path
+        {
+            all.push(real);
+        }
+        all
+    };
+    let workspaces = variants(workspace_path);
+    variants(injection_dir).iter().all(|injected| {
+        workspaces.iter().all(|workspace| {
+            injected.as_os_str().as_encoded_bytes() > workspace.as_os_str().as_encoded_bytes()
+        })
+    })
+}
+
+/// Write `.agents/hooks.json` and an empty `.agents/mcp_config.json` under
+/// `injection_dir`, private to the user. A file that is not wanted is
+/// written empty, so one from an earlier launch cannot linger.
+fn write_antigravity_injection(
+    injection_dir: &Path,
+    hooks_json: Option<&str>,
+) -> std::io::Result<()> {
+    let agents = injection_dir.join(".agents");
+    std::fs::create_dir_all(&agents)?;
+    for dir in [injection_dir, agents.as_path()] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    write_private(&agents.join("hooks.json"), hooks_json.unwrap_or("{}"))?;
+    write_private(&agents.join("mcp_config.json"), r#"{"mcpServers":{}}"#)
+}
+
+fn is_uuid(id: &str) -> bool {
+    let mut parts = id.split('-');
+    [8, 4, 4, 4, 12].iter().all(|&length| {
+        parts
+            .next()
+            .is_some_and(|part| part.len() == length && part.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) && parts.next().is_none()
+}
+
+/// Whether agy still has a conversation, so `--conversation <id>` can resume it.
+pub fn antigravity_conversation_exists(conversation_id: &str) -> bool {
+    antigravity_conversation_exists_in(&home_dir().join(".gemini/antigravity-cli"), conversation_id)
+}
+
+fn antigravity_conversation_exists_in(root: &Path, conversation_id: &str) -> bool {
+    is_uuid(conversation_id)
+        && (root.join("conversations").join(format!("{conversation_id}.db")).exists()
+            || root.join("conversations").join(format!("{conversation_id}.pb")).exists()
+            || root.join("brain").join(conversation_id).exists())
+}
+
+// --- Pi ---
+
+/// The extension Pi loads with `-e`. It runs inside Pi and tells Tempest
+/// which session file Pi is using, by running `tempest-hook`, so the same
+/// session can be resumed later.
+pub const PI_EXTENSION: &str = r#"// Written by Tempest; do not edit. Loaded by Pi with `pi -e <this file>`.
+// Reports the session file to Tempest when a session starts, so Tempest
+// can resume the same session later.
+import { spawn } from "node:child_process";
+
+export default function (pi) {
+  pi.on("session_start", async (event, ctx) => {
+    const hook = process.env.TEMPEST_HOOK;
+    const sessionFile = ctx.sessionManager.getSessionFile();
+    // An ephemeral session has no file, so there is nothing to resume.
+    if (!hook || !sessionFile) return;
+    const payload = {
+      session_id: ctx.sessionManager.getSessionId(),
+      transcript_path: sessionFile,
+      cwd: ctx.sessionManager.getHeader()?.cwd,
+      reason: event.reason,
+    };
+    await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        resolve();
+      };
+      let child;
+      try {
+        child = spawn(hook, ["pi_session_start", "pi"], { stdio: ["pipe", "ignore", "ignore"] });
+      } catch {
+        return finish();
+      }
+      // Never let session start wait on a stuck helper.
+      const timeout = setTimeout(() => {
+        try { child.kill(); } catch {}
+        finish();
+      }, 1500);
+      child.once("close", finish);
+      child.once("error", finish);
+      child.stdin.end(JSON.stringify(payload) + "\n");
+    });
+  });
+}
+"#;
+
+/// Make sure the Pi extension is on disk and return its path.
+fn pi_extension_path(paths: &Paths) -> std::io::Result<PathBuf> {
+    let path = paths.root().join("pi-tempest-extension.ts");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(PI_EXTENSION) {
+        write_atomic(&path, PI_EXTENSION.as_bytes())?;
+    }
+    Ok(path)
+}
+
+// --- The launcher ---
+
+/// What every agent launch can take.
 #[derive(Clone, Debug, Default)]
-pub struct ClaudeParams {
+pub struct LaunchParams {
     pub workspace_path: String,
+    /// The terminal this is for, which names its private files.
+    pub terminal_id: Option<String>,
     /// Continue a session: the one named by `session_id`, or the most recent.
     pub resume: bool,
+    /// Claude: a session UUID. Pi: the path of its session file. Codex: a
+    /// session id. Antigravity: a conversation id.
     pub session_id: Option<String>,
+    /// Claude only.
     pub plan_mode: bool,
     pub prompt: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
 }
+
+/// How to ask Codex for hook trust. Replaceable so tests need no Codex.
+pub type CodexTrustProbe<'a> = &'a dyn Fn(&Path, &str, &str) -> Option<CodexHookTrust>;
 
 /// Builds agent command lines from the user's settings.
 pub struct AgentLauncher<'a> {
@@ -109,13 +472,49 @@ pub struct AgentLauncher<'a> {
     /// The `tempest-hook` binary. Without it agents run with no hooks, so
     /// Tempest cannot show what they are doing.
     pub hook_binary: Option<&'a Path>,
+    /// Where the agents' environment variables are kept.
+    pub secrets: Option<&'a dyn SecretStore>,
+    pub codex_trust: Option<CodexTrustProbe<'a>>,
+    /// Parent of Antigravity's injected directories; the system temporary
+    /// directory unless set.
+    pub antigravity_root: Option<&'a Path>,
 }
 
-impl AgentLauncher<'_> {
-    pub fn claude(&self, params: &ClaudeParams) -> Result<AgentCommand, ResolveError> {
-        let claude = self.resolver.resolve("claude", self.config.claude_path.as_deref())?;
-        let mut parts = vec![claude.to_string_lossy().into_owned()];
+impl<'a> AgentLauncher<'a> {
+    pub fn new(config: &'a AppConfig, resolver: &'a PathResolver, paths: &'a Paths) -> Self {
+        Self {
+            config,
+            resolver,
+            paths,
+            hook_binary: None,
+            secrets: None,
+            codex_trust: None,
+            antigravity_root: None,
+        }
+    }
 
+    fn binary(&self, name: &str, configured: &Option<String>) -> Result<String, ResolveError> {
+        Ok(self.resolver.resolve(name, configured.as_deref())?.to_string_lossy().into_owned())
+    }
+
+    /// The values of the named variables, from the Keychain. One that is
+    /// missing or unreadable is left out, so a partial setup cannot stop
+    /// the agent from starting.
+    fn secret_env(&self, names: &Option<Vec<String>>) -> BTreeMap<String, String> {
+        let (Some(secrets), Some(names)) = (self.secrets, names) else {
+            return BTreeMap::new();
+        };
+        names.iter().filter_map(|name| Some((name.clone(), secrets.get(name).ok()??))).collect()
+    }
+
+    fn push_prompt(parts: &mut Vec<String>, flag: &str, prompt: &Option<String>) {
+        if let Some(prompt) = prompt.as_ref().filter(|prompt| !prompt.is_empty()) {
+            parts.extend([flag.to_owned(), prompt.clone()]);
+        }
+    }
+
+    pub fn claude(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        let mut parts = vec![self.binary("claude", &self.config.claude_path)?];
         match (&params.session_id, params.resume) {
             // A session that no longer exists would make `--resume` fail;
             // start afresh instead.
@@ -126,7 +525,6 @@ impl AgentLauncher<'_> {
             (None, true) => parts.push("-c".to_owned()),
             (_, false) => {}
         }
-
         let settings = self
             .hook_binary
             .and_then(|hook| write_settings_file(self.paths, &claude_hook_settings(hook)).ok());
@@ -143,17 +541,157 @@ impl AgentLauncher<'_> {
         if let Some(effort) = &params.effort {
             parts.extend(["--effort".to_owned(), effort.clone()]);
         }
-        if let Some(prompt) = params.prompt.as_ref().filter(|prompt| !prompt.is_empty()) {
-            parts.extend(["--".to_owned(), prompt.clone()]);
+        Self::push_prompt(&mut parts, "--", &params.prompt);
+        Ok(AgentCommand {
+            command: through_login_shell(&parts),
+            hooks_active: settings.is_some(),
+            ..Default::default()
+        })
+    }
+
+    pub fn codex(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        let codex = self.binary("codex", &self.config.codex_path)?;
+        let user_args = self.config.codex_args.clone().unwrap_or_default();
+        let mut parts = vec![codex.clone()];
+        match (&params.session_id, params.resume) {
+            (Some(id), _) => parts.extend(["resume".to_owned(), id.clone()]),
+            (None, true) => parts.extend(["resume".to_owned(), "--last".to_owned()]),
+            (None, false) => {}
         }
-        Ok(AgentCommand { command: through_login_shell(&parts), hooks_active: settings.is_some() })
+
+        let mut hooks_active = false;
+        let mut hooks_disabled_reason = None;
+        if let Some(hook) = self.hook_binary {
+            // Codex skips a hook whose hash is not recorded as trusted. Ask
+            // it for the hashes of ours and pass them back in the same override.
+            let trust = self.codex_trust.and_then(|probe| {
+                probe(Path::new(&codex), &codex_hooks_toml(hook, None), &params.workspace_path)
+            });
+            if codex_args_override_hooks(&user_args) {
+                hooks_disabled_reason = Some("codexArgs overrides Codex hooks".to_owned());
+            } else if let Some(trust) = trust {
+                parts.extend([
+                    "-c".to_owned(),
+                    format!("hooks={}", codex_hooks_toml(hook, Some(&trust))),
+                ]);
+                hooks_active = true;
+            } else {
+                hooks_disabled_reason = Some(
+                    "Codex did not report hook trust hashes (older Codex CLI or hook probe failed)"
+                        .to_owned(),
+                );
+            }
+        }
+
+        // The user's arguments go after ours, so their own overrides win.
+        parts.extend(user_args);
+        if let Some(model) = &params.model {
+            parts.extend(["--model".to_owned(), model.clone()]);
+        }
+        if let Some(effort) = &params.effort {
+            parts.extend([
+                "-c".to_owned(),
+                format!("model_reasoning_effort={}", toml_string(effort)),
+            ]);
+        }
+        Self::push_prompt(&mut parts, "--", &params.prompt);
+        Ok(AgentCommand {
+            command: through_login_shell(&parts),
+            env: self.secret_env(&self.config.codex_env_var_names),
+            hooks_active,
+            hooks_disabled_reason,
+        })
+    }
+
+    pub fn antigravity(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        let mut parts = vec![self.binary("agy", &self.config.antigravity_path)?];
+        match (&params.session_id, params.resume) {
+            (Some(id), _) if antigravity_conversation_exists(id) => {
+                parts.extend(["--conversation".to_owned(), id.clone()]);
+            }
+            (Some(_), _) => {}
+            (None, true) => parts.push("--continue".to_owned()),
+            (None, false) => {}
+        }
+
+        let mut hooks_active = false;
+        let mut hooks_disabled_reason = None;
+        if let Some(hook) = self.hook_binary {
+            // agy takes hooks from `.agents/hooks.json` in any workspace
+            // directory, including one added with `--add-dir`.
+            let root = self.antigravity_root.map(Path::to_owned).unwrap_or_else(std::env::temp_dir);
+            let mut injection = root.join("tempest-agy").join(short_hash(&params.workspace_path));
+            if let Some(terminal_id) = params.terminal_id.as_ref().filter(|id| is_uuid(id)) {
+                injection.push(terminal_id);
+            }
+            if !injection_sorts_after_workspace(&injection, Path::new(&params.workspace_path)) {
+                // agy would take the injected directory as where to work.
+                hooks_disabled_reason = Some(
+                    "Antigravity hook directory sorts before workspace path; hooks were not injected"
+                        .to_owned(),
+                );
+            } else if write_antigravity_injection(&injection, Some(&antigravity_hooks_json(hook)))
+                .is_ok()
+            {
+                parts.extend(["--add-dir".to_owned(), injection.to_string_lossy().into_owned()]);
+                hooks_active = true;
+            } else {
+                hooks_disabled_reason =
+                    Some("Failed to write Antigravity hook directory".to_owned());
+            }
+        }
+
+        parts.extend(self.config.antigravity_args.clone().unwrap_or_default());
+        if let Some(model) = &params.model {
+            parts.extend(["--model".to_owned(), model.clone()]);
+        }
+        if let Some(effort) = &params.effort {
+            parts.extend(["--effort".to_owned(), effort.clone()]);
+        }
+        Self::push_prompt(&mut parts, "--prompt-interactive", &params.prompt);
+        Ok(AgentCommand {
+            command: through_login_shell(&parts),
+            env: self.secret_env(&self.config.antigravity_env_var_names),
+            hooks_active,
+            hooks_disabled_reason,
+        })
+    }
+
+    pub fn pi(&self, params: &LaunchParams) -> Result<AgentCommand, ResolveError> {
+        let mut parts = vec![self.binary("pi", &self.config.pi_path)?];
+        let mut env = self.secret_env(&self.config.pi_env_var_names);
+        // Pi reports only which session file it is using, through an
+        // extension; it has no hooks for activity.
+        let extension =
+            self.hook_binary.and_then(|hook| Some((hook, pi_extension_path(self.paths).ok()?)));
+        if let Some((hook, extension)) = &extension {
+            parts.extend(["-e".to_owned(), extension.to_string_lossy().into_owned()]);
+            env.insert("TEMPEST_HOOK".to_owned(), hook.to_string_lossy().into_owned());
+        }
+        match (&params.session_id, params.resume) {
+            (Some(file), _) if Path::new(file).is_file() => {
+                parts.extend(["--session".to_owned(), file.clone()]);
+            }
+            (Some(_), _) => {}
+            (None, true) => parts.push("--continue".to_owned()),
+            (None, false) => {}
+        }
+        parts.extend(self.config.pi_args.clone().unwrap_or_default());
+        if let Some(model) = &params.model {
+            parts.extend(["--model".to_owned(), model.clone()]);
+        }
+        if let Some(effort) = &params.effort {
+            parts.extend(["--thinking".to_owned(), effort.clone()]);
+        }
+        Self::push_prompt(&mut parts, "--", &params.prompt);
+        Ok(AgentCommand { command: through_login_shell(&parts), env, ..Default::default() })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::secrets::SecretError;
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -167,9 +705,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            let claude = bin.join("claude");
-            std::fs::write(&claude, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for name in ["claude", "codex", "agy", "pi"] {
+                let path = bin.join(name);
+                std::fs::write(&path, "#!/bin/sh\n").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
             Self {
                 resolver: PathResolver::with_search_path(bin.to_string_lossy()),
                 paths: Paths::new(dir.path().join("data")),
@@ -178,19 +718,16 @@ mod tests {
             }
         }
 
-        fn launcher<'a>(&'a self, hook: Option<&'a Path>) -> AgentLauncher<'a> {
-            AgentLauncher {
-                config: &self.config,
-                resolver: &self.resolver,
-                paths: &self.paths,
-                hook_binary: hook,
-            }
+        fn launcher(&self) -> AgentLauncher<'_> {
+            AgentLauncher::new(&self.config, &self.resolver, &self.paths)
         }
 
-        fn claude_path(&self) -> String {
-            self.dir.path().join("bin/claude").to_string_lossy().into_owned()
+        fn bin(&self, name: &str) -> String {
+            self.dir.path().join("bin").join(name).to_string_lossy().into_owned()
         }
     }
+
+    const HOOK: &str = "/opt/tempest/tempest-hook";
 
     /// The command line as the login shell will see it.
     fn shell_line(command: &AgentCommand) -> &str {
@@ -198,65 +735,61 @@ mod tests {
         &command.command[2]
     }
 
+    /// The value following a flag in the shell line.
+    fn value_after<'a>(line: &'a str, flag: &str) -> &'a str {
+        line.split(&format!("'{flag}' '")).nth(1).unwrap().split('\'').next().unwrap()
+    }
+
     #[test]
     fn quoting() {
         assert_eq!(shell_quote("plain"), "'plain'");
         assert_eq!(shell_quote("it's here"), "'it'\\''s here'");
-        assert_eq!(
-            shell_escape_if_needed("/usr/local/bin/tempest-hook"),
-            "/usr/local/bin/tempest-hook"
-        );
+        assert_eq!(shell_escape_if_needed(HOOK), HOOK);
         assert_eq!(shell_escape_if_needed("/Apps/My Tempest/hook"), "'/Apps/My Tempest/hook'");
+        assert_eq!(toml_string("a \"b\" \\ c"), r#""a \"b\" \\ c""#);
     }
 
     #[test]
-    fn a_plain_launch_uses_the_configured_arguments() {
+    fn claude_plain_launch_uses_the_configured_arguments() {
         let fixture = Fixture::new();
-        let command = fixture.launcher(None).claude(&ClaudeParams::default()).unwrap();
+        let command = fixture.launcher().claude(&LaunchParams::default()).unwrap();
         assert_eq!(
             shell_line(&command),
-            format!("exec '{}' '--dangerously-skip-permissions'", fixture.claude_path())
+            format!("exec '{}' '--dangerously-skip-permissions'", fixture.bin("claude"))
         );
-        assert!(!command.hooks_active);
+        assert!(!command.hooks_active && command.env.is_empty());
     }
 
     #[test]
-    fn hooks_go_in_a_settings_file_named_after_its_contents() {
+    fn claude_hooks_go_in_a_settings_file_named_after_its_contents() {
         let fixture = Fixture::new();
-        let hook = Path::new("/opt/tempest/tempest-hook");
-        let command = fixture.launcher(Some(hook)).claude(&ClaudeParams::default()).unwrap();
+        let launcher = AgentLauncher { hook_binary: Some(Path::new(HOOK)), ..fixture.launcher() };
+        let command = launcher.claude(&LaunchParams::default()).unwrap();
         assert!(command.hooks_active);
-        let line = shell_line(&command);
-        let settings_path =
-            line.split("'--settings' '").nth(1).unwrap().split('\'').next().unwrap();
+        let settings_path = value_after(shell_line(&command), "--settings");
         assert!(settings_path.starts_with(fixture.paths.root().to_str().unwrap()));
 
         let settings: Value =
             serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
         let hooks = &settings["hooks"];
-        assert_eq!(
-            hooks["Stop"][0]["hooks"][0]["command"],
-            "/opt/tempest/tempest-hook stop claude"
-        );
+        assert_eq!(hooks["Stop"][0]["hooks"][0]["command"], format!("{HOOK} stop claude"));
         assert_eq!(
             hooks["UserPromptSubmit"][0]["hooks"][0]["command"],
-            "/opt/tempest/tempest-hook user_prompt claude"
+            format!("{HOOK} user_prompt claude")
         );
         assert_eq!(hooks["Notification"][1]["matcher"], "permission_prompt");
         assert_eq!(hooks.as_object().unwrap().len(), 7);
 
         // The same settings again reuse the file.
-        let again = fixture.launcher(Some(hook)).claude(&ClaudeParams::default()).unwrap();
-        assert_eq!(again, command);
-        let files = std::fs::read_dir(fixture.paths.root()).unwrap().count();
-        assert_eq!(files, 1);
+        assert_eq!(launcher.claude(&LaunchParams::default()).unwrap(), command);
+        assert_eq!(std::fs::read_dir(fixture.paths.root()).unwrap().count(), 1);
     }
 
     #[test]
-    fn options_follow_the_configured_arguments_and_the_prompt_comes_last() {
+    fn claude_options_follow_the_configured_arguments_and_the_prompt_comes_last() {
         let mut fixture = Fixture::new();
         fixture.config.claude_args = vec!["--verbose".into()];
-        let params = ClaudeParams {
+        let params = LaunchParams {
             plan_mode: true,
             model: Some("opus".into()),
             effort: Some("high".into()),
@@ -264,18 +797,18 @@ mod tests {
             resume: true,
             ..Default::default()
         };
-        let command = fixture.launcher(None).claude(&params).unwrap();
+        let command = fixture.launcher().claude(&params).unwrap();
         assert_eq!(
             shell_line(&command),
             format!(
                 "exec '{}' '-c' '--permission-mode' 'plan' '--verbose' '--model' 'opus' '--effort' 'high' '--' 'fix the user'\\''s bug'",
-                fixture.claude_path()
+                fixture.bin("claude")
             )
         );
     }
 
     #[test]
-    fn a_session_is_resumed_only_if_it_still_exists() {
+    fn a_claude_session_is_resumed_only_if_it_still_exists() {
         let dir = tempfile::tempdir().unwrap();
         let projects = dir.path();
         std::fs::create_dir_all(projects.join("-ws-app")).unwrap();
@@ -291,14 +824,13 @@ mod tests {
         assert!(!claude_session_exists_in(projects, "gone", "/ws/app"));
         assert!(!claude_session_exists_in(&projects.join("missing"), "here", "/ws/app"));
 
-        // A session that is gone is not passed to --resume.
         let fixture = Fixture::new();
-        let params = ClaudeParams {
+        let params = LaunchParams {
             resume: true,
             session_id: Some("certainly-not-a-session".into()),
             ..Default::default()
         };
-        let command = fixture.launcher(None).claude(&params).unwrap();
+        let command = fixture.launcher().claude(&params).unwrap();
         assert!(!shell_line(&command).contains("--resume"));
     }
 
@@ -306,10 +838,330 @@ mod tests {
     fn a_missing_binary_is_an_error() {
         let fixture = Fixture::new();
         let nowhere = PathResolver::with_search_path("");
-        let launcher = AgentLauncher { resolver: &nowhere, ..fixture.launcher(None) };
+        let launcher = AgentLauncher { resolver: &nowhere, ..fixture.launcher() };
         assert_eq!(
-            launcher.claude(&ClaudeParams::default()),
+            launcher.claude(&LaunchParams::default()),
             Err(ResolveError::NotFound("claude".into()))
+        );
+        assert_eq!(
+            launcher.codex(&LaunchParams::default()),
+            Err(ResolveError::NotFound("codex".into()))
+        );
+        assert_eq!(
+            launcher.antigravity(&LaunchParams::default()),
+            Err(ResolveError::NotFound("agy".into()))
+        );
+        assert_eq!(launcher.pi(&LaunchParams::default()), Err(ResolveError::NotFound("pi".into())));
+    }
+
+    // --- Codex ---
+
+    fn full_trust() -> CodexHookTrust {
+        (0..CODEX_HOOK_EVENTS.len()).map(|i| (format!("key-{i}"), format!("hash-{i}"))).collect()
+    }
+
+    #[test]
+    fn codex_hooks_toml_has_every_event_and_the_trust_state() {
+        let toml = codex_hooks_toml(Path::new(HOOK), None);
+        assert!(toml.starts_with(
+            "{SessionStart=[{matcher=\"^(startup|resume)$\",hooks=[{type=\"command\","
+        ));
+        assert!(toml.contains(&format!("command=\"{HOOK} session_start codex\",timeout=10")));
+        assert!(toml.contains(&format!(
+            "Interrupt=[{{hooks=[{{type=\"command\",command=\"{HOOK} stop codex\",timeout=3}}]}}]"
+        )));
+        assert!(toml.contains("PreModelRequest=") && toml.contains("PostToolUse="));
+        assert!(!toml.contains("state="));
+
+        let trust = CodexHookTrust::from([("k\"1".to_owned(), "h1".to_owned())]);
+        let trusted = codex_hooks_toml(Path::new(HOOK), Some(&trust));
+        assert!(trusted.ends_with(r#",state={"k\"1"={trusted_hash="h1"}}}"#), "{trusted}");
+        // A hook path with a space is quoted for the shell inside the TOML string.
+        let spaced = codex_hooks_toml(Path::new("/My Apps/hook"), None);
+        assert!(spaced.contains(r#"command="'/My Apps/hook' stop codex""#));
+    }
+
+    #[test]
+    fn user_hook_overrides_are_detected() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(codex_args_override_hooks(&args(&["-c", "hooks={}"])));
+        assert!(codex_args_override_hooks(&args(&["--config", "hooks.Stop=[]"])));
+        assert!(codex_args_override_hooks(&args(&["--config=hooks = {}"])));
+        assert!(!codex_args_override_hooks(&args(&["-c", "model=\"gpt\""])));
+        assert!(!codex_args_override_hooks(&args(&["-c", "hooksmith=1"])));
+        assert!(!codex_args_override_hooks(&args(&["hooks=1"])));
+        assert!(!codex_args_override_hooks(&args(&["-c"])));
+    }
+
+    #[test]
+    fn hook_trust_is_all_or_nothing() {
+        let hook = |key: &str, source: &str| json!({ "key": key, "currentHash": format!("h-{key}"), "source": source });
+        let all: Vec<Value> =
+            (0..CODEX_HOOK_EVENTS.len()).map(|i| hook(&format!("k{i}"), "sessionFlags")).collect();
+        let response = json!({ "result": { "data": [{ "hooks": all }, { "hooks": [hook("user", "user")] }] } });
+        let trust = parse_hooks_list_trust(&response).unwrap();
+        assert_eq!(trust.len(), CODEX_HOOK_EVENTS.len());
+        assert_eq!(trust["k0"], "h-k0");
+        assert!(!trust.contains_key("user"));
+
+        let partial = json!({ "result": { "data": [{ "hooks": [hook("k0", "sessionFlags")] }] } });
+        assert_eq!(parse_hooks_list_trust(&partial), None);
+        assert_eq!(parse_hooks_list_trust(&json!({ "error": "unknown method" })), None);
+    }
+
+    #[test]
+    fn codex_launches_with_trusted_hooks_and_user_arguments_last() {
+        let mut fixture = Fixture::new();
+        fixture.config.codex_args = Some(vec!["-c".into(), "model=\"gpt-5\"".into()]);
+        let probe = |_: &Path, toml: &str, cwd: &str| {
+            assert!(!toml.contains("state="), "the probe is asked about untrusted hooks");
+            assert_eq!(cwd, "/ws/app");
+            Some(full_trust())
+        };
+        let launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            codex_trust: Some(&probe),
+            ..fixture.launcher()
+        };
+        let params = LaunchParams {
+            workspace_path: "/ws/app".into(),
+            session_id: Some("sess-1".into()),
+            effort: Some("high".into()),
+            prompt: Some("go".into()),
+            ..Default::default()
+        };
+        let command = launcher.codex(&params).unwrap();
+        assert!(command.hooks_active);
+        let line = shell_line(&command);
+        assert!(
+            line.starts_with(&format!(
+                "exec '{}' 'resume' 'sess-1' '-c' 'hooks={{",
+                fixture.bin("codex")
+            )),
+            "{line}"
+        );
+        assert!(line.contains("trusted_hash=\"hash-0\""));
+        assert!(
+            line.ends_with(
+                "'-c' 'model=\"gpt-5\"' '-c' 'model_reasoning_effort=\"high\"' '--' 'go'"
+            ),
+            "{line}"
+        );
+        let hooks_at = line.find("hooks={").unwrap();
+        assert!(
+            hooks_at < line.find("model=\"gpt-5\"").unwrap(),
+            "the user's overrides come after ours"
+        );
+    }
+
+    #[test]
+    fn codex_launches_without_hooks_when_they_cannot_be_trusted() {
+        let mut fixture = Fixture::new();
+        let no_trust = |_: &Path, _: &str, _: &str| None;
+        let launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            codex_trust: Some(&no_trust),
+            ..fixture.launcher()
+        };
+        let params = LaunchParams { resume: true, ..Default::default() };
+        let command = launcher.codex(&params).unwrap();
+        assert!(!command.hooks_active);
+        assert!(
+            command
+                .hooks_disabled_reason
+                .as_ref()
+                .unwrap()
+                .starts_with("Codex did not report hook trust")
+        );
+        assert_eq!(
+            shell_line(&command),
+            format!("exec '{}' 'resume' '--last'", fixture.bin("codex"))
+        );
+
+        // The user's own hooks win, and ours are left out.
+        fixture.config.codex_args = Some(vec!["-c".into(), "hooks={}".into()]);
+        let trusted = |_: &Path, _: &str, _: &str| Some(full_trust());
+        let launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            codex_trust: Some(&trusted),
+            ..fixture.launcher()
+        };
+        let command = launcher.codex(&LaunchParams::default()).unwrap();
+        assert_eq!(
+            command.hooks_disabled_reason.as_deref(),
+            Some("codexArgs overrides Codex hooks")
+        );
+        assert!(!shell_line(&command).contains("tempest-hook"));
+    }
+
+    // --- Secrets ---
+
+    struct FakeSecrets;
+
+    impl SecretStore for FakeSecrets {
+        fn set(&self, _: &str, _: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+        fn get(&self, name: &str) -> Result<Option<String>, SecretError> {
+            match name {
+                "OPENAI_API_KEY" => Ok(Some("sk-it's secret".into())),
+                "BROKEN" => Err(SecretError::Unsupported),
+                _ => Ok(None),
+            }
+        }
+        fn delete(&self, _: &str) -> Result<(), SecretError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn secrets_travel_in_the_environment_never_the_command_line() {
+        let mut fixture = Fixture::new();
+        let names =
+            Some(vec!["OPENAI_API_KEY".to_owned(), "MISSING".to_owned(), "BROKEN".to_owned()]);
+        fixture.config.codex_env_var_names = names.clone();
+        fixture.config.pi_env_var_names = names.clone();
+        fixture.config.antigravity_env_var_names = names;
+        let launcher = AgentLauncher { secrets: Some(&FakeSecrets), ..fixture.launcher() };
+        let expected = BTreeMap::from([("OPENAI_API_KEY".to_owned(), "sk-it's secret".to_owned())]);
+        for command in [
+            launcher.codex(&LaunchParams::default()).unwrap(),
+            launcher.pi(&LaunchParams::default()).unwrap(),
+            launcher.antigravity(&LaunchParams::default()).unwrap(),
+        ] {
+            assert_eq!(command.env, expected);
+            assert!(!shell_line(&command).contains("secret"));
+        }
+        // Claude has no configured variables.
+        assert!(launcher.claude(&LaunchParams::default()).unwrap().env.is_empty());
+    }
+
+    // --- Antigravity ---
+
+    #[test]
+    fn antigravity_hooks_json() {
+        let hooks: Value =
+            serde_json::from_str(&super::antigravity_hooks_json(Path::new(HOOK))).unwrap();
+        let handlers = hooks["tempest"].as_object().unwrap();
+        assert_eq!(handlers.len(), 3);
+        assert_eq!(
+            handlers["PreInvocation"][0]["command"],
+            format!("exec {HOOK} user_prompt antigravity")
+        );
+        assert_eq!(handlers["Stop"][0]["timeout"], 10);
+        assert!(!handlers.contains_key("PreToolUse"));
+    }
+
+    #[test]
+    fn the_injected_directory_must_sort_after_the_workspace() {
+        assert!(injection_sorts_after_workspace(
+            Path::new("/tmp/tempest-agy/x"),
+            Path::new("/Users/me/ws")
+        ));
+        assert!(!injection_sorts_after_workspace(
+            Path::new("/tmp/tempest-agy/x"),
+            Path::new("/var/ws")
+        ));
+        assert!(!injection_sorts_after_workspace(Path::new("/same"), Path::new("/same")));
+    }
+
+    #[test]
+    fn antigravity_injects_hooks_through_a_private_directory() {
+        let fixture = Fixture::new();
+        // A root that sorts after the workspace, and one that does not.
+        let late = fixture.dir.path().join("zzz");
+        let workspace = fixture.dir.path().join("aaa-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let params = LaunchParams {
+            workspace_path: workspace.to_string_lossy().into_owned(),
+            terminal_id: Some("11111111-2222-3333-4444-555555555555".into()),
+            resume: true,
+            prompt: Some("hello".into()),
+            ..Default::default()
+        };
+        let launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            antigravity_root: Some(&late),
+            ..fixture.launcher()
+        };
+        let command = launcher.antigravity(&params).unwrap();
+        assert!(command.hooks_active);
+        let line = shell_line(&command);
+        assert!(
+            line.starts_with(&format!("exec '{}' '--continue' '--add-dir' '", fixture.bin("agy")))
+        );
+        assert!(line.ends_with("'--prompt-interactive' 'hello'"));
+        let injected = PathBuf::from(value_after(line, "--add-dir"));
+        assert!(injected.ends_with("11111111-2222-3333-4444-555555555555"));
+        let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&injected), 0o700);
+        assert_eq!(mode(&injected.join(".agents/hooks.json")), 0o600);
+        let hooks: Value =
+            serde_json::from_slice(&std::fs::read(injected.join(".agents/hooks.json")).unwrap())
+                .unwrap();
+        assert!(hooks["tempest"]["Stop"].is_array());
+        assert_eq!(
+            std::fs::read_to_string(injected.join(".agents/mcp_config.json")).unwrap(),
+            r#"{"mcpServers":{}}"#
+        );
+
+        let early = fixture.dir.path().join("000");
+        let launcher = AgentLauncher {
+            hook_binary: Some(Path::new(HOOK)),
+            antigravity_root: Some(&early),
+            ..fixture.launcher()
+        };
+        let command = launcher.antigravity(&params).unwrap();
+        assert!(!command.hooks_active);
+        assert!(command.hooks_disabled_reason.as_ref().unwrap().contains("sorts before workspace"));
+        assert!(!shell_line(&command).contains("--add-dir"));
+    }
+
+    #[test]
+    fn antigravity_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        assert!(!antigravity_conversation_exists_in(dir.path(), id));
+        std::fs::create_dir_all(dir.path().join("conversations")).unwrap();
+        std::fs::write(dir.path().join("conversations").join(format!("{id}.db")), "").unwrap();
+        assert!(antigravity_conversation_exists_in(dir.path(), id));
+        assert!(!antigravity_conversation_exists_in(dir.path(), "../../etc"));
+    }
+
+    // --- Pi ---
+
+    #[test]
+    fn pi_loads_the_extension_and_resumes_a_session_file_that_exists() {
+        let mut fixture = Fixture::new();
+        fixture.config.pi_args = Some(vec!["--no-color".into()]);
+        let session = fixture.dir.path().join("session.jsonl");
+        std::fs::write(&session, "").unwrap();
+        let launcher = AgentLauncher { hook_binary: Some(Path::new(HOOK)), ..fixture.launcher() };
+        let params = LaunchParams {
+            session_id: Some(session.to_string_lossy().into_owned()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let command = launcher.pi(&params).unwrap();
+        let line = shell_line(&command);
+        let extension = value_after(line, "-e");
+        assert_eq!(std::fs::read_to_string(extension).unwrap(), PI_EXTENSION);
+        assert!(line.contains(&format!("'--session' '{}'", session.display())));
+        assert!(line.ends_with("'--no-color' '--thinking' 'high'"));
+        assert_eq!(command.env["TEMPEST_HOOK"], HOOK);
+
+        // A session file that is gone is not passed on.
+        let gone = LaunchParams {
+            session_id: Some("/no/such/session.jsonl".into()),
+            ..Default::default()
+        };
+        assert!(!shell_line(&launcher.pi(&gone).unwrap()).contains("--session"));
+        // Without the helper there is no extension to load.
+        let plain =
+            fixture.launcher().pi(&LaunchParams { resume: true, ..Default::default() }).unwrap();
+        assert_eq!(
+            shell_line(&plain),
+            format!("exec '{}' '--continue' '--no-color'", fixture.bin("pi"))
         );
     }
 }

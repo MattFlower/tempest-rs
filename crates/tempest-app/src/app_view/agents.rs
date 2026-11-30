@@ -5,9 +5,12 @@
 use std::collections::BTreeMap;
 
 use gpui_kit::{Context, Hsla};
-use tempest_core::agents::{AgentLauncher, ClaudeParams};
-use tempest_core::config::PathResolver;
+use std::path::Path;
+
+use tempest_core::agents::{AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust};
+use tempest_core::config::{AppConfig, PathResolver, Paths};
 use tempest_core::pane::PaneTab;
+use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
 use tempest_hc::{HcEvent, HcTerminal};
 use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKSPACE};
@@ -19,6 +22,16 @@ use crate::theme;
 /// so it survives the app.
 const LABEL_SEEN: &str = "tempest.seen";
 const LABEL_SESSION: &str = "tempest.session";
+const LABEL_TRANSCRIPT: &str = "tempest.transcript";
+/// The Keychain service holding the agents' environment variables, shared
+/// with Tempest 2.
+const AGENT_ENV_SERVICE: &str = "tempest-pi-env";
+
+/// The label that names what to resume an agent with. Pi resumes from its
+/// session file; the others from an id.
+fn session_label(kind: &str) -> &'static str {
+    if kind == "pi" { LABEL_TRANSCRIPT } else { LABEL_SESSION }
+}
 
 /// What an agent is doing, most urgent first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,14 +74,15 @@ pub(super) struct Hosted {
 impl Hosted {
     fn from_terminal(terminal: &HcTerminal) -> Option<(String, Hosted)> {
         let label = |key: &str| terminal.labels.get(key).cloned();
+        let kind = label(LABEL_KIND).unwrap_or_default();
         let hosted = Hosted {
             address: terminal.address.clone(),
             workspace: label(LABEL_WORKSPACE).unwrap_or_default(),
-            kind: label(LABEL_KIND).unwrap_or_default(),
+            session: label(session_label(&kind)),
+            kind,
             state: terminal.status.as_ref().map(|status| status.state.clone()),
             turn: terminal.turn,
             seen_turn: label(LABEL_SEEN).and_then(|seen| seen.parse().ok()).unwrap_or(0),
-            session: label(LABEL_SESSION),
         };
         Some((label(LABEL_TERMINAL)?, hosted))
     }
@@ -95,6 +109,15 @@ impl AppView {
         self.hosted = terminals.iter().filter_map(Hosted::from_terminal).collect();
         self.hosted_addresses =
             self.hosted.iter().map(|(id, hosted)| (hosted.address.clone(), id.clone())).collect();
+        // A session that started while the app was away.
+        let sessions: Vec<(String, String)> = self
+            .hosted
+            .iter()
+            .filter_map(|(id, hosted)| Some((id.clone(), hosted.session.clone()?)))
+            .collect();
+        for (id, session) in sessions {
+            self.remember_session(&id, &session, cx);
+        }
         cx.notify();
     }
 
@@ -131,10 +154,12 @@ impl AppView {
                 }
             }
             "labels" => {
-                let session = event.data["labels"][LABEL_SESSION].as_str().map(str::to_owned);
-                if let Some(hosted) = self.hosted.get_mut(&id) {
-                    hosted.session = session.clone().or(hosted.session.take());
-                }
+                let Some(hosted) = self.hosted.get_mut(&id) else {
+                    return;
+                };
+                let session =
+                    event.data["labels"][session_label(&hosted.kind)].as_str().map(str::to_owned);
+                hosted.session = session.clone().or(hosted.session.take());
                 if let Some(session) = session {
                     self.remember_session(&id, &session, cx);
                 }
@@ -212,37 +237,109 @@ impl AppView {
         });
     }
 
-    /// The program for a tab and the kind to label it with. `Err` carries a
-    /// message for the user, such as an agent that is not installed.
-    pub(super) fn command_for_tab(
-        &self,
+    /// What to run for a tab, and the kind to label its terminal with.
+    /// `None` while an agent's command is being worked out in the
+    /// background (the view is told when it is ready), or when it cannot
+    /// be: `tab_errors` then says why.
+    pub(super) fn launch_for_tab(
+        &mut self,
         tab: &PaneTab,
+        terminal_id: &str,
         workspace_path: &str,
-    ) -> Result<(Vec<String>, &'static str), String> {
-        match tab.kind {
+        cx: &mut Context<Self>,
+    ) -> Option<(AgentCommand, &'static str)> {
+        let kind = match tab.kind {
             PaneTabKind::Shell => {
                 let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-                Ok((vec![shell, "-l".into()], "shell"))
+                let command = vec![shell, "-l".into()];
+                return Some((AgentCommand { command, ..Default::default() }, "shell"));
             }
-            PaneTabKind::Claude => {
-                let resolver = PathResolver::default();
-                let launcher = AgentLauncher {
-                    config: &self.config,
-                    resolver: &resolver,
-                    paths: &self.paths,
-                    hook_binary: self.hook_binary.as_deref(),
-                };
-                let params = ClaudeParams {
-                    workspace_path: workspace_path.to_owned(),
-                    // A tab that had a session picks it up again.
-                    resume: tab.resume || tab.session_id.is_some(),
-                    session_id: tab.session_id.clone(),
-                    ..Default::default()
-                };
-                let command = launcher.claude(&params).map_err(|error| error.to_string())?;
-                Ok((command.command, "claude"))
-            }
-            other => Err(format!("{other:?} tabs are not available in this build yet.")),
+            PaneTabKind::Claude => "claude",
+            PaneTabKind::Codex => "codex",
+            PaneTabKind::Pi => "pi",
+            PaneTabKind::Antigravity => "antigravity",
+            _ => return None,
+        };
+        // Already running in the core: it is attached to, not started.
+        if self.hosted.contains_key(terminal_id) {
+            return Some((AgentCommand::default(), kind));
         }
+        if let Some(command) = self.prepared.remove(terminal_id) {
+            return Some((command, kind));
+        }
+        if self.tab_errors.contains_key(&tab.id) || !self.launching.insert(terminal_id.to_owned()) {
+            return None;
+        }
+
+        // Finding the program, reading the Keychain and asking Codex about
+        // its hooks all take time, so none of it happens on this thread.
+        let config = self.config.clone();
+        let paths = self.paths.clone();
+        let hook = self.hook_binary.clone();
+        let tab_kind = tab.kind;
+        let params = LaunchParams {
+            workspace_path: workspace_path.to_owned(),
+            terminal_id: Some(terminal_id.to_owned()),
+            // A tab that had a session picks it up again.
+            resume: tab.resume || tab.session_id.is_some(),
+            session_id: tab.session_id.clone(),
+            ..Default::default()
+        };
+        let (terminal_id, tab_id) = (terminal_id.to_owned(), tab.id.clone());
+        cx.spawn(async move |this, cx| {
+            let built =
+                cx.background_executor()
+                    .spawn(async move {
+                        build_command(tab_kind, &config, &paths, hook.as_deref(), &params)
+                    })
+                    .await;
+            let _ = this.update(cx, |this, cx| {
+                this.launching.remove(&terminal_id);
+                match built {
+                    Ok(command) => {
+                        if let Some(reason) = &command.hooks_disabled_reason {
+                            eprintln!("tempest: {kind} is running without hooks: {reason}");
+                        }
+                        this.prepared.insert(terminal_id, command);
+                    }
+                    Err(error) => {
+                        eprintln!("tempest: could not start {kind}: {error}");
+                        this.tab_errors.insert(tab_id, error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        None
     }
+}
+
+/// Build an agent's command line. Slow: call it off the main thread.
+fn build_command(
+    kind: PaneTabKind,
+    config: &AppConfig,
+    paths: &Paths,
+    hook_binary: Option<&Path>,
+    params: &LaunchParams,
+) -> Result<AgentCommand, String> {
+    let resolver = PathResolver::default();
+    let keychain = MacKeychain::new(AGENT_ENV_SERVICE);
+    let probe = |codex: &Path, hooks: &str, cwd: &str| {
+        probe_codex_hook_trust(codex, hooks, cwd, resolver.search_path())
+    };
+    let launcher = AgentLauncher {
+        hook_binary,
+        secrets: Some(&keychain),
+        codex_trust: Some(&probe),
+        ..AgentLauncher::new(config, &resolver, paths)
+    };
+    match kind {
+        PaneTabKind::Claude => launcher.claude(params),
+        PaneTabKind::Codex => launcher.codex(params),
+        PaneTabKind::Pi => launcher.pi(params),
+        PaneTabKind::Antigravity => launcher.antigravity(params),
+        other => return Err(format!("{other:?} tabs do not run a program.")),
+    }
+    .map_err(|error| error.to_string())
 }

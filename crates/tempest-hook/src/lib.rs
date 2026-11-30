@@ -27,7 +27,11 @@ pub struct Report {
 pub fn report_for(event_type: &str) -> Option<Report> {
     let report = |state, kind| Some(Report { state, kind });
     match event_type {
-        "user_prompt" | "pre_tool_use" => report("working", None),
+        // The last two are Codex's: the only signs that a permission prompt
+        // is over, whether the tool was approved or denied.
+        "user_prompt" | "pre_tool_use" | "post_tool_use" | "model_request" => {
+            report("working", None)
+        }
         "permission_request" | "permission_prompt" => report("blocked", Some("permission")),
         "stop" => report("done", None),
         "session_start" | "idle_prompt" => report("idle", None),
@@ -91,7 +95,7 @@ pub fn labels_for(payload: &Value) -> Vec<(&'static str, String)> {
 /// Events on which the details are worth sending. Tool calls are frequent
 /// and carry nothing new.
 pub fn carries_details(event_type: &str) -> bool {
-    matches!(event_type, "session_start" | "user_prompt" | "stop")
+    matches!(event_type, "session_start" | "pi_session_start" | "user_prompt" | "stop")
 }
 
 #[cfg(test)]
@@ -104,6 +108,11 @@ mod tests {
         let state = |event| report_for(event).map(|report| (report.state, report.kind));
         assert_eq!(state("user_prompt"), Some(("working", None)));
         assert_eq!(state("pre_tool_use"), Some(("working", None)));
+        assert_eq!(state("post_tool_use"), Some(("working", None)));
+        assert_eq!(state("model_request"), Some(("working", None)));
+        // Pi reports only its session file, not what it is doing.
+        assert_eq!(state("pi_session_start"), None);
+        assert!(carries_details("pi_session_start"));
         assert_eq!(state("permission_request"), Some(("blocked", Some("permission"))));
         assert_eq!(state("permission_prompt"), Some(("blocked", Some("permission"))));
         assert_eq!(state("stop"), Some(("done", None)));

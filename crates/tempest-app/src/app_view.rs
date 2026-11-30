@@ -13,10 +13,12 @@ mod dialogs;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+use tempest_core::agents::AgentCommand;
 
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::{
@@ -52,6 +54,9 @@ const SCROLLBACK_LINES: usize = 200;
 const AVAILABLE_COMMANDS: &[&str] = &[
     "palette.toggle",
     "new-claude",
+    "new-pi",
+    "new-codex",
+    "new-antigravity",
     "new-shell",
     "close-tab",
     "split-pane",
@@ -218,6 +223,10 @@ pub struct AppView {
     hook_binary: Option<PathBuf>,
     /// Why a tab could not start, by tab id.
     tab_errors: HashMap<String, String>,
+    /// Terminals whose command is being worked out in the background.
+    launching: HashSet<String>,
+    /// Commands worked out and not yet started, by terminal id.
+    prepared: HashMap<String, AgentCommand>,
     repos: Vec<SourceRepo>,
     workspaces: HashMap<String, Vec<Workspace>>,
     sidebar_info: HashMap<String, SidebarInfo>,
@@ -286,6 +295,8 @@ impl AppView {
                 .and_then(|exe| Some(exe.parent()?.join("tempest-hook")))
                 .filter(|hook| hook.is_file()),
             tab_errors: HashMap::new(),
+            launching: HashSet::new(),
+            prepared: HashMap::new(),
             repos: Vec::new(),
             workspaces: HashMap::new(),
             sidebar_info: HashMap::new(),
@@ -315,6 +326,9 @@ impl AppView {
     fn finish_loading(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
         let Loaded { manager, session, scrollback_store, scrollback, host, running } = loaded;
         self.host = host;
+        // Known before anything is drawn, so a tab whose terminal is still
+        // running attaches to it rather than preparing to start it.
+        self.apply_hosted_snapshot(running.values().cloned().collect(), cx);
         self.running = running;
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
@@ -517,7 +531,7 @@ impl AppView {
                     self.discard_scrollback(consumed, cx);
                     tree
                 }
-                None => new_workspace_tree(),
+                None => new_workspace_tree(self.config.default_pane_kind),
             };
             let tree = self.adopt_running_terminals(tree, path);
             self.trees.insert(path.to_owned(), tree);
@@ -802,26 +816,23 @@ impl AppView {
         if let Some(view) = self.terminals.get(&id) {
             return Some(view.clone());
         }
-        let (command, kind) = match self.command_for_tab(tab, workspace_path) {
-            Ok(command) => command,
-            Err(error) => {
-                self.tab_errors.insert(tab.id.clone(), error);
-                return None;
-            }
-        };
+        let (launch, kind) = self.launch_for_tab(tab, &id, workspace_path, cx)?;
         let cwd = tab.shell_cwd.clone().unwrap_or_else(|| workspace_path.to_owned());
         let size = TermSize::new(120, 40);
         let (terminal, events) = match &self.host {
             Some(host) => {
                 let spec = OpenSpec {
                     terminal_id: id.clone(),
-                    command,
+                    command: launch.command,
                     cwd: Some(cwd),
                     env: BTreeMap::from([
                         ("TERM".to_owned(), "xterm-256color".to_owned()),
                         ("COLORTERM".to_owned(), "truecolor".to_owned()),
                         ("TERM_PROGRAM".to_owned(), "Tempest".to_owned()),
-                    ]),
+                    ])
+                    .into_iter()
+                    .chain(launch.env)
+                    .collect(),
                     workspace: workspace_path.to_owned(),
                     kind: kind.to_owned(),
                 };
@@ -829,7 +840,8 @@ impl AppView {
             }
             None => {
                 let options = SpawnOptions {
-                    command,
+                    command: launch.command,
+                    env: launch.env.into_iter().collect(),
                     cwd: Some(PathBuf::from(cwd)),
                     restored_scrollback: tab.scrollback_content.clone(),
                     ..Default::default()
@@ -1038,9 +1050,15 @@ impl AppView {
                     self.add_tab(&pane_id, tab, window, cx);
                 }
             }
-            "new-claude" => {
+            "new-claude" | "new-pi" | "new-codex" | "new-antigravity" => {
+                let kind = match command_id {
+                    "new-pi" => PaneTabKind::Pi,
+                    "new-codex" => PaneTabKind::Codex,
+                    "new-antigravity" => PaneTabKind::Antigravity,
+                    _ => PaneTabKind::Claude,
+                };
                 if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
-                    let tab = default_workspace_tab(Some(PaneTabKind::Claude));
+                    let tab = default_workspace_tab(Some(kind));
                     self.add_tab(&pane_id, tab, window, cx);
                 }
             }
@@ -1573,9 +1591,15 @@ impl AppView {
                     .child(if self.reconnecting {
                         "Reconnecting to herdr-core…".to_owned()
                     } else {
-                        self.tab_errors.get(&tab.id).cloned().unwrap_or_else(|| {
-                            format!("{} tabs are not available in this build yet.", tab.label)
-                        })
+                        let launching =
+                            tab.terminal_id.as_ref().is_some_and(|id| self.launching.contains(id));
+                        match self.tab_errors.get(&tab.id) {
+                            Some(error) => error.clone(),
+                            None if launching => format!("Starting {}…", tab.label),
+                            None => {
+                                format!("{} tabs are not available in this build yet.", tab.label)
+                            }
+                        }
                     })
                     .into_any_element(),
             },
@@ -1599,7 +1623,7 @@ fn tree_without_tab(tree: &PaneNode, pane_id: &str, tab_id: &str) -> PaneNode {
         return tree.clone();
     };
     if pane.tabs.len() <= 1 {
-        return tree.removing_pane(pane_id).unwrap_or_else(new_workspace_tree);
+        return tree.removing_pane(pane_id).unwrap_or_else(|| new_workspace_tree(None));
     }
     tree.updating_pane(pane_id, &|pane| {
         let index = pane.tabs.iter().position(|tab| tab.id == tab_id).unwrap_or(0);
@@ -1613,11 +1637,13 @@ fn tree_without_tab(tree: &PaneNode, pane_id: &str, tab_id: &str) -> PaneNode {
     })
 }
 
-/// The layout of a workspace opened for the first time: a shell. The
-/// configured default pane takes over once every agent kind is ported;
-/// until then a default of Claude is honoured and anything else is a shell.
-fn new_workspace_tree() -> PaneNode {
-    PaneNode::Leaf(Pane::new(Some(default_workspace_tab(Some(PaneTabKind::Shell)))))
+/// The layout of a workspace opened for the first time: the configured
+/// default pane if it is an agent, and a shell otherwise, until the other
+/// kinds of pane are ported.
+fn new_workspace_tree(default: Option<PaneTabKind>) -> PaneNode {
+    use PaneTabKind::{Antigravity, Claude, Codex, Pi, Shell};
+    let kind = default.filter(|kind| matches!(kind, Claude | Pi | Codex | Antigravity));
+    PaneNode::Leaf(Pane::new(Some(default_workspace_tab(Some(kind.unwrap_or(Shell))))))
 }
 
 impl Render for AppView {

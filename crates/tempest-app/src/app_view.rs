@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-use tempest_core::agents::AgentCommand;
+use tempest_core::agents::{AgentCommand, terminal_context_env};
 
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::{
@@ -816,7 +816,18 @@ impl AppView {
         if let Some(view) = self.terminals.get(&id) {
             return Some(view.clone());
         }
-        let (launch, kind) = self.launch_for_tab(tab, &id, workspace_path, cx)?;
+        let (mut launch, kind) = self.launch_for_tab(tab, &id, workspace_path, cx)?;
+        let workspace =
+            self.workspaces.values().flatten().find(|workspace| workspace.path == workspace_path);
+        let repo = workspace
+            .and_then(|workspace| self.repos.iter().find(|repo| repo.path == workspace.repo_path));
+        launch.env.extend(terminal_context_env(
+            &id,
+            workspace_path,
+            workspace.map(|workspace| (workspace.id.as_str(), workspace.name.as_str())),
+            repo.map(|repo| repo.id.as_str()),
+            kind,
+        ));
         let cwd = tab.shell_cwd.clone().unwrap_or_else(|| workspace_path.to_owned());
         let size = TermSize::new(120, 40);
         let (terminal, events) = match &self.host {

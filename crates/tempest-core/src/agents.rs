@@ -75,6 +75,36 @@ fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
+// --- The environment every terminal gets ---
+
+/// The `TEMPEST_*` variables that tell a program in a terminal where it
+/// is: which terminal, workspace and repository, and, for an agent, its
+/// agent id. Variables that do not apply are set empty, so a value
+/// inherited from a Tempest that started this one cannot leak in.
+pub fn terminal_context_env(
+    terminal_id: &str,
+    workspace_path: &str,
+    workspace: Option<(&str, &str)>,
+    repo_id: Option<&str>,
+    kind: &str,
+) -> BTreeMap<String, String> {
+    let (workspace_id, workspace_name) = workspace.unwrap_or_default();
+    let agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity");
+    [
+        ("TEMPEST_TERMINAL_ID", terminal_id),
+        ("TEMPEST_WORKSPACE_PATH", workspace_path),
+        ("TEMPEST_WORKSPACE_ID", workspace_id),
+        ("TEMPEST_WORKSPACE_NAME", workspace_name),
+        ("TEMPEST_REPO_ID", repo_id.unwrap_or_default()),
+        ("TEMPEST_AGENT_ID", if agent { terminal_id } else { "" }),
+        ("TEMPEST_AGENT_KIND", if agent { kind } else { "" }),
+        ("TEMPEST_PARENT_AGENT_ID", ""),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .collect()
+}
+
 // --- Claude ---
 
 /// The Claude settings that route its hook events to `tempest-hook`.
@@ -738,6 +768,32 @@ mod tests {
     /// The value following a flag in the shell line.
     fn value_after<'a>(line: &'a str, flag: &str) -> &'a str {
         line.split(&format!("'{flag}' '")).nth(1).unwrap().split('\'').next().unwrap()
+    }
+
+    #[test]
+    fn terminals_are_told_where_they_are() {
+        let env = terminal_context_env(
+            "term-1",
+            "/ws/app",
+            Some(("ws-id", "app")),
+            Some("repo-id"),
+            "codex",
+        );
+        assert_eq!(env["TEMPEST_TERMINAL_ID"], "term-1");
+        assert_eq!(env["TEMPEST_WORKSPACE_PATH"], "/ws/app");
+        assert_eq!(env["TEMPEST_WORKSPACE_ID"], "ws-id");
+        assert_eq!(env["TEMPEST_WORKSPACE_NAME"], "app");
+        assert_eq!(env["TEMPEST_REPO_ID"], "repo-id");
+        assert_eq!(env["TEMPEST_AGENT_ID"], "term-1");
+        assert_eq!(env["TEMPEST_AGENT_KIND"], "codex");
+
+        // A shell is not an agent, and what is unknown is cleared, not left out.
+        let shell = terminal_context_env("term-2", "/elsewhere", None, None, "shell");
+        assert_eq!(shell["TEMPEST_AGENT_ID"], "");
+        assert_eq!(shell["TEMPEST_AGENT_KIND"], "");
+        assert_eq!(shell["TEMPEST_WORKSPACE_ID"], "");
+        assert_eq!(shell["TEMPEST_PARENT_AGENT_ID"], "");
+        assert_eq!(shell.len(), env.len());
     }
 
     #[test]

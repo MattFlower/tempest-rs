@@ -7,6 +7,7 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 
 ## Layout
 
+- `crates/tempest-core`: config, pane tree, session state, secrets, VCS detection. No UI dependency.
 - `crates/tempest-term`: PTY, terminal emulator, paint-ready snapshots. No UI dependency.
 - `crates/tempest-app`: the GPUI application. `examples/` holds the Phase 0 spikes.
 - `docs/phase0-spikes.md`: benchmark results and the technology decisions they led to.

@@ -3,4 +3,7 @@
 
 pub mod config;
 pub mod pane;
+pub mod secrets;
+pub mod session_state;
 pub mod types;
+pub mod vcs;

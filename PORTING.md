@@ -24,10 +24,13 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | --- | --- | --- | --- |
 | `src/bun/pty-host.ts`, `components/terminal/terminal-instance.ts` | `crates/tempest-term` | 0, 2 | in progress (spike) |
 | `components/terminal/TerminalPane.tsx`, `TerminalSearchBar.tsx` | `crates/tempest-app/src/terminal_view.rs` | 0, 2 | in progress (spike) |
-| `src/bun/config/` | | 1 | not started |
-| `src/bun/workspace-manager.ts`, `vcs/detector.ts` | | 1 | not started |
-| `src/bun/session-state-manager.ts`, `models/pane-node.ts`, `pane-tab.ts` | | 1 | not started |
-| `src/bun/keychain.ts` | | 1 | not started |
+| `src/bun/config/` (app-config, repo-settings, paths, path-resolver) | `tempest-core::config` | 1 | ported at `5f8899d0` |
+| `src/bun/config/migrate.ts` (Swift-era migration) | | | dropped |
+| `src/bun/vcs/detector.ts` | `tempest-core::vcs` | 1 | ported at `5f8899d0` (type detection only) |
+| `src/bun/workspace-manager.ts` | | 1 | not started |
+| `src/bun/session-state-manager.ts` | `tempest-core::session_state` | 1 | ported at `5f8899d0` |
+| `models/pane-node.ts`, `pane-tab.ts`, `default-pane.ts` | `tempest-core::pane` | 1 | ported at `5f8899d0` |
+| `src/bun/keychain.ts` | `tempest-core::secrets` | 1 | ported at `5f8899d0` |
 | `components/layout/`, `chrome/`, `sidebar/` (repos, workspaces, activity bar) | | 2 | not started |
 | `commands/registry.ts`, `keybindings/`, `components/palette/` | | 2 | not started |
 | `src/bun/scrollback-store.ts`, `state/scrollback-autosave.ts` | | 2 | not started |
@@ -57,3 +60,17 @@ An area is always ported from tempest2's `main` as it stands when its phase star
 | `src/bun/scheduled-work/`, `components/scheduled-work/` | | | dropped (to be redesigned) |
 | `src/bun/http-server.ts`, `remote-terminal-hub.ts` | | | dropped (iOS app instead) |
 | `src/shared/rpc-schema.ts`, `state/rpc-client.ts`, `terminal-output-sequencer.ts` | | | dropped (no RPC layer) |
+
+## Deliberate differences
+
+Places where tempest3 does not do what tempest2 does. Everything else is meant to match.
+
+| Area | tempest2 | tempest3 | Why |
+| --- | --- | --- | --- |
+| Data directory | `~/.config/tempest` | `~/.config/tempest3-dev` until cutover | A development run must not touch the live installation. |
+| `config.json` unknown keys | Dropped on load | Carried through load and save | Both versions can share a file; Remote control settings survive. |
+| `repo-settings.json` | Whole file rewritten from typed data | Entries kept as raw JSON; saving one leaves the rest untouched | An entry this version cannot read is not lost. |
+| `session-state.json` | One unreadable workspace or tab fails the load | Unreadable workspaces and tabs are skipped; unknown top-level keys kept | Robustness across versions. |
+| Removing a pane | Every split on the path gets even ratios | Only the split that lost a child is evened out | Keeps the user's sizes elsewhere. |
+| Session-state flush | Async, with in-flight tracking | Synchronous, atomic rename | No overlapping writes to serialize; the caller runs it off the main thread. |
+| Keychain | `security` CLI | Same | The plan said `security-framework`; items tempest2 created are owned by the CLI, so the API would prompt for access. |

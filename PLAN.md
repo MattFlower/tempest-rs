@@ -91,7 +91,7 @@ Rules that replace tempest2's "Key Architectural Rules":
 | Objective-C attention dylib | `objc2` calls in-process | Notifications, Dock badge, sounds |
 | `bun add` for npm language servers | Use the user's `node`/`npm`/`bun` if present, else download a pinned Node into `~/.config/tempest/lsp/` | GitHub-release, toolchain and system recipes port directly |
 | Git/jj via CLI | Same: shell out to `git`, `jj`, `gh`, `rg` | Keeps behaviour identical; `gix`/`jj-lib` only if profiling shows a need |
-| Keychain via `security` | `security-framework` crate | |
+| Keychain via `security` | Same CLI | Items tempest2 created are owned by that tool; the Keychain API would prompt for access to them |
 | HTTP server (MCP) | `axum` on a tokio runtime owned by `tempest-core` | |
 
 ## 4. Phases

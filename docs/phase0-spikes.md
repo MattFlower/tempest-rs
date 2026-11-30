@@ -24,8 +24,7 @@ Reading these:
 - Sessions that are not on screen cost parsing only. They raise one wake-up
   and nothing more until something paints them, so 40 of them did not move
   latency or CPU.
-- 3.4 MB per background session is more than the grid should need; find out
-  where it goes in Phase 2.
+- 3.4 MB per background session turned out to be scrollback (see below).
 - The same scenarios have not been run against tempest2 yet.
 
 Known gaps in the spike, all Phase 2 work: selection, scrollback scrolling,
@@ -36,6 +35,26 @@ notifications, images, cursor shapes, configurable font and theme.
 not run. The emulator is hidden behind `tempest_term::Snapshot`, so swapping
 it later touches one crate. Revisit when inline images come up in Phase 2,
 since alacritty has no image protocol.
+
+### Memory per terminal (measured in Phase 2)
+
+`cargo run --release -p tempest-term --example memory`
+
+| State | Resident memory |
+| --- | --- |
+| Idle terminal, 120×40 | about 340 KB |
+| After 2,000 lines of output | about 6.8 MB |
+
+`alacritty_terminal` stores every scrollback row at full width with 24 bytes
+per cell, so a 120-column terminal with its 10,000-line scrollback full holds
+about 29 MB, whatever the lines contain. Forty long-lived sessions would be
+over 1 GB. xterm.js uses 12 bytes per cell, so on this one measure tempest3
+is currently worse than tempest2.
+
+**Open.** Options: a smaller default scrollback; storing old rows compactly
+ourselves; or `libghostty-vt`, whose page-based storage is denser. Trying
+`libghostty-vt` needs Zig 0.15.2 exactly (0.16.0 is installed and is
+rejected), which would also become a build requirement. Not yet evaluated.
 
 ## Embedded web view
 

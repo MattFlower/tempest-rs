@@ -22,7 +22,7 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Processor, Rgb, StdSyncHandler};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -164,6 +164,53 @@ impl EventListener for Listener {
     }
 }
 
+/// A program that begins a synchronized update (`CSI ? 2026 h`) holds its
+/// output back until it ends the update. If it never does, and sends nothing
+/// more, nobody would release what it wrote. This waits out the parser's
+/// deadline and releases it. Updates that end in the same read, which is
+/// nearly all of them, never get here.
+fn watch_synchronized_update(
+    deadline: Instant,
+    processor: &Arc<Mutex<Processor<StdSyncHandler>>>,
+    term: &Arc<FairMutex<Term<Listener>>>,
+    shared: &Arc<Shared>,
+    watching: &Arc<AtomicBool>,
+) {
+    if watching.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (processor, term, shared, finished) = (
+        processor.clone(),
+        term.clone(),
+        shared.clone(),
+        watching.clone(),
+    );
+    let spawned = std::thread::Builder::new()
+        .name("pty-sync".into())
+        .spawn(move || {
+            let mut deadline = deadline;
+            loop {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                let mut processor = processor.lock();
+                match processor.sync_timeout().sync_timeout() {
+                    // The update ended on its own.
+                    None => break,
+                    // A newer update is pending; wait for that one instead.
+                    Some(newer) if newer > Instant::now() => deadline = newer,
+                    Some(_) => {
+                        processor.stop_sync(&mut *term.lock());
+                        shared.wake();
+                        break;
+                    }
+                }
+            }
+            finished.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        watching.store(false, Ordering::Release);
+    }
+}
+
 /// A running terminal. Cheap to clone; all clones refer to the same session.
 #[derive(Clone)]
 pub struct Terminal {
@@ -247,16 +294,28 @@ impl Terminal {
             std::thread::Builder::new()
                 .name("pty-reader".into())
                 .spawn(move || {
-                    let mut processor: Processor = Processor::new();
+                    // Shared with the watchdog below, which is the only
+                    // other thing that ever locks it.
+                    let processor = Arc::new(Mutex::new(Processor::<StdSyncHandler>::new()));
+                    let watching = Arc::new(AtomicBool::new(false));
                     let mut buffer = vec![0u8; 64 * 1024];
                     loop {
                         match reader.read(&mut buffer) {
                             Ok(0) | Err(_) => break,
                             Ok(count) => {
-                                processor.advance(&mut *term.lock(), &buffer[..count]);
+                                let deadline = {
+                                    let mut processor = processor.lock();
+                                    processor.advance(&mut *term.lock(), &buffer[..count]);
+                                    processor.sync_timeout().sync_timeout()
+                                };
                                 shared.bytes_read.fetch_add(count as u64, Ordering::Relaxed);
                                 shared.output_since_input.store(true, Ordering::Release);
                                 shared.wake();
+                                if let Some(deadline) = deadline {
+                                    watch_synchronized_update(
+                                        deadline, &processor, &term, &shared, &watching,
+                                    );
+                                }
                             }
                         }
                     }
@@ -877,6 +936,23 @@ mod tests {
             mods: keys::Mods::default(),
         };
         assert!(!terminal.report_mouse(click));
+    }
+
+    #[test]
+    fn an_unfinished_synchronized_update_is_released() {
+        // Begin a synchronized update, print, and never end it.
+        let options = SpawnOptions {
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '\\033[?2026hheld-back'; sleep 5".into(),
+            ],
+            ..Default::default()
+        };
+        let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        let started = Instant::now();
+        wait_for(&terminal, "held-back");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

@@ -83,6 +83,32 @@ pub(crate) fn newest_first(sessions: &mut [SessionSummary]) {
     sessions.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
 }
 
+/// Whether any message edits or writes this file, going by what each
+/// tool call says about itself.
+pub(crate) fn edits_file(messages: &[ParsedMessage], file_path: &str) -> bool {
+    let file_name = file_path.rsplit('/').next().unwrap_or(file_path);
+    messages
+        .iter()
+        .filter(|message| message.kind == crate::message::MessageKind::Assistant)
+        .flat_map(|message| &message.tool_calls)
+        .filter(|call| call.name == "Edit" || call.name == "Write")
+        .any(|call| {
+            call.input_summary.contains(file_path)
+                || call.input_summary.contains(file_name)
+                || call.full_input.as_deref().is_some_and(|input| input.contains(file_path))
+        })
+}
+
+/// Sessions whose first prompt contains the query, whatever its case:
+/// what search comes to without ripgrep.
+pub(crate) fn matching_first_prompt(
+    sessions: Vec<SessionSummary>,
+    query: &str,
+) -> Vec<SessionSummary> {
+    let query = query.to_lowercase();
+    sessions.into_iter().filter(|s| s.first_prompt.to_lowercase().contains(&query)).collect()
+}
+
 /// One agent's past sessions.
 pub trait HistoryProvider: Send {
     fn id(&self) -> ProviderId;

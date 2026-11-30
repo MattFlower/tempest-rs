@@ -1,0 +1,470 @@
+//! Pi's past sessions: found under `~/.pi/agent/sessions`, one directory
+//! per project, with what is known about each kept between runs.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tempest_core::config::PathResolver;
+use tempest_core::time::iso8601;
+
+use crate::cache_file;
+use crate::claude_cache::{UNTITLED, file_stamp, read_head};
+use crate::message::MessageKind;
+use crate::pi::{Parsed, parse_file, parse_line};
+use crate::provider::{
+    HistoryProvider, ProviderId, Scope, SessionMessage, SessionSummary, edits_file,
+    matching_first_prompt, newest_first,
+};
+use crate::ripgrep::Ripgrep;
+
+/// How much of a session is read to find its first prompt.
+const HEAD_BYTES: u64 = 256 * 1024;
+const HEAD_LINES: usize = 50;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiCachedSession {
+    /// The project directory and the file's name without `.jsonl`.
+    pub session_id: String,
+    /// The directory under the sessions root that holds the file.
+    pub project_dir: String,
+    /// Where the session ran, from its header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    pub file_path: String,
+    pub file_mtime: u64,
+    pub file_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+}
+
+impl PiCachedSession {
+    fn summary(&self) -> SessionSummary {
+        SessionSummary {
+            file_path: self.file_path.clone(),
+            first_prompt: self.first_prompt.clone().unwrap_or_else(|| UNTITLED.to_owned()),
+            created_at: self.created_at.clone(),
+            modified_at: self.modified_at.clone(),
+            git_branch: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct HeadMetadata {
+    first_prompt: Option<String>,
+    created_at: Option<String>,
+    workspace_path: Option<String>,
+}
+
+fn head_metadata(path: &Path) -> HeadMetadata {
+    let mut found = HeadMetadata::default();
+    let Some(text) = read_head(path, HEAD_BYTES) else {
+        return found;
+    };
+    for parsed in text.split('\n').take(HEAD_LINES).filter_map(parse_line) {
+        match parsed {
+            Parsed::Header(header) => {
+                found.workspace_path = found.workspace_path.or(header.cwd);
+                found.created_at = found.created_at.or(header.timestamp);
+            }
+            Parsed::Message(message) => {
+                found.created_at = found.created_at.or(message.timestamp);
+                if found.first_prompt.is_none()
+                    && message.kind == MessageKind::User
+                    && let Some(text) = message.text_content.as_deref().map(str::trim)
+                    && !text.is_empty()
+                    && !text.starts_with('<')
+                {
+                    found.first_prompt = Some(text.to_owned());
+                }
+            }
+        }
+        if found.first_prompt.is_some()
+            && found.created_at.is_some()
+            && found.workspace_path.is_some()
+        {
+            break;
+        }
+    }
+    found
+}
+
+pub struct PiMetadataCache {
+    sessions_dir: PathBuf,
+    cache_file: PathBuf,
+    entries: BTreeMap<String, PiCachedSession>,
+    by_path: HashMap<String, String>,
+}
+
+impl PiMetadataCache {
+    /// `sessions_dir` is `~/.pi/agent/sessions`.
+    pub fn new(sessions_dir: PathBuf, cache_file: PathBuf) -> Self {
+        Self { sessions_dir, cache_file, entries: BTreeMap::new(), by_path: HashMap::new() }
+    }
+
+    pub fn load(&mut self) {
+        if let Some(entries) = cache_file::load(&self.cache_file) {
+            self.entries = entries;
+            self.index_paths();
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        cache_file::save(&self.cache_file, &self.entries)
+    }
+
+    fn index_paths(&mut self) {
+        self.by_path =
+            self.entries.iter().map(|(id, entry)| (entry.file_path.clone(), id.clone())).collect();
+    }
+
+    /// Look for sessions. One whose time and size are as they were keeps
+    /// what was known about it.
+    pub fn scan(&mut self) {
+        let Ok(project_dirs) = std::fs::read_dir(&self.sessions_dir) else {
+            return;
+        };
+        let mut found = BTreeMap::new();
+        for project in project_dirs.flatten().filter(|entry| entry.path().is_dir()) {
+            let project_dir = project.file_name().to_string_lossy().into_owned();
+            let Ok(files) = std::fs::read_dir(project.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let path = file.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().map(|stem| stem.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                let Some((mtime, size)) = file_stamp(&path) else {
+                    continue;
+                };
+                let session_id = format!("{project_dir}/{stem}");
+                let unchanged = self
+                    .entries
+                    .get(&session_id)
+                    .filter(|known| known.file_mtime == mtime && known.file_size == size);
+                let entry = match unchanged {
+                    Some(known) => known.clone(),
+                    None => {
+                        let head = head_metadata(&path);
+                        PiCachedSession {
+                            session_id: session_id.clone(),
+                            project_dir: project_dir.clone(),
+                            workspace_path: head.workspace_path,
+                            file_path: path.to_string_lossy().into_owned(),
+                            file_mtime: mtime,
+                            file_size: size,
+                            first_prompt: head.first_prompt,
+                            created_at: head.created_at,
+                            modified_at: Some(iso8601(mtime)),
+                        }
+                    }
+                };
+                found.insert(session_id, entry);
+            }
+        }
+        self.entries = found;
+        self.index_paths();
+    }
+
+    fn in_scope<'a>(
+        &'a self,
+        scope: Scope,
+        workspace: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a PiCachedSession> {
+        self.entries.values().filter(move |entry| match scope {
+            Scope::All => true,
+            Scope::Project => workspace.is_some() && entry.workspace_path.as_deref() == workspace,
+        })
+    }
+
+    /// Sessions, newest first. A project's are those that ran in it.
+    pub fn sessions(&self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
+        let mut sessions: Vec<SessionSummary> =
+            self.in_scope(scope, workspace).map(PiCachedSession::summary).collect();
+        newest_first(&mut sessions);
+        sessions
+    }
+
+    pub fn session_by_file_path(&self, path: &str) -> Option<&PiCachedSession> {
+        self.entries.get(self.by_path.get(path)?)
+    }
+
+    /// The directories that hold a workspace's sessions.
+    pub fn project_dirs_for_workspace(&self, workspace: &str) -> Vec<PathBuf> {
+        let dirs: BTreeSet<&str> = self
+            .in_scope(Scope::Project, Some(workspace))
+            .map(|entry| entry.project_dir.as_str())
+            .collect();
+        dirs.into_iter().map(|dir| self.sessions_dir.join(dir)).collect()
+    }
+}
+
+pub struct PiStore {
+    sessions_dir: PathBuf,
+    cache: PiMetadataCache,
+    searcher: Ripgrep,
+    initialized: bool,
+}
+
+impl PiStore {
+    /// `sessions_dir` is `~/.pi/agent/sessions`.
+    pub fn new(sessions_dir: PathBuf, cache_file: PathBuf, resolver: &PathResolver) -> Self {
+        Self {
+            cache: PiMetadataCache::new(sessions_dir.clone(), cache_file),
+            sessions_dir,
+            searcher: Ripgrep::new(resolver),
+            initialized: false,
+        }
+    }
+
+    /// Use this searcher, in place of the one found at construction.
+    pub fn with_searcher(mut self, searcher: Ripgrep) -> Self {
+        self.searcher = searcher;
+        self
+    }
+}
+
+impl HistoryProvider for PiStore {
+    fn id(&self) -> ProviderId {
+        ProviderId::Pi
+    }
+
+    fn search_available(&self) -> bool {
+        self.searcher.is_available()
+    }
+
+    fn initialize(&mut self) {
+        if self.initialized {
+            return;
+        }
+        self.cache.load();
+        self.refresh();
+        self.initialized = true;
+    }
+
+    fn sessions(&mut self, scope: Scope, workspace: Option<&str>) -> Vec<SessionSummary> {
+        self.initialize();
+        self.cache.sessions(scope, workspace)
+    }
+
+    fn search(
+        &mut self,
+        query: &str,
+        scope: Scope,
+        workspace: Option<&str>,
+    ) -> Vec<SessionSummary> {
+        self.initialize();
+        if !self.searcher.is_available() {
+            return matching_first_prompt(self.cache.sessions(scope, workspace), query);
+        }
+        let dirs = match (scope, workspace) {
+            (Scope::All, _) => vec![self.sessions_dir.clone()],
+            (Scope::Project, Some(workspace)) => self.cache.project_dirs_for_workspace(workspace),
+            (Scope::Project, None) => Vec::new(),
+        };
+        let mut found: Vec<SessionSummary> = self
+            .searcher
+            .search_in(query, &dirs, "*.jsonl", false)
+            .iter()
+            .filter_map(|path| self.cache.session_by_file_path(path))
+            .map(PiCachedSession::summary)
+            .collect();
+        newest_first(&mut found);
+        found
+    }
+
+    fn messages(&mut self, session_file: &str) -> Vec<SessionMessage> {
+        let parsed = parse_file(Path::new(session_file)).unwrap_or_default();
+        parsed.iter().map(SessionMessage::from).collect()
+    }
+
+    fn owns(&self, session_file: &str) -> bool {
+        Path::new(session_file).starts_with(&self.sessions_dir)
+    }
+
+    fn sessions_touching_file(
+        &mut self,
+        file_path: &str,
+        scope: Scope,
+        workspace: Option<&str>,
+    ) -> Vec<SessionSummary> {
+        self.initialize();
+        self.cache
+            .sessions(scope, workspace)
+            .into_iter()
+            .filter(|session| {
+                let messages = parse_file(Path::new(&session.file_path)).unwrap_or_default();
+                edits_file(&messages, file_path)
+            })
+            .collect()
+    }
+
+    fn refresh(&mut self) {
+        self.cache.scan();
+        let _ = self.cache.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self { dir: tempfile::tempdir().unwrap() }
+        }
+
+        fn sessions_dir(&self) -> PathBuf {
+            self.dir.path().join("pi/agent/sessions")
+        }
+
+        fn cache_file(&self) -> PathBuf {
+            self.dir.path().join("data/pi-history-cache.json")
+        }
+
+        fn store(&self) -> PiStore {
+            PiStore::new(self.sessions_dir(), self.cache_file(), &PathResolver::default())
+        }
+
+        fn session(&self, project: &str, name: &str, records: &[Value]) -> String {
+            let dir = self.sessions_dir().join(project);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{name}.jsonl"));
+            let lines: Vec<String> = records.iter().map(Value::to_string).collect();
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            path.to_string_lossy().into_owned()
+        }
+    }
+
+    fn header(cwd: &str) -> Value {
+        json!({"type": "session", "id": "s", "timestamp": "2026-01-01T09:00:00Z", "cwd": cwd})
+    }
+
+    fn user(text: &str) -> Value {
+        json!({"type": "message", "timestamp": "2026-01-01T09:00:05Z", "message": {"role": "user", "content": text}})
+    }
+
+    fn edit(path: &str) -> Value {
+        json!({"type": "message", "message": {"role": "assistant", "content": [
+            {"type": "toolCall", "name": "edit", "arguments": {"path": path, "oldText": "a", "newText": "b"}},
+        ]}})
+    }
+
+    fn prompts(sessions: &[SessionSummary]) -> Vec<&str> {
+        let mut prompts: Vec<&str> = sessions.iter().map(|s| s.first_prompt.as_str()).collect();
+        prompts.sort_unstable();
+        prompts
+    }
+
+    #[test]
+    fn a_scan_finds_sessions_by_where_they_ran() {
+        let fixture = Fixture::new();
+        let path = fixture.session(
+            "--ws-app--",
+            "2026-01-01_a",
+            &[header("/ws/app"), user("<skill>loaded</skill>"), user("  Fix the parser ")],
+        );
+        fixture.session("--ws-app--", "2026-01-02_b", &[header("/ws/app"), user("More work")]);
+        fixture.session("--ws-other--", "2026-01-03_c", &[header("/ws/other"), user("Other work")]);
+        fixture.session("--ws-other--", "headless", &[user("No header")]);
+        std::fs::write(fixture.sessions_dir().join("--ws-app--/notes.txt"), "x").unwrap();
+
+        let mut cache = PiMetadataCache::new(fixture.sessions_dir(), fixture.cache_file());
+        cache.scan();
+        assert_eq!(cache.sessions(Scope::All, None).len(), 4);
+        let session = cache.session_by_file_path(&path).unwrap();
+        assert_eq!(session.session_id, "--ws-app--/2026-01-01_a");
+        assert_eq!(session.project_dir, "--ws-app--");
+        assert_eq!(session.workspace_path.as_deref(), Some("/ws/app"));
+        assert_eq!(session.first_prompt.as_deref(), Some("Fix the parser"));
+        assert_eq!(session.created_at.as_deref(), Some("2026-01-01T09:00:00Z"));
+
+        assert_eq!(
+            prompts(&cache.sessions(Scope::Project, Some("/ws/app"))),
+            ["Fix the parser", "More work"]
+        );
+        assert!(cache.sessions(Scope::Project, Some("/ws/none")).is_empty());
+        assert!(cache.sessions(Scope::Project, None).is_empty());
+        assert_eq!(
+            cache.project_dirs_for_workspace("/ws/app"),
+            [fixture.sessions_dir().join("--ws-app--")]
+        );
+
+        cache.save().unwrap();
+        let mut restored = PiMetadataCache::new(fixture.sessions_dir(), fixture.cache_file());
+        restored.load();
+        assert_eq!(restored.sessions(Scope::All, None), cache.sessions(Scope::All, None));
+        // A session that is gone is forgotten.
+        std::fs::remove_file(&path).unwrap();
+        restored.scan();
+        assert_eq!(restored.sessions(Scope::All, None).len(), 3);
+    }
+
+    #[test]
+    fn the_store_lists_reads_searches_and_finds_edits() {
+        let fixture = Fixture::new();
+        let path = fixture.session(
+            "--ws-app--",
+            "a",
+            &[header("/ws/app"), user("Edit main"), edit("/ws/app/src/main.rs")],
+        );
+        fixture.session(
+            "--ws-other--",
+            "b",
+            &[header("/ws/other"), user("Edit lib"), edit("/ws/other/src/lib.rs")],
+        );
+        let mut store = fixture.store();
+        assert_eq!(store.id(), ProviderId::Pi);
+        assert_eq!(store.sessions(Scope::All, None).len(), 2);
+        assert!(fixture.cache_file().exists());
+
+        let messages = store.messages(&path);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            (messages[1].tool_calls[0].tool.as_str(), messages[1].tool_calls[0].summary.as_str()),
+            ("Edit", "/ws/app/src/main.rs")
+        );
+        assert!(store.messages("/missing.jsonl").is_empty());
+        assert!(store.owns(&path) && !store.owns("/elsewhere/a.jsonl"));
+
+        assert_eq!(
+            prompts(&store.sessions_touching_file("/ws/app/src/main.rs", Scope::All, None)),
+            ["Edit main"]
+        );
+        assert!(
+            store
+                .sessions_touching_file("/ws/app/src/main.rs", Scope::Project, Some("/ws/other"))
+                .is_empty()
+        );
+
+        let mut plain = fixture.store().with_searcher(Ripgrep::unavailable());
+        assert_eq!(prompts(&plain.search("edit MAIN", Scope::All, None)), ["Edit main"]);
+        if !store.search_available() {
+            eprintln!("skipped: rg is not installed");
+            return;
+        }
+        assert_eq!(prompts(&store.search("src/lib.rs", Scope::All, None)), ["Edit lib"]);
+        assert!(store.search("src/lib.rs", Scope::Project, Some("/ws/app")).is_empty());
+        assert_eq!(
+            prompts(&store.search("src/lib.rs", Scope::Project, Some("/ws/other"))),
+            ["Edit lib"]
+        );
+        assert!(store.search("src/lib.rs", Scope::Project, None).is_empty());
+    }
+}

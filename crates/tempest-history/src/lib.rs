@@ -11,6 +11,8 @@ pub mod codex;
 pub mod codex_store;
 mod lru;
 pub mod message;
+pub mod pi;
+pub mod pi_store;
 pub mod provider;
 pub mod ripgrep;
 

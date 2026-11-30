@@ -17,7 +17,8 @@ use crate::codex::{
 };
 use crate::message::MessageKind;
 use crate::provider::{
-    HistoryProvider, ProviderId, Scope, SessionMessage, SessionSummary, newest_first,
+    HistoryProvider, ProviderId, Scope, SessionMessage, SessionSummary, edits_file,
+    matching_first_prompt, newest_first,
 };
 use crate::ripgrep::Ripgrep;
 
@@ -325,13 +326,7 @@ impl HistoryProvider for CodexStore {
     ) -> Vec<SessionSummary> {
         self.initialize();
         if !self.searcher.is_available() {
-            let query = query.to_lowercase();
-            return self
-                .cache
-                .sessions(scope, workspace)
-                .into_iter()
-                .filter(|session| session.first_prompt.to_lowercase().contains(&query))
-                .collect();
+            return matching_first_prompt(self.cache.sessions(scope, workspace), query);
         }
         let dirs = match (scope, workspace) {
             (Scope::All, _) => vec![self.sessions_dir.clone()],
@@ -367,25 +362,12 @@ impl HistoryProvider for CodexStore {
         workspace: Option<&str>,
     ) -> Vec<SessionSummary> {
         self.initialize();
-        let file_name = file_path.rsplit('/').next().unwrap_or(file_path);
         self.cache
             .sessions(scope, workspace)
             .into_iter()
             .filter(|session| {
                 let messages = parse_file(Path::new(&session.file_path)).unwrap_or_default();
-                messages
-                    .iter()
-                    .filter(|message| message.kind == MessageKind::Assistant)
-                    .flat_map(|message| &message.tool_calls)
-                    .filter(|call| call.name == "Edit" || call.name == "Write")
-                    .any(|call| {
-                        call.input_summary.contains(file_path)
-                            || call.input_summary.contains(file_name)
-                            || call
-                                .full_input
-                                .as_deref()
-                                .is_some_and(|input| input.contains(file_path))
-                    })
+                edits_file(&messages, file_path)
             })
             .collect()
     }

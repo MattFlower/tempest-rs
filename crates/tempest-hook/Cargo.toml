@@ -1,0 +1,21 @@
+[package]
+name = "tempest-hook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1.0.154"
+
+[dev-dependencies]
+tempest-hc = { path = "../tempest-hc" }
+tempfile = "3.27.0"
+
+[lib]
+name = "tempest_hook"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tempest-hook"
+path = "src/main.rs"

@@ -1,0 +1,91 @@
+//! `tempest-hook <event_type> [agent]`
+//!
+//! Run by coding agents from their hook configuration, with the hook's
+//! JSON on stdin. Reports the agent's status to herdr-core by writing OSC
+//! 7501 to the terminal, and attaches the session id and transcript path
+//! to the terminal as labels.
+//!
+//! It must never hold up or fail the agent: every step is bounded, errors
+//! are swallowed, and the exit status is always 0.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tempest_hook::{carries_details, labels_for, osc_7501, report_for};
+
+const IO_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// One JSON-RPC call to herdr-core in plain mode: a line out, a line back.
+fn core_call(socket: &str, method: &str, params: Value) -> Option<Value> {
+    let mut stream = UnixStream::connect(socket).ok()?;
+    stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
+    let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    stream.write_all(format!("{request}\n").as_bytes()).ok()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+fn set_labels(labels: Vec<(&'static str, String)>) {
+    let (Ok(socket), Ok(terminal)) =
+        (std::env::var("HC_TERMINAL_SOCKET"), std::env::var("HC_TERMINAL_ID"))
+    else {
+        return;
+    };
+    if labels.is_empty() {
+        return;
+    }
+    let labels: serde_json::Map<String, Value> =
+        labels.into_iter().map(|(key, value)| (key.to_owned(), Value::from(value))).collect();
+    core_call(&socket, "terminal.label", json!({ "terminal": terminal, "labels": labels }));
+}
+
+fn run() -> Option<()> {
+    let mut args = std::env::args().skip(1);
+    let event_type = args.next()?;
+    let agent = args.next().unwrap_or_else(|| "claude".to_owned());
+
+    // Antigravity expects every hook to print a JSON object: no decision,
+    // no injected steps. Say so before doing anything else.
+    if agent == "antigravity" {
+        let _ = std::io::stdout().write_all(b"{}\n");
+        let _ = std::io::stdout().flush();
+    }
+
+    let mut input = String::new();
+    let _ = std::io::stdin().take(256 * 1024).read_to_string(&mut input);
+    let payload: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+
+    if let Some(report) = report_for(&event_type) {
+        let sequence = osc_7501(&report, &agent, &event_type);
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/tty")
+            .and_then(|mut tty| tty.write_all(sequence.as_bytes()));
+        if written.is_err() {
+            // No terminal to write to, as under some sandboxes. Leave the
+            // status where the app can still find it.
+            let status = match report.kind {
+                Some(kind) => format!("{}:{kind}", report.state),
+                None => report.state.to_owned(),
+            };
+            set_labels(vec![
+                ("tempest.status", status),
+                ("tempest.status-event", event_type.clone()),
+            ]);
+        }
+    }
+    if carries_details(&event_type) {
+        set_labels(labels_for(&payload));
+    }
+    Some(())
+}
+
+fn main() {
+    let _ = run();
+    // Whatever happened, the agent must carry on.
+    std::process::exit(0);
+}

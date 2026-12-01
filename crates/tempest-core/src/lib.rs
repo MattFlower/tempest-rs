@@ -3,6 +3,7 @@
 
 pub mod agents;
 pub mod attention;
+pub mod bookmarks;
 pub mod commands;
 pub mod config;
 pub mod diff;

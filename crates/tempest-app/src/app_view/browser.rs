@@ -106,6 +106,16 @@ impl AppView {
                 }
             };
             let is_browser = tab.kind == PaneTabKind::Browser;
+            // A browser keeps bookmarks for the repository it is opened in.
+            let repo_path = self.selected.as_ref().and_then(|path| {
+                let workspace =
+                    self.workspaces.values().flatten().find(|workspace| &workspace.path == path)?;
+                Some(workspace.repo_path.clone())
+            });
+            if let (true, Some(repo_path)) = (is_browser, repo_path) {
+                let dir = self.paths.bookmarks_dir();
+                view.update(cx, |view, cx| view.set_bookmark_store(dir, repo_path, cx));
+            }
             let tab_id = tab.id.clone();
             cx.subscribe_in(
                 &view,

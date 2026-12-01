@@ -13,6 +13,12 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, EventEmitter, Focusable, Window, div, px};
 use tempest_core::url_utils::{host_of, is_navigable, resolve_omnibox_input};
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::{Disableable, Sizable};
+use tempest_core::bookmarks::{Bookmark, Bookmarks, normalize_url};
+
 use crate::theme;
 use crate::vcs_view::button;
 
@@ -46,7 +52,17 @@ pub struct BrowserView {
     refused: Option<String>,
     /// Set when this is a viewer of a file rather than a browser.
     viewer: Option<Viewer>,
+    /// How much larger or smaller than life the page is shown.
+    zoom: f64,
+    /// The find bar, while it is open.
+    find: Option<Entity<InputState>>,
+    /// The repository's bookmarks, once read, and where they are kept.
+    bookmarks: Vec<Bookmark>,
+    bookmark_store: Option<(PathBuf, String)>,
 }
+
+/// The zoom steps, as browsers have them.
+const ZOOM_STEPS: [f64; 13] = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2., 3.];
 
 /// A file shown as a page: markdown rendered, or an image as it is.
 struct Viewer {
@@ -85,8 +101,17 @@ impl BrowserView {
         })
         .detach();
         let page = native::Page::new(window, cx);
-        let mut view =
-            Self { page, address, state: PageState::default(), refused: None, viewer: None };
+        let mut view = Self {
+            page,
+            address,
+            state: PageState::default(),
+            refused: None,
+            viewer: None,
+            zoom: 1.,
+            find: None,
+            bookmarks: Vec::new(),
+            bookmark_store: None,
+        };
         if !url.is_empty() {
             view.navigate(url, window, cx);
         }
@@ -207,6 +232,110 @@ impl BrowserView {
         cx.notify();
     }
 
+    /// Keep bookmarks for a repository, in a directory. They are read now,
+    /// in the background.
+    pub fn set_bookmark_store(&mut self, dir: PathBuf, repo_path: String, cx: &mut Context<Self>) {
+        self.bookmark_store = Some((dir, repo_path));
+        self.with_bookmarks(|_| {}, cx);
+    }
+
+    /// Change the bookmarks on disk and show them as they then are.
+    fn with_bookmarks(
+        &mut self,
+        change: impl FnOnce(&mut Bookmarks) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((dir, repo_path)) = self.bookmark_store.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let bookmarks = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut bookmarks = Bookmarks::load(&dir, &repo_path);
+                    change(&mut bookmarks);
+                    bookmarks.all().to_vec()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.bookmarks = bookmarks;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The bookmark for the page showing, if it has one.
+    fn bookmark_here(&self) -> Option<&Bookmark> {
+        let here = normalize_url(&self.state.url);
+        self.bookmarks.iter().find(|bookmark| normalize_url(&bookmark.url) == here)
+    }
+
+    /// Bookmark the page showing, or take its bookmark away.
+    fn toggle_bookmark(&mut self, cx: &mut Context<Self>) {
+        if self.state.url.is_empty() {
+            return;
+        }
+        match self.bookmark_here().map(|bookmark| bookmark.id.clone()) {
+            Some(id) => self.with_bookmarks(move |bookmarks| bookmarks.remove(&id), cx),
+            None => {
+                let (url, label) = (self.state.url.clone(), self.label());
+                self.with_bookmarks(move |bookmarks| bookmarks.add(&url, &label), cx);
+            }
+        }
+    }
+
+    /// Show the page a step larger or smaller, or at its own size.
+    fn step_zoom(&mut self, step: i32, cx: &mut Context<Self>) {
+        let at = ZOOM_STEPS.iter().position(|level| *level >= self.zoom - 0.001).unwrap_or(6);
+        self.zoom = match step {
+            0 => 1.,
+            step => ZOOM_STEPS[(at as i32 + step).clamp(0, ZOOM_STEPS.len() as i32 - 1) as usize],
+        };
+        if let Some(page) = &self.page {
+            page.set_zoom(self.zoom);
+        }
+        cx.notify();
+    }
+
+    /// Open the find bar, or go back to it.
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = match &self.find {
+            Some(input) => input.clone(),
+            None => {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in page"));
+                cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
+                    InputEvent::PressEnter { shift, .. } => this.find_again(&input, !*shift, cx),
+                    InputEvent::Change => this.find_again(&input, true, cx),
+                    _ => {}
+                })
+                .detach();
+                self.find = Some(input.clone());
+                input
+            }
+        };
+        input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Ask the page to find the text again, onwards or backwards. The
+    /// text is handed over as a JSON string, so it is only ever text.
+    fn find_again(&mut self, input: &Entity<InputState>, forward: bool, cx: &mut Context<Self>) {
+        let text = input.read(cx).value().to_string();
+        let (Some(page), Ok(text)) = (&self.page, serde_json::to_string(&text)) else {
+            return;
+        };
+        page.run_script(&format!("window.find({text}, false, {}, true)", !forward));
+    }
+
+    fn close_find(&mut self, cx: &mut Context<Self>) {
+        self.find = None;
+        if let Some(page) = &self.page {
+            page.run_script("window.getSelection().removeAllRanges()");
+        }
+        cx.notify();
+    }
+
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.check_viewer(window, cx);
         let Some(page) = &self.page else {
@@ -230,9 +359,14 @@ impl BrowserView {
 
 impl Render for BrowserView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let step = |id: &'static str, label: &'static str, enabled: bool| {
-            button(id, label).when(!enabled, |button| button.text_color(theme::overlay()))
+        let tool = |id: &'static str, icon: IconName, tip: &'static str| {
+            Button::new(id).ghost().small().icon(icon).tooltip(tip)
         };
+        let bookmarked = self.bookmark_here().is_some();
+        let view = cx.entity().downgrade();
+        let bookmarks = self.bookmarks.clone();
+        let (list_view, more_view) = (view.clone(), view.clone());
+        let zoom = self.zoom;
         let toolbar = div()
             .h(px(34.))
             .flex_none()
@@ -242,28 +376,35 @@ impl Render for BrowserView {
             .gap_1()
             .border_b_1()
             .border_color(theme::surface0())
-            .child(step("browser-back", "←", self.state.can_go_back).on_click(cx.listener(
-                |this, _, _, _| {
-                    if let Some(page) = &this.page {
-                        page.go_back();
-                    }
-                },
-            )))
-            .child(step("browser-forward", "→", self.state.can_go_forward).on_click(cx.listener(
-                |this, _, _, _| {
-                    if let Some(page) = &this.page {
-                        page.go_forward();
-                    }
-                },
-            )))
             .child(
-                step("browser-reload", if self.state.loading { "✕" } else { "↻" }, true).on_click(
-                    cx.listener(|this, _, _, _| {
+                tool("browser-back", IconName::ArrowLeft, "Back")
+                    .disabled(!self.state.can_go_back)
+                    .on_click(cx.listener(|this, _, _, _| {
                         if let Some(page) = &this.page {
-                            if this.state.loading { page.stop() } else { page.reload() }
+                            page.go_back();
                         }
-                    }),
-                ),
+                    })),
+            )
+            .child(
+                tool("browser-forward", IconName::ArrowRight, "Forward")
+                    .disabled(!self.state.can_go_forward)
+                    .on_click(cx.listener(|this, _, _, _| {
+                        if let Some(page) = &this.page {
+                            page.go_forward();
+                        }
+                    })),
+            )
+            .child(
+                if self.state.loading {
+                    tool("browser-reload", IconName::X, "Stop")
+                } else {
+                    tool("browser-reload", IconName::RotateCw, "Reload")
+                }
+                .on_click(cx.listener(|this, _, _, _| {
+                    if let Some(page) = &this.page {
+                        if this.state.loading { page.stop() } else { page.reload() }
+                    }
+                })),
             )
             .child(
                 div()
@@ -273,13 +414,109 @@ impl Render for BrowserView {
                     .border_color(theme::surface1())
                     .child(Input::new(&self.address).appearance(false)),
             )
-            .child(button("browser-external", "Open in Browser").on_click(cx.listener(
-                |this, _, _, cx| {
-                    if !this.state.url.is_empty() {
-                        cx.emit(BrowserViewEvent::OpenExternally(this.state.url.clone()));
-                    }
+            .when(self.bookmark_store.is_some(), |toolbar| {
+                toolbar
+                    .child(
+                        tool(
+                            "browser-bookmark",
+                            if bookmarked { IconName::StarFill } else { IconName::Star },
+                            if bookmarked { "Remove Bookmark" } else { "Bookmark This Page" },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_bookmark(cx))),
+                    )
+                    .child(
+                        tool("browser-bookmarks", IconName::BookOpen, "Bookmarks").dropdown_menu(
+                            move |mut menu, _, _| {
+                                if bookmarks.is_empty() {
+                                    menu = menu.label("No bookmarks in this repository");
+                                }
+                                for bookmark in &bookmarks {
+                                    let (view, url) = (list_view.clone(), bookmark.url.clone());
+                                    menu = menu.item(
+                                        PopupMenuItem::new(bookmark.label.clone()).on_click(
+                                            move |_, window, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.navigate(&url, window, cx)
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            },
+                        ),
+                    )
+            })
+            .child(tool("browser-more", IconName::Ellipsis, "More").dropdown_menu(
+                move |menu, _, _| {
+                    let act = |label: String,
+                               act: fn(
+                        &mut BrowserView,
+                        &mut Window,
+                        &mut Context<BrowserView>,
+                    )| {
+                        let view = more_view.clone();
+                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                            let view = view.clone();
+                            // After the menu has closed and given focus back.
+                            window.defer(cx, move |window, cx| {
+                                let _ = view.update(cx, |this, cx| act(this, window, cx));
+                            });
+                        })
+                    };
+                    menu.item(act("Find in Page…".to_owned(), |this, window, cx| {
+                        this.open_find(window, cx)
+                    }))
+                    .separator()
+                    .item(act("Zoom In".to_owned(), |this, _, cx| this.step_zoom(1, cx)))
+                    .item(act("Zoom Out".to_owned(), |this, _, cx| this.step_zoom(-1, cx)))
+                    .item(act(format!("Actual Size ({:.0}%)", zoom * 100.), |this, _, cx| {
+                        this.step_zoom(0, cx)
+                    }))
+                    .separator()
+                    .item(act(
+                        "Open in Default Browser".to_owned(),
+                        |this, _, cx| {
+                            if !this.state.url.is_empty() {
+                                cx.emit(BrowserViewEvent::OpenExternally(this.state.url.clone()));
+                            }
+                        },
+                    ))
                 },
-            )));
+            ));
+        // The find bar sits under the toolbar while it is open.
+        let find_bar =
+            self.find.as_ref().map(|input| {
+                let (previous, next) = (input.clone(), input.clone());
+                div()
+                    .h(px(32.))
+                    .flex_none()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(theme::surface0())
+                    .child(
+                        div()
+                            .w(px(280.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::surface1())
+                            .child(Input::new(input).appearance(false)),
+                    )
+                    .child(tool("browser-find-previous", IconName::ChevronUp, "Previous").on_click(
+                        cx.listener(move |this, _, _, cx| this.find_again(&previous, false, cx)),
+                    ))
+                    .child(tool("browser-find-next", IconName::ChevronDown, "Next").on_click(
+                        cx.listener(move |this, _, _, cx| this.find_again(&next, true, cx)),
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        tool("browser-find-close", IconName::X, "Close")
+                            .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
+                    )
+            });
         // A viewer has the file's name where a browser has its toolbar.
         let toolbar = match &self.viewer {
             None => toolbar,
@@ -335,6 +572,7 @@ impl Render for BrowserView {
             .flex_col()
             .bg(theme::base())
             .child(toolbar)
+            .children(find_bar.filter(|_| self.viewer.is_none()))
             .child(div().flex_1().overflow_hidden().child(body))
     }
 }
@@ -443,6 +681,26 @@ mod native {
             let _: () = unsafe { msg_send![&*self.web_view, stopLoading] };
         }
 
+        /// Show the page larger or smaller: 1 is its own size.
+        pub fn set_zoom(&self, zoom: f64) {
+            // SAFETY: a WebKit property set on the main thread.
+            let _: () = unsafe { msg_send![&*self.web_view, setPageZoom: zoom] };
+        }
+
+        /// Run a script in the page, wanting nothing back.
+        pub fn run_script(&self, script: &str) {
+            let Some(text) = ns_string(script) else {
+                return;
+            };
+            // SAFETY: a WebKit call on the main thread; a nil completion
+            // handler is allowed and means the result is not wanted.
+            unsafe {
+                let none: *const AnyObject = std::ptr::null();
+                let _: () =
+                    msg_send![&*self.web_view, evaluateJavaScript: &*text, completionHandler: none];
+            }
+        }
+
         pub fn state(&self) -> PageState {
             // SAFETY: property reads on the main thread; `URL` and `title`
             // may be nil, which `text_of` takes as empty.
@@ -490,6 +748,8 @@ mod native {
         pub fn go_forward(&self) {}
         pub fn reload(&self) {}
         pub fn stop(&self) {}
+        pub fn set_zoom(&self, _: f64) {}
+        pub fn run_script(&self, _: &str) {}
         pub fn state(&self) -> PageState {
             PageState::default()
         }

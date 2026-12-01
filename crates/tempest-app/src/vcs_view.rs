@@ -943,15 +943,22 @@ pub(crate) fn button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    // Shaped as the small outlined buttons of the workspace toolbar are.
     div()
         .id(id.into())
+        .h(px(22.))
         .px_2()
-        .py_0p5()
-        .rounded_sm()
+        .flex_none()
+        .flex()
+        .items_center()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::surface1())
         .cursor_pointer()
         .text_size(px(12.))
-        .text_color(theme::subtext())
-        .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
+        .text_color(theme::subtext1())
+        .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
+        .active(|style| style.bg(theme::surface1()))
         .child(label.into())
 }
 

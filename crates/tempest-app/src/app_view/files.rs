@@ -560,7 +560,6 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{app_on_repo, eventually};
-    use super::*;
     use gpui_kit::TestAppContext;
     use tempest_core::types::PaneTabKind;
 

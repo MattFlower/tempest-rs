@@ -42,6 +42,33 @@ fn button(button: MouseButton) -> Option<Button> {
     }
 }
 
+/// A file dragged from the sidebar's tree. Dropped on a terminal, its
+/// path is typed there.
+#[derive(Clone)]
+pub struct DraggedFile(pub String);
+
+/// What follows the pointer while a file is dragged.
+pub struct DraggedFileLabel(pub String);
+
+impl Render for DraggedFileLabel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .bg(rgb(0x313244))
+            .text_color(rgb(0xcdd6f4))
+            .text_size(px(12.))
+            .child(self.0.clone())
+    }
+}
+
+/// A path as a shell takes it whatever it holds, with a space after:
+/// in single quotes, a quote inside written as `'\''`.
+pub fn shell_quoted(path: &str) -> String {
+    format!("'{}' ", path.replace('\'', "'\\''"))
+}
+
 /// What a terminal view tells whoever hosts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalViewEvent {
@@ -605,6 +632,21 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::scroll_wheel))
+            // A file dropped here, from the tree or from the Finder, is
+            // typed as its path.
+            .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
+                this.terminal.paste(&shell_quoted(&file.0));
+                this.focus.focus(window, cx);
+            }))
+            .on_drop(cx.listener(|this, files: &gpui_kit::ExternalPaths, window, cx| {
+                let typed: String = files
+                    .paths()
+                    .iter()
+                    .map(|path| shell_quoted(&path.to_string_lossy()))
+                    .collect();
+                this.terminal.paste(&typed);
+                this.focus.focus(window, cx);
+            }))
             .relative()
             .child(grid)
             .children(self.search.as_ref().map(|input| {
@@ -830,6 +872,12 @@ mod tests {
         cx.simulate_input("gamma");
         cx.simulate_keystrokes("enter");
         wait_for(&terminal, cx, "gamma");
+    }
+
+    #[test]
+    fn a_dropped_path_is_quoted_for_the_shell() {
+        assert_eq!(shell_quoted("/a/b c.txt"), "'/a/b c.txt' ");
+        assert_eq!(shell_quoted("/it's/$HOME"), "'/it'\\''s/$HOME' ");
     }
 
     #[gpui_kit::test]

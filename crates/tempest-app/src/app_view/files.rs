@@ -368,6 +368,14 @@ impl AppView {
                     .text_size(px(12.))
                     .text_color(if entry.is_ignored { theme::overlay() } else { theme::text() })
                     .hover(|style| style.bg(theme::surface0()))
+                    // Dragged onto a terminal, the path is typed there.
+                    .on_drag(
+                        crate::terminal_view::DraggedFile(entry.full_path.clone()),
+                        |file, _, _, cx| {
+                            let name = file.0.rsplit('/').next().unwrap_or(&file.0).to_owned();
+                            cx.new(|_| crate::terminal_view::DraggedFileLabel(name))
+                        },
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if clicked.is_directory {
                             this.toggle_directory(&click_workspace, &clicked.full_path, cx);

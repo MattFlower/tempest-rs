@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+comrak = { version = "1.2.0", default-features = false }
 humantime = "2.4.0"
 ignore = "0.4.35"
 notify = "9.0.0"

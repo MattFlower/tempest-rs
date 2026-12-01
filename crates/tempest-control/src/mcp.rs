@@ -35,7 +35,10 @@ Agent control & multi-agent coordination (works inside sandboxed shells without 
 - Use get_agent_messages to read verbatim incoming agent messages from your own inbox (or another coding agent's inbox), including replies that scrolled past in the terminal.
 - Use list_agents, agent_whoami, list_repos, list_workspaces, and create_workspace to discover or create workspaces and sibling agents.
 
-When something would be clearer shown than described (a UI design, a layout, a diagram), use show_webpage with a complete HTML document; pass the returned page_id back to update the same page.";
+When something would be clearer shown than described, show it: the page opens in a pane beside your terminal.
+- show_webpage: a complete HTML document with inline CSS (a UI design, a layout). Pass the returned page_id back to update the same page.
+- show_mermaid_diagram: Mermaid source only, for flowcharts, sequence diagrams, state machines, ER diagrams and the like. Pass the returned diagram_id back to update it.
+- show_markdown: Markdown source only, for long-form writing: summaries, design notes, tables, code walkthroughs. Fenced ```mermaid blocks render as diagrams. Pass the returned markdown_id back to update it.";
 
 fn tool(
     name: &str,
@@ -88,6 +91,32 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "page_id": text("Optional. Omit on the first call; pass the page_id returned by a previous call to update that page instead of creating a new one."),
             }),
             &["html", "title"],
+        ));
+    }
+    if enabled(|config| config.show_mermaid_diagram) {
+        tools.push(tool(
+            "show_mermaid_diagram",
+            "Render a Mermaid diagram in a browser pane next to the conversation. Use for flowcharts, sequence diagrams, state diagrams, ER diagrams, Gantt charts, etc. The response returns a diagram_id — pass it back as the diagram_id argument on a later call to update the same diagram in place instead of opening a new one.",
+            false,
+            json!({
+                "diagram": text("Mermaid source code (e.g. 'graph LR; A-->B'). Do not wrap in ```mermaid fences."),
+                "title": text("Title for the browser tab (e.g. 'Auth Flow', 'State Machine')."),
+                "diagram_id": text("Optional. Omit on the first call; pass the diagram_id returned by a previous call to update that diagram instead of creating a new one."),
+            }),
+            &["diagram", "title"],
+        ));
+    }
+    if enabled(|config| config.show_markdown) {
+        tools.push(tool(
+            "show_markdown",
+            "Render Markdown in a browser pane next to the conversation. Use for design notes, summaries, RFC-style explanations, tables, code walkthroughs, or anything better read as formatted text than as a chat bubble. Fenced ```mermaid blocks render as diagrams. The response returns a markdown_id — pass it back as the markdown_id argument on a later call to update the same document in place instead of opening a new one.",
+            false,
+            json!({
+                "markdown": text("Markdown source. GitHub-flavored. ```mermaid blocks render as diagrams."),
+                "title": text("Title for the browser tab (e.g. 'Design Notes', 'Migration Plan')."),
+                "markdown_id": text("Optional. Omit on the first call; pass the markdown_id returned by a previous call to update that document instead of creating a new one."),
+            }),
+            &["markdown", "title"],
         ));
     }
     if !enabled(|config| config.agent_control) {
@@ -278,22 +307,34 @@ fn is_uuid(id: &str) -> bool {
         })
 }
 
+/// What one of the show tools shows.
+struct Shown<'a> {
+    /// The argument that names an earlier page to update.
+    id_argument: &'a str,
+    /// What the answer calls it: "Webpage", "Diagram", "Markdown".
+    noun: &'a str,
+    /// What it is called where the answer talks about updating it.
+    thing: &'a str,
+    html: String,
+}
+
 /// Write a page to the data directory and show it: `show` asks the app
 /// for a browser tab beside the agent and says whether it could. If it
 /// could not (the agent is not running under Tempest's session host), a
 /// new page opens in the user's browser.
-fn show_webpage(
+fn show_page(
     pages: &Path,
     args: &Args,
+    shown: Shown,
     show: &mut dyn FnMut(&Path) -> Option<bool>,
 ) -> Result<String, ControlError> {
-    let html = args.text("html")?.ok_or_else(|| invalid("Argument 'html' is required".into()))?;
+    let Shown { id_argument, noun, thing, html } = shown;
     // Only an id of our own making is reused, so it cannot name another file.
-    let page_id = args
-        .text("page_id")?
+    let id = args
+        .text(id_argument)?
         .filter(|id| is_uuid(id))
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let file = pages.join(format!("{page_id}.html"));
+    let file = pages.join(format!("{id}.html"));
     let existed = file.is_file();
     std::fs::create_dir_all(pages)
         .and_then(|()| std::fs::write(&file, html))
@@ -309,8 +350,48 @@ fn show_webpage(
         (_, false) => "displayed",
     };
     Ok(format!(
-        "Webpage {verb}. page_id: {page_id} — pass this back as page_id on a later call to update the same page instead of opening a new one."
+        "{noun} {verb}. {id_argument}: {id} — pass this back as {id_argument} on a later call to update the same {thing} instead of opening a new one."
     ))
+}
+
+fn required(args: &Args, name: &str) -> Result<String, ControlError> {
+    args.text(name)?.ok_or_else(|| invalid(format!("Argument '{name}' is required")))
+}
+
+fn show_webpage(
+    pages: &Path,
+    args: &Args,
+    show: &mut dyn FnMut(&Path) -> Option<bool>,
+) -> Result<String, ControlError> {
+    let shown = Shown {
+        id_argument: "page_id",
+        noun: "Webpage",
+        thing: "page",
+        html: required(args, "html")?,
+    };
+    show_page(pages, args, shown, show)
+}
+
+fn show_mermaid_diagram(
+    pages: &Path,
+    args: &Args,
+    show: &mut dyn FnMut(&Path) -> Option<bool>,
+) -> Result<String, ControlError> {
+    let title = args.text("title")?.unwrap_or_else(|| "Diagram".to_owned());
+    let html = tempest_core::markdown::build_mermaid_html(&required(args, "diagram")?, &title);
+    let shown = Shown { id_argument: "diagram_id", noun: "Diagram", thing: "diagram", html };
+    show_page(pages, args, shown, show)
+}
+
+fn show_markdown(
+    pages: &Path,
+    args: &Args,
+    show: &mut dyn FnMut(&Path) -> Option<bool>,
+) -> Result<String, ControlError> {
+    let title = args.text("title")?.unwrap_or_else(|| "Document".to_owned());
+    let html = tempest_core::markdown::build_markdown_html(&required(args, "markdown")?, &title);
+    let shown = Shown { id_argument: "markdown_id", noun: "Markdown", thing: "document", html };
+    show_page(pages, args, shown, show)
 }
 
 fn call_tool(
@@ -322,10 +403,15 @@ fn call_tool(
     let args = Args(args);
     let done = |value: Value| Ok(value);
     match name {
-        "show_webpage" => {
+        "show_webpage" | "show_mermaid_diagram" | "show_markdown" => {
             let mut show =
                 |file: &Path| Some(connect().is_ok_and(|control| control.show_page(file)));
-            done(Value::String(show_webpage(pages, &args, &mut show)?))
+            let text = match name {
+                "show_webpage" => show_webpage(pages, &args, &mut show)?,
+                "show_mermaid_diagram" => show_mermaid_diagram(pages, &args, &mut show)?,
+                _ => show_markdown(pages, &args, &mut show)?,
+            };
+            done(Value::String(text))
         }
         "list_repos" => done(json!({ "repos": connect()?.repos() })),
         "list_workspaces" => {
@@ -551,6 +637,8 @@ mod tests {
             names(listed),
             [
                 "show_webpage",
+                "show_mermaid_diagram",
+                "show_markdown",
                 "list_repos",
                 "list_workspaces",
                 "create_workspace",
@@ -568,8 +656,8 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
             assert!(tool["description"].as_str().unwrap().len() > 20);
         }
-        assert_eq!(listed[1]["annotations"]["readOnlyHint"], true);
-        assert_eq!(listed[4]["inputSchema"]["required"], json!(["agent"]));
+        assert_eq!(listed[3]["annotations"]["readOnlyHint"], true);
+        assert_eq!(listed[6]["inputSchema"]["required"], json!(["agent"]));
         assert_eq!(answers[2], json!({ "jsonrpc": "2.0", "id": "p", "result": {} }));
         assert_eq!(answers[3]["error"]["code"], -32601);
     }
@@ -577,9 +665,19 @@ mod tests {
     #[test]
     fn settings_choose_which_tools_are_offered() {
         let no_control = McpToolConfig { agent_control: Some(false), ..Default::default() };
-        assert_eq!(names(&tools(Some(&no_control))), ["show_webpage"]);
+        assert_eq!(
+            names(&tools(Some(&no_control))),
+            ["show_webpage", "show_mermaid_diagram", "show_markdown"]
+        );
         let no_pages = McpToolConfig { show_webpage: Some(false), ..Default::default() };
-        assert_eq!(tools(Some(&no_pages)).len(), 11);
+        assert_eq!(tools(Some(&no_pages)).len(), 13);
+        let only_control = McpToolConfig {
+            show_webpage: Some(false),
+            show_mermaid_diagram: Some(false),
+            show_markdown: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(tools(Some(&only_control)).len(), 11);
         assert!(!names(&tools(Some(&no_pages))).contains(&"show_webpage"));
 
         // A tool that is switched off cannot be called either.
@@ -633,9 +731,31 @@ mod tests {
         let second = page(json!({ "html": "<p>two</p>", "title": "T", "page_id": id }));
         assert!(second.starts_with("Webpage updated"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "<p>two</p>");
+        // Diagrams and documents are rendered into pages of their own.
+        let arguments = |value: Value| value.as_object().unwrap().clone();
+        let diagram = arguments(json!({ "diagram": "graph LR; A-->B", "title": "Flow" }));
+        let shown = show_mermaid_diagram(dir.path(), &Args(&diagram), &mut |_| None).unwrap();
+        assert!(shown.starts_with("Diagram displayed. diagram_id: "));
+        assert!(shown.ends_with("update the same diagram instead of opening a new one."));
+        let document = arguments(json!({ "markdown": "# Plan\n\nText.", "title": "Plan" }));
+        let shown = show_markdown(dir.path(), &Args(&document), &mut |file| {
+            let page = std::fs::read_to_string(file).unwrap();
+            assert!(page.contains("<h1>Plan</h1>") && page.contains("<title>Plan</title>"));
+            Some(true)
+        })
+        .unwrap();
+        assert!(shown.starts_with("Markdown displayed. markdown_id: "));
+        assert!(
+            show_markdown(dir.path(), &Args(&arguments(json!({ "title": "x" }))), &mut |_| None)
+                .is_err()
+        );
         // An id that is not one of ours gets a fresh page; it cannot name a file.
         let third = page(json!({ "html": "x", "title": "T", "page_id": "../../etc/passwd" }));
         assert!(third.starts_with("Webpage displayed"));
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            4,
+            "two pages, a diagram, a document"
+        );
     }
 }

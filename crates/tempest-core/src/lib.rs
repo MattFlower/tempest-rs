@@ -14,6 +14,7 @@ pub mod formatters;
 pub mod fuzzy;
 pub mod keystroke;
 pub mod line_changes;
+pub mod markdown;
 pub mod open_in;
 pub mod pane;
 pub mod pr;

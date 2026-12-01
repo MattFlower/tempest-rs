@@ -8,6 +8,7 @@ use tempest_core::attention::answers_a_prompt;
 
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
     FocusHandle, Font, FontStyle, FontWeight, Hsla, IntoElement, KeyDownEvent, Modifiers,
@@ -16,6 +17,7 @@ use gpui_kit::{
     UTF16Selection, UnderlineStyle, Window, canvas, div, fill, font, point, prelude::*, px, rgb,
     size,
 };
+use gpui_kit::{Entity, Focusable};
 use tempest_term::keys::{Key, Mods};
 use tempest_term::mouse::{self, Button, MouseKind};
 use tempest_term::osc::ProgressState;
@@ -93,6 +95,9 @@ pub struct TerminalView {
     composing: Rc<RefCell<String>>,
     /// Where the cursor was last painted, for placing input-method windows.
     cursor_bounds: Rc<StdCell<Option<Bounds<Pixels>>>>,
+    /// The search bar, while it is open, and whether the last search found anything.
+    search: Option<Entity<InputState>>,
+    search_missed: bool,
     _events: Task<()>,
 }
 
@@ -144,6 +149,8 @@ impl TerminalView {
             scroll_remainder: 0.,
             composing: Rc::default(),
             cursor_bounds: Rc::default(),
+            search: None,
+            search_missed: false,
             _events: task,
         }
     }
@@ -164,9 +171,66 @@ impl TerminalView {
         self.exit_code
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Open the search bar, or go back to it.
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = match &self.search {
+            Some(input) => input.clone(),
+            None => {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
+                cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
+                    // Enter goes to the next match, Shift+Enter to the one before.
+                    InputEvent::PressEnter { shift, .. } => this.search_again(&input, !*shift, cx),
+                    InputEvent::Change => {
+                        // As the text changes, look again from where the view is.
+                        this.terminal.clear_selection();
+                        this.search_again(&input, true, cx);
+                    }
+                    _ => {}
+                })
+                .detach();
+                self.search = Some(input.clone());
+                input
+            }
+        };
+        input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Open the search bar and look for some text.
+    pub fn find(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search(window, cx);
+        if let Some(input) = self.search.clone() {
+            input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+            self.search_again(&input, true, cx);
+        }
+    }
+
+    fn search_again(&mut self, input: &Entity<InputState>, forward: bool, cx: &mut Context<Self>) {
+        let text = input.read(cx).value().to_string();
+        self.search_missed = !text.is_empty() && !self.terminal.search(&text, forward);
+        cx.notify();
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search = None;
+        self.search_missed = false;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        // Keys typed into the search bar are its own, but for Escape.
+        if let Some(search) = &self.search
+            && search.read(cx).focus_handle(cx).is_focused(window)
+        {
+            if keystroke.key == "escape" {
+                self.close_search(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         // Once the process has exited, any key closes the tab.
         if self.exit_code.is_some() && !modifiers.platform {
             cx.emit(TerminalViewEvent::CloseRequested);
@@ -180,6 +244,7 @@ impl TerminalView {
                         self.terminal.paste(&text);
                     }
                 }
+                "f" => self.open_search(window, cx),
                 "c" => match self.terminal.selection_text() {
                     Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
                     None => return,
@@ -540,7 +605,55 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::scroll_wheel))
+            .relative()
             .child(grid)
+            .children(self.search.as_ref().map(|input| {
+                let step =
+                    |id: &'static str, label: &'static str, forward: bool| {
+                        let input = input.clone();
+                        div()
+                            .id(id)
+                            .px_1p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x45475a)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.search_again(&input, forward, cx)
+                            }))
+                            .child(label)
+                    };
+                div()
+                    .absolute()
+                    .top_1()
+                    .right_3()
+                    .w(px(300.))
+                    .px_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if self.search_missed { 0xf38ba8 } else { 0x45475a }))
+                    .bg(rgb(0x313244))
+                    .text_size(px(12.))
+                    .text_color(rgb(0xcdd6f4))
+                    .occlude()
+                    // A click here is for the bar, not the terminal under it.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().flex_1().child(Input::new(input).appearance(false)))
+                    .child(step("terminal-find-previous", "↑", false))
+                    .child(step("terminal-find-next", "↓", true))
+                    .child(
+                        div()
+                            .id("terminal-find-close")
+                            .px_1p5()
+                            .cursor_pointer()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_search(window, cx)),
+                            )
+                            .child("×"),
+                    )
+            }))
     }
 }
 

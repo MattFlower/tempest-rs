@@ -631,6 +631,50 @@ impl Terminal {
         url_at(&text, clicked?)
     }
 
+    /// Find the next place some text appears, or the one before; select
+    /// it and bring it into view. Case is ignored. Looks on from what is
+    /// selected, so that asking again moves along, and wraps at the ends.
+    pub fn search(&self, text: &str, forward: bool) -> bool {
+        use alacritty_terminal::index::{Boundary, Direction};
+        use alacritty_terminal::term::search::RegexSearch;
+        if text.is_empty() {
+            return false;
+        }
+        // The text itself, not a pattern.
+        let mut pattern = String::from("(?i)");
+        for c in text.chars() {
+            if !c.is_alphanumeric() && c != ' ' && c != '_' {
+                pattern.push('\\');
+            }
+            pattern.push(c);
+        }
+        let Ok(mut regex) = RegexSearch::new(&pattern) else {
+            return false;
+        };
+        let mut term = self.term.lock();
+        let selected = term.selection.as_ref().and_then(|selection| selection.to_range(&term));
+        let top = Line(-(term.grid().display_offset() as i32));
+        let origin = match (selected, forward) {
+            (Some(range), true) => range.end.add(&*term, Boundary::None, 1),
+            (Some(range), false) => range.start.sub(&*term, Boundary::None, 1),
+            (None, true) => Point::new(top, Column(0)),
+            (None, false) => Point::new(
+                top + term.screen_lines().saturating_sub(1) as i32,
+                Column(term.columns().saturating_sub(1)),
+            ),
+        };
+        let (direction, side) =
+            if forward { (Direction::Right, Side::Left) } else { (Direction::Left, Side::Right) };
+        let Some(found) = term.search_next(&mut regex, origin, direction, side, None) else {
+            return false;
+        };
+        let mut selection = Selection::new(SelectionType::Simple, *found.start(), Side::Left);
+        selection.update(*found.end(), Side::Right);
+        term.selection = Some(selection);
+        term.scroll_to_point(*found.start());
+        true
+    }
+
     /// The selected text, if anything is selected.
     pub fn selection_text(&self) -> Option<String> {
         self.term.lock().selection_to_string().filter(|text| !text.is_empty())
@@ -922,6 +966,37 @@ mod tests {
         assert_eq!(at("https://", 2), None);
         assert_eq!(at("ftp://example.com", 2), None);
         assert_eq!(at("", 0), None);
+    }
+
+    #[test]
+    fn text_is_found_forwards_and_backwards() {
+        let (terminal, _events) = Terminal::spawn(
+            SpawnOptions {
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'one Error (a.b)\\ntwo\\nthree error\\nend'; sleep 2".into(),
+                ],
+                ..Default::default()
+            },
+            TermSize::new(40, 6),
+        )
+        .unwrap();
+        wait_for(&terminal, "end");
+        assert!(terminal.search("error", true));
+        assert_eq!(terminal.selection_text().as_deref(), Some("Error"));
+        assert!(terminal.search("error", true));
+        assert_eq!(terminal.selection_text().as_deref(), Some("error"));
+        // Asking again wraps to the first, and backwards goes back.
+        assert!(terminal.search("error", true));
+        assert_eq!(terminal.selection_text().as_deref(), Some("Error"));
+        assert!(terminal.search("error", false));
+        assert_eq!(terminal.selection_text().as_deref(), Some("error"));
+        // What is asked for is text, not a pattern.
+        assert!(terminal.search("(a.b)", true));
+        assert_eq!(terminal.selection_text().as_deref(), Some("(a.b)"));
+        assert!(!terminal.search("a.c|two", true));
+        assert!(!terminal.search("", true));
     }
 
     #[test]

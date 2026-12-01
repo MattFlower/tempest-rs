@@ -603,6 +603,23 @@ impl AppView {
         if let Ok(url) = std::env::var("TEMPEST_OPEN_URL") {
             self.open_in_browser_tab(&url, window, cx);
         }
+        // TEMPEST_TERMINAL_FIND=text searches the terminal in front, once
+        // it has had time to print something.
+        if let Ok(text) = std::env::var("TEMPEST_TERMINAL_FIND") {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let view = this.selected.clone().and_then(|path| {
+                        let tab = this.current_pane()?.selected_tab()?.clone();
+                        this.terminal_for(&tab, &path, cx)
+                    });
+                    if let Some(view) = view {
+                        view.update(cx, |view, cx| view.find(&text, window, cx));
+                    }
+                });
+            })
+            .detach();
+        }
         // And open a file in the editor: TEMPEST_OPEN_FILE=/path/to/file[:line]
         if let Ok(target) = std::env::var("TEMPEST_OPEN_FILE") {
             let (path, line) = match target.rsplit_once(':') {

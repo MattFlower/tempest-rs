@@ -59,5 +59,17 @@ pub fn apply_to_components(cx: &mut gpui_kit::App) {
         colors.title_bar_border = surface0();
         colors.ring = blue();
         colors.input = surface1();
+        colors.sidebar = crust();
+        colors.sidebar_foreground = text();
+        colors.sidebar_border = surface0();
+        colors.sidebar_accent = surface0();
+        colors.sidebar_accent_foreground = text();
+        colors.sidebar_primary = blue();
+        colors.sidebar_primary_foreground = crust();
+        colors.group_box = base();
+        colors.group_box_foreground = text();
+        colors.switch = surface1();
+        colors.switch_thumb = text();
+        colors.list = base();
     });
 }

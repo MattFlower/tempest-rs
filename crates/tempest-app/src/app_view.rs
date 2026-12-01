@@ -17,6 +17,7 @@ mod find;
 mod history;
 mod pr;
 mod run;
+mod settings;
 mod status;
 #[cfg(test)]
 mod test_support;
@@ -348,6 +349,8 @@ pub struct AppView {
     run_pane_drag: Option<Pixels>,
     /// What agents about to be started are to be told first, by terminal.
     first_prompts: HashMap<String, String>,
+    /// The settings are showing.
+    settings_open: bool,
     /// Whether this is the app proper rather than one under test.
     live: bool,
     /// How much of each subscription is used, once asked; and the
@@ -471,6 +474,7 @@ impl AppView {
             scripts: HashMap::new(),
             scripts_loading: HashSet::new(),
             run_pane_drag: None,
+            settings_open: false,
             live,
             subscriptions: None,
             subscription_service: Arc::default(),
@@ -1312,6 +1316,15 @@ impl AppView {
     /// Every key press passes through here before anything inside the
     /// window sees it, so Tempest's shortcuts win over a focused terminal.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            // The settings take the keyboard; Escape puts them away.
+            if event.keystroke.key == "escape" {
+                self.settings_open = false;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.dialog.is_some() {
             // A dialog takes the keyboard; only its own keys do anything.
             match event.keystroke.key.as_str() {
@@ -1386,8 +1399,8 @@ impl AppView {
             }
             "palette.recent-files" => self.open_recent_palette(window, cx),
             "open-settings" => {
-                let draft = Box::new(self.config.clone());
-                self.open_dialog(dialogs::Dialog::Settings { draft }, window, cx)
+                self.settings_open = !self.settings_open;
+                cx.notify();
             }
             "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
@@ -2806,6 +2819,7 @@ impl Render for AppView {
             .child(body)
             .child(self.render_status_bar(cx))
             .children(self.render_debug_card(cx))
+            .children(self.render_settings(cx))
             .children(palette)
             .children(find)
             .children(self.render_context_menu(cx))

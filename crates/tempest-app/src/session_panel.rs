@@ -49,6 +49,8 @@ pub struct Target {
 }
 
 pub struct SessionPanel {
+    /// The lists folded away, by their headings.
+    folded: std::collections::HashSet<&'static str>,
     history: History,
     service: Arc<Mutex<Service>>,
     target: Option<Target>,
@@ -135,7 +137,14 @@ impl SessionPanel {
             }
         })
         .detach();
-        Self { history, service, target: None, insights: None, request: 0 }
+        Self {
+            folded: Default::default(),
+            history,
+            service,
+            target: None,
+            insights: None,
+            request: 0,
+        }
     }
 
     /// Point the panel at an agent tab, or at none.
@@ -184,6 +193,41 @@ impl SessionPanel {
             None => title.to_uppercase(),
         };
         div().px_3().pt_3().pb_1().text_size(px(11.)).text_color(theme::overlay()).child(title)
+    }
+
+    /// The heading of a list that can be folded away: click it to fold or
+    /// unfold. The count stays in view either way.
+    fn folding_section(
+        &self,
+        title: &'static str,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        use gpui_kit::component::{Icon, IconName, Sizable as _};
+        let folded = self.folded.contains(title);
+        div()
+            .id(SharedString::from(format!("panel-section-{title}")))
+            .px_3()
+            .pt_3()
+            .pb_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .text_size(px(11.))
+            .text_color(theme::overlay())
+            .hover(|style| style.text_color(theme::text()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.folded.remove(title) {
+                    this.folded.insert(title);
+                }
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown })
+                    .with_size(px(11.)),
+            )
+            .child(format!("{}  {count}", title.to_uppercase()))
     }
 
     fn key_value(label: &'static str, value: String) -> gpui_kit::Div {
@@ -304,14 +348,17 @@ impl SessionPanel {
         // The context window and the changes are an agent's.
         let has_agent = insights.agent_kind.is_some();
         if has_agent {
-            body = body
-                .child(Self::render_context(insights))
-                .child(Self::section("Changes", Some(insights.files.len())));
+            body = body.child(Self::render_context(insights)).child(self.folding_section(
+                "Changes",
+                insights.files.len(),
+                cx,
+            ));
         }
-        if has_agent && insights.files.is_empty() {
+        let folded = |title: &str| self.folded.contains(title);
+        if has_agent && insights.files.is_empty() && !folded("Changes") {
             body = body.child(Self::empty("No files changed"));
         }
-        for file in &insights.files {
+        for file in insights.files.iter().filter(|_| !folded("Changes")) {
             let path = file.path.clone();
             let shown = display_path(&file.path, &insights.cwd, &home);
             let (name, dir) =
@@ -350,9 +397,10 @@ impl SessionPanel {
 
         // Artifacts
         if !insights.artifacts.is_empty() {
-            body = body.child(Self::section("Artifacts", Some(insights.artifacts.len())));
+            body = body.child(self.folding_section("Artifacts", insights.artifacts.len(), cx));
         }
-        for (index, artifact) in insights.artifacts.iter().enumerate() {
+        let artifacts = insights.artifacts.iter().enumerate().filter(|_| !folded("Artifacts"));
+        for (index, artifact) in artifacts {
             let kind = match artifact.kind {
                 ArtifactKind::Webpage => "page",
                 ArtifactKind::Markdown => "doc",
@@ -508,9 +556,10 @@ impl SessionPanel {
 
         // Sources
         if !insights.sources.is_empty() {
-            body = body.child(Self::section("Sources", Some(insights.sources.len())));
+            body = body.child(self.folding_section("Sources", insights.sources.len(), cx));
         }
-        for (index, source) in insights.sources.iter().enumerate() {
+        let sources = insights.sources.iter().enumerate().filter(|_| !folded("Sources"));
+        for (index, source) in sources {
             let mut row = Self::row(format!("source-{index}"));
             row = match source.kind {
                 SourceKind::Search => row

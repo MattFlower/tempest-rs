@@ -5,7 +5,7 @@ use gpui_kit::{
     AnyElement, Context, Entity, IntoElement, MouseButton, Pixels, Point, SharedString, Window,
     anchored, deferred, div, prelude::*, px,
 };
-use tempest_core::config::{AppConfig, McpToolConfig, SessionsOnQuit};
+use tempest_core::config::{AppConfig, CustomScript, McpToolConfig, RepoSettings, SessionsOnQuit};
 use tempest_core::types::{PaneTabKind, VcsType};
 use tempest_core::vcs::VcsError;
 use tempest_core::workspace::{SourceRepo, Workspace};
@@ -27,6 +27,16 @@ pub(super) enum Dialog {
     },
     Archive {
         workspace: Workspace,
+    },
+    /// A repository's settings, edited in a copy until saved.
+    RepoSettings {
+        repo: SourceRepo,
+        draft: Box<RepoSettings>,
+        prepare: Entity<TextareaState>,
+        archive: Entity<TextareaState>,
+        /// A custom script to add: its name and what it runs.
+        script_name: Entity<InputState>,
+        script_command: Entity<InputState>,
     },
     /// The address of an existing pull request, to make it the workspace's.
     LinkPr {
@@ -101,6 +111,11 @@ impl AppView {
             Dialog::NewEntry { name, .. } => Some(name.clone()),
             Dialog::Onboarding { root, .. } => Some(root.clone()),
             Dialog::LinkPr { url, .. } => Some(url.clone()),
+            Dialog::RepoSettings { script_name, script_command, .. } => {
+                self.submit_on_enter(script_name, window, cx);
+                self.submit_on_enter(script_command, window, cx);
+                None
+            }
             Dialog::ScriptParameters { values, .. } => {
                 for value in values.iter().skip(1) {
                     self.submit_on_enter(value, window, cx);
@@ -285,6 +300,44 @@ impl AppView {
                             this.close_dialog(window, cx);
                         }
                         Err(error) => this.fail_dialog(error.0, cx),
+                    });
+                })
+                .detach();
+            }
+            Dialog::RepoSettings { repo, draft, prepare, archive, script_name, script_command } => {
+                let mut settings = (**draft).clone();
+                settings.prepare_script = prepare.read(cx).value().to_string();
+                settings.archive_script = archive.read(cx).value().to_string();
+                let name = script_name.read(cx).value().trim().to_owned();
+                let command = script_command.read(cx).value().trim().to_owned();
+                match (name.is_empty(), command.is_empty()) {
+                    (true, true) => {}
+                    (false, false) => {
+                        settings.custom_scripts.get_or_insert_with(Vec::new).push(CustomScript {
+                            id: format!("script-{}", tempest_core::time::now_ms()),
+                            name,
+                            script: command,
+                            script_path: None,
+                            parameters: None,
+                            show_output: None,
+                            run_mode: None,
+                        })
+                    }
+                    _ => return self.fail_dialog("A script needs both a name and a command", cx),
+                }
+                let repo_path = repo.path.clone();
+                state.busy = true;
+                state.error = None;
+                cx.spawn_in(window, async move |this, cx| {
+                    let saved = cx
+                        .background_executor()
+                        .spawn(
+                            async move { manager.lock().save_repo_settings(&repo_path, &settings) },
+                        )
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| match saved {
+                        Ok(()) => this.close_dialog(window, cx),
+                        Err(error) => this.fail_dialog(error.to_string(), cx),
                     });
                 })
                 .detach();
@@ -583,6 +636,132 @@ impl AppView {
                     .into_any_element();
                 (format!("Archive {}?", workspace.name).into(), body, "Archive")
             }
+            Dialog::RepoSettings { repo, draft, prepare, archive, script_name, script_command } => {
+                let area = |input: &Entity<TextareaState>| {
+                    div()
+                        .h(px(64.))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::surface1())
+                        .overflow_hidden()
+                        .child(Textarea::new(input).appearance(false).h(px(64.)))
+                };
+                let toggle = |id: &'static str,
+                              text: &'static str,
+                              on: bool,
+                              cx: &mut Context<Self>,
+                              change: fn(&mut RepoSettings, bool)| {
+                    div()
+                        .id(id)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(DialogState {
+                                dialog: Dialog::RepoSettings { draft, .. },
+                                ..
+                            }) = &mut this.dialog
+                            {
+                                change(draft, !on);
+                                cx.notify();
+                            }
+                        }))
+                        .child(if on { "☑" } else { "☐" })
+                        .child(text)
+                };
+                let shown = |hidden: Option<bool>| hidden != Some(true);
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("Prepare workspace script"))
+                    .child(area(prepare))
+                    .child(label("Archive workspace script"))
+                    .child(area(archive))
+                    .child(label("Scripts offered by Run Script"))
+                    .child(toggle(
+                        "repo-package-scripts",
+                        "package.json scripts",
+                        shown(draft.disable_package_scripts),
+                        cx,
+                        |settings, on| settings.disable_package_scripts = Some(!on),
+                    ))
+                    .child(toggle(
+                        "repo-maven-scripts",
+                        "Maven goals",
+                        shown(draft.disable_maven_scripts),
+                        cx,
+                        |settings, on| settings.disable_maven_scripts = Some(!on),
+                    ))
+                    .child(toggle(
+                        "repo-gradle-scripts",
+                        "Gradle tasks",
+                        shown(draft.disable_gradle_scripts),
+                        cx,
+                        |settings, on| settings.disable_gradle_scripts = Some(!on),
+                    ));
+                for (index, script) in draft.custom_scripts.iter().flatten().enumerate() {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(12.))
+                            .child(div().flex_none().child(script.name.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .font_family("Menlo")
+                                    .text_color(theme::overlay())
+                                    .child(
+                                        script.script_path.clone().unwrap_or(script.script.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("repo-script-remove-{index}")))
+                                    .cursor_pointer()
+                                    .text_color(theme::overlay())
+                                    .hover(|style| style.text_color(theme::red()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(DialogState {
+                                            dialog: Dialog::RepoSettings { draft, .. },
+                                            ..
+                                        }) = &mut this.dialog
+                                            && let Some(scripts) = &mut draft.custom_scripts
+                                            && index < scripts.len()
+                                        {
+                                            scripts.remove(index);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("×"),
+                            ),
+                    );
+                }
+                let body = body
+                    .child(label("Add a script"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().w(px(120.)).flex_none().child(field(script_name)))
+                            .child(div().flex_1().child(field(script_command))),
+                    )
+                    .child(label("Language servers"))
+                    .child(toggle(
+                        "repo-lsp",
+                        "Start language servers in this repository",
+                        draft.disable_lsp != Some(true),
+                        cx,
+                        |settings, on| settings.disable_lsp = Some(!on),
+                    ))
+                    .into_any_element();
+                (format!("Settings for {}", repo.name).into(), body, "Save")
+            }
             Dialog::LinkPr { url, .. } => {
                 let body = div()
                     .flex()
@@ -806,6 +985,13 @@ impl AppView {
                     this.open_new_workspace(&new_in, window, cx);
                 },
             )))
+            .child(item("repo-settings", "Repository Settings…", false).on_click(cx.listener({
+                let repo = repo.clone();
+                move |this, _, window, cx| {
+                    this.repo_menu = None;
+                    this.open_repo_settings(repo.clone(), window, cx);
+                }
+            })))
             .child(item("repo-refresh", "Refresh Workspaces", false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.repo_menu = None;
@@ -824,6 +1010,36 @@ impl AppView {
                 .with_priority(2)
                 .into_any_element(),
         )
+    }
+
+    /// Edit a repository's settings.
+    pub(super) fn open_repo_settings(
+        &mut self,
+        repo: SourceRepo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(manager) = &self.manager else {
+            return;
+        };
+        let draft = Box::new(manager.lock().repo_settings(&repo.path));
+        let area = |text: &str, hint: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            let text = text.to_owned();
+            cx.new(|cx| {
+                let mut state = TextareaState::new(window, cx).placeholder(hint);
+                state.set_value(text, window, cx);
+                state
+            })
+        };
+        let prepare = area(&draft.prepare_script, "e.g. npm install", window, cx);
+        let archive = area(&draft.archive_script, "e.g. docker compose down", window, cx);
+        let script_name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+        let script_command = cx.new(|cx| InputState::new(window, cx).placeholder("Command"));
+        self.open_dialog(
+            Dialog::RepoSettings { repo, draft, prepare, archive, script_name, script_command },
+            window,
+            cx,
+        );
     }
 
     /// Ask version control again which workspaces a repository has.
@@ -1215,6 +1431,84 @@ mod tests {
     use super::super::test_support::{app_on_repo, eventually, git};
     use super::*;
     use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn a_repositorys_settings_decide_which_scripts_are_offered(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        std::fs::write(scratch.repo.join("package.json"), r#"{"scripts":{"dev":"echo dev"}}"#)
+            .unwrap();
+        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let offered = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update_in(cx, |app, window, cx| app.run_command("run-script", window, cx));
+            eventually(cx, "the scripts are listed", |cx| {
+                view.read_with(cx, |app, _| {
+                    app.palette
+                        .as_ref()
+                        .and_then(|palette| palette.files.as_ref())
+                        .is_some_and(|list| !list.loading)
+                })
+            });
+            let listed = view.read_with(cx, |app, _| {
+                app.palette.as_ref().unwrap().files.as_ref().unwrap().files.to_vec()
+            });
+            view.update_in(cx, |app, window, cx| app.run_command("palette.toggle", window, cx));
+            listed
+        };
+        assert_eq!(offered(cx), ["package.json/dev"]);
+
+        // Add a script, set the prepare script, and turn package.json's off.
+        view.update_in(cx, |app, window, cx| app.open_repo_settings(repo.clone(), window, cx));
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState {
+                dialog: Dialog::RepoSettings { draft, prepare, script_name, script_command, .. },
+                ..
+            }) = &mut app.dialog
+            else {
+                panic!("the dialog is not open");
+            };
+            draft.disable_package_scripts = Some(true);
+            prepare.update(cx, |input, cx| input.set_value("make deps", window, cx));
+            script_name.update(cx, |input, cx| input.set_value("greet", window, cx));
+            script_command.clone().update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        // A name without a command is refused.
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        view.read_with(cx, |app, _| assert!(app.dialog.as_ref().unwrap().error.is_some()));
+        view.update_in(cx, |app, window, cx| {
+            if let Some(DialogState {
+                dialog: Dialog::RepoSettings { script_command, .. }, ..
+            }) = &app.dialog
+            {
+                script_command
+                    .clone()
+                    .update(cx, |input, cx| input.set_value("echo hi", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the settings are saved", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        let saved = std::fs::read_to_string(scratch.config.join("repo-settings.json")).unwrap();
+        assert!(saved.contains("make deps") && saved.contains("echo hi"), "{saved}");
+        assert_eq!(offered(cx), ["Custom/greet"]);
+
+        // The script can be taken away again.
+        view.update_in(cx, |app, window, cx| app.open_repo_settings(repo.clone(), window, cx));
+        view.update_in(cx, |app, window, cx| {
+            if let Some(DialogState { dialog: Dialog::RepoSettings { draft, .. }, .. }) =
+                &mut app.dialog
+            {
+                assert_eq!(draft.prepare_script, "make deps");
+                draft.custom_scripts = Some(Vec::new());
+                draft.disable_package_scripts = Some(false);
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the settings are saved again", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        assert_eq!(offered(cx), ["package.json/dev"]);
+    }
 
     #[gpui_kit::test]
     fn settings_are_saved_and_a_repository_is_refreshed_and_removed(cx: &mut TestAppContext) {

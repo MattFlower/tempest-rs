@@ -1361,6 +1361,12 @@ impl AppView {
             }
             "palette.files" => self.open_file_palette(None, window, cx),
             "run-script" => self.open_script_palette(window, cx),
+            // For smoke runs: the settings of the first repository.
+            "debug.repo-settings" => {
+                if let Some(repo) = self.repos.first().cloned() {
+                    self.open_repo_settings(repo, window, cx);
+                }
+            }
             "palette.recent-files" => self.open_recent_palette(window, cx),
             "open-settings" => {
                 let draft = Box::new(self.config.clone());

@@ -88,16 +88,15 @@ impl AppView {
         let Some(root) = self.selected.clone() else {
             return;
         };
-        let custom = self
+        let settings = self
             .workspaces
             .values()
             .flatten()
             .find(|workspace| workspace.path == root)
             .zip(self.manager.as_ref())
-            .and_then(|(workspace, manager)| {
-                manager.lock().repo_settings(&workspace.repo_path).custom_scripts
-            })
+            .map(|(workspace, manager)| manager.lock().repo_settings(&workspace.repo_path))
             .unwrap_or_default();
+        let custom = settings.custom_scripts.clone().unwrap_or_default();
         let list = FileList {
             root: root.clone(),
             editor: None,
@@ -123,10 +122,41 @@ impl AppView {
                             parameters: script.parameters.unwrap_or_default(),
                         })
                         .collect();
+                    // A repository can turn a kind of script off, or hide some.
+                    let offered = |off: Option<bool>,
+                                   hidden: &Option<Vec<String>>,
+                                   found: Vec<scripts::Script>| {
+                        let hidden = hidden.clone().unwrap_or_default();
+                        found
+                            .into_iter()
+                            .filter(|script| off != Some(true) && !hidden.contains(&script.name))
+                            .collect::<Vec<_>>()
+                    };
                     let declared = [
-                        ("package.json", scripts::package_scripts(&dir)),
-                        ("Maven", scripts::maven_scripts(&dir)),
-                        ("Gradle", scripts::gradle_scripts(&dir)),
+                        (
+                            "package.json",
+                            offered(
+                                settings.disable_package_scripts,
+                                &settings.hidden_package_scripts,
+                                scripts::package_scripts(&dir),
+                            ),
+                        ),
+                        (
+                            "Maven",
+                            offered(
+                                settings.disable_maven_scripts,
+                                &settings.hidden_maven_scripts,
+                                scripts::maven_scripts(&dir),
+                            ),
+                        ),
+                        (
+                            "Gradle",
+                            offered(
+                                settings.disable_gradle_scripts,
+                                &settings.hidden_gradle_scripts,
+                                scripts::gradle_scripts(&dir),
+                            ),
+                        ),
                     ];
                     for (source, found) in declared {
                         choices.extend(found.into_iter().map(|script| ScriptChoice {

@@ -15,7 +15,9 @@
 # It is signed ad hoc, which is enough to run it on this machine. For a
 # release, SIGN_IDENTITY names a Developer ID certificate to sign with
 # (hardened runtime, timestamped, packaging/entitlements.plist), and DMG=1
-# also makes the disk image. NOTARIZE_PROFILE names a notarytool keychain
+# also makes the disk image. HARDENED=1 signs ad hoc but under the hardened
+# runtime with the same entitlements, to try what a release may do without
+# the certificate. NOTARIZE_PROFILE names a notarytool keychain
 # profile (xcrun notarytool store-credentials) to notarise and staple the
 # app and the disk image with; the release workflow notarises with its own
 # secrets instead.
@@ -79,6 +81,13 @@ if [ -n "${SIGN_IDENTITY:-}" ]; then
     sign() {
         codesign --force --options runtime --timestamp \
             --entitlements packaging/entitlements.plist --sign "$SIGN_IDENTITY" "$@"
+    }
+elif [ "${HARDENED:-}" = 1 ]; then
+    # Ad hoc, but under the hardened runtime with the release's
+    # entitlements: what a signed build may and may not do, tried without
+    # the certificate.
+    sign() {
+        codesign --force --options runtime --entitlements packaging/entitlements.plist --sign - "$@"
     }
 else
     sign() { codesign --force --sign - "$@"; }

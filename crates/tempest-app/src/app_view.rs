@@ -1383,6 +1383,10 @@ impl AppView {
                     kind: kind.to_owned(),
                     labels,
                     machine: None,
+                    // What the tab showed before, when its program is not
+                    // found running: after a restart of the machine, or
+                    // the first launch after an earlier Tempest.
+                    restored: tab.scrollback_content.clone(),
                 };
                 host.open(spec, size)
             }

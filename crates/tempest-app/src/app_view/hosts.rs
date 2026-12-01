@@ -272,6 +272,7 @@ impl AppView {
                 ])
             },
             machine: Some(machine.to_owned()),
+            restored: None,
         };
         let (terminal, events): (_, futures::channel::mpsc::UnboundedReceiver<TerminalEvent>) =
             host.open(spec, size);

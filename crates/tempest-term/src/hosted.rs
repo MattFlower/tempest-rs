@@ -40,6 +40,11 @@ pub struct OpenSpec {
     /// The machine to run it on, when not this one; `cwd` and `env` are
     /// then that machine's.
     pub machine: Option<String>,
+    /// What an earlier terminal of this tab last showed (as
+    /// [`Terminal::serialize`] gives it), to put above a program that is
+    /// started anew. Not used when the program is found still running:
+    /// the core has its history.
+    pub restored: Option<String>,
 }
 
 #[derive(Default)]
@@ -235,6 +240,13 @@ impl SessionHost {
                 if backend.0.lock().released {
                     return Ok(());
                 }
+                if let Some(saved) = spec.restored.as_deref().filter(|saved| !saved.is_empty()) {
+                    // Above the new program's screen, and scrolled off it:
+                    // the core paints the screen when the view attaches.
+                    feeder.feed(saved.as_bytes());
+                    feeder.feed(b"\r\n\x1b[90m--- previous session restored ---\x1b[0m");
+                    feeder.feed("\r\n".repeat(usize::from(size.rows)).as_bytes());
+                }
                 let mut labels = spec.labels.clone();
                 labels.extend(Self::ours());
                 labels.insert(LABEL_TERMINAL.to_owned(), spec.terminal_id.clone());
@@ -427,7 +439,31 @@ mod tests {
             kind: "shell".into(),
             labels: BTreeMap::new(),
             machine: None,
+            restored: None,
         }
+    }
+
+    #[test]
+    fn what_a_tab_last_showed_is_above_a_program_started_anew() {
+        let Some(scratch) = Scratch::start("restored") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let host = &scratch.host;
+        let mut started = spec(ID, "echo new-program; sleep 30");
+        started.restored = Some("old-output-line\r\n".into());
+        let (terminal, _events) = host.open(started.clone(), TermSize::new(100, 30));
+        wait_for(&terminal, "new-program");
+        let all = terminal.serialize(1000);
+        let (old, new) = (all.find("old-output-line"), all.find("new-program"));
+        assert!(old.is_some() && old < new, "{all:?}");
+        assert!(all.contains("previous session restored"));
+        drop(terminal);
+
+        // Found running, it is the core's history that is shown, once.
+        let (again, _events) = host.open(started, TermSize::new(100, 30));
+        wait_for(&again, "new-program");
+        assert_eq!(again.serialize(1000).matches("old-output-line").count(), 0);
     }
 
     /// A second core, reached through a script as another machine is

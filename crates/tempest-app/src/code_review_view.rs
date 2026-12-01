@@ -25,7 +25,7 @@ use tempest_core::time::{now_ms, parse_iso8601};
 use tempest_core::types::PaneTabKind;
 
 use crate::theme;
-use crate::vcs_view::{button, file_row, section, unified_row};
+use crate::vcs_view::{Colours, button, file_row, section, split_row, unified_row};
 
 const LIST_WIDTH: f32 = 340.;
 /// How long the lists are good for before they are fetched again.
@@ -57,6 +57,8 @@ struct ShownDiff {
     selected: usize,
     /// The rows of the selected file, shared with the list that paints them.
     rows: Rc<Vec<Row>>,
+    /// The same rows as two columns: before, and after.
+    pairs: Rc<Vec<(Option<Row>, Option<Row>)>>,
 }
 
 pub struct CodeReviewView {
@@ -82,6 +84,8 @@ pub struct CodeReviewView {
     request: u64,
     /// Counts the diffs asked for, so that only the latest is shown.
     diff_request: u64,
+    /// The diff is shown as two columns.
+    side_by_side: bool,
     /// An input to empty once the action under way has succeeded.
     clear_when_done: Option<Typed>,
 }
@@ -175,6 +179,8 @@ impl CodeReviewView {
             toast_count: 0,
             request: 0,
             diff_request: 0,
+            // Development aid, for screenshots: TEMPEST_REVIEW_SPLIT=1.
+            side_by_side: std::env::var_os("TEMPEST_REVIEW_SPLIT").is_some(),
             clear_when_done: None,
         };
         view.load_lists(cx);
@@ -303,9 +309,9 @@ impl CodeReviewView {
                     return;
                 }
                 this.diff = Some(files.map(|files| {
-                    let rows =
-                        Rc::new(files.first().map(|file| file.rows.clone()).unwrap_or_default());
-                    ShownDiff { files, selected: 0, rows }
+                    let rows = files.first().map(|file| file.rows.clone()).unwrap_or_default();
+                    let pairs = Rc::new(tempest_core::diff::side_by_side(&rows));
+                    ShownDiff { files, selected: 0, rows: Rc::new(rows), pairs }
                 }));
                 cx.notify();
             });
@@ -866,6 +872,7 @@ impl CodeReviewView {
                     {
                         shown.selected = index;
                         shown.rows = Rc::new(file.rows.clone());
+                        shown.pairs = Rc::new(tempest_core::diff::side_by_side(&file.rows));
                         cx.notify();
                     }
                 })),
@@ -877,6 +884,19 @@ impl CodeReviewView {
             note("Binary file".into(), theme::overlay())
         } else if rows.is_empty() {
             note("No lines changed".into(), theme::overlay())
+        } else if self.side_by_side {
+            let pairs = shown.pairs.clone();
+            // The patch is all there is: no whole file to take colours from.
+            let plain = Rc::new(Colours::default());
+            uniform_list(
+                SharedString::from(format!("review-split-{}", shown.selected)),
+                pairs.len(),
+                move |range, _, _| {
+                    range.map(|index| split_row(&pairs[index], &plain)).collect::<Vec<_>>()
+                },
+            )
+            .size_full()
+            .into_any_element()
         } else {
             uniform_list(
                 SharedString::from(format!("review-diff-{}", shown.selected)),
@@ -924,6 +944,19 @@ impl CodeReviewView {
                                 div()
                                     .text_color(theme::red())
                                     .child(format!("−{}", file.deletions)),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                button(
+                                    "review-diff-layout",
+                                    if self.side_by_side { "Unified" } else { "Split" },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.side_by_side = !this.side_by_side;
+                                        cx.notify();
+                                    },
+                                )),
                             ),
                     )
                     .child(div().flex_1().overflow_hidden().font_family("Menlo").child(body)),

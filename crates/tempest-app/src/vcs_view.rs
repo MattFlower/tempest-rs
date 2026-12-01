@@ -1151,7 +1151,7 @@ pub(crate) fn unified_row(row: &Row, colours: Option<&Colours>) -> gpui_kit::Div
         .child(div().flex_1().whitespace_nowrap().overflow_hidden().child(row_text(row, colours)))
 }
 
-fn split_row(pair: &(Option<Row>, Option<Row>), colours: &Colours) -> gpui_kit::Div {
+pub(crate) fn split_row(pair: &(Option<Row>, Option<Row>), colours: &Colours) -> gpui_kit::Div {
     let side = |row: &Option<Row>, old: bool| {
         let half = div().w_1_2().h_full().flex().items_center().overflow_hidden();
         let Some(row) = row else {

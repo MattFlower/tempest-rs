@@ -1,0 +1,517 @@
+//! Pull requests on GitHub: opening one for a workspace's work, pushing
+//! more to it, and finding the one a branch already has.
+//!
+//! Everything here runs `git`, `jj` or `gh` and blocks.
+
+use std::path::Path;
+
+use crate::config::{AppConfig, PathResolver};
+use crate::types::VcsType;
+use crate::vcs::{Tool, VcsError};
+
+/// The tools pull requests are made with, found as the config says.
+#[derive(Clone, Debug)]
+pub struct Tools {
+    pub git: Tool,
+    pub jj: Tool,
+    pub gh: Tool,
+}
+
+impl Tools {
+    pub fn new(config: &AppConfig, resolver: &PathResolver) -> Self {
+        Self {
+            git: Tool::new("git", config.git_path.clone(), resolver.clone()),
+            jj: Tool::new("jj", config.jj_path.clone(), resolver.clone()),
+            gh: Tool::new("gh", config.gh_path.clone(), resolver.clone()),
+        }
+    }
+}
+
+/// Run a tool and return what it printed, trimmed. A failure carries
+/// what the tool said went wrong.
+fn run(tool: &Tool, args: &[&str], cwd: &Path) -> Result<String, VcsError> {
+    let output = tool.output(args, cwd)?;
+    if output.code != 0 {
+        let said = output.stderr.trim();
+        return Err(VcsError::new(if said.is_empty() {
+            format!("Command failed: {}", args.join(" "))
+        } else {
+            said.to_owned()
+        }));
+    }
+    Ok(output.stdout.trim().to_owned())
+}
+
+/// `owner/repo` from a GitHub remote, in either spelling:
+/// `git@github.com:owner/repo.git` or `https://github.com/owner/repo`.
+/// `None` for a remote that is not on github.com.
+pub fn parse_github_remote(remote: &str) -> Option<String> {
+    let remote = remote.trim();
+    if let Some(path) = remote.strip_prefix("git@github.com:") {
+        if path.contains(':') {
+            return None;
+        }
+        return Some(path.strip_suffix(".git").unwrap_or(path).to_owned());
+    }
+    let (_, rest) = remote.split_once("://")?;
+    let (authority, path) = rest.split_once('/')?;
+    let host = authority.rsplit('@').next()?.split(':').next()?;
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let path = path.split(['?', '#']).next()?;
+    let mut parts = path.split('/').filter(|part| !part.is_empty());
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    Some(format!("{owner}/{}", repo.strip_suffix(".git").unwrap_or(repo)))
+}
+
+/// `owner/repo` of a repository's `origin`.
+fn origin(tools: &Tools, repo_path: &Path) -> Result<String, VcsError> {
+    let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path)?;
+    parse_github_remote(&remote)
+        .ok_or_else(|| VcsError::new(format!("Could not parse GitHub remote from '{remote}'")))
+}
+
+/// The address of the pull request a branch has, or why there is none
+/// to give, in words for the user.
+pub fn lookup_pr_url(tools: &Tools, repo_path: &Path, branch: &str) -> Result<String, String> {
+    let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path)
+        .map_err(|error| format!("Could not get git remote: {error}"))?;
+    let owner_repo = parse_github_remote(&remote)
+        .ok_or_else(|| format!("Could not parse GitHub remote from '{remote}'"))?;
+    let output = tools
+        .gh
+        .output(&["pr", "view", branch, "--repo", &owner_repo, "--json", "url"], repo_path)
+        .map_err(|_| "gh CLI not found. Install it with: brew install gh".to_owned())?;
+    if output.code != 0 {
+        let said = output.stderr.trim();
+        return Err(if said.is_empty() { "No pull request found for this branch." } else { said }
+            .to_owned());
+    }
+    serde_json::from_str::<serde_json::Value>(&output.stdout)
+        .ok()
+        .and_then(|parsed| parsed.get("url")?.as_str().map(str::to_owned))
+        .ok_or_else(|| "Could not parse PR URL from GitHub CLI output.".to_owned())
+}
+
+/// What a new pull request starts out saying.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Defaults {
+    pub title: String,
+    pub body: String,
+    /// jj: the bookmark the pull request is opened from, if the change has one.
+    pub bookmark_name: Option<String>,
+}
+
+/// The revision a jj workspace's work is in: the working copy, or its
+/// parent when the working copy is still empty.
+fn jj_revision(tools: &Tools, workspace: &Path) -> Result<&'static str, VcsError> {
+    let empty = run(&tools.jj, &["log", "-r", "@", "--no-graph", "-T", "empty"], workspace)?;
+    Ok(if empty == "true" { "@-" } else { "@" })
+}
+
+/// The title and body a pull request for this workspace would start with.
+/// git: the last commit's subject and body. jj: the change's bookmark as
+/// words, and its description.
+pub fn default_title_and_body(
+    tools: &Tools,
+    workspace: &Path,
+    vcs: VcsType,
+) -> Result<Defaults, VcsError> {
+    match vcs {
+        VcsType::Jj => {
+            let revision = jj_revision(tools, workspace)?;
+            let bookmarks = run(
+                &tools.jj,
+                &["log", "-r", revision, "--no-graph", "-T", "bookmarks"],
+                workspace,
+            )?;
+            // A bookmark that is ahead of its remote is listed with a `*`.
+            let bookmark_name = bookmarks
+                .split_whitespace()
+                .map(|name| name.trim_end_matches('*'))
+                .find(|name| !matches!(*name, "main" | "master"))
+                .map(str::to_owned);
+            let title = bookmark_name.as_deref().unwrap_or_default().replace(['-', '_'], " ");
+            let body = run(
+                &tools.jj,
+                &["log", "-r", revision, "--no-graph", "-T", "description"],
+                workspace,
+            )?;
+            Ok(Defaults { title, body, bookmark_name })
+        }
+        VcsType::Git => Ok(Defaults {
+            title: run(&tools.git, &["log", "--format=%s", "-1"], workspace)?,
+            body: run(&tools.git, &["log", "--format=%b", "-1"], workspace)?,
+            bookmark_name: None,
+        }),
+    }
+}
+
+/// Push the workspace's work to `origin`: the jj bookmark, moved to the
+/// work first, or git's current branch.
+fn push(
+    tools: &Tools,
+    workspace: &Path,
+    vcs: VcsType,
+    bookmark: Option<&str>,
+) -> Result<(), VcsError> {
+    match (vcs, bookmark) {
+        (VcsType::Jj, Some(bookmark)) => {
+            let revision = jj_revision(tools, workspace)?;
+            run(&tools.jj, &["bookmark", "set", bookmark, "-r", revision], workspace)?;
+            // Tracking is needed once; a bookmark the remote does not have
+            // yet cannot be tracked and need not be.
+            let tracked =
+                run(&tools.jj, &["bookmark", "track", &format!("{bookmark}@origin")], workspace);
+            if let Err(error) = tracked {
+                let said = error.0.to_lowercase();
+                let harmless =
+                    ["already tracked", "no such", "not found", "doesn't exist", "no matching"];
+                if !harmless.iter().any(|phrase| said.contains(phrase)) {
+                    return Err(error);
+                }
+            }
+            run(&tools.jj, &["git", "push", "-b", bookmark], workspace).map(|_| ())
+        }
+        _ => run(&tools.git, &["push", "-u", "origin", "HEAD"], workspace).map(|_| ()),
+    }
+}
+
+/// What a pull request is opened with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewPr {
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+    /// jj: the bookmark to open it from.
+    pub bookmark_name: Option<String>,
+}
+
+/// Push the work and open a pull request for it. Returns its address.
+pub fn open_pr(
+    tools: &Tools,
+    workspace: &Path,
+    repo_path: &Path,
+    vcs: VcsType,
+    new: &NewPr,
+) -> Result<String, VcsError> {
+    let bookmark = new.bookmark_name.as_deref().filter(|_| vcs == VcsType::Jj);
+    push(tools, workspace, vcs, bookmark)?;
+    let owner_repo = origin(tools, repo_path)?;
+    let head = match bookmark {
+        Some(bookmark) => bookmark.to_owned(),
+        None => run(&tools.git, &["rev-parse", "--abbrev-ref", "HEAD"], workspace)?,
+    };
+    let mut args = vec!["pr", "create"];
+    if new.draft {
+        args.push("--draft");
+    }
+    args.extend([
+        "--repo",
+        &owner_repo,
+        "--head",
+        &head,
+        "--title",
+        &new.title,
+        "--body",
+        &new.body,
+    ]);
+    run(&tools.gh, &args, repo_path)
+}
+
+/// Push more work to the pull request the workspace already has.
+pub fn update_pr(
+    tools: &Tools,
+    workspace: &Path,
+    vcs: VcsType,
+    bookmark_name: Option<&str>,
+) -> Result<(), VcsError> {
+    push(tools, workspace, vcs, bookmark_name.filter(|_| vcs == VcsType::Jj))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    #[test]
+    fn github_remotes_are_read_in_either_spelling() {
+        let parse = |remote: &str| parse_github_remote(remote);
+        let expected = Some("owner/repo".to_owned());
+        assert_eq!(parse("git@github.com:owner/repo.git"), expected);
+        assert_eq!(parse("git@github.com:owner/repo\n"), expected);
+        assert_eq!(parse("https://github.com/owner/repo.git"), expected);
+        assert_eq!(parse("https://github.com/owner/repo/"), expected);
+        assert_eq!(parse("https://user:token@github.com/owner/repo"), expected);
+        assert_eq!(parse("ssh://git@github.com:22/owner/repo.git"), expected);
+        assert_eq!(parse("https://GitHub.com/owner/repo/pull/3?x=1"), expected);
+        assert_eq!(parse("https://gitlab.com/owner/repo.git"), None);
+        assert_eq!(parse("git@gitlab.com:owner/repo.git"), None);
+        assert_eq!(parse("https://github.com/owner"), None);
+        assert_eq!(parse("git@github.com:a:b"), None);
+        assert_eq!(parse("/local/path/repo.git"), None);
+        assert_eq!(parse(""), None);
+    }
+
+    /// A git repository with a GitHub-looking `origin` that is really a
+    /// bare repository next to it, and a stand-in for `gh` that records
+    /// how it was called.
+    struct Fixture {
+        dir: tempfile::TempDir,
+        tools: Tools,
+    }
+
+    impl Fixture {
+        fn new(gh_script: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = &dir.path().to_path_buf();
+            let gh = root.join("gh");
+            let log = root.join("gh.log");
+            let script =
+                format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{gh_script}\n", log.display());
+            std::fs::write(&gh, script).unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let config = AppConfig {
+                gh_path: Some(gh.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let fixture = Self { tools: Tools::new(&config, &PathResolver::default()), dir };
+
+            let bare = root.join("origin.git");
+            fixture.git(root, &["init", "-q", "--bare", "-b", "main", &bare.to_string_lossy()]);
+            let work = fixture.work();
+            std::fs::create_dir_all(&work).unwrap();
+            fixture.git(&work, &["init", "-q", "-b", "main"]);
+            for (key, value) in [
+                ("user.name", "Tester"),
+                ("user.email", "t@example.com"),
+                ("commit.gpgsign", "false"),
+            ] {
+                fixture.git(&work, &["config", key, value]);
+            }
+            // The address says GitHub; pushes go to the bare repository.
+            fixture.git(&work, &["remote", "add", "origin", "https://github.com/owner/repo.git"]);
+            fixture.git(&work, &["remote", "set-url", "--push", "origin", &bare.to_string_lossy()]);
+            fixture
+        }
+
+        fn work(&self) -> PathBuf {
+            self.dir.path().join("work")
+        }
+
+        fn git(&self, cwd: &Path, args: &[&str]) -> String {
+            let done = Command::new("git").args(args).current_dir(cwd).output().unwrap();
+            assert!(
+                done.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+            String::from_utf8_lossy(&done.stdout).trim().to_owned()
+        }
+
+        fn commit(&self, file: &str, message: &str) {
+            std::fs::write(self.work().join(file), message).unwrap();
+            self.git(&self.work(), &["add", "-A"]);
+            self.git(&self.work(), &["commit", "-q", "-m", message]);
+        }
+
+        /// The arguments `gh` was last run with.
+        fn gh_args(&self) -> Vec<String> {
+            let log = std::fs::read_to_string(self.dir.path().join("gh.log")).unwrap_or_default();
+            log.lines().map(str::to_owned).collect()
+        }
+    }
+
+    #[test]
+    fn a_git_pull_request_is_pushed_and_opened() {
+        let fixture = Fixture::new("echo https://github.com/owner/repo/pull/7");
+        let work = fixture.work();
+        fixture.commit("a.txt", "base");
+        fixture.git(&work, &["checkout", "-q", "-b", "feature/login"]);
+        fixture.commit("b.txt", "Fix the login\n\nIt failed on empty passwords.\nNow it does not.");
+
+        let defaults = default_title_and_body(&fixture.tools, &work, VcsType::Git).unwrap();
+        assert_eq!(
+            defaults,
+            Defaults {
+                title: "Fix the login".into(),
+                body: "It failed on empty passwords.\nNow it does not.".into(),
+                bookmark_name: None,
+            }
+        );
+
+        let new = NewPr {
+            title: "Fix the login".into(),
+            body: "Why.\n\nHow.".into(),
+            draft: true,
+            bookmark_name: None,
+        };
+        let url = open_pr(&fixture.tools, &work, &work, VcsType::Git, &new).unwrap();
+        assert_eq!(url, "https://github.com/owner/repo/pull/7");
+        assert_eq!(
+            fixture.gh_args(),
+            [
+                "pr",
+                "create",
+                "--draft",
+                "--repo",
+                "owner/repo",
+                "--head",
+                "feature/login",
+                "--title",
+                "Fix the login",
+                "--body",
+                "Why.",
+                "",
+                "How."
+            ]
+        );
+        // The branch was pushed before the pull request was asked for.
+        let pushed = |branch: &str| {
+            fixture.git(&fixture.dir.path().join("origin.git"), &["rev-parse", branch])
+        };
+        assert_eq!(pushed("feature/login"), fixture.git(&work, &["rev-parse", "HEAD"]));
+
+        // More work is pushed to the same branch.
+        fixture.commit("c.txt", "More");
+        update_pr(&fixture.tools, &work, VcsType::Git, None).unwrap();
+        assert_eq!(pushed("feature/login"), fixture.git(&work, &["rev-parse", "HEAD"]));
+
+        // Not a draft: no flag.
+        let ready = NewPr { draft: false, ..new };
+        open_pr(&fixture.tools, &work, &work, VcsType::Git, &ready).unwrap();
+        assert_eq!(fixture.gh_args()[..3], ["pr", "create", "--repo"]);
+    }
+
+    #[test]
+    fn failures_say_what_went_wrong() {
+        let fixture = Fixture::new("echo 'a pull request already exists' >&2; exit 1");
+        let work = fixture.work();
+        fixture.commit("a.txt", "base");
+        let new =
+            NewPr { title: "T".into(), body: String::new(), draft: true, bookmark_name: None };
+        let error = open_pr(&fixture.tools, &work, &work, VcsType::Git, &new).unwrap_err();
+        assert_eq!(error.0, "a pull request already exists");
+        assert_eq!(
+            lookup_pr_url(&fixture.tools, &work, "main").unwrap_err(),
+            "a pull request already exists"
+        );
+
+        // A remote that is not GitHub.
+        fixture.git(&work, &["remote", "set-url", "origin", "https://example.com/owner/repo.git"]);
+        let error = open_pr(&fixture.tools, &work, &work, VcsType::Git, &new).unwrap_err();
+        assert_eq!(
+            error.0,
+            "Could not parse GitHub remote from 'https://example.com/owner/repo.git'"
+        );
+        assert!(
+            lookup_pr_url(&fixture.tools, &work, "main")
+                .unwrap_err()
+                .starts_with("Could not parse GitHub remote")
+        );
+        // No remote at all.
+        fixture.git(&work, &["remote", "remove", "origin"]);
+        assert!(
+            lookup_pr_url(&fixture.tools, &work, "main")
+                .unwrap_err()
+                .starts_with("Could not get git remote")
+        );
+    }
+
+    #[test]
+    fn a_branchs_pull_request_is_looked_up() {
+        let fixture = Fixture::new("echo '{\"url\": \"https://github.com/owner/repo/pull/12\"}'");
+        let work = fixture.work();
+        assert_eq!(
+            lookup_pr_url(&fixture.tools, &work, "feature/x").unwrap(),
+            "https://github.com/owner/repo/pull/12"
+        );
+        assert_eq!(
+            fixture.gh_args(),
+            ["pr", "view", "feature/x", "--repo", "owner/repo", "--json", "url"]
+        );
+
+        let silent = Fixture::new("exit 1");
+        assert_eq!(
+            lookup_pr_url(&silent.tools, &silent.work(), "x").unwrap_err(),
+            "No pull request found for this branch."
+        );
+        let garbled = Fixture::new("echo not json");
+        assert_eq!(
+            lookup_pr_url(&garbled.tools, &garbled.work(), "x").unwrap_err(),
+            "Could not parse PR URL from GitHub CLI output."
+        );
+    }
+
+    #[test]
+    fn a_jj_pull_request_goes_out_from_its_bookmark() {
+        if PathResolver::default().resolve("jj", None).is_err() {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new("echo https://github.com/owner/repo/pull/8");
+        let work = fixture.work();
+        let jj = |args: &[&str]| {
+            let done = Command::new("jj")
+                .args(args)
+                .current_dir(&work)
+                .env("JJ_USER", "Tester")
+                .env("JJ_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                done.status.success(),
+                "jj {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+        };
+        fixture.commit("a.txt", "base");
+        fixture.git(&work, &["push", "-q", "-u", "origin", "main"]);
+        jj(&["git", "init", "--colocate"]);
+        std::fs::write(work.join("b.txt"), "work").unwrap();
+        jj(&["describe", "-m", "Add the feature\n\nBecause."]);
+        jj(&["bookmark", "create", "add_the-feature", "-r", "@"]);
+
+        let defaults = default_title_and_body(&fixture.tools, &work, VcsType::Jj).unwrap();
+        assert_eq!(defaults.bookmark_name.as_deref(), Some("add_the-feature"));
+        assert_eq!(defaults.title, "add the feature");
+        assert_eq!(defaults.body, "Add the feature\n\nBecause.");
+
+        // A new, empty change on top: the work is its parent.
+        jj(&["new"]);
+        assert_eq!(default_title_and_body(&fixture.tools, &work, VcsType::Jj).unwrap(), defaults);
+
+        let new = NewPr {
+            title: "Add the feature".into(),
+            body: "Because.".into(),
+            draft: false,
+            bookmark_name: defaults.bookmark_name,
+        };
+        let url = open_pr(&fixture.tools, &work, &work, VcsType::Jj, &new).unwrap();
+        assert_eq!(url, "https://github.com/owner/repo/pull/8");
+        assert_eq!(
+            fixture.gh_args(),
+            [
+                "pr",
+                "create",
+                "--repo",
+                "owner/repo",
+                "--head",
+                "add_the-feature",
+                "--title",
+                "Add the feature",
+                "--body",
+                "Because."
+            ]
+        );
+        let bare = fixture.dir.path().join("origin.git");
+        assert!(
+            !fixture.git(&bare, &["rev-parse", "add_the-feature"]).is_empty(),
+            "the bookmark was pushed"
+        );
+        update_pr(&fixture.tools, &work, VcsType::Jj, Some("add_the-feature")).unwrap();
+    }
+}

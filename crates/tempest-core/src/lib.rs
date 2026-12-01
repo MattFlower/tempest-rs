@@ -16,6 +16,7 @@ pub mod keystroke;
 pub mod line_changes;
 pub mod open_in;
 pub mod pane;
+pub mod pr;
 pub mod scripts;
 pub mod scrollback_store;
 pub mod secrets;

@@ -78,6 +78,8 @@ pub struct JjView {
     busy: Option<&'static str>,
     /// Counts the logs asked for.
     log_request: u64,
+    /// Where the chosen revision's menu is open, if it is.
+    menu: Option<gpui_kit::Point<gpui_kit::Pixels>>,
     toast: Option<(String, bool)>,
     toast_count: u64,
     /// Count requests, so an answer to an older one is ignored.
@@ -140,6 +142,7 @@ impl JjView {
             overlay: None,
             busy: None,
             log_request: 0,
+            menu: None,
             toast: None,
             toast_count: 0,
             files_request: 0,
@@ -684,8 +687,21 @@ impl JjView {
                 .text_size(px(12.))
                 .when(selected, |row| row.bg(theme::surface1()))
                 .hover(|style| style.bg(theme::surface0()))
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.select_revision(change_id.clone(), cx)),
+                .on_click({
+                    let change_id = change_id.clone();
+                    cx.listener(move |this, _, _, cx| this.select_revision(change_id.clone(), cx))
+                })
+                // A right-click chooses the revision and offers what can
+                // be done with it.
+                .on_mouse_down(
+                    gpui_kit::MouseButton::Right,
+                    cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                        if this.selected.as_deref() != Some(change_id.as_str()) {
+                            this.select_revision(change_id.clone(), cx);
+                        }
+                        this.menu = Some(event.position);
+                        cx.notify();
+                    }),
                 )
                 .child(graph(&format!("{:<graph_width$}", revision.node_graph_prefix)))
                 .child(
@@ -908,6 +924,100 @@ impl JjView {
             );
         }
         list.into_any_element()
+    }
+
+    /// The menu of the chosen revision, where it was right-clicked.
+    fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let position = self.menu?;
+        let revision = self.selected_revision()?.clone();
+        let locked = revision.is_immutable;
+        let item = |id: &'static str, label: &'static str, enabled: bool, danger: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1p5()
+                .text_size(px(12.))
+                .text_color(match (enabled, danger) {
+                    (false, _) => theme::overlay(),
+                    (true, true) => theme::red(),
+                    (true, false) => theme::text(),
+                })
+                .when(enabled, |item| {
+                    item.cursor_pointer().hover(|style| style.bg(theme::surface1()))
+                })
+                .child(label)
+        };
+        let (edit_id, new_id, copy_id) =
+            (revision.change_id.clone(), revision.change_id.clone(), revision.change_id.clone());
+        let list = div()
+            .min_w(px(190.))
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme::surface1())
+            .bg(theme::surface0())
+            .shadow_xl()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
+            .child(item("jj-menu-edit", "Edit", !locked, false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.menu = None;
+                    if !locked {
+                        let id = edit_id.clone();
+                        this.op("Editing…", "Now editing", cx, move |jj| jj.edit(&id));
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(item("jj-menu-new", "New Change on Top", true, false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.menu = None;
+                    let id = new_id.clone();
+                    this.op("Creating a change…", "New change", cx, move |jj| {
+                        jj.new_change(&[id])
+                    });
+                },
+            )))
+            .child(item("jj-menu-bookmark", "Set Bookmark…", true, false).on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.menu = None;
+                    this.open_overlay(Overlay::Bookmark, window, cx);
+                },
+            )))
+            .child(item("jj-menu-rebase", "Rebase onto…", !locked, false).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.menu = None;
+                    if !locked {
+                        this.open_overlay(Overlay::Rebase, window, cx);
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(item("jj-menu-copy", "Copy Change ID", true, false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.menu = None;
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_id.clone()));
+                    cx.notify();
+                },
+            )))
+            .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
+            .child(item("jj-menu-abandon", "Abandon…", !locked, true).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.menu = None;
+                    if !locked {
+                        this.confirm_abandon(window, cx);
+                    }
+                    cx.notify();
+                },
+            )));
+        Some(
+            gpui_kit::deferred(gpui_kit::anchored().position(position).child(list))
+                .with_priority(2)
+                .into_any_element(),
+        )
     }
 
     fn render_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1144,6 +1254,7 @@ impl Render for JjView {
                 ),
             )
             .children(self.render_overlay(cx))
+            .children(self.render_menu(cx))
             .children(self.toast.clone().map(|(text, is_error)| {
                 div()
                     .id("jj-toast")

@@ -40,19 +40,66 @@ fn find_on_path(search_path: &str, name: &str) -> Option<PathBuf> {
     )
 }
 
+/// Longer than any download or package install should take.
+const HELPER_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+/// How much of what a helper printed is kept, to say what went wrong.
+const HELPER_OUTPUT: u64 = 64 * 1024;
+
 /// Run a helper program to its end. `Err` carries what it printed.
 fn run(command: &mut Command, what: &str) -> Result<(), String> {
-    let output = command.output().map_err(|error| format!("{what} could not be run: {error}"))?;
-    if output.status.success() {
+    run_within(command, what, HELPER_LIMIT)
+}
+
+/// The same, with the time it may take: a helper that hangs (a stalled
+/// download, a package manager waiting on something) is ended, so that
+/// the next install is not kept waiting behind it for ever.
+fn run_within(command: &mut Command, what: &str, limit: std::time::Duration) -> Result<(), String> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{what} could not be run: {error}"))?;
+    // Read as it is written, so a full pipe never holds the helper up;
+    // only the start of it is kept.
+    let gather = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.by_ref().take(HELPER_OUTPUT).read_to_end(&mut kept);
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            String::from_utf8_lossy(&kept).into_owned()
+        })
+    };
+    let stdout = gather(child.stdout.take().map(|pipe| Box::new(pipe) as _));
+    let stderr = gather(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{what} took too long and was stopped"));
+            }
+            Err(error) => return Err(format!("{what} could not be waited for: {error}")),
+        }
+    };
+    if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (stdout, stderr) = (stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default());
     let detail = [stderr.trim(), stdout.trim()]
         .into_iter()
         .find(|text| !text.is_empty())
         .unwrap_or("(no output)");
-    let code = output.status.code().map_or("signal".to_owned(), |code| code.to_string());
+    let code = status.code().map_or("signal".to_owned(), |code| code.to_string());
     Err(format!("{what} failed (exit {code}): {detail}"))
 }
 
@@ -290,6 +337,18 @@ impl Installer {
                     std::fs::remove_file(&downloaded).map_err(io)?;
                 }
             }
+            // The program must be the archive's own file: a link out of
+            // the archive would have us mark, and run, something else.
+            let inside = |path: &Path| {
+                matches!(
+                    (path.canonicalize(), staging.canonicalize()),
+                    (Ok(file), Ok(dir)) if file.starts_with(&dir)
+                )
+            };
+            if staging.join(binary).is_file() && !inside(&staging.join(binary)) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(format!("The archive's {binary} points outside the archive."));
+            }
             if !staging.join(binary).is_file() {
                 return Err(format!(
                     "Install completed but binary not found at {}. Check that the recipe's 'binary' path matches the archive layout.",
@@ -310,6 +369,21 @@ impl Installer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_that_hangs_is_stopped_and_one_that_fails_says_why() {
+        let started = std::time::Instant::now();
+        let mut sleep = Command::new("/bin/sleep");
+        sleep.arg("30");
+        let stopped = run_within(&mut sleep, "sleep", std::time::Duration::from_millis(200));
+        assert_eq!(stopped.unwrap_err(), "sleep took too long and was stopped");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        let mut failing = Command::new("/bin/sh");
+        failing.args(["-c", "echo why >&2; exit 3"]);
+        assert_eq!(run(&mut failing, "sh").unwrap_err(), "sh failed (exit 3): why");
+        assert!(run(Command::new("/usr/bin/true").arg("x"), "true").is_ok());
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

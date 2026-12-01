@@ -43,38 +43,47 @@ impl JjProvider {
         named == ours
     }
 
-    fn local_bookmarks_at(&self, revset: &str, cwd: &Path) -> Result<Vec<String>, VcsError> {
-        let output = self.jj.run(
-            &[
-                "log",
-                "-r",
-                revset,
-                "--no-graph",
-                "-T",
-                r#"local_bookmarks.map(|b| b.name()).join("\n") ++ "\n""#,
-            ],
-            cwd,
-        )?;
-        Ok(output
-            .lines()
-            .map(str::trim)
+    fn bookmarks_at(
+        &self,
+        revset: &str,
+        local_only: bool,
+        cwd: &Path,
+    ) -> Result<Vec<String>, VcsError> {
+        let template = if local_only {
+            r#"local_bookmarks.map(|b| b.name()).join("\n") ++ "\n""#
+        } else {
+            r#"bookmarks.map(|b| b.name()).join("\n") ++ "\n""#
+        };
+        let args = ["log", "-r", revset, "--no-graph", "-T", template];
+        let (code, stdout, stderr) = self.jj.output_raw(&args, cwd)?;
+        if code != 0 {
+            return Err(VcsError::new(format!(
+                "jj {} failed (exit {code}): {stderr}",
+                args.join(" ")
+            )));
+        }
+        let text = std::str::from_utf8(&stdout)
+            .map_err(|_| VcsError::new("Bookmark name is not valid UTF-8"))?;
+        Ok(text
+            .split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
             .filter(|name| !name.is_empty())
             .map(str::to_owned)
             .collect())
     }
 
-    fn is_protected_bookmark(&self, bookmark: &str) -> bool {
+    /// Whether `bookmark` must never be forgotten: standard trunk names, any
+    /// bookmark (local or remote) on `trunk()`, or any local bookmark on the
+    /// default workspace's `@`. Errors propagate so callers fail closed.
+    fn is_protected_bookmark(&self, bookmark: &str) -> Result<bool, VcsError> {
         if matches!(bookmark, "main" | "master" | "trunk") {
-            return true;
+            return Ok(true);
         }
-        if self
-            .local_bookmarks_at("trunk()", &self.repo_path)
-            .is_ok_and(|names| names.iter().any(|name| name == bookmark))
+        if self.bookmarks_at("trunk()", false, &self.repo_path)?.iter().any(|name| name == bookmark)
         {
-            return true;
+            return Ok(true);
         }
-        self.local_bookmarks_at("@", &self.repo_path)
-            .is_ok_and(|names| names.iter().any(|name| name == bookmark))
+        Ok(self.bookmarks_at("@", true, &self.repo_path)?.iter().any(|name| name == bookmark))
     }
 }
 
@@ -163,12 +172,20 @@ impl VcsProvider for JjProvider {
         if workspace_path == self.repo_path {
             return None;
         }
-        let bookmark = self.local_bookmarks_at("@", workspace_path).ok()?.into_iter().next()?;
-        (!self.is_protected_bookmark(&bookmark)).then_some(bookmark)
+        let local = self.bookmarks_at("@", true, workspace_path).ok()?;
+        let mut eligible = Vec::new();
+        for bookmark in local {
+            if !self.is_protected_bookmark(&bookmark).ok()? {
+                eligible.push(bookmark);
+            }
+        }
+        // Only offer automatic forgetting when there is a single unambiguous
+        // eligible bookmark on `@`.
+        (eligible.len() == 1).then(|| eligible.into_iter().next().unwrap())
     }
 
     fn delete_branch(&self, branch: &str) -> Result<(), VcsError> {
-        if self.is_protected_bookmark(branch) {
+        if self.is_protected_bookmark(branch)? {
             return Err(VcsError::new(format!("Cannot delete protected bookmark '{branch}'")));
         }
         let target = format!("exact:{branch}");
@@ -308,5 +325,69 @@ mod tests {
         assert_eq!(jj.list_workspaces(&workspaces).unwrap().len(), 1);
         jj.delete_branch("topic").unwrap();
         assert_eq!(jj.list_branches().unwrap(), ["main"]);
+    }
+
+    #[test]
+    fn custom_trunk_and_multiple_bookmarks_protection() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let (_guard, root) = scratch();
+        // Set up an upstream Git repo with default branch `release`, cloned into jj
+        // with `trunk() = release@origin`.
+        let upstream = root.join("upstream");
+        std::fs::create_dir_all(&upstream).unwrap();
+        sh(
+            &upstream,
+            "git init -q -b release && echo one > f && git add . && git commit -q -m first",
+        );
+        let repo = root.join("repo");
+        sh(&root, &format!("jj --quiet git clone {} {}", upstream.display(), repo.display()));
+        sh(&repo, r#"jj --quiet config set --repo 'revset-aliases."trunk()"' 'release@origin'"#);
+        // Clean up jj's per-repo config directory when the test finishes.
+        struct CleanupDir(Option<PathBuf>);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+        let repo_config_dir = tool("jj")
+            .run(&["config", "path", "--repo"], &repo)
+            .ok()
+            .and_then(|out| PathBuf::from(out.trim()).parent().map(Path::to_path_buf))
+            .filter(|dir| {
+                dir.parent().and_then(Path::file_name).and_then(|n| n.to_str()) == Some("repos")
+            });
+        let _cleanup_jj_config = CleanupDir(repo_config_dir);
+
+        let jj = JjProvider::new(&repo, tool("jj"));
+        let workspaces = root.join("workspaces");
+        std::fs::create_dir_all(&workspaces).unwrap();
+
+        // Advance local `release` onto a workspace's `@` while `release@origin` stays behind.
+        let ws = workspaces.join("ws");
+        jj.create_workspace("ws", &ws, None, false).unwrap();
+        sh(
+            &ws,
+            "echo two >> f && jj --quiet describe -m ahead && jj --quiet bookmark move release --to @",
+        );
+        assert_eq!(
+            jj.deletable_branch(&ws),
+            None,
+            "custom trunk bookmark stays protected even after local moves ahead of remote"
+        );
+        assert!(jj.delete_branch("release").is_err());
+
+        // Adding a single eligible bookmark beside the protected `release` bookmark
+        // offers that eligible bookmark (filtering out the protected one).
+        sh(&ws, "jj --quiet bookmark create feat-a -r @");
+        assert_eq!(jj.deletable_branch(&ws).as_deref(), Some("feat-a"));
+
+        // Adding a second eligible bookmark makes automatic forgetting ambiguous.
+        sh(&ws, "jj --quiet bookmark create feat-b -r @");
+        assert_eq!(jj.deletable_branch(&ws), None);
     }
 }

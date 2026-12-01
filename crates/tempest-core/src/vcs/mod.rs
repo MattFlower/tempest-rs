@@ -169,6 +169,32 @@ impl Tool {
         self.output_with_env(args, cwd, &[])
     }
 
+    /// Run to completion, returning raw stdout bytes for strict UTF-8 handling.
+    pub(crate) fn output_raw(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        let program = self
+            .resolver
+            .resolve(&self.binary, self.configured.as_deref())
+            .map_err(|error| VcsError::new(error.to_string()))?;
+        let output = Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .env("PATH", self.resolver.search_path())
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| {
+                VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+            })?;
+        Ok((
+            output.status.code().unwrap_or(-1),
+            output.stdout,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
+
     /// The same, with more in the tool's environment.
     pub(crate) fn output_with_env(
         &self,

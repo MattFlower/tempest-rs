@@ -27,6 +27,14 @@ impl GitProvider {
             .map_err(|error| VcsError(error.0.replacen("git -c color.ui=never ", "git ", 1)))
     }
 
+    fn run_raw(&self, args: &[&str], cwd: &Path) -> Result<(i32, Vec<u8>, String), VcsError> {
+        let mut full = vec!["-c", "color.ui=never"];
+        full.extend_from_slice(args);
+        self.git
+            .output_raw(&full, cwd)
+            .map_err(|error| VcsError(error.0.replacen("git -c color.ui=never ", "git ", 1)))
+    }
+
     /// `main` if it exists, otherwise `master`.
     fn base_branch(&self, cwd: &Path) -> &'static str {
         match self.run(&["rev-parse", "--verify", "main"], cwd) {
@@ -35,28 +43,87 @@ impl GitProvider {
         }
     }
 
-    /// The repository's default branch: `origin/HEAD` when configured,
-    /// otherwise `main` if it exists, otherwise `master`.
-    fn default_branch(&self) -> String {
-        if let Ok(reference) =
-            self.run(&["symbolic-ref", "refs/remotes/origin/HEAD"], &self.repo_path)
-            && let Some(branch) = reference.trim().strip_prefix("refs/remotes/origin/")
-            && !branch.is_empty()
-        {
-            return branch.to_owned();
+    /// Whether a full ref (e.g. `refs/heads/main`) exists in this repository.
+    fn ref_exists(&self, full_ref: &str) -> Result<bool, VcsError> {
+        let (code, _, stderr) =
+            self.run_raw(&["show-ref", "--verify", "--quiet", full_ref], &self.repo_path)?;
+        match code {
+            0 => Ok(true),
+            1 if stderr.trim().is_empty() => Ok(false),
+            _ => Err(VcsError::new(format!(
+                "git show-ref --verify --quiet {full_ref} failed (exit {code}): {stderr}"
+            ))),
         }
-        self.base_branch(&self.repo_path).to_owned()
+    }
+
+    /// The exact local branch name `HEAD` points to in `cwd`, or `None` if
+    /// detached. Fails on non-UTF-8 branch names or git errors so callers
+    /// never conflate distinct refs.
+    fn exact_head_branch(&self, cwd: &Path) -> Result<Option<String>, VcsError> {
+        let (code, stdout, stderr) = self.run_raw(&["symbolic-ref", "-q", "HEAD"], cwd)?;
+        match code {
+            0 => {
+                let text = std::str::from_utf8(&stdout)
+                    .map_err(|_| VcsError::new("Branch name is not valid UTF-8"))?;
+                let reference = strip_trailing_newline(text);
+                Ok(reference
+                    .strip_prefix("refs/heads/")
+                    .filter(|branch| !branch.is_empty())
+                    .map(str::to_owned))
+            }
+            // Exit 1 with no stderr is `git symbolic-ref -q` for a detached HEAD.
+            1 if stderr.trim().is_empty() => Ok(None),
+            _ => Err(VcsError::new(format!(
+                "git symbolic-ref -q HEAD failed (exit {code}): {stderr}"
+            ))),
+        }
+    }
+
+    /// The repository's default branch: a valid `refs/remotes/origin/HEAD`
+    /// target when present, otherwise `main` if `refs/heads/main` exists,
+    /// otherwise `master`.
+    fn default_branch(&self) -> Result<String, VcsError> {
+        let (code, stdout, stderr) =
+            self.run_raw(&["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], &self.repo_path)?;
+        match code {
+            0 => {
+                let text = std::str::from_utf8(&stdout)
+                    .map_err(|_| VcsError::new("Default branch name is not valid UTF-8"))?;
+                let target = strip_trailing_newline(text);
+                if let Some(branch) =
+                    target.strip_prefix("refs/remotes/origin/").filter(|b| !b.is_empty())
+                    && self.ref_exists(target)?
+                {
+                    return Ok(branch.to_owned());
+                }
+            }
+            1 if stderr.trim().is_empty() => {}
+            _ => {
+                return Err(VcsError::new(format!(
+                    "git symbolic-ref -q refs/remotes/origin/HEAD failed (exit {code}): {stderr}"
+                )));
+            }
+        }
+        if self.ref_exists("refs/heads/main")? {
+            Ok("main".to_owned())
+        } else {
+            Ok("master".to_owned())
+        }
     }
 
     /// Whether `branch` must never be deleted when archiving a worktree:
     /// the repository's default branch or the branch checked out in the main
-    /// checkout.
-    fn is_protected_branch(&self, branch: &str) -> bool {
-        if branch == self.default_branch() {
-            return true;
+    /// checkout. Errors propagate so callers fail closed.
+    fn is_protected_branch(&self, branch: &str) -> Result<bool, VcsError> {
+        if branch == self.default_branch()? {
+            return Ok(true);
         }
-        matches!(self.bookmark_name(&self.repo_path), Ok(Some(main_branch)) if main_branch == branch)
+        Ok(self.exact_head_branch(&self.repo_path)?.as_deref() == Some(branch))
     }
+}
+
+fn strip_trailing_newline(text: &str) -> &str {
+    text.strip_suffix('\n').map(|s| s.strip_suffix('\r').unwrap_or(s)).unwrap_or(text)
 }
 
 fn path_str(path: &Path) -> &str {
@@ -122,12 +189,12 @@ impl VcsProvider for GitProvider {
         if workspace_path == self.repo_path {
             return None;
         }
-        let branch = self.bookmark_name(workspace_path).ok()??;
-        (!self.is_protected_branch(&branch)).then_some(branch)
+        let branch = self.exact_head_branch(workspace_path).ok()??;
+        (!self.is_protected_branch(&branch).ok()?).then_some(branch)
     }
 
     fn delete_branch(&self, branch: &str) -> Result<(), VcsError> {
-        if self.is_protected_branch(branch) {
+        if self.is_protected_branch(branch)? {
             return Err(VcsError::new(format!("Cannot delete protected branch '{branch}'")));
         }
         self.run(&["branch", "-D", "--", branch], &self.repo_path).map(drop)
@@ -359,5 +426,52 @@ mod tests {
         );
         assert_eq!(git.deletable_branch(&same_as_main), None);
         assert!(git.delete_branch("main-checkout-branch").is_err());
+
+        // A branch sharing a name with a tag is resolved cleanly (not `heads/dup`).
+        let dup = workspaces.join("dup");
+        git.create_workspace("dup", &dup, None, false).unwrap();
+        sh(&repo, "git tag dup");
+        assert_eq!(git.deletable_branch(&dup).as_deref(), Some("dup"));
+        git.archive_workspace("dup", &dup).unwrap();
+        git.delete_branch("dup").unwrap();
+
+        // Trailing Unicode whitespace (U+00A0) is preserved so it never conflates
+        // with a separate plain `topic` branch.
+        sh(&repo, "git branch topic");
+        let nbsp_branch = "topic\u{00A0}";
+        let nbsp_ws = workspaces.join("nbsp");
+        git.create_workspace("nbsp", &nbsp_ws, Some(nbsp_branch), false).unwrap();
+        assert_eq!(git.deletable_branch(&nbsp_ws).as_deref(), Some(nbsp_branch));
+        git.archive_workspace("nbsp", &nbsp_ws).unwrap();
+        git.delete_branch(nbsp_branch).unwrap();
+        assert!(git.ref_exists("refs/heads/topic").unwrap(), "plain `topic` stayed untouched");
+        assert!(!git.ref_exists(&format!("refs/heads/{nbsp_branch}")).unwrap());
+    }
+
+    #[test]
+    fn fallback_default_branch_ignores_main_tag_and_dangling_origin_head() {
+        let (_guard, root) = scratch();
+        // Default branch is `master`, with a tag named `main` and no `origin/HEAD`.
+        let repo = root.join("master-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "git init -q -b master && echo one > f && git add . && git commit -q -m first && git tag main",
+        );
+        let git = GitProvider::new(&repo, tool("git"));
+        let workspaces = root.join("workspaces");
+        std::fs::create_dir_all(&workspaces).unwrap();
+
+        // Switch main checkout away from `master`, then check out `master` in a worktree.
+        sh(&repo, "git checkout -q -b side");
+        let on_master = workspaces.join("on-master");
+        git.create_workspace("on-master", &on_master, Some("master"), true).unwrap();
+        assert_eq!(git.deletable_branch(&on_master), None, "tag `main` must not unprotect master");
+        assert!(git.delete_branch("master").is_err());
+
+        // A dangling `refs/remotes/origin/HEAD` pointing at a missing ref is ignored.
+        sh(&repo, "git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/gone");
+        assert_eq!(git.deletable_branch(&on_master), None);
+        assert!(git.delete_branch("master").is_err());
     }
 }

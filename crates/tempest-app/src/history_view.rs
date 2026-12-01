@@ -495,7 +495,7 @@ impl HistoryView {
             );
         let messages = self.messages.clone();
         let stream = list(self.message_list.clone(), move |index, _, _| {
-            message_row(&messages[index]).into_any_element()
+            message_row(&messages[index], index).into_any_element()
         })
         .size_full();
         div()
@@ -508,7 +508,7 @@ impl HistoryView {
     }
 }
 
-fn message_row(message: &SessionMessage) -> gpui_kit::Div {
+fn message_row(message: &SessionMessage, index: usize) -> gpui_kit::Div {
     let (who, color) = match message.kind.as_str() {
         "user" => ("You", theme::green()),
         "assistant" => ("Agent", theme::blue()),
@@ -534,7 +534,21 @@ fn message_row(message: &SessionMessage) -> gpui_kit::Div {
                 .when(is_user, |bubble| {
                     bubble.border_1().border_color(theme::surface1()).bg(theme::surface0())
                 })
-                .child(text),
+                // An agent writes markdown; what the user typed is shown
+                // as it was typed.
+                .map(|bubble| {
+                    if message.kind == "assistant" {
+                        bubble.child(
+                            gpui_kit::component::text::TextView::markdown(
+                                SharedString::from(format!("history-message-{index}")),
+                                text,
+                            )
+                            .selectable(true),
+                        )
+                    } else {
+                        bubble.child(text)
+                    }
+                }),
         );
     }
     for call in &message.tool_calls {

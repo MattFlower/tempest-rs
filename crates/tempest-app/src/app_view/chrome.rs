@@ -201,7 +201,7 @@ impl AppView {
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::Play).text_color(theme::green()))
-                    .tooltip("Run a Script")
+                    .label("Run")
                     .dropdown_caret(true)
                     .dropdown_menu(move |mut menu, _, _| {
                         let mut source = None;

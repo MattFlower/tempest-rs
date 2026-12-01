@@ -32,8 +32,9 @@ use std::time::{Duration, Instant};
 use tempest_core::agents::{AgentCommand, terminal_context_env};
 use tempest_core::attention::Attention;
 
-use gpui_kit::component::Sizable as _;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::InputEvent;
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     AnyElement, Context, CursorStyle, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
     MouseMoveEvent, PathPromptOptions, Pixels, Render, SharedString, Task, Window, anchored,
@@ -2187,29 +2188,40 @@ impl AppView {
             SidebarMode::Files => return self.render_file_tree(cx),
             SidebarMode::Workspaces => {}
         }
-        let mut list =
-            div().id("sidebar-list").flex_1().overflow_y_scroll().p_2().flex().flex_col().gap_1();
+        let mut list = div()
+            .id("sidebar-list")
+            .flex_1()
+            .overflow_y_scroll()
+            .px_2()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_0p5();
         if self.manager.is_none() {
             list = list.child(div().p_2().text_color(theme::overlay()).child("Loading…"));
         } else if self.repos.is_empty() {
             list =
                 list.child(div().p_2().text_color(theme::overlay()).child("No repositories yet."));
         }
-        for repo in &self.repos {
+        for (index, repo) in self.repos.iter().enumerate() {
             let repo_id = repo.id.clone();
+            let workspaces = self.workspaces.get(&repo.id).map(Vec::as_slice).unwrap_or_default();
+            let group = SharedString::from(format!("repo-row-{}", repo.id));
+            // A repository heads its workspaces: smaller, heavier, quieter.
             list = list.child(
                 div()
                     .id(SharedString::from(format!("repo-{}", repo.id)))
+                    .group(group.clone())
+                    .h(px(28.))
+                    .when(index > 0, |row| row.mt_2())
                     .px_2()
-                    .py_1()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .rounded_md()
                     .cursor_pointer()
-                    .text_size(px(12.))
                     .text_color(theme::subtext())
-                    .hover(|style| style.bg(theme::surface0()))
+                    .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_repo(&repo_id, cx)))
                     .on_mouse_down(MouseButton::Right, {
                         let repo = repo.clone();
@@ -2220,67 +2232,66 @@ impl AppView {
                         })
                     })
                     .child(
-                        gpui_kit::component::Icon::new(if repo.is_expanded {
-                            gpui_kit::assets::IconName::ChevronDown
+                        Icon::new(if repo.is_expanded {
+                            IconName::ChevronDown
                         } else {
-                            gpui_kit::assets::IconName::ChevronRight
+                            IconName::ChevronRight
                         })
-                        .with_size(px(12.)),
+                        .with_size(px(12.))
+                        .text_color(theme::overlay()),
                     )
+                    .child(Icon::new(IconName::FolderGit2).with_size(px(14.)))
                     .child(
                         div()
                             .flex_1()
+                            .truncate()
+                            .text_size(px(11.))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(repo.name.clone()),
+                            .child(repo.name.to_uppercase()),
                     )
+                    // Folded, it says how many workspaces it holds.
+                    .when(!repo.is_expanded && !workspaces.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(theme::overlay())
+                                .child(workspaces.len().to_string()),
+                        )
+                    })
                     .child({
                         let repo_id = repo.id.clone();
                         div()
                             .id(SharedString::from(format!("new-workspace-{}", repo.id)))
-                            .px_1p5()
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .rounded_sm()
                             .text_color(theme::overlay())
+                            // Out of the way until the pointer is on the row.
+                            .invisible()
+                            .group_hover(group, |style| style.visible())
                             .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.open_new_workspace(&repo_id, window, cx);
                             }))
-                            .child(
-                                gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Plus)
-                                    .with_size(px(12.)),
-                            )
+                            .child(Icon::new(IconName::Plus).with_size(px(12.)))
                     }),
             );
             if !repo.is_expanded {
                 continue;
             }
-            for workspace in self.workspaces.get(&repo.id).into_iter().flatten() {
+            for workspace in workspaces {
                 list = list.child(self.render_workspace_row(workspace, cx));
             }
         }
 
-        div()
-            .w(px(260.))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(theme::crust())
-            .border_r_1()
-            .border_color(theme::surface0())
-            .child(
-                div()
-                    .px_4()
-                    .pt_3()
-                    .pb_2()
-                    .text_size(px(11.))
-                    .text_color(theme::overlay())
-                    .child("WORKSPACES"),
-            )
-            .child(list)
-            .into_any_element()
+        div().size_full().flex().flex_col().child(list).into_any_element()
     }
 
+    /// A workspace under its repository: a dot for how its agents are
+    /// doing, its name and what has changed, and under them its branch.
     fn render_workspace_row(
         &self,
         workspace: &Workspace,
@@ -2289,31 +2300,48 @@ impl AppView {
         let selected = self.selected.as_deref() == Some(workspace.path.as_str());
         let info = self.sidebar_info.get(&workspace.path);
         let path = workspace.path.clone();
-
-        let mut detail =
-            div().flex().items_center().gap_2().text_size(px(11.)).text_color(theme::overlay());
-        if let Some(branch) = info.and_then(|info| info.bookmark_name.clone()) {
-            detail = detail.child(div().truncate().child(branch));
-        }
-        if let Some(stats) = info.and_then(|info| info.diff_stats).filter(|s| s.files_changed > 0) {
-            detail = detail
-                .child(div().text_color(theme::green()).child(format!("+{}", stats.additions)))
-                .child(div().text_color(theme::red()).child(format!("-{}", stats.deletions)));
-        }
+        let activity = self.workspace_activity(&workspace.path);
+        // The dot sits under the repository's icon, so names line up.
+        let dot =
+            div().w(px(14.)).h(px(18.)).flex_none().flex().items_center().justify_center().child(
+                match activity
+                    .filter(|activity| *activity != tempest_core::attention::Activity::Idle)
+                {
+                    Some(activity) => {
+                        div().size(px(7.)).rounded_full().bg(agents::activity_color(activity))
+                    }
+                    None => {
+                        div().size(px(7.)).rounded_full().border_1().border_color(theme::surface1())
+                    }
+                },
+            );
+        let stats = info.and_then(|info| info.diff_stats).filter(|stats| stats.files_changed > 0);
+        let branch = info.and_then(|info| info.bookmark_name.clone());
 
         div()
             .id(SharedString::from(format!("workspace-{}", workspace.id)))
-            .pl_5()
-            .pr_3()
-            .py_1p5()
+            .relative()
+            // Past the repository's chevron.
+            .pl(px(26.))
+            .pr_2()
+            .py_1()
             .flex()
-            .flex_col()
-            .gap_0p5()
+            .items_start()
+            .gap_1p5()
             .rounded_md()
             .cursor_pointer()
-            .text_size(px(13.))
-            .text_color(if selected { theme::text() } else { theme::subtext() })
-            .when(selected, |row| row.bg(theme::surface0()))
+            .when(selected, |row| {
+                row.bg(theme::surface0()).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_1()
+                        .bottom_1()
+                        .w(px(2.))
+                        .rounded_r_sm()
+                        .bg(theme::blue()),
+                )
+            })
             .hover(|style| style.bg(theme::surface0()))
             .on_click(
                 cx.listener(move |this, _, window, cx| this.select_workspace(&path, window, cx)),
@@ -2321,6 +2349,7 @@ impl AppView {
             .on_mouse_down(MouseButton::Right, {
                 let workspace = workspace.clone();
                 cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                    this.repo_menu = None;
                     this.context_menu = Some(dialogs::ContextMenu {
                         position: event.position,
                         workspace: workspace.clone(),
@@ -2328,21 +2357,52 @@ impl AppView {
                     cx.notify();
                 })
             })
+            .child(dot)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().truncate().child(workspace.name.clone()))
-                    .children(self.workspace_activity(&workspace.path).map(|activity| {
+                    .flex_col()
+                    .child(
                         div()
-                            .size(px(7.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(agents::activity_color(activity))
+                            .h(px(18.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(13.))
+                            .text_color(if selected { theme::text() } else { theme::subtext1() })
+                            .child(div().flex_1().truncate().child(workspace.name.clone()))
+                            .children(stats.map(|stats| {
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .gap_1()
+                                    .text_size(px(10.))
+                                    .child(
+                                        div()
+                                            .text_color(theme::green())
+                                            .child(format!("+{}", stats.additions)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme::red())
+                                            .child(format!("−{}", stats.deletions)),
+                                    )
+                            })),
+                    )
+                    .children(branch.map(|branch| {
+                        div()
+                            .h(px(16.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child(Icon::new(IconName::GitBranch).with_size(px(10.)))
+                            .child(div().truncate().child(branch))
                     })),
             )
-            .child(detail)
     }
 
     fn render_node(
@@ -2451,7 +2511,7 @@ impl AppView {
                     })
                     .hover(|style| style.text_color(theme::text()))
                     .child(
-                        gpui_kit::component::Icon::new(chrome::tab_icon(tab.kind))
+                        Icon::new(chrome::tab_icon(tab.kind))
                             .with_size(px(13.))
                             .text_color(if selected { theme::subtext() } else { theme::overlay() }),
                     )
@@ -2516,10 +2576,7 @@ impl AppView {
                                 cx.stop_propagation();
                                 this.close_tab(&close_pane_id, &close_tab_id, window, cx)
                             }))
-                            .child(
-                                gpui_kit::component::Icon::new(gpui_kit::assets::IconName::X)
-                                    .with_size(px(11.)),
-                            ),
+                            .child(Icon::new(IconName::X).with_size(px(11.))),
                     ),
             );
         }
@@ -2540,10 +2597,7 @@ impl AppView {
                     let tab = default_workspace_tab(Some(PaneTabKind::Shell));
                     this.add_tab(&add_pane_id, tab, window, cx)
                 }))
-                .child(
-                    gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Plus)
-                        .with_size(px(13.)),
-                ),
+                .child(Icon::new(IconName::Plus).with_size(px(13.))),
         );
 
         let content: AnyElement = match pane.selected_tab() {

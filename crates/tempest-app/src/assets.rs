@@ -19,6 +19,7 @@ gpui_kit::assets::icon_assets!(
         Keyboard,
         Image,
         FileCode,
+        FolderGit2,
     ]
 );
 

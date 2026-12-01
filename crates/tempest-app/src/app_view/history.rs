@@ -119,6 +119,11 @@ impl AppView {
                 session_id: tab.session_id.clone(),
             },
             label: tab.label.clone(),
+            pr_url: self
+                .session
+                .as_ref()
+                .and_then(|session| session.pr_state(&path))
+                .map(|pr| pr.pr_url.clone()),
         };
         let tab_id = tab.id.clone();
         self.session_panel_tabs.insert(path, tab_id);
@@ -152,6 +157,8 @@ impl AppView {
                             this.open_file(file, None, None, window, cx)
                         }
                         SessionPanelEvent::OpenUrl(url) => cx.open_url(url),
+                        SessionPanelEvent::OpenOrUpdatePr => this.open_or_update_pr(window, cx),
+                        SessionPanelEvent::ViewPr => this.view_pr_in_browser(cx),
                     },
                 )
                 .detach();

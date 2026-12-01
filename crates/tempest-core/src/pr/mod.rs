@@ -148,6 +148,18 @@ pub fn default_title_and_body(
     }
 }
 
+/// The branch (git) or bookmark (jj) the workspace's work is on, which is
+/// what its pull request is opened from. `None` with a detached HEAD or
+/// a change that has no bookmark.
+pub fn current_head(tools: &Tools, workspace: &Path, vcs: VcsType) -> Option<String> {
+    match vcs {
+        VcsType::Jj => default_title_and_body(tools, workspace, vcs).ok()?.bookmark_name,
+        VcsType::Git => run(&tools.git, &["rev-parse", "--abbrev-ref", "HEAD"], workspace)
+            .ok()
+            .filter(|branch| !branch.is_empty() && branch != "HEAD"),
+    }
+}
+
 /// Push the workspace's work to `origin`: the jj bookmark, moved to the
 /// work first, or git's current branch.
 fn push(
@@ -375,6 +387,10 @@ mod tests {
         };
         assert_eq!(pushed("feature/login"), fixture.git(&work, &["rev-parse", "HEAD"]));
 
+        assert_eq!(
+            current_head(&fixture.tools, &work, VcsType::Git).as_deref(),
+            Some("feature/login")
+        );
         // More work is pushed to the same branch.
         fixture.commit("c.txt", "More");
         update_pr(&fixture.tools, &work, VcsType::Git, None).unwrap();

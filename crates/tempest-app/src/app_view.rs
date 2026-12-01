@@ -13,6 +13,7 @@ mod dialogs;
 mod files;
 mod find;
 mod history;
+mod pr;
 mod vcs;
 
 use std::cell::RefCell;
@@ -63,6 +64,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "help.keymap",
     "history",
     "session-panel.toggle",
+    "view-pr-in-browser",
     "palette.files",
     "find-in-files",
     "vcs-view",
@@ -545,6 +547,7 @@ impl AppView {
         if let Ok(commands) = std::env::var("TEMPEST_RUN_COMMANDS") {
             for command_id in commands.split(',').filter(|id| !id.is_empty()) {
                 match command_id {
+                    "debug.open-pr" => self.open_or_update_pr(window, cx),
                     "debug.new-workspace" => {
                         if let Some(repo_id) = self.repos.first().map(|repo| repo.id.clone()) {
                             self.open_new_workspace(&repo_id, window, cx);
@@ -1254,6 +1257,7 @@ impl AppView {
             "palette.toggle" => self.toggle_palette(window, cx),
             "help.keymap" => self.show_single_tab(PaneTabKind::KeymapHelp, window, cx),
             "history" => self.show_single_tab(PaneTabKind::HistoryViewer, window, cx),
+            "view-pr-in-browser" => self.view_pr_in_browser(cx),
             "session-panel.toggle" => {
                 self.session_panel_visible = !self.session_panel_visible;
                 cx.notify();

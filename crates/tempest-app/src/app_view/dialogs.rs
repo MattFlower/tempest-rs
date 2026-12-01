@@ -1,6 +1,6 @@
 //! Workspace dialogs (new, rename, archive) and the sidebar's context menu.
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::{
     AnyElement, Context, Entity, IntoElement, MouseButton, Pixels, Point, SharedString, Window,
     anchored, deferred, div, prelude::*, px,
@@ -27,6 +27,17 @@ pub(super) enum Dialog {
     Archive {
         workspace: Workspace,
     },
+    OpenPr {
+        workspace: Workspace,
+        vcs: VcsType,
+        /// jj: the bookmark the pull request is opened from.
+        bookmark: Entity<InputState>,
+        title: Entity<InputState>,
+        body: Entity<TextareaState>,
+        draft: bool,
+        /// Changes that are not committed, and so will not be in it.
+        uncommitted: usize,
+    },
 }
 
 pub(super) struct DialogState {
@@ -47,7 +58,12 @@ fn invalid_name(name: &str) -> bool {
 }
 
 impl AppView {
-    fn open_dialog(&mut self, dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_dialog(
+        &mut self,
+        dialog: Dialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let input = match &dialog {
             Dialog::New { name, branch, .. } => {
                 self.submit_on_enter(branch, window, cx);
@@ -55,6 +71,10 @@ impl AppView {
             }
             Dialog::Rename { name, .. } => Some(name.clone()),
             Dialog::Archive { .. } => None,
+            Dialog::OpenPr { bookmark, title, .. } => {
+                self.submit_on_enter(bookmark, window, cx);
+                Some(title.clone())
+            }
         };
         match input {
             Some(input) => {
@@ -150,7 +170,7 @@ impl AppView {
         self.open_dialog(Dialog::Archive { workspace }, window, cx);
     }
 
-    fn fail_dialog(&mut self, error: impl Into<String>, cx: &mut Context<Self>) {
+    pub(super) fn fail_dialog(&mut self, error: impl Into<String>, cx: &mut Context<Self>) {
         if let Some(state) = &mut self.dialog {
             state.error = Some(error.into());
             state.busy = false;
@@ -231,6 +251,25 @@ impl AppView {
                     });
                 })
                 .detach();
+            }
+            Dialog::OpenPr { workspace, vcs, bookmark, title, body, draft, .. } => {
+                let new = tempest_core::pr::NewPr {
+                    title: title.read(cx).value().trim().to_owned(),
+                    body: body.read(cx).value().to_string(),
+                    draft: *draft,
+                    bookmark_name: Some(bookmark.read(cx).value().trim().to_owned())
+                        .filter(|name| *vcs == VcsType::Jj && !name.is_empty()),
+                };
+                if new.title.is_empty() {
+                    return self.fail_dialog("A pull request needs a title", cx);
+                }
+                if *vcs == VcsType::Jj && new.bookmark_name.is_none() {
+                    return self.fail_dialog("Name the bookmark to open it from", cx);
+                }
+                let (workspace, vcs) = (workspace.clone(), *vcs);
+                state.busy = true;
+                state.error = None;
+                self.create_pr(workspace, vcs, new, window, cx);
             }
             Dialog::Archive { workspace } => {
                 let workspace = workspace.clone();
@@ -399,6 +438,64 @@ impl AppView {
                     ))
                     .into_any_element();
                 (format!("Archive {}?", workspace.name).into(), body, "Archive")
+            }
+            Dialog::OpenPr { workspace, vcs, bookmark, title, body, draft, uncommitted } => {
+                let is_jj = *vcs == VcsType::Jj;
+                let draft = *draft;
+                let mut form = div().flex().flex_col().gap_2().child(
+                    div().text_size(px(12.)).text_color(theme::overlay()).child(if is_jj {
+                        "Set a bookmark and push to create a PR"
+                    } else {
+                        "Push current branch and create a PR"
+                    }),
+                );
+                if *uncommitted > 0 {
+                    form =
+                        form
+                            .child(div().text_size(px(12.)).text_color(theme::red()).child(format!(
+                            "{uncommitted} uncommitted change{} will not be in the pull request.",
+                            if *uncommitted == 1 { "" } else { "s" }
+                        )));
+                }
+                if is_jj {
+                    form = form.child(label("Bookmark")).child(field(bookmark));
+                }
+                let body = form
+                    .child(label("Title"))
+                    .child(field(title))
+                    .child(label("Description"))
+                    .child(
+                        div()
+                            .h(px(110.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::surface1())
+                            .overflow_hidden()
+                            .child(Textarea::new(body).appearance(false).h(px(110.))),
+                    )
+                    .child(
+                        div()
+                            .id("pr-draft")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(DialogState {
+                                    dialog: Dialog::OpenPr { draft, .. },
+                                    ..
+                                }) = &mut this.dialog
+                                {
+                                    *draft = !*draft;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(if draft { "☑" } else { "☐" })
+                            .child("Open as a draft"),
+                    )
+                    .into_any_element();
+                (format!("Open PR for {}", workspace.name).into(), body, "Open PR")
             }
         };
 

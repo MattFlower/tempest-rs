@@ -1,0 +1,210 @@
+//! Pull requests for the selected workspace: opening one, pushing more
+//! to it, and showing it in the browser.
+
+use std::path::PathBuf;
+
+use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::prelude::*;
+use gpui_kit::{Context, Window};
+use tempest_core::config::PathResolver;
+use tempest_core::pr::{self, NewPr, Tools};
+use tempest_core::session_state::OpenPrState;
+use tempest_core::types::VcsType;
+use tempest_core::vcs::git_changes::GitChanges;
+use tempest_core::workspace::Workspace;
+
+use super::AppView;
+use super::dialogs::Dialog;
+
+impl AppView {
+    /// The selected workspace and how its history is kept.
+    fn pr_workspace(&self) -> Option<(Workspace, VcsType)> {
+        let path = self.selected.as_deref()?;
+        let workspace =
+            self.workspaces.values().flatten().find(|workspace| workspace.path == path)?.clone();
+        let vcs = self
+            .repos
+            .iter()
+            .find(|repo| repo.path == workspace.repo_path)
+            .map_or(VcsType::Git, |repo| repo.vcs_type);
+        Some((workspace, vcs))
+    }
+
+    fn pr_tools(&self) -> Tools {
+        Tools::new(&self.config, &PathResolver::default())
+    }
+
+    fn remember_pr(&mut self, workspace_path: &str, pr: OpenPrState, cx: &mut Context<Self>) {
+        if let Some(session) = &mut self.session {
+            session.save_pr_state(workspace_path, Some(pr));
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// Push to the workspace's pull request if it has one; otherwise ask
+    /// what a new one should say.
+    pub(super) fn open_or_update_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((workspace, vcs)) = self.pr_workspace() else {
+            return;
+        };
+        let known =
+            self.session.as_ref().and_then(|session| session.pr_state(&workspace.path)).cloned();
+        let tools = self.pr_tools();
+        let path = PathBuf::from(&workspace.path);
+        if let Some(known) = known {
+            self.notice = Some("Pushing to the pull request…".to_owned());
+            cx.spawn(async move |this, cx| {
+                let pushed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        pr::update_pr(&tools, &path, vcs, known.bookmark_name.as_deref())
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some(match pushed {
+                        Ok(()) => "Pushed to the pull request.".to_owned(),
+                        Err(error) => error.0,
+                    });
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        let bookmark = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. my-feature"));
+        let title = cx.new(|cx| InputState::new(window, cx).placeholder("PR title"));
+        let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("PR description"));
+        let dialog = Dialog::OpenPr {
+            workspace: workspace.clone(),
+            vcs,
+            bookmark: bookmark.clone(),
+            title: title.clone(),
+            body: body.clone(),
+            draft: true,
+            uncommitted: 0,
+        };
+        self.open_dialog(dialog, window, cx);
+        // Fill the form in from the work itself when the tools answer.
+        cx.spawn_in(window, async move |this, cx| {
+            let (defaults, uncommitted) = cx
+                .background_executor()
+                .spawn(async move {
+                    let defaults =
+                        pr::default_title_and_body(&tools, &path, vcs).unwrap_or_default();
+                    // jj commits as it goes; only git can leave work behind.
+                    let uncommitted = match vcs {
+                        VcsType::Git => {
+                            GitChanges::new(&tools.git, &path).status().map_or(0, |s| {
+                                let mut files: Vec<&str> =
+                                    s.files.iter().map(|f| f.path.as_str()).collect();
+                                files.sort_unstable();
+                                files.dedup();
+                                files.len()
+                            })
+                        }
+                        VcsType::Jj => 0,
+                    };
+                    (defaults, uncommitted)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(state) = &mut this.dialog else {
+                    return;
+                };
+                let Dialog::OpenPr { workspace: shown, uncommitted: count, .. } = &mut state.dialog
+                else {
+                    return;
+                };
+                if shown.path != workspace.path {
+                    return;
+                }
+                *count = uncommitted;
+                // What was typed while waiting is kept.
+                if title.read(cx).value().is_empty() {
+                    title.update(cx, |input, cx| input.set_value(defaults.title, window, cx));
+                }
+                if body.read(cx).value().is_empty() {
+                    body.update(cx, |input, cx| input.set_value(defaults.body, window, cx));
+                }
+                if let Some(name) = defaults.bookmark_name
+                    && bookmark.read(cx).value().is_empty()
+                {
+                    bookmark.update(cx, |input, cx| input.set_value(name, window, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Push the work and open the pull request the dialog describes.
+    pub(super) fn create_pr(
+        &mut self,
+        workspace: Workspace,
+        vcs: VcsType,
+        new: NewPr,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tools = self.pr_tools();
+        cx.spawn_in(window, async move |this, cx| {
+            let bookmark_name = new.bookmark_name.clone();
+            let (path, repo) =
+                (PathBuf::from(&workspace.path), PathBuf::from(&workspace.repo_path));
+            let opened = cx
+                .background_executor()
+                .spawn(async move { pr::open_pr(&tools, &path, &repo, vcs, &new) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match opened {
+                Ok(pr_url) => {
+                    this.close_dialog(window, cx);
+                    cx.open_url(&pr_url);
+                    this.remember_pr(&workspace.path, OpenPrState { bookmark_name, pr_url }, cx);
+                }
+                Err(error) => this.fail_dialog(error.0, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Show the workspace's pull request: the one opened from here, or
+    /// the one GitHub has for its branch.
+    pub(super) fn view_pr_in_browser(&mut self, cx: &mut Context<Self>) {
+        let Some((workspace, vcs)) = self.pr_workspace() else {
+            return;
+        };
+        if let Some(known) =
+            self.session.as_ref().and_then(|session| session.pr_state(&workspace.path))
+        {
+            cx.open_url(&known.pr_url);
+            return;
+        }
+        let tools = self.pr_tools();
+        cx.spawn(async move |this, cx| {
+            let (path, repo) =
+                (PathBuf::from(&workspace.path), PathBuf::from(&workspace.repo_path));
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    let head = pr::current_head(&tools, &path, vcs)
+                        .ok_or_else(|| "This workspace is not on a branch.".to_owned())?;
+                    let url = pr::lookup_pr_url(&tools, &repo, &head)?;
+                    Ok::<_, String>((url, (vcs == VcsType::Jj).then_some(head)))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match found {
+                Ok((pr_url, bookmark_name)) => {
+                    cx.open_url(&pr_url);
+                    this.remember_pr(&workspace.path, OpenPrState { bookmark_name, pr_url }, cx);
+                }
+                Err(error) => {
+                    this.notice = Some(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}

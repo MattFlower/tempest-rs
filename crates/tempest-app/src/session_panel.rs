@@ -28,6 +28,10 @@ pub enum SessionPanelEvent {
     OpenFile(String),
     /// Open this address in a browser.
     OpenUrl(String),
+    /// Open a pull request for the workspace, or push to the one it has.
+    OpenOrUpdatePr,
+    /// Show the workspace's pull request in a browser.
+    ViewPr,
 }
 
 /// The agent tab the panel is about.
@@ -36,6 +40,8 @@ pub struct Target {
     pub request: Request,
     /// The tab's label, shown until the session has a title.
     pub label: String,
+    /// The pull request opened from the workspace, if one was.
+    pub pr_url: Option<String>,
 }
 
 pub struct SessionPanel {
@@ -346,9 +352,9 @@ impl SessionPanel {
                 ArtifactKind::Published => "published",
             };
             // A published page opens where it is; the others open their rendered file.
-            let event = match (&artifact.url, &artifact.file_path) {
-                (Some(url), _) => Some(SessionPanelEvent::OpenUrl(url.clone())),
-                (None, Some(file)) => Some(SessionPanelEvent::OpenUrl(format!("file://{file}"))),
+            let address = match (&artifact.url, &artifact.file_path) {
+                (Some(url), _) => Some(url.clone()),
+                (None, Some(file)) => Some(format!("file://{file}")),
                 (None, None) => None,
             };
             let mut row = Self::row(format!("artifact-{index}"))
@@ -365,15 +371,9 @@ impl SessionPanel {
                         .child(format!("×{}", artifact.updates)),
                 );
             }
-            if let Some(event) = event {
-                let event = std::rc::Rc::new(event);
+            if let Some(address) = address {
                 row = row.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(match &*event {
-                        SessionPanelEvent::OpenUrl(url) => SessionPanelEvent::OpenUrl(url.clone()),
-                        SessionPanelEvent::OpenFile(file) => {
-                            SessionPanelEvent::OpenFile(file.clone())
-                        }
-                    })
+                    cx.emit(SessionPanelEvent::OpenUrl(address.clone()))
                 }));
             } else {
                 row = row.text_color(theme::overlay());
@@ -381,9 +381,38 @@ impl SessionPanel {
             body = body.child(row);
         }
 
-        // Pull requests
-        if !insights.pull_requests.is_empty() {
-            body = body.child(Self::section("Pull Requests", Some(insights.pull_requests.len())));
+        // Pull requests: the one opened from this workspace, and those the
+        // session opened itself.
+        let workspace_pr = self.target.as_ref().and_then(|target| target.pr_url.clone());
+        let action = |id: &'static str, label: &'static str, event: fn() -> SessionPanelEvent| {
+            crate::vcs_view::button(id, label)
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
+        };
+        body = body.child(
+            Self::section("Pull Requests", None)
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(div().flex_1())
+                .child(action(
+                    "panel-open-pr",
+                    if workspace_pr.is_some() { "Update PR" } else { "Open PR…" },
+                    || SessionPanelEvent::OpenOrUpdatePr,
+                ))
+                .child(action("panel-view-pr", "View", || SessionPanelEvent::ViewPr)),
+        );
+        if let Some(url) = &workspace_pr {
+            let (_, rest) = url_label(url);
+            let open = url.clone();
+            body = body.child(
+                Self::row("workspace-pr".into())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(SessionPanelEvent::OpenUrl(open.clone()))
+                    }))
+                    .child(div().flex_none().text_color(theme::blue()).child("this workspace"))
+                    .child(div().flex_1().truncate().text_color(theme::subtext()).child(rest)),
+            );
         }
         for pull_request in &insights.pull_requests {
             let url = pull_request.url.clone();

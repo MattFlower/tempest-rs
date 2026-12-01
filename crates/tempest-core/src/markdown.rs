@@ -35,7 +35,16 @@ pub fn render_markdown(markdown: &str) -> String {
     options.extension.tasklist = true;
     options.extension.footnotes = true;
     options.extension.front_matter_delimiter = Some("---".to_owned());
-    comrak::markdown_to_html(markdown, &options)
+    // Code in a named language is coloured (the app is dark, and so is
+    // the theme). The grammars are read once.
+    static COLOURS: std::sync::OnceLock<comrak::plugins::syntect::SyntectAdapter> =
+        std::sync::OnceLock::new();
+    let colours = COLOURS.get_or_init(|| {
+        comrak::plugins::syntect::SyntectAdapterBuilder::new().theme("base16-ocean.dark").build()
+    });
+    let mut plugins = comrak::options::Plugins::default();
+    plugins.render.codefence_syntax_highlighter = Some(colours);
+    comrak::markdown_to_html_with_plugins(markdown, &options, &plugins)
 }
 
 /// Rendered markdown with each picture named by a relative path given
@@ -167,6 +176,19 @@ pub fn build_mermaid_html(diagram: &str, title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_is_coloured_and_diagrams_are_still_found() {
+        let page = render_markdown(
+            "```rust\nfn main() {}\n```\n\n```mermaid\ngraph TD; A-->B;\n```\n\n```\nplain\n```\n",
+        );
+        assert!(page.contains("<span style=\"color:"), "rust is coloured");
+        assert!(page.contains("class=\"language-mermaid\""), "the diagram keeps its class");
+        assert!(page.contains("plain"));
+        assert!(
+            build_markdown_html("```mermaid\ngraph TD; A-->B;\n```", "t").contains("mermaid.run()")
+        );
+    }
 
     #[test]
     fn a_documents_own_pictures_are_found_beside_it() {

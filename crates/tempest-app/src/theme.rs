@@ -106,5 +106,11 @@ pub fn apply_to_components(cx: &mut gpui_kit::App) {
         colors.switch = surface1();
         colors.switch_thumb = if is_light() { rgb(0xffffff).into() } else { text() };
         colors.list = base();
+        // The built-in editor sits on the pane's own background, gutter
+        // and all, with the line the cursor is on a shade apart.
+        let editor = std::sync::Arc::make_mut(&mut theme.highlight_theme);
+        editor.style.editor_background = Some(pane_background(false));
+        editor.style.editor_gutter_background = Some(pane_background(false));
+        editor.style.editor_active_line = Some(if is_light() { mantle() } else { base() });
     });
 }

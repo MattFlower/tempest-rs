@@ -588,6 +588,7 @@ impl Control {
         env.insert("TEMPEST_PARENT_AGENT_ID".into(), parent.clone().unwrap_or_default());
         // So the `tempest` command line inside finds the same data.
         env.insert("TEMPEST_CONFIG_DIR".into(), self.paths.root().to_string_lossy().into_owned());
+        env.insert("TEMPEST_HC_SESSION".into(), tempest_hc::session_name());
         env.extend([
             ("TERM".to_owned(), "xterm-256color".to_owned()),
             ("COLORTERM".to_owned(), "truecolor".to_owned()),

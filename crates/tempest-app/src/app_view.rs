@@ -1112,6 +1112,8 @@ impl AppView {
             "TEMPEST_CONFIG_DIR".to_owned(),
             self.paths.root().to_string_lossy().into_owned(),
         );
+        // And the same terminals.
+        launch.env.insert("TEMPEST_HC_SESSION".to_owned(), tempest_hc::session_name());
         let cwd = tab.shell_cwd.clone().unwrap_or_else(|| workspace_path.to_owned());
         let size = TermSize::new(120, 40);
         let (terminal, events) = match &self.host {

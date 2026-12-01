@@ -317,12 +317,32 @@ fn state_dir(session: &str) -> PathBuf {
 /// Whether released builds share the default session is decided at cutover.
 pub const DEFAULT_SESSION: &str = "tempest3-dev";
 
-/// The session to use: `TEMPEST_HC_SESSION` if set, else the default.
+/// The session to use: `TEMPEST_HC_SESSION` if set; else one of its own
+/// for a data directory that is not the usual one; else the default.
 pub fn session_name() -> String {
-    std::env::var("TEMPEST_HC_SESSION")
-        .ok()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_SESSION.to_owned())
+    let var = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+    session_for(var("TEMPEST_HC_SESSION"), var("TEMPEST_CONFIG_DIR"), var("HOME"))
+}
+
+/// Two data directories are two sets of terminals: were they to share a
+/// session, stopping the sessions of one would end the other's.
+fn session_for(named: Option<String>, config_dir: Option<String>, home: Option<String>) -> String {
+    if let Some(named) = named {
+        return named;
+    }
+    let usual =
+        home.map(|home| format!("{}/.config/{DEFAULT_SESSION}", home.trim_end_matches('/')));
+    match config_dir {
+        Some(dir) if Some(dir.trim_end_matches('/')) != usual.as_deref() => {
+            // FNV-1a: the name only has to be the same every time.
+            let hash =
+                dir.trim_end_matches('/').bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+                });
+            format!("tempest3-{:08x}", hash as u32)
+        }
+        _ => DEFAULT_SESSION.to_owned(),
+    }
 }
 
 /// Where core listens for a session, by its documented rules: `HC_SOCKET`
@@ -348,6 +368,18 @@ pub fn socket_path(session: &str) -> PathBuf {
 #[derive(Clone)]
 pub struct HcClient {
     inner: Arc<Inner>,
+    /// Closes the connection when the last copy of the client goes. (The
+    /// reader thread keeps `inner`, and would otherwise hold the socket
+    /// open until the core closed its end.)
+    _hangup: Arc<Hangup>,
+}
+
+struct Hangup(UnixStream);
+
+impl Drop for Hangup {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 impl HcClient {
@@ -403,6 +435,7 @@ impl HcClient {
         }
         stream.set_read_timeout(None).map_err(unavailable)?;
 
+        let hangup = Arc::new(Hangup(stream.try_clone().map_err(unavailable)?));
         let inner = Arc::new(Inner {
             writer: Mutex::new(stream),
             pending: Mutex::new(HashMap::new()),
@@ -417,7 +450,7 @@ impl HcClient {
             .name("hc-reader".into())
             .spawn(move || for_reader.read_loop(reader))
             .map_err(unavailable)?;
-        Ok(HcClient { inner })
+        Ok(HcClient { inner, _hangup: hangup })
     }
 
     /// Whether the connection is still up.
@@ -640,4 +673,22 @@ pub fn find_hc(search_path: &str) -> Option<PathBuf> {
         .filter(|dir| !dir.is_empty())
         .map(|dir| Path::new(dir).join("hc"))
         .find(|candidate| candidate.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_data_directory_of_its_own_has_terminals_of_its_own() {
+        let text = |value: &str| Some(value.to_owned());
+        assert_eq!(session_for(text("named"), text("/x"), text("/Users/me")), "named");
+        assert_eq!(session_for(None, None, text("/Users/me")), DEFAULT_SESSION);
+        let usual = "/Users/me/.config/tempest3-dev/";
+        assert_eq!(session_for(None, text(usual), text("/Users/me")), DEFAULT_SESSION);
+        let one = session_for(None, text("/tmp/one"), text("/Users/me"));
+        assert_eq!(one, session_for(None, text("/tmp/one/"), None));
+        assert_ne!(one, session_for(None, text("/tmp/two"), text("/Users/me")));
+        assert!(one.starts_with("tempest3-") && one.len() == 17, "{one}");
+    }
 }

@@ -251,4 +251,72 @@ impl AppView {
         })
         .detach();
     }
+
+    /// The repositories and workspaces here, for finding where a pull
+    /// request is checked out.
+    fn local_repos(&self) -> Vec<pr::review::LocalRepo> {
+        self.repos
+            .iter()
+            .map(|repo| pr::review::LocalRepo {
+                id: repo.id.clone(),
+                name: repo.name.clone(),
+                path: repo.path.clone(),
+                vcs: repo.vcs_type,
+                workspaces: self
+                    .workspaces
+                    .get(&repo.id)
+                    .into_iter()
+                    .flatten()
+                    .map(|workspace| {
+                        let branch = self
+                            .sidebar_info
+                            .get(&workspace.path)
+                            .and_then(|info| info.bookmark_name.clone());
+                        (workspace.name.clone(), workspace.path.clone(), branch)
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Make the Code Review view when one of its tabs is in front, and
+    /// keep it told about the workspaces here.
+    pub(super) fn sync_code_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::code_review_view::{CodeReviewEvent, CodeReviewView};
+        use tempest_core::types::PaneTabKind;
+        let in_front = self.current_tree().is_some_and(|(_, tree)| {
+            tree.all_panes().into_iter().any(|pane| {
+                pane.selected_tab().is_some_and(|tab| tab.kind == PaneTabKind::PrDashboard)
+            })
+        });
+        if !in_front {
+            self.code_review_shown = false;
+            return;
+        }
+        let repos = self.local_repos();
+        let newly_shown = !std::mem::replace(&mut self.code_review_shown, true);
+        match &self.code_review {
+            Some(view) => view.update(cx, |view, cx| {
+                view.set_repos(repos, cx);
+                if newly_shown {
+                    view.shown(cx);
+                }
+            }),
+            None => {
+                let tools = self.pr_tools();
+                let view = cx.new(|cx| CodeReviewView::new(tools, repos, window, cx));
+                cx.subscribe_in(&view, window, |this, _, event: &CodeReviewEvent, window, cx| {
+                    match event {
+                        CodeReviewEvent::OpenUrl(url) => cx.open_url(url),
+                        CodeReviewEvent::ShowWorkspace(path) => {
+                            let path = path.clone();
+                            this.select_workspace(&path, window, cx);
+                        }
+                    }
+                })
+                .detach();
+                self.code_review = Some(view);
+            }
+        }
+    }
 }

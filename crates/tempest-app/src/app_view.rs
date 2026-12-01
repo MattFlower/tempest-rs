@@ -63,6 +63,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "palette.toggle",
     "help.keymap",
     "history",
+    "pr-dashboard",
     "session-panel.toggle",
     "view-pr-in-browser",
     "palette.files",
@@ -306,6 +307,10 @@ pub struct AppView {
     history: crate::ai_context_view::History,
     /// The Chat History view, shared by every history tab.
     history_view: Option<Entity<crate::history_view::HistoryView>>,
+    /// The Code Review view, shared by every Code Review tab.
+    code_review: Option<Entity<crate::code_review_view::CodeReviewView>>,
+    /// Whether a Code Review tab was in front at the last paint.
+    code_review_shown: bool,
     /// The Session panel, once it has been shown, and whether it is showing.
     session_panel: Option<Entity<crate::session_panel::SessionPanel>>,
     session_panel_visible: bool,
@@ -400,6 +405,8 @@ impl AppView {
             jj_views: HashMap::new(),
             history,
             history_view: None,
+            code_review: None,
+            code_review_shown: false,
             session_panel: None,
             session_panel_visible: false,
             session_panel_tabs: HashMap::new(),
@@ -1260,6 +1267,7 @@ impl AppView {
             "palette.toggle" => self.toggle_palette(window, cx),
             "help.keymap" => self.show_single_tab(PaneTabKind::KeymapHelp, window, cx),
             "history" => self.show_single_tab(PaneTabKind::HistoryViewer, window, cx),
+            "pr-dashboard" => self.show_single_tab(PaneTabKind::PrDashboard, window, cx),
             "view-pr-in-browser" => self.view_pr_in_browser(cx),
             "session-panel.toggle" => {
                 self.session_panel_visible = !self.session_panel_visible;
@@ -2298,6 +2306,10 @@ impl AppView {
                 None => div().into_any_element(),
             },
             Some(tab) if tab.kind == PaneTabKind::KeymapHelp => self.render_keymap_help(),
+            Some(tab) if tab.kind == PaneTabKind::PrDashboard => match &self.code_review {
+                Some(view) => view.clone().into_any_element(),
+                None => div().into_any_element(),
+            },
             Some(tab) if tab.kind == PaneTabKind::HistoryViewer => match &self.history_view {
                 Some(view) => view.clone().into_any_element(),
                 None => div().into_any_element(),
@@ -2389,6 +2401,7 @@ impl Render for AppView {
         self.sync_editors(window, cx);
         self.sync_history(window, cx);
         self.sync_session_panel(window, cx);
+        self.sync_code_review(window, cx);
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }

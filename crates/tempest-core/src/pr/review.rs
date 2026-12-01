@@ -152,6 +152,50 @@ pub struct Detail {
     pub local: Option<Local>,
 }
 
+/// A pull request named by its address or as `owner/repo#12`.
+pub fn parse_pr_reference(text: &str) -> Option<(String, String, u64)> {
+    let text = text.trim();
+    let name_end = |text: &str| {
+        text.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+            .unwrap_or(text.len())
+    };
+    let rest =
+        text.strip_prefix("https://").or_else(|| text.strip_prefix("http://")).unwrap_or(text);
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let lower = rest.to_ascii_lowercase();
+    if let Some(path) = lower.strip_prefix("github.com/").map(|_| &rest["github.com/".len()..]) {
+        let mut parts = path.split('/');
+        let (owner, repo, pull, number) =
+            (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        let digits: String = number.chars().take_while(char::is_ascii_digit).collect();
+        let whole = |name: &str| !name.is_empty() && name_end(name) == name.len();
+        return (pull == "pull" && whole(owner) && whole(repo))
+            .then(|| digits.parse().ok().map(|number| (owner.to_owned(), repo.to_owned(), number)))
+            .flatten();
+    }
+    let (slug, number) = text.split_once('#')?;
+    let (owner, repo) = slug.split_once('/')?;
+    let whole = |name: &str| !name.is_empty() && name_end(name) == name.len();
+    let all_digits = !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
+    (whole(owner) && whole(repo) && all_digits)
+        .then(|| number.parse().ok().map(|number| (owner.to_owned(), repo.to_owned(), number)))
+        .flatten()
+}
+
+/// The pull requests that have every word of the query in their title,
+/// repository, number or author.
+pub fn filter_prs<'a>(prs: &'a [ListedPr], query: &str) -> Vec<&'a ListedPr> {
+    let query = query.trim().to_lowercase();
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    prs.iter()
+        .filter(|pr| {
+            let hay = format!("{} {}/{} #{} {}", pr.title, pr.owner, pr.repo, pr.number, pr.author)
+                .to_lowercase();
+            terms.iter().all(|term| hay.contains(term))
+        })
+        .collect()
+}
+
 // --- Checking what goes into gh's arguments ---
 
 /// An owner or repository name: letters, digits, `.`, `_`, `-`, not
@@ -494,7 +538,7 @@ pub fn repo_slugs(tools: &Tools, repo_path: &Path) -> Vec<String> {
 
 /// A local repository and its workspaces, for finding where a pull
 /// request is checked out.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalRepo {
     pub id: String,
     pub name: String,
@@ -749,6 +793,48 @@ mod tests {
         for bad in ["", "-flag", "a b", "org/", "org/-x", "a/b/c", "user_name"] {
             assert_eq!(normalize_reviewer(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn pull_requests_are_named_and_filtered() {
+        let named = |text: &str| parse_pr_reference(text);
+        let expected = Some(("o-w".to_owned(), "r.js".to_owned(), 12));
+        assert_eq!(named("https://github.com/o-w/r.js/pull/12"), expected);
+        assert_eq!(named(" github.com/o-w/r.js/pull/12/files#diff "), expected);
+        assert_eq!(named("http://www.GitHub.com/o-w/r.js/pull/12"), expected);
+        assert_eq!(named("o-w/r.js#12"), expected);
+        for bad in [
+            "",
+            "o/r",
+            "o/r#",
+            "o/r#x",
+            "#12",
+            "https://github.com/o/r/issues/12",
+            "https://gitlab.com/o/r/pull/1",
+            "o w/r#1",
+        ] {
+            assert_eq!(named(bad), None, "{bad}");
+        }
+
+        let pr = |title: &str, repo: &str, number: u64, author: &str| ListedPr {
+            owner: "acme".into(),
+            repo: repo.into(),
+            number,
+            title: title.into(),
+            url: String::new(),
+            author: author.into(),
+            is_draft: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let prs = [pr("Fix the login", "web", 12, "ann"), pr("Add logging", "api", 7, "bob")];
+        let titles =
+            |query: &str| filter_prs(&prs, query).iter().map(|pr| pr.number).collect::<Vec<_>>();
+        assert_eq!(titles(""), [12, 7]);
+        assert_eq!(titles("LOG"), [12, 7]);
+        assert_eq!(titles("log bob"), [7]);
+        assert_eq!(titles("acme/web #12"), [12]);
+        assert!(titles("nothing").is_empty());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 pub mod detail;
 pub mod review;
+pub mod unified_diff;
 
 use std::path::Path;
 

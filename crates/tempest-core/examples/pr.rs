@@ -75,6 +75,20 @@ fn main() {
                 .join("\n")),
             }
         }
+        // `ready` and `comment` change the pull request: scratch repositories only.
+        "ready" | "comment" => {
+            let (owner, repo) =
+                args.get(2).and_then(|slug| slug.split_once('/')).unwrap_or(("", ""));
+            let number = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(0);
+            use tempest_core::pr::review::{ReviewEvent, mark_ready, submit_review};
+            let done = if command == "ready" {
+                mark_ready(&tools, owner, repo, number)
+            } else {
+                let body = args.get(4).map_or("", String::as_str);
+                submit_review(&tools, owner, repo, number, ReviewEvent::Comment, body)
+            };
+            done.map(|()| "done".to_owned())
+        }
         "review" => {
             let (owner, repo) =
                 args.get(2).and_then(|slug| slug.split_once('/')).unwrap_or(("", ""));

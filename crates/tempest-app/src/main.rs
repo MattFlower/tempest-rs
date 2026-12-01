@@ -10,6 +10,7 @@
 mod ai_context_view;
 mod app_view;
 mod bench;
+mod code_review_view;
 mod editor_view;
 mod history_view;
 mod jj_view;

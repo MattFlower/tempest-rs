@@ -61,6 +61,8 @@ pub struct BrowserView {
     bookmark_store: Option<(PathBuf, String)>,
     /// Counts the changes made to the bookmarks.
     bookmark_change: u64,
+    /// The bookmark being renamed, and where its new name is typed.
+    renaming: Option<(String, Entity<InputState>)>,
 }
 
 /// The zoom steps, as browsers have them.
@@ -114,6 +116,7 @@ impl BrowserView {
             bookmarks: Vec::new(),
             bookmark_store: None,
             bookmark_change: 0,
+            renaming: None,
         };
         if !url.is_empty() {
             view.navigate(url, window, cx);
@@ -292,6 +295,39 @@ impl BrowserView {
                 self.with_bookmarks(move |bookmarks| bookmarks.add(&url, &label), cx);
             }
         }
+    }
+
+    /// Open the bar that renames the bookmark of the page showing.
+    fn open_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bookmark) = self.bookmark_here().cloned() else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Bookmark name");
+            input.set_value(bookmark.label.clone(), window, cx);
+            input
+        });
+        cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.finish_rename(cx);
+            }
+        })
+        .detach();
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.renaming = Some((bookmark.id, input));
+        cx.notify();
+    }
+
+    /// Give the bookmark the name typed, unless it is empty.
+    fn finish_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((id, input)) = self.renaming.take() else {
+            return;
+        };
+        let label = input.read(cx).value().trim().to_owned();
+        if !label.is_empty() {
+            self.with_bookmarks(move |bookmarks| bookmarks.update(&id, &label, None), cx);
+        }
+        cx.notify();
     }
 
     /// Show the page a step larger or smaller, or at its own size.
@@ -476,6 +512,11 @@ impl Render for BrowserView {
                     menu.item(act("Find in Page…".to_owned(), |this, window, cx| {
                         this.open_find(window, cx)
                     }))
+                    .when(bookmarked, |menu| {
+                        menu.item(act("Rename Bookmark…".to_owned(), |this, window, cx| {
+                            this.open_rename(window, cx)
+                        }))
+                    })
                     .separator()
                     .item(act("Zoom In".to_owned(), |this, _, cx| this.step_zoom(1, cx)))
                     .item(act("Zoom Out".to_owned(), |this, _, cx| this.step_zoom(-1, cx)))
@@ -526,6 +567,39 @@ impl Render for BrowserView {
                             .on_click(cx.listener(|this, _, _, cx| this.close_find(cx))),
                     )
             });
+        // And so does the bar that renames a bookmark.
+        let rename_bar = self.renaming.as_ref().map(|(_, input)| {
+            div()
+                .h(px(32.))
+                .flex_none()
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme::surface0())
+                .text_size(px(12.))
+                .child(div().text_color(theme::overlay()).child("Bookmark name"))
+                .child(
+                    div()
+                        .w(px(320.))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::surface1())
+                        .child(Input::new(input).appearance(false)),
+                )
+                .child(
+                    button("browser-rename-save", "Save")
+                        .on_click(cx.listener(|this, _, _, cx| this.finish_rename(cx))),
+                )
+                .child(div().flex_1())
+                .child(tool("browser-rename-close", IconName::X, "Cancel").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.renaming = None;
+                        cx.notify();
+                    },
+                )))
+        });
         // A viewer has the file's name where a browser has its toolbar.
         let toolbar = match &self.viewer {
             None => toolbar,
@@ -606,6 +680,7 @@ impl Render for BrowserView {
             .bg(theme::base())
             .child(toolbar)
             .children(find_bar)
+            .children(rename_bar)
             .child(div().flex_1().overflow_hidden().child(body))
     }
 }

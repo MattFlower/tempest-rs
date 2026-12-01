@@ -116,3 +116,17 @@ Places where tempest3 does not do what tempest2 does. Everything else is meant t
 | Installing npm language servers | The bundled Bun runs `bun add` | `bun add` if Bun is on `PATH`, else `npm install` | There is no bundled Bun. |
 | A language server's own requests (`workspace/configuration`, `client/registerCapability`) | Ignored | Answered with an empty result | Some servers wait on the answer. |
 | Document URIs | `file://` + the path as it is | Percent-encoded | A path with a space is otherwise not a valid URI. |
+
+## Review findings left open
+
+Four review passes (Codex, 2026-11-30) went over the code; what they found
+was fixed, except for these, which are real and still there:
+
+| Where | What | Why it waits |
+|---|---|---|
+| `tempest-history` (all four providers), `insights/service.rs` | A transcript is read whole into memory, and a compressed Codex rollout is expanded without a limit | Needs the readers turned into streams with budgets; no file met so far is large enough to hurt |
+| `tempest-app/src/lsp.rs` formatting | A normal sync of the document can slip between the formatter's `didChange` and its request | Needs requests and syncs ordered per document; the result is a formatting of slightly older text, which the save then keeps unsaved |
+| `tempest-app/src/app_view.rs` (`open_history`), `spawn` of local PTYs | Work that can wait on the disk or a child process still starts on the main thread | The login shell's `PATH` is now bounded to five seconds; the rest is quick in practice |
+| `tempest-core::process` | Reader threads of a child that was killed can outlive the call if a grandchild keeps the pipe | Bounded to the 500 ms grace per call; they end when the pipe closes |
+| `tempest-core::agents` | A key given to an agent is in the environment of the login shell that starts it, so its start-up files see it | As in tempest2; the `tempest` command line no longer passes it on |
+| `tempest-control` | `agent read --raw`: herdr-core returns plain text only | Needs herdr-core to return the escapes |

@@ -28,6 +28,8 @@ const LIST_WIDTH: f32 = 300.;
 const ROW_HEIGHT: f32 = 46.;
 /// The most characters of one message that are shown.
 const MAX_MESSAGE_CHARS: usize = 4000;
+/// How much of a tool call's input is shown when it is opened.
+const MAX_CALL_CHARS: usize = 60_000;
 
 pub enum HistoryViewEvent {
     /// Continue a session in a new tab: the agent, and what it resumes from.
@@ -659,7 +661,8 @@ fn message_row(
                     .font_family("Menlo")
                     .text_size(px(11.))
                     .text_color(theme::subtext())
-                    .child(shown_text(whole)),
+                    // All of it, up to a size the list can still lay out.
+                    .child(whole.chars().take(MAX_CALL_CHARS).collect::<String>()),
             );
         }
     }

@@ -348,13 +348,38 @@ pub fn session_name() -> String {
     let var = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
     // The directory as it really is: the same place written two ways
     // (a `.` in it, a link to it) is the same set of terminals.
-    let config_dir = var("TEMPEST_CONFIG_DIR").map(|dir| {
-        std::fs::canonicalize(&dir).map_or(dir, |real| real.to_string_lossy().into_owned())
-    });
+    let config_dir = var("TEMPEST_CONFIG_DIR").map(|dir| real_path(&dir));
     let home = var("HOME").map(|home| {
         std::fs::canonicalize(&home).map_or(home, |real| real.to_string_lossy().into_owned())
     });
     session_for(var("TEMPEST_HC_SESSION"), config_dir, home)
+}
+
+/// A directory's path as it really is, whether or not the directory has
+/// been made yet: the same before and after, so that the name taken from
+/// it does not change when the app first writes its settings there.
+fn real_path(dir: &str) -> String {
+    let path = Path::new(dir);
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real.to_string_lossy().into_owned();
+    }
+    // Not there yet: the nearest part of it that is, and the rest as
+    // written, less the parts that mean "here".
+    let mut rest = Vec::new();
+    let mut there = path;
+    loop {
+        match (there.parent(), there.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                there = parent;
+                if let Ok(real) = std::fs::canonicalize(there) {
+                    let whole = rest.iter().rev().fold(real, |path, name| path.join(name));
+                    return whole.to_string_lossy().into_owned();
+                }
+            }
+            _ => return dir.to_owned(),
+        }
+    }
 }
 
 /// Two data directories are two sets of terminals: were they to share a
@@ -723,6 +748,17 @@ mod tests {
         assert_eq!(one, session_for(None, text("/tmp/one/"), None));
         assert_ne!(one, session_for(None, text("/tmp/two"), text("/Users/me")));
         assert!(one.starts_with("tempest3-") && one.len() == 17, "{one}");
+    }
+
+    #[test]
+    fn a_directory_not_yet_made_has_the_path_it_will_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        let written = format!("{}/./new/config", dir.path().display());
+        let before = real_path(&written);
+        assert_eq!(before, real.join("new/config").to_string_lossy());
+        std::fs::create_dir_all(dir.path().join("new/config")).unwrap();
+        assert_eq!(real_path(&written), before);
     }
 
     #[test]

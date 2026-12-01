@@ -757,19 +757,7 @@ impl Terminal {
         // A word on its own is one with no letter, digit or underscore on
         // either side of it. The search engine has no way to say so, so
         // matches that are part of something longer are stepped over.
-        let is_word = |point: Point| {
-            let c = term.grid()[point].c;
-            c.is_alphanumeric() || c == '_'
-        };
-        let last_column = Column(term.columns().saturating_sub(1));
-        let stands_alone = |found: &std::ops::RangeInclusive<Point>| {
-            let (start, end) = (*found.start(), *found.end());
-            let before =
-                start.column.0 > 0 && is_word(Point::new(start.line, Column(start.column.0 - 1)));
-            let after =
-                end.column < last_column && is_word(Point::new(end.line, Column(end.column.0 + 1)));
-            !before && !after
-        };
+        let stands_alone = |found: &std::ops::RangeInclusive<Point>| stands_alone(&term, found);
         let mut origin = origin;
         let mut first: Option<Point> = None;
         let found = loop {
@@ -818,21 +806,11 @@ impl Terminal {
         }
         let start = Point::new(Line(-offset), Column(0));
         let end = Point::new(Line(rows - 1 - offset), Column(columns - 1));
-        let is_word = |point: Point| {
-            let c = term.grid()[point].c;
-            c.is_alphanumeric() || c == '_'
-        };
         let mut cells = Vec::new();
         for found in RegexIter::new(start, end, Direction::Right, &*term, &mut regex) {
             let (from, to) = (*found.start(), *found.end());
-            if options.whole_word {
-                let before =
-                    from.column.0 > 0 && is_word(Point::new(from.line, Column(from.column.0 - 1)));
-                let after = to.column.0 + 1 < columns
-                    && is_word(Point::new(to.line, Column(to.column.0 + 1)));
-                if before || after {
-                    continue;
-                }
+            if options.whole_word && !stands_alone(&term, &found) {
+                continue;
             }
             // A match that wraps is a stretch of each row it is on.
             let mut line = from.line;
@@ -1122,6 +1100,45 @@ pub struct LinkSpan {
     /// Where it is: a row, and the columns from the first up to, not
     /// including, the second. More than one where it wraps.
     pub cells: Vec<(u16, u16, u16)>,
+}
+
+/// Whether a match is a word on its own: no letter, digit or underscore
+/// just before it or just after. A line that wraps runs on into the
+/// next, so the character before the first column is the last of the
+/// row above, and the second halves of wide characters are passed over.
+fn stands_alone(term: &Term<Listener>, found: &std::ops::RangeInclusive<Point>) -> bool {
+    let grid = term.grid();
+    let last = Column(term.columns().saturating_sub(1));
+    let wraps = |line: Line| grid[Point::new(line, last)].flags.contains(Flags::WRAPLINE);
+    let spacer = |point: Point| {
+        grid[point].flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+    };
+    let before = |mut point: Point| loop {
+        if point.column.0 > 0 {
+            point.column.0 -= 1;
+        } else if point.line > grid.topmost_line() && wraps(point.line - 1) {
+            point = Point::new(point.line - 1, last);
+        } else {
+            return None;
+        }
+        if !spacer(point) {
+            return Some(grid[point].c);
+        }
+    };
+    let after = |mut point: Point| loop {
+        if point.column < last {
+            point.column.0 += 1;
+        } else if point.line < grid.bottommost_line() && wraps(point.line) {
+            point = Point::new(point.line + 1, Column(0));
+        } else {
+            return None;
+        }
+        if !spacer(point) {
+            return Some(grid[point].c);
+        }
+    };
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    !is_word(before(*found.start())) && !is_word(after(*found.end()))
 }
 
 /// How text is looked for in a terminal.

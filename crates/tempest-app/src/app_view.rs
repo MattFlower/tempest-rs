@@ -575,6 +575,12 @@ impl AppView {
         self.running = running;
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
+        // The settings as loaded have the last word on the theme: on a
+        // first run they were not there to be read at startup.
+        let light = self.config.theme == Some(tempest_core::config::Theme::Light);
+        if light != theme::is_light() {
+            theme::set_light(light, cx);
+        }
         self.start_lsp(cx);
         if self.live {
             self.watch_usage(cx);
@@ -682,12 +688,13 @@ impl AppView {
             // With "keep", hosted terminals simply run on in herdr-core.
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
             cx.background_executor().spawn(async move {
+                // Quitting is given a fraction of a second, which is not
+                // enough for a server to say goodbye in: they are ended,
+                // at once and whatever else is slow.
+                let servers = lsp.map(|_| std::thread::spawn(tempest_lsp::server::kill_all));
                 if let Some(write) = session {
                     let _ = write();
                 }
-                // Quitting is given a fraction of a second, which is not
-                // enough for a server to say goodbye in: they are ended.
-                let servers = lsp.map(|_| std::thread::spawn(tempest_lsp::server::kill_all));
                 if let Some(job) = scrollback {
                     job();
                 }
@@ -1540,7 +1547,12 @@ impl AppView {
             "history" => self.show_single_tab(PaneTabKind::HistoryViewer, window, cx),
             "new-browser" => self.open_in_browser_tab("", window, cx),
             "open-repo-in-browser" => self.open_repo_in_browser(window, cx),
-            "pr-dashboard" => self.show_single_tab(PaneTabKind::PrDashboard, window, cx),
+            "pr-dashboard" => {
+                if let Some(path) = &self.selected {
+                    self.vcs_mode.remove(path);
+                }
+                self.show_single_tab(PaneTabKind::PrDashboard, window, cx)
+            }
             "view-pr-in-browser" => self.view_pr_in_browser(window, cx),
             "session-panel.toggle" => {
                 self.session_panel_visible = !self.session_panel_visible;
@@ -1628,7 +1640,13 @@ impl AppView {
             "clone-repo" => self.open_clone_repo(window, cx),
             // Code Review is a tab here, not a mode of the window: the
             // key that toggled the mode brings the tab to the front.
-            "dashboard-view" => self.show_single_tab(PaneTabKind::PrDashboard, window, cx),
+            "dashboard-view" => {
+                // Out of the Git or jj view first, which would hide the tab.
+                if let Some(path) = &self.selected {
+                    self.vcs_mode.remove(path);
+                }
+                self.show_single_tab(PaneTabKind::PrDashboard, window, cx)
+            }
             // Back from the Git or jj view to the workspace's tabs.
             "terminal-view" => {
                 if self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) {

@@ -55,24 +55,37 @@ fn run(command: &mut Command, what: &str) -> Result<(), String> {
 /// the next install is not kept waiting behind it for ever.
 fn run_within(command: &mut Command, what: &str, limit: std::time::Duration) -> Result<(), String> {
     use std::io::Read as _;
+    use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // A group of its own, so that what it starts can be ended with it.
+        .process_group(0)
         .spawn()
         .map_err(|error| format!("{what} could not be run: {error}"))?;
+    let group = child.id() as libc::pid_t;
+    let end_group = move || {
+        // SAFETY: a signal to the process group made just above, which
+        // is this helper's alone.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    };
     // Read as it is written, so a full pipe never holds the helper up;
     // only the start of it is kept.
+    // What it printed is waited for only briefly once it has gone: a
+    // program it left behind may hold the pipe open for as long as it likes.
     let gather = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let (done, kept) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut kept = Vec::new();
             if let Some(mut pipe) = pipe {
                 let _ = pipe.by_ref().take(HELPER_OUTPUT).read_to_end(&mut kept);
+                let _ = done.send(String::from_utf8_lossy(&kept).into_owned());
                 let _ = std::io::copy(&mut pipe, &mut std::io::sink());
             }
-            String::from_utf8_lossy(&kept).into_owned()
-        })
+        });
+        kept
     };
     let stdout = gather(child.stdout.take().map(|pipe| Box::new(pipe) as _));
     let stderr = gather(child.stderr.take().map(|pipe| Box::new(pipe) as _));
@@ -84,17 +97,23 @@ fn run_within(command: &mut Command, what: &str, limit: std::time::Duration) -> 
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Ok(None) => {
-                let _ = child.kill();
+                end_group();
                 let _ = child.wait();
                 return Err(format!("{what} took too long and was stopped"));
             }
             Err(error) => return Err(format!("{what} could not be waited for: {error}")),
         }
     };
+    // Nothing it started is left running behind it.
+    end_group();
     if status.success() {
         return Ok(());
     }
-    let (stdout, stderr) = (stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default());
+    let grace = std::time::Duration::from_millis(500);
+    let (stdout, stderr) = (
+        stdout.recv_timeout(grace).unwrap_or_default(),
+        stderr.recv_timeout(grace).unwrap_or_default(),
+    );
     let detail = [stderr.trim(), stdout.trim()]
         .into_iter()
         .find(|text| !text.is_empty())
@@ -382,6 +401,12 @@ mod tests {
         let mut failing = Command::new("/bin/sh");
         failing.args(["-c", "echo why >&2; exit 3"]);
         assert_eq!(run(&mut failing, "sh").unwrap_err(), "sh failed (exit 3): why");
+        // One that leaves something behind holding its output is not waited on.
+        let started = std::time::Instant::now();
+        let mut leaving = Command::new("/bin/sh");
+        leaving.args(["-c", "sleep 30 & echo left >&2; exit 4"]);
+        assert_eq!(run(&mut leaving, "sh").unwrap_err(), "sh failed (exit 4): left");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(run(Command::new("/usr/bin/true").arg("x"), "true").is_ok());
     }
     use std::sync::Arc;

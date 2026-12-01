@@ -37,6 +37,7 @@ cargo build --release && ./target/release/tempest-app  # the app (data in ~/.con
 TEMPEST_NO_DAEMON=1 ./target/release/tempest-app       # without herdr-core: terminals end with the app
 cargo run --release -p tempest-app -- --bench-echo --background 40
 cargo test --workspace
+scripts/bundle.sh                                      # target/bundle/Tempest3.app, signed ad hoc
 cargo fmt --all && cargo clippy --workspace --all-targets
 # Smoke runs: TEMPEST_NO_ACTIVATE=1 keeps the window from taking the keyboard; TEMPEST_OPEN_FILE=path[:line] opens a file, TEMPEST_OPEN_URL=address a browser tab
 # A window macOS counts as hidden is not drawn: add TEMPEST_SMOKE_FRONT=1 to put it in front (still without the keyboard) for a screenshot

@@ -507,19 +507,20 @@ Checking against `CLAUDE.md`'s five architectural rules:
 
 ---
 
-## 5. Open Questions for the User
+## 5. Decisions (1 Dec 2026)
 
-*(Settled in review: visible watching in-pane rather than headless; visible colored agent overlay with animated cursor, input blocking, and Take over / Stop; per-workspace persistent isolated `WKWebsiteDataStore` as default with `browser_request_user` handoff for logged-in sites.)*
+Settled in review with the user. Earlier sections describe alternatives; where they disagree, this section wins.
 
-1. **Narrow app socket (`browser.sock`):** `PLAN.md` Phase 4 avoided an app server because `herdr-core` hosts terminals. Since `WKWebView` lives inside `Tempest.app`, are you comfortable with a narrow, local-only `0600` Unix socket (`$TEMPEST_CONFIG_DIR/browser.sock`) dedicated strictly to browser RPC?
-2. **Opt-in shared `defaultDataStore`:** Should we offer the explicit per-workspace opt-in to share your main Tempest browser logins (behind the warning, mandatory origin pinning, and `browser_eval` disabled, as detailed in §3.5), or keep agent tabs strictly isolated-only and rely solely on `browser_request_user` + per-workspace persistence?
-3. **User → Agent send behavior (Phase 1):** When you pick an element/region and press `Enter` in the Send bar, should it **submit immediately** via `terminal.send` *(recommended when you've typed a note)*, or **paste without pressing Enter** so you can keep editing in the terminal? (Alternatively: `Enter` submits, `⇧Enter` or `⌘Enter` inserts without submitting.)
-4. **Single pick vs. multi-pin annotations in Phase 1:** Is single-element / single-region pick the right Phase 1 scope, or is dropping multiple numbered annotations before sending (Codex/Orca style) important enough to pull into Phase 1?
-5. **`browser_eval` default:** Now that a workspace's isolated store may hold staging/dev logins from handoffs, should `browser_eval` be **localhost-only by default**, **off by default behind a Settings switch**, or **enabled on all isolated agent tabs**?
-6. **Screenshots of background tabs:** If macOS `WKWebView` cannot reliably snapshot an unpainted background tab, should `browser_screenshot` **return an explicit `tab_not_visible` error** (telling the agent to pass `focus: true`), or **temporarily bring the tab forward**?
-7. **External Playwright boundary:** Are you happy treating native `WKWebView` automation as Tempest's built-in visual feedback loop and leaving full CDP/network-mocking/cross-browser E2E testing to external `@playwright/mcp` (no bundled Chromium sidecar)?
-
----
+- **Watching:** agent tabs are visible, in a pane beside the agent, never headless. The coloured agent overlay with animated cursor, input lock and Take over / Stop is in (§3.4).
+- **Logins:** each workspace has its own persistent, isolated `WKWebsiteDataStore`; `browser_request_user` and Take over / Hand back cover logging in (§3.5).
+- **Phase 1 Send bar:** `Enter` sends the pick and note to the chosen agent at once (through `terminal.send`, which never cuts into what the user is typing); `⇧Enter` pastes them into the agent's prompt without submitting.
+- **Phase 1 scope:** one element or region per send. The payload is shaped so several numbered annotations can be added later without changing its format.
+- **`browser.sock`:** accepted as a deliberate, narrow exception to PLAN.md Phase 4's "no socket in the app": browser RPC only, `0600`, never a general control channel. PLAN.md records the exception.
+- **Shared logins (`defaultDataStore`):** not offered. Agent tabs are always isolated. Revisit only if the handoff proves tedious in use.
+- **`browser_eval`:** allowed on localhost/loopback origins of isolated agent tabs by default; anything else needs a Settings switch.
+- **No bundled Chromium:** WebKit is Tempest's built-in feedback loop; full CDP, network mocking and cross-browser E2E stay with external `@playwright/mcp`.
+- **Screenshots of tabs that are not on screen:** must work. Failing, or bringing the tab forward, are both unacceptable. A spike (`crates/tempest-app/examples/`) settles the approach before Phase 2. Candidates, to be combined: keep an agent-driven tab's `WKWebView` unhidden and painting behind GPUI's content while its tab is not selected; disable WebKit's window-occlusion detection (`_windowOcclusionDetectionEnabled`, SPI) for agent tabs so a minimised, covered or other-Space window still paints; fall back to `createPDF` rasterised to PNG. An explicit error is returned only if all of these fail, never a blank image.
+- **macOS 13:** `dataStoreForIdentifier:` needs macOS 14. On macOS 13, agent tabs use a non-persistent store (logins last until Tempest quits).
 
 ## 6. References
 

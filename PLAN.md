@@ -184,6 +184,7 @@ The heart of the product. Port `session-manager.ts`, `hooks/`, `attention/`, `mc
   - `agent wait` is `terminal.wait` in slices, mapped to tempest2's statuses and exit codes; `agent read` is `terminal.read`.
   - `workspace create` uses `tempest-core`'s workspace manager in the CLI process; the app notices new workspaces on its periodic check.
   - It works while the app is closed. `crates/tempest-control` keeps the shared types and text handling.
+  - One exception, decided 2026-12-01 for the browser feedback loop (`docs/browser-feedback-loop.md`): web views live in the app, so agent browser control will use a narrow `0600` socket in the app (`browser.sock`). It carries browser requests only and must never grow into a general control channel; terminals and agents stay on herdr-core.
   - Not carried over: holding a message until the target is idle (herdr-core types it in, and the agents queue input themselves) and the pending-message banner that went with it.
 
 Exit (**milestone M2**): you can do a normal multi-agent working day in Tempest 3. This is the earliest sensible point to start dogfooding it instead of tempest2.

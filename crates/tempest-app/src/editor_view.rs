@@ -68,6 +68,8 @@ pub struct EditorView {
     disk: Option<SystemTime>,
     /// The file changed on disk while there were unsaved changes here.
     changed_on_disk: bool,
+    /// Held by the save that is running; the next waits for it.
+    saving: std::sync::Arc<futures::lock::Mutex<()>>,
     /// How to reach the file's language server, if servers are in use.
     lsp: Option<LspContext>,
     /// The link to that server, once the file is open and has one.
@@ -123,12 +125,46 @@ const SYNC_DELAY: Duration = Duration::from_millis(150);
 /// in the next pane, usually.
 const DISK_CHECK: Duration = Duration::from_secs(1);
 
-fn read(path: &PathBuf) -> Result<String, String> {
-    let size = std::fs::metadata(path).map_err(|error| error.to_string())?.len();
-    if size > MAX_BYTES {
-        return Err(format!("This file is too large to open here ({} MB).", size / (1024 * 1024)));
+/// Why a save did not happen.
+enum SaveError {
+    /// The file is not as we last saw it; it was changed at this time.
+    ChangedOnDisk(Option<SystemTime>),
+    Io(std::io::Error),
+}
+
+/// Write a file's new contents where the file really is: through a link
+/// to what it points at, and with the permissions it had (a script stays
+/// one that can be run).
+fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let permissions = std::fs::metadata(&target).ok().map(|metadata| metadata.permissions());
+    write_atomic(&target, bytes)?;
+    if let Some(permissions) = permissions {
+        std::fs::set_permissions(&target, permissions)?;
     }
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn read(path: &PathBuf) -> Result<String, String> {
+    use std::io::Read as _;
+    // A pipe or a device would never finish being read.
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("This is not a file that can be opened here.".to_owned());
+    }
+    let too_large =
+        |size: u64| format!("This file is too large to open here ({} MB).", size / (1024 * 1024));
+    if metadata.len() > MAX_BYTES {
+        return Err(too_large(metadata.len()));
+    }
+    // The limit holds for what is read, whatever the file has grown to since.
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(too_large(bytes.len() as u64));
+    }
     if !is_text(&bytes) {
         return Err("This file is not text.".to_owned());
     }
@@ -185,6 +221,7 @@ impl EditorView {
             format,
             disk: None,
             changed_on_disk: false,
+            saving: Default::default(),
             lsp,
             sync: None,
             sync_scheduled: false,
@@ -475,6 +512,13 @@ impl EditorView {
         cx.spawn_in(window, async move |this, cx| {
             let text = cx.background_executor().spawn(async move { read(&path) }).await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // Typed in while the file was being read: what was typed
+                // stays, and the user is asked, as for any unsaved change.
+                if this.dirty {
+                    this.changed_on_disk = true;
+                    cx.notify();
+                    return;
+                }
                 let (Ok(text), Content::Ready(state)) = (text, &this.content) else {
                     return;
                 };
@@ -633,14 +677,28 @@ impl EditorView {
         let path = self.path.clone();
         let settings = self.format.clone();
         let lsp = self.sync.as_ref().map(|sync| sync.format_handle());
+        let saving = self.saving.clone();
         cx.spawn_in(window, async move |this, cx| {
+            // One save of a file at a time, in the order they were asked
+            // for: a slow one must not land on top of a later one.
+            let _turn = saving.lock().await;
+            let known = this.update(cx, |this, _| this.disk).ok().flatten();
             let before = original.clone();
             let (text, note, written) = cx
                 .background_executor()
                 .spawn(async move {
                     let (text, note) =
                         Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), true);
-                    let written = write_atomic(&path, text.as_bytes()).map(|()| modified(&path));
+                    // Changed by someone else since we last looked (while
+                    // formatting, say): theirs is not to be written over
+                    // unseen.
+                    let now = modified(&path);
+                    if now.is_some() && known.is_some() && now != known {
+                        return (text, note, Err(SaveError::ChangedOnDisk(now)));
+                    }
+                    let written = write_in_place(&path, text.as_bytes())
+                        .map(|()| modified(&path))
+                        .map_err(SaveError::Io);
                     (text, note, written)
                 })
                 .await;
@@ -664,7 +722,16 @@ impl EditorView {
                         cx.emit(EditorViewEvent::DirtyChanged);
                         true
                     }
-                    Err(error) => {
+                    Err(SaveError::ChangedOnDisk(now)) => {
+                        this.disk = now;
+                        this.changed_on_disk = true;
+                        this.notice = Some(
+                            "Not saved: the file was changed on disk. Save again to keep yours."
+                                .to_owned(),
+                        );
+                        false
+                    }
+                    Err(SaveError::Io(error)) => {
                         this.notice = Some(format!("Could not save: {error}"));
                         false
                     }
@@ -902,6 +969,23 @@ impl Render for EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_goes_through_a_link_and_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (script, link) = (dir.path().join("run.sh"), dir.path().join("link.sh"));
+        std::fs::write(&script, "old\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&script, &link).unwrap();
+
+        write_in_place(&link, b"new\n").unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "new\n");
+        assert_eq!(script.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        // What is not a file is not read.
+        assert!(read(&dir.path().to_path_buf()).is_err());
+    }
 
     #[test]
     fn languages_are_named_as_the_highlighter_knows_them() {

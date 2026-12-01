@@ -43,6 +43,11 @@ pub struct Decoder {
     buffer: Vec<u8>,
 }
 
+/// More than any header runs to.
+const MAX_HEADER: usize = 16 * 1024;
+/// More than any message runs to; a server claiming more is broken.
+const MAX_BODY: usize = 256 * 1024 * 1024;
+
 /// The value of the `Content-Length` header among `header`'s lines.
 fn content_length(header: &str) -> Option<usize> {
     header.split("\r\n").find_map(|line| {
@@ -64,10 +69,18 @@ impl Decoder {
         loop {
             let rest = &self.buffer[start..];
             let Some(header_end) = rest.windows(4).position(|window| window == b"\r\n\r\n") else {
+                // Whatever this is, it is not a header: let it go rather
+                // than keep all a broken server writes.
+                if rest.len() > MAX_HEADER {
+                    start = self.buffer.len();
+                }
                 break;
             };
             let body_start = header_end + 4;
-            let Some(length) = content_length(&String::from_utf8_lossy(&rest[..header_end])) else {
+            // A length no message has is as unreadable as none at all.
+            let length = content_length(&String::from_utf8_lossy(&rest[..header_end]))
+                .filter(|length| *length <= MAX_BODY);
+            let Some(length) = length else {
                 // A header we cannot read, as a crashing server might leave:
                 // step past it rather than stall on it for ever.
                 start += body_start;
@@ -91,6 +104,21 @@ impl Decoder {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_broken_server_cannot_fill_memory_or_overflow() {
+        let mut decoder = Decoder::new();
+        // A length beyond counting, then a good message.
+        let huge = format!("Content-Length: {}\r\n\r\n", usize::MAX);
+        assert!(decoder.push(huge.as_bytes()).is_empty());
+        let good = b"Content-Length: 2\r\n\r\n{}";
+        assert_eq!(decoder.push(good), [json!({})]);
+        // Endless output with no header in it is not kept.
+        for _ in 0..40 {
+            decoder.push(&[b'x'; 1024]);
+        }
+        assert!(decoder.buffer.len() <= MAX_HEADER + 1024);
+    }
 
     #[test]
     fn messages_are_told_apart() {

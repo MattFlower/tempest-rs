@@ -6,6 +6,8 @@
 //! cargo run -p tempest-core --example pr -- update <workspace>
 //! cargo run -p tempest-core --example pr -- lookup <workspace> <branch>
 //! cargo run -p tempest-core --example pr -- detail <workspace> <branch>
+//! cargo run -p tempest-core --example pr -- lists .
+//! cargo run -p tempest-core --example pr -- review . <owner>/<repo> <number>
 //! ```
 //!
 //! `open` pushes the workspace's branch and opens a draft pull request,
@@ -52,6 +54,34 @@ fn main() {
         )
         .map(|detail| format!("{detail:#?}"))
         .ok_or_else(|| "no pull request".to_owned()),
+        // `workspace` is not used by these two; pass any directory.
+        "lists" => {
+            let lists = tempest_core::pr::review::fetch_lists(&tools);
+            let line = |name: &str, prs: &[tempest_core::pr::review::ListedPr]| {
+                let titles: Vec<String> = prs
+                    .iter()
+                    .take(3)
+                    .map(|pr| format!("{}/{}#{}", pr.owner, pr.repo, pr.number))
+                    .collect();
+                format!("{name}: {} ({})", prs.len(), titles.join(", "))
+            };
+            match lists.error {
+                Some(error) => Err(error),
+                None => Ok([
+                    line("authored", &lists.authored),
+                    line("needs my review", &lists.needs_my_review),
+                    line("needs team review", &lists.needs_team_review),
+                ]
+                .join("\n")),
+            }
+        }
+        "review" => {
+            let (owner, repo) =
+                args.get(2).and_then(|slug| slug.split_once('/')).unwrap_or(("", ""));
+            let number = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(0);
+            tempest_core::pr::review::fetch_detail(&tools, &[], owner, repo, number)
+                .map(|detail| format!("{detail:#?}"))
+        }
         other => Err(format!("unknown command {other}")),
     };
     match outcome {

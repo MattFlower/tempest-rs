@@ -4,6 +4,7 @@
 //! Everything here runs `git`, `jj` or `gh` and blocks.
 
 pub mod detail;
+pub mod review;
 
 use std::path::Path;
 

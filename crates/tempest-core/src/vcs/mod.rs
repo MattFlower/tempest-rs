@@ -156,6 +156,16 @@ impl Tool {
 
     /// Run to completion, whatever the exit status.
     pub(crate) fn output(&self, args: &[&str], cwd: &Path) -> Result<Output, VcsError> {
+        self.output_with_env(args, cwd, &[])
+    }
+
+    /// The same, with more in the tool's environment.
+    pub(crate) fn output_with_env(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        env: &[(&str, &str)],
+    ) -> Result<Output, VcsError> {
         let program = self
             .resolver
             .resolve(&self.binary, self.configured.as_deref())
@@ -164,6 +174,7 @@ impl Tool {
             .args(args)
             .current_dir(cwd)
             .env("PATH", self.resolver.search_path())
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .output()
             .map_err(|error| {

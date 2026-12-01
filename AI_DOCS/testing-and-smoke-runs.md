@@ -59,8 +59,17 @@ another Tempest on the same machine):
   puts it in front without the keyboard for the picture.
 - **Kill only the process you started**, by its pid. No `pkill` by name.
 - With herdr-core (no `TEMPEST_NO_DAEMON`), use the `tempest3-smoke`
-  session, and end with `tempest sessions stop --all` under the same
-  environment. A terminal that was never in front was never started.
+  session, and end with `HC_SESSION=tempest3-smoke hc server stop`: that
+  stops the scratch core and everything in it, and nothing else. A
+  terminal that was never in front was never started.
+- **Never run `tempest sessions stop` (or any `tempest` command that
+  starts or stops terminals) to clean up a smoke run.** You are probably
+  running in a Tempest tab yourself, among the user's own agents. Before
+  0.27.1 the `tempest` command line went to the core of the terminal it
+  ran in whatever `TEMPEST_HC_SESSION` said, and `sessions stop --all`
+  from an agent's tab stopped every one of the user's agents, the caller
+  included. It now goes by `TEMPEST_HC_SESSION` and spares its caller,
+  but an installed `tempest` may be older than that.
 - A restored session puts the last tab in front; start from a config
   directory without `session-state.json` to see the shell.
 

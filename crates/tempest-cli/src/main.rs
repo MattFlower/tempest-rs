@@ -11,8 +11,12 @@ use tempest_core::config::{PathResolver, Paths};
 use tempest_hc::HcClient;
 
 /// Reach the core that hosts Tempest's terminals: the one this terminal
-/// runs in, if it runs in one, else the session Tempest uses.
-fn connect_core() -> Result<HcClient, ControlError> {
+/// runs in, if it runs in one, unless a session or data directory named
+/// here says otherwise; else the session Tempest uses.
+///
+/// Returns whether the core is the caller's own, so that `HC_TERMINAL_ID`
+/// (an address in that core) is not taken to mean a terminal in another.
+fn connect_core() -> Result<(HcClient, bool), ControlError> {
     let unavailable = |error: tempest_hc::HcError| {
         ControlError::new(
             503,
@@ -20,9 +24,15 @@ fn connect_core() -> Result<HcClient, ControlError> {
             format!("Could not reach herdr-core: {error}"),
         )
     };
-    if let Some(socket) = std::env::var_os("HC_TERMINAL_SOCKET").filter(|socket| !socket.is_empty())
-    {
-        return HcClient::connect_socket(Path::new(&socket)).map_err(unavailable);
+    let terminal_socket = std::env::var_os("HC_TERMINAL_SOCKET")
+        .filter(|socket| !socket.is_empty())
+        .map(PathBuf::from);
+    let named = ["TEMPEST_HC_SESSION", "TEMPEST_CONFIG_DIR"]
+        .iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
+    let session = tempest_hc::session_name();
+    if let Some(socket) = own_core(terminal_socket.as_deref(), named.then_some(session.as_str())) {
+        return HcClient::connect_socket(socket).map(|hc| (hc, true)).map_err(unavailable);
     }
     let hc = PathResolver::default().resolve("hc", None).map_err(|_| {
         ControlError::new(
@@ -31,7 +41,28 @@ fn connect_core() -> Result<HcClient, ControlError> {
             "herdr-core (`hc`) is not installed, so there are no sessions to control.",
         )
     })?;
-    HcClient::connect(&tempest_hc::session_name(), &hc).map_err(unavailable)
+    HcClient::connect(&session, &hc).map(|hc| (hc, false)).map_err(unavailable)
+}
+
+/// The caller's own core, if that is the one to reach. A Tempest terminal
+/// names its session too, and the two agree; when they do not (a scratch
+/// session or data directory set for a test run, say), the session named
+/// wins, so that what is done there never reaches the terminals the caller
+/// itself is running among.
+fn own_core<'a>(
+    terminal_socket: Option<&'a Path>,
+    named_session: Option<&str>,
+) -> Option<&'a Path> {
+    let socket = terminal_socket?;
+    match named_session {
+        None => Some(socket),
+        Some(session) => (same_place(socket, &tempest_hc::socket_path(session))).then_some(socket),
+    }
+}
+
+fn same_place(a: &Path, b: &Path) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    real(a) == real(b)
 }
 
 /// `tempest-hook`, which is installed beside this program.
@@ -76,8 +107,13 @@ fn main() {
     let cwd =
         std::env::current_dir().map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default();
     let mut connect = || {
-        let caller = Caller::from_env(&|name| std::env::var(name).ok(), cwd.clone());
-        let mut control = Control::new(connect_core()?, Paths::from_env(), caller);
+        let (hc, own) = connect_core()?;
+        // The caller's own terminal is an address in its own core alone.
+        let caller = Caller::from_env(
+            &|name| std::env::var(name).ok().filter(|_| own || name != "HC_TERMINAL_ID"),
+            cwd.clone(),
+        );
+        let mut control = Control::new(hc, Paths::from_env(), caller);
         control.hook_binary = hook_binary();
         // Agents this launches run this same program as their MCP server.
         control.mcp_binary = std::env::current_exe().ok();
@@ -98,4 +134,22 @@ fn main() {
     let mut io = Io { out: &mut stdout.lock(), err: &mut stderr.lock(), stdin: &mut stdin.lock() };
     let code = cli::run(&args, &mut io, &mut connect);
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_terminal_core_is_used_unless_another_session_is_named() {
+        let own = tempest_hc::socket_path("tempest");
+        // Nothing named: the core the terminal runs in.
+        assert_eq!(own_core(Some(&own), None), Some(own.as_path()));
+        // Named, and the same: still that core.
+        assert_eq!(own_core(Some(&own), Some("tempest")), Some(own.as_path()));
+        // Named, and another: not this terminal's core.
+        assert_eq!(own_core(Some(&own), Some("tempest3-smoke")), None);
+        // Not in a terminal at all.
+        assert_eq!(own_core(None, Some("tempest")), None);
+    }
 }

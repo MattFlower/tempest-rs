@@ -15,6 +15,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- `tempest sessions stop --all` run inside a Tempest terminal no longer stops the terminal it was run from, and the `tempest` command line goes to the herdr-core session `TEMPEST_HC_SESSION` names even inside a Tempest terminal. Before, a command meant for another session (a test run's, say) stopped the agents in the one it was run from.
+
 ### Changed
 
 ### Removed

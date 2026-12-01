@@ -373,3 +373,30 @@ fn what_cannot_be_observed_is_refused_up_front() {
     assert_eq!(code(shell.launch(nowhere).unwrap_err()), "workspace_not_found");
     let _ = Path::new("/");
 }
+
+#[test]
+fn stopping_everything_spares_the_terminal_that_asked() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let mut shell = scratch.control(None);
+    launch(&mut shell, AgentKind::Claude, None);
+    launch(&mut shell, AgentKind::Codex, None);
+    let before = shell.sessions().unwrap();
+    assert_eq!(before.len(), 2);
+
+    // Run from inside the first of them, as an agent running
+    // `tempest sessions stop --all` would be.
+    let caller = Caller {
+        agent_id: None,
+        workspace_path: None,
+        cwd: scratch.repo(),
+        hc_terminal: Some(before[0].address.clone()),
+    };
+    let client = HcClient::connect_socket(&scratch.socket).unwrap();
+    let inside = Control::new(client, Paths::new(scratch.dir.path().join("data")), caller);
+    assert_eq!(inside.stop_all_sessions().unwrap(), (1, 0));
+    let left: Vec<_> = shell.sessions().unwrap().into_iter().map(|t| t.address).collect();
+    assert_eq!(left, [before[0].address.clone()]);
+}

@@ -40,6 +40,13 @@ Every terminal is started with `TEMPEST_CONFIG_DIR` and
 `TEMPEST_HC_SESSION` in its environment, so the `tempest` command line run
 inside it finds the same data and the same terminals.
 
+The command line connects to the core of the terminal it runs in
+(`HC_TERMINAL_SOCKET`) only when that is the session it would pick anyway,
+or when neither `TEMPEST_HC_SESSION` nor `TEMPEST_CONFIG_DIR` is set (a
+terminal on an SSH host, where those are not given). So a scratch session
+named for a test run, from inside a Tempest tab, is that session and not
+the tab's. `sessions stop --all` never stops the terminal it was run from.
+
 ## Labels
 
 `crates/tempest-hc/src/labels.rs` is the list. They are what Tempest knows

@@ -979,10 +979,16 @@ impl Control {
         }
     }
 
-    /// Stop every terminal of Tempest's. Returns how many were stopped and
-    /// how many could not be.
+    /// Stop every terminal of Tempest's but the caller's own, which would
+    /// otherwise be stopped part way through. Returns how many were stopped
+    /// and how many could not be.
     pub fn stop_all_sessions(&self) -> Result<(usize, usize), ControlError> {
-        let sessions = self.sessions()?;
+        let caller = self.caller.hc_terminal.as_deref();
+        let sessions: Vec<_> = self
+            .sessions()?
+            .into_iter()
+            .filter(|terminal| Some(terminal.address.as_str()) != caller)
+            .collect();
         let stopped =
             sessions.iter().filter(|terminal| self.hc.kill(&terminal.address).is_ok()).count();
         Ok((stopped, sessions.len() - stopped))

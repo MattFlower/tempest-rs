@@ -20,6 +20,7 @@ impl AppView {
             jj_list_width: self.jj_list_width,
             ai_panel_ratio: self.ai_panel_ratio,
             core_install_declined: self.core_install_declined,
+            skipped_update: self.updates.skipped.clone(),
         }
     }
 
@@ -38,6 +39,7 @@ impl AppView {
         self.jj_list_width = layout.jj_list_width.filter(|width| width.is_finite());
         self.ai_panel_ratio = layout.ai_panel_ratio.filter(|ratio| ratio.is_finite());
         self.core_install_declined = layout.core_install_declined;
+        self.updates.skipped = layout.skipped_update;
         self.saved_layout = self.layout();
     }
 

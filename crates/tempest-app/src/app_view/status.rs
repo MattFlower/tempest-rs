@@ -213,6 +213,7 @@ impl AppView {
         }
         bar = bar.child(div().flex_1());
 
+        bar = bar.children(self.render_update_pill(cx));
         bar = bar.children(self.render_lsp_pill());
         bar = bar.children(self.render_subscription_pills(cx));
 

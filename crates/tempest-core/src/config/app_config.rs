@@ -221,6 +221,14 @@ pub struct AppConfig {
     pub performance_logging: Option<PerformanceLoggingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notifications: Option<NotificationsConfig>,
+    /// Whether a released build looks for a newer release in the
+    /// background. Not in tempest2, which had no updater. On unless `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_for_updates: Option<bool>,
+    /// Whether an update found in the background is downloaded and put in
+    /// place when Tempest quits, without asking. Off unless `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_updates_on_quit: Option<bool>,
     /// Top-level keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -257,6 +265,8 @@ impl Default for AppConfig {
             editor_save_actions: None,
             performance_logging: None,
             notifications: None,
+            check_for_updates: None,
+            install_updates_on_quit: None,
             unknown: Map::new(),
         }
     }
@@ -292,6 +302,8 @@ const KNOWN_KEYS: &[&str] = &[
     "editorSaveActions",
     "performanceLogging",
     "notifications",
+    "checkForUpdates",
+    "installUpdatesOnQuit",
 ];
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -480,6 +492,8 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.performance_logging =
         section(raw, "performanceLogging").and_then(normalize_performance_logging);
     config.notifications = section(raw, "notifications").and_then(normalize_notifications);
+    config.check_for_updates = boolean(raw, "checkForUpdates");
+    config.install_updates_on_quit = boolean(raw, "installUpdatesOnQuit");
 
     config.unknown = raw
         .iter()

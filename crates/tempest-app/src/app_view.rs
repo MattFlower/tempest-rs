@@ -27,6 +27,7 @@ mod settings;
 mod status;
 #[cfg(test)]
 mod test_support;
+mod updates;
 mod vcs;
 
 use std::cell::RefCell;
@@ -116,6 +117,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "clone-repo",
     "add-host",
     "install-herdr-core",
+    "check-for-updates",
     "dashboard-view",
     "terminal-view",
     "open-plan",
@@ -426,6 +428,8 @@ pub struct AppView {
     machines: Vec<tempest_hc::Machine>,
     /// The offer to install herdr-core was turned down.
     core_install_declined: bool,
+    /// Where the updater stands: what it found, downloaded or will install.
+    updates: updates::Updates,
     /// The folders on those machines that are workspaces here.
     host_folders: tempest_core::hosts::HostFolders,
     /// The directories that were open in each workspace's file tree when
@@ -607,6 +611,7 @@ impl AppView {
             ai_panel_ratio: None,
             machines: Vec::new(),
             core_install_declined: false,
+            updates: updates::Updates::default(),
             host_folders: Default::default(),
             remembered_directories: BTreeMap::new(),
             tree_focus: cx.focus_handle(),
@@ -670,6 +675,7 @@ impl AppView {
             self.watch_subscriptions(cx);
             self.offer_onboarding(window, cx);
             self.watch_machines(cx);
+            self.watch_for_updates(cx);
             // Said where it is seen, not only in a log: without it a quit
             // ends what the user may expect to find running.
             let wanted = !std::env::var("TEMPEST_NO_DAEMON").is_ok_and(|value| value == "1");
@@ -797,7 +803,19 @@ impl AppView {
             let scrollback = this.scrollback_job(cx);
             // With "keep", hosted terminals simply run on in herdr-core.
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
+            // An update agreed to is put in place once this process has
+            // ended, by a script that waits for it.
+            let swap = this.updates.swap_on_quit();
             cx.background_executor().spawn(async move {
+                if let Some(swap) = swap {
+                    let dir = tempest_core::update::updates_dir();
+                    let started = std::fs::create_dir_all(&dir).and_then(|()| {
+                        tempest_core::update::spawn_swap(&swap, &dir.join("update.log"))
+                    });
+                    if let Err(error) = started {
+                        eprintln!("could not start the update: {error}");
+                    }
+                }
                 // Quitting is given a fraction of a second, which is not
                 // enough for a server to say goodbye in: they are ended,
                 // at once and whatever else is slow.
@@ -1830,6 +1848,7 @@ impl AppView {
             "clone-repo" => self.open_clone_repo(window, cx),
             "add-host" => self.open_add_host(window, cx),
             "install-herdr-core" => self.ask_core_install(window, cx),
+            "check-for-updates" => self.check_for_updates_now(window, cx),
             // Code Review is a tab here, not a mode of the window: the
             // key that toggled the mode brings the tab to the front.
             "dashboard-view" => {

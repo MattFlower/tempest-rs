@@ -50,6 +50,8 @@ cargo fmt --all && cargo clippy --workspace --all-targets
 # TEMPEST_EDITOR_SHOW=references|rename|symbols|signature with TEMPEST_OPEN_FILE=path:line does that in the editor once its language server is ready ("@7" puts the cursor at that column first, "+4" waits four more seconds)
 # TEMPEST_BROWSER_SCRIPT=script runs it in the open browser pages after 3 s; TEMPEST_BROWSER_KEYS="cmd-= cmd-f" presses those keys in the page in front
 # TEMPEST_DOWNLOADS_DIR=dir saves browser downloads there instead of ~/Downloads (always set it in a smoke run)
+# TEMPEST_UPDATE_FEED=address (file:// works) is where a released build looks for its latest release; `cargo run -p tempest-core --example update_check -- DIR` checks, downloads and verifies the latest into DIR
+# packaging/install.sh is the curl installer (served as gotempest.net/install.sh); try it with TEMPEST_INSTALL_DIR and TEMPEST_BIN_DIR in a scratch folder, never on /Applications
 # TEMPEST_RUN_COMMANDS=vcs-view with TEMPEST_VCS_SELECT=path, TEMPEST_VCS_SPLIT=1 or TEMPEST_VCS_SCOPE=commit|trunk sets up the Git view
 ```
 

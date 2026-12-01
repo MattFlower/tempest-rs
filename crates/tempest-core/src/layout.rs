@@ -28,6 +28,9 @@ pub struct Layout {
     /// The offer to install herdr-core was turned down: it is not made
     /// again at launch.
     pub core_install_declined: bool,
+    /// The release the user chose to skip: it is not offered again,
+    /// though a later one is.
+    pub skipped_update: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -86,6 +89,7 @@ mod tests {
             jj_list_width: None,
             ai_panel_ratio: Some(0.25),
             core_install_declined: true,
+            skipped_update: Some("0.28.0".to_owned()),
         };
         std::fs::write(&file, serde_json::to_string(&layout).unwrap()).unwrap();
         assert_eq!(Layout::load_from(&file), layout);

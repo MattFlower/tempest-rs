@@ -31,6 +31,7 @@ pub mod session_state;
 pub mod subscription;
 pub mod time;
 pub mod types;
+pub mod update;
 pub mod url_utils;
 pub mod usage;
 pub mod vcs;

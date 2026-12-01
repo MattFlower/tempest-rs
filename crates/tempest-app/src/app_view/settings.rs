@@ -512,6 +512,36 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
                 )
                 .description("Agents carry on, and are there when Tempest is opened again."),
             ),
+        )
+        .group(
+            SettingGroup::new()
+                .title("Updates")
+                .item(
+                    SettingItem::new(
+                        "Check for updates automatically",
+                        switch(
+                            view,
+                            |config| config.check_for_updates != Some(false),
+                            |config, on| config.check_for_updates = (!on).then_some(false),
+                        ),
+                    )
+                    .description(
+                        "A new release is shown in the status bar. Homebrew installs are updated with brew; development builds never update.",
+                    ),
+                )
+                .item(
+                    SettingItem::new(
+                        "Install updates when Tempest quits",
+                        switch(
+                            view,
+                            |config| config.install_updates_on_quit == Some(true),
+                            |config, on| config.install_updates_on_quit = on.then_some(true),
+                        ),
+                    )
+                    .description(
+                        "Download a new release when it is found and put it in place on quit, without asking each time.",
+                    ),
+                ),
         );
 
     let editor = SettingPage::new("Editor")

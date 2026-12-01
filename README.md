@@ -14,12 +14,43 @@ window. That works on your own machine or on any machine you can ssh to.
 ## Install
 
 ```sh
+curl -fsSL https://gotempest.net/install.sh | sh
+```
+
+The [install script](packaging/install.sh) downloads `Tempest.zip` from the
+latest release and checks it before installing anything: its SHA-256 against
+the release's `SHA256SUMS`, its code signature (it must be signed by Tempest's
+Developer ID team, `24P9P34MKT`), and Gatekeeper's assessment, which requires
+Apple's notarisation. It puts `Tempest.app` in `/Applications`, or in
+`~/Applications` if `/Applications` isn't writable, and never uses sudo. It
+links the `tempest` command line into `~/.local/bin`, leaving alone anything
+there that isn't Tempest's. Run it again to reinstall or update; it asks before
+quitting a running Tempest. `TEMPEST_VERSION`, `TEMPEST_INSTALL_DIR`,
+`TEMPEST_BIN_DIR` and `TEMPEST_NO_CLI=1` change what it does; the script's
+header lists them all.
+
+Or with Homebrew:
+
+```sh
 brew tap MattFlower/recipes
 brew install --cask tempest
 ```
 
 Or download `Tempest.dmg` from the [latest release](https://github.com/MattFlower/tempest-rs/releases/latest).
 It runs on macOS 13 or later on Apple silicon, and it is signed and notarised.
+
+### Updates
+
+Tempest looks for a new release in the background a minute after it opens and
+every six hours after that. When there is one, the status bar says so. Click it,
+or run **Check for Updates…** from the command palette or the Tempest menu, to
+install it. The update is downloaded and checked in the same three ways as the
+install script, and it replaces the app after Tempest quits. Tempest asks
+first, every time, unless you turn on **Install updates when Tempest quits** in
+Settings → General. **Check for updates automatically**, on the same page,
+turns the background checks off. A copy installed with Homebrew isn't replaced:
+Tempest tells you to run `brew upgrade --cask tempest`. Development builds
+never update themselves.
 
 Tempest keeps your terminals in [herdr-core](https://herdr.dev). If herdr-core
 isn't installed, Tempest offers to install it the first time it opens.

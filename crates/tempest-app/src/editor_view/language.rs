@@ -21,7 +21,7 @@ use tempest_lsp::features::{self, Place, Symbol};
 use super::{Content, EditorView, EditorViewEvent, read};
 use crate::lsp::uri_path;
 use crate::theme;
-use crate::workspace_edit::{self, FileChange, word_at};
+use crate::workspace_edit::{self, Failed, FileChange, Located, word_at};
 
 /// The editors that are open, so that a change to several files can be
 /// made in those that are and on disk for the rest.
@@ -175,6 +175,25 @@ pub(super) struct RenameAsk {
     _events: Subscription,
 }
 
+/// How the open editors stood when a server was asked for a change. Its
+/// answer names places in those texts, so it is made only where they
+/// still stand so: in every file it reaches, not just the one asked from.
+pub(super) struct Asked {
+    /// The workspace of the editor that asked. Nothing outside it is changed.
+    workspace: PathBuf,
+    editors: Vec<AskedEditor>,
+}
+
+struct AskedEditor {
+    editor: WeakEntity<EditorView>,
+    /// Where its file really is, links followed.
+    path: PathBuf,
+    text: String,
+    /// The version of that text its server had been told, if its server
+    /// is the one that was asked.
+    version: Option<i64>,
+}
+
 /// An open file a change reaches: the editors on it, and what they hold.
 struct OpenTarget {
     path: PathBuf,
@@ -194,6 +213,108 @@ fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
+/// What is said of a rename that was not made; and, if files it had
+/// already changed could not be put back, exactly which.
+fn not_renamed(failed: &Failed, workspace: &str) -> String {
+    if failed.left_changed.is_empty() {
+        return format!("Not renamed: {}.", failed.why);
+    }
+    let left: Vec<String> = failed
+        .left_changed
+        .iter()
+        .map(|path| shown_path(&path.to_string_lossy(), workspace))
+        .collect();
+    format!(
+        "Renamed only in part: {}. Already changed on disk, and not put back: {}.",
+        failed.why,
+        left.join(", ")
+    )
+}
+
+fn gone() -> String {
+    "the editor was closed".to_owned()
+}
+
+/// The files a change reaches: those that are open, and those to be
+/// changed on disk, each with its edits.
+type Reached = (Vec<OpenTarget>, Vec<(PathBuf, Value)>);
+
+/// Which of the files a change reaches are open, and which are only on
+/// disk. Refused unless every open one is as it was when the server was
+/// asked: the same editors on it, with the same text, of which the server
+/// has been told nothing since.
+fn open_and_on_disk(
+    own: &WeakEntity<EditorView>,
+    located: Vec<Located>,
+    asked: &Asked,
+    cx: &App,
+) -> Result<Reached, String> {
+    let own = own.upgrade().ok_or_else(gone)?;
+    let server = own.read(cx).sync.as_ref().and_then(|sync| sync.server_id());
+    let editors = open_editors(cx);
+    let (mut open, mut disk) = (Vec::new(), Vec::new());
+    for Located { path, edits, versions } in located {
+        let name = file_name(&path);
+        let was_open: Vec<&AskedEditor> =
+            asked.editors.iter().filter(|was| was.path == path).collect();
+        let on_file: Vec<Entity<EditorView>> = editors
+            .iter()
+            .filter(|editor| {
+                let view = editor.read(cx);
+                matches!(view.content, Content::Ready(_)) && view.canonical.as_ref() == Some(&path)
+            })
+            .cloned()
+            .collect();
+        // Closed since: the server answered for the text it had, which
+        // may never have reached the disk.
+        let still_open = |was: &&AskedEditor| {
+            on_file.iter().any(|editor| editor.entity_id() == was.editor.entity_id())
+        };
+        if !was_open.iter().all(still_open) {
+            return Err(format!("{name} was closed meanwhile"));
+        }
+        if on_file.is_empty() {
+            disk.push((path, edits));
+            continue;
+        }
+        let changed = || format!("{name} was changed meanwhile");
+        for editor in &on_file {
+            let view = editor.read(cx);
+            // Opened since the server was asked, or typed in: the places
+            // are in another text than this.
+            let was = was_open
+                .iter()
+                .find(|was| was.editor.entity_id() == editor.entity_id())
+                .ok_or_else(changed)?;
+            let same = match &view.content {
+                Content::Ready(state) => state.read(cx).value().as_ref() == was.text,
+                _ => false,
+            };
+            // Told of another text since, even one that has been typed
+            // back: the server may have answered for that one.
+            let told = view.sync.as_ref().and_then(|sync| sync.told_version());
+            if !same || (was.version.is_some() && told != was.version) {
+                return Err(changed());
+            }
+            if view.dirty && view.sync.as_ref().and_then(|sync| sync.server_id()) != server {
+                // Its server knows the file only as it is on disk.
+                return Err(format!("{name} has unsaved changes the language server has not seen"));
+            }
+        }
+        let text = was_open[0].text.clone();
+        if was_open.iter().any(|was| was.text != text) {
+            return Err(format!("{name} is open twice, with different text"));
+        }
+        // The server's own word on what its edits are of, where it gives it.
+        let known: Vec<i64> = was_open.iter().filter_map(|was| was.version).collect();
+        if !known.is_empty() && versions.iter().any(|version| !known.contains(version)) {
+            return Err(format!("{name} is not at the version the language server answered for"));
+        }
+        open.push(OpenTarget { path, editors: on_file, text, edits });
+    }
+    Ok((open, disk))
+}
+
 /// Make a workspace edit in every file it names, or in none: in the
 /// editors of those that are open, and on disk for the rest. Returns how
 /// many places were changed, in how many files, and how many of those
@@ -201,84 +322,28 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 async fn make_workspace_edit(
     own: WeakEntity<EditorView>,
     edit: Value,
-    asked_about: String,
+    asked: Asked,
     cx: &mut AsyncWindowContext,
-) -> Result<(usize, usize, usize), String> {
+) -> Result<(usize, usize, usize), Failed> {
     let documents = features::workspace_edit(&edit)?;
     let places =
         documents.iter().map(|document| document.edits.as_array().map_or(0, Vec::len)).sum();
 
-    // Where each document really is, links followed.
-    let located = cx
+    // Where each document really is, links followed: inside the
+    // workspace, or nothing is done. Two that are one file become one.
+    let workspace = asked.workspace.clone();
+    let (root, located) = cx
         .background_executor()
         .spawn(async move {
-            documents
-                .into_iter()
-                .map(|document| {
-                    let path = uri_path(&document.uri)
-                        .ok_or_else(|| format!("{} is not a file", document.uri))?;
-                    let real = std::fs::canonicalize(&path)
-                        .map_err(|_| format!("{} is not there", file_name(Path::new(&path))))?;
-                    Ok((real, document.edits))
-                })
-                .collect::<Result<Vec<(PathBuf, Value)>, String>>()
+            let root = workspace_edit::root_of(&workspace)?;
+            let located = workspace_edit::locate(documents, &root)?;
+            Ok::<_, String>((root, located))
         })
         .await?;
 
     // Which of them are open, and whether they are as the server knows them.
-    let gone = || "the editor was closed".to_owned();
-    let (open, disk) = cx
-        .update(|_, cx| {
-            let own = own.upgrade().ok_or_else(gone)?;
-            let server = own.read(cx).sync.as_ref().and_then(|sync| sync.server_id());
-            let editors = open_editors(cx);
-            let (mut open, mut disk) = (Vec::new(), Vec::new());
-            for (path, edits) in located {
-                let mut on_it = editors.iter().filter_map(|editor| {
-                    let view = editor.read(cx);
-                    match &view.content {
-                        Content::Ready(state) if view.canonical.as_ref() == Some(&path) => {
-                            Some((editor, state.read(cx).value().to_string()))
-                        }
-                        _ => None,
-                    }
-                });
-                let Some((first, text)) = on_it.next() else {
-                    disk.push((path, edits));
-                    continue;
-                };
-                let mut on_file = vec![first.clone()];
-                for (editor, other) in on_it {
-                    if other != text {
-                        return Err(format!(
-                            "{} is open twice, with different text",
-                            file_name(&path)
-                        ));
-                    }
-                    on_file.push(editor.clone());
-                }
-                for editor in &on_file {
-                    let view = editor.read(cx);
-                    if *editor == own {
-                        // The places are in the text the server was asked about.
-                        if text != asked_about {
-                            return Err("the text was changed meanwhile".to_owned());
-                        }
-                    } else if view.dirty
-                        && view.sync.as_ref().and_then(|sync| sync.server_id()) != server
-                    {
-                        // Its server knows the file only as it is on disk.
-                        return Err(format!(
-                            "{} has unsaved changes the language server has not seen",
-                            file_name(&path)
-                        ));
-                    }
-                }
-                open.push(OpenTarget { path, editors: on_file, text, edits });
-            }
-            Ok((open, disk))
-        })
-        .map_err(|_| gone())??;
+    let (open, disk) =
+        cx.update(|_, cx| open_and_on_disk(&own, located, &asked, cx)).map_err(|_| gone())??;
 
     // Every new text is worked out before anything is changed; then the
     // files no editor has open are written.
@@ -286,6 +351,7 @@ async fn make_workspace_edit(
         .iter()
         .map(|target| (target.path.clone(), target.text.clone(), target.edits.clone()))
         .collect();
+    let within = root.clone();
     let (afters, written): (Vec<String>, Vec<FileChange>) = cx
         .background_executor()
         .spawn(async move {
@@ -294,8 +360,8 @@ async fn make_workspace_edit(
                 .map(|(path, text, edits)| workspace_edit::edited(path, text, edits))
                 .collect::<Result<Vec<String>, String>>()?;
             let changes = workspace_edit::plan(&disk)?;
-            workspace_edit::write(&changes)?;
-            Ok::<_, String>((afters, changes))
+            workspace_edit::write(&changes, &within)?;
+            Ok::<_, Failed>((afters, changes))
         })
         .await?;
 
@@ -322,8 +388,13 @@ async fn make_workspace_edit(
     match done {
         Ok(Ok(())) => Ok((places, files.0, files.1)),
         failed => {
-            cx.background_executor().spawn(async move { workspace_edit::restore(&written) }).await;
-            Err(failed.map_or_else(|_| gone(), |inner| inner.unwrap_err()))
+            let why = failed.map_or_else(|_| gone(), |inner| inner.unwrap_err());
+            // Any that cannot be put back is said, not passed over.
+            let left_changed = cx
+                .background_executor()
+                .spawn(async move { workspace_edit::restore(&written, &root) })
+                .await;
+            Err(Failed { why, left_changed })
         }
     }
 }
@@ -351,6 +422,35 @@ impl EditorView {
             Some(_) => return true,
         }
         false
+    }
+
+    /// How the open editors stand now, for a change about to be asked of
+    /// this one's server; `None` if it has none. To be noted once every
+    /// server has been told of its editors' texts.
+    fn asked_now(&self, cx: &Context<Self>) -> Option<Asked> {
+        let sync = self.sync.as_ref()?;
+        let server = sync.server_id();
+        let own = cx.entity();
+        let mut editors = Vec::new();
+        for editor in open_editors(cx) {
+            // This one is being changed, and cannot be read as the others are.
+            let view = if editor == own { self } else { editor.read(cx) };
+            let (Content::Ready(state), Some(path)) = (&view.content, &view.canonical) else {
+                continue;
+            };
+            let version = view
+                .sync
+                .as_ref()
+                .filter(|sync| sync.server_id() == server)
+                .and_then(|sync| sync.told_version());
+            editors.push(AskedEditor {
+                editor: editor.downgrade(),
+                path: path.clone(),
+                text: state.read(cx).value().to_string(),
+                version,
+            });
+        }
+        Some(Asked { workspace: PathBuf::from(sync.workspace_path()), editors })
     }
 
     /// The text and the cursor's byte in it.
@@ -736,11 +836,16 @@ impl EditorView {
         }
         let extra = json!({ "newName": new });
         let answer = sync.ask_at("textDocument/rename", &asked.text, asked.offset, extra, cx);
-        let (old, text) = (asked.old, asked.text);
+        // Now that every server has been told: how the editors stand,
+        // which is what the answer will be about.
+        let Some(stand) = self.asked_now(cx) else {
+            return;
+        };
+        let (old, workspace) = (asked.old, sync.workspace_path().to_owned());
         cx.spawn_in(window, async move |this, cx| {
             let outcome = match answer.await {
-                Err(error) => Err(error.to_string()),
-                Ok(edit) => make_workspace_edit(this.clone(), edit, text, cx).await,
+                Err(error) => Err(Failed::from(error.to_string())),
+                Ok(edit) => make_workspace_edit(this.clone(), edit, stand, cx).await,
             };
             let _ = this.update(cx, |this, cx| match outcome {
                 Ok((0, ..)) => this.say("The language server found nothing to rename.", cx),
@@ -755,9 +860,9 @@ impl EditorView {
                     }
                     this.say(said + ".", cx)
                 }
-                Err(why) => {
+                Err(failed) => {
                     this.said = None;
-                    this.notice = Some(format!("Not renamed: {why}."));
+                    this.notice = Some(not_renamed(&failed, &workspace));
                     cx.notify();
                 }
             });
@@ -1134,6 +1239,24 @@ mod tests {
         assert_eq!(rows[0].target, Target::Here { line: 1, character: 4 });
         assert_eq!(rows[1].target, Target::File { path: "/ws/app/src/b.rs".into(), line: 1 });
         assert_eq!(asked.len(), 3, "each file is read once");
+    }
+
+    #[test]
+    fn a_rename_that_left_files_changed_says_which() {
+        let whole = Failed::from("b.txt was changed on disk meanwhile".to_owned());
+        assert_eq!(
+            not_renamed(&whole, "/ws/app"),
+            "Not renamed: b.txt was changed on disk meanwhile."
+        );
+        let part = Failed {
+            why: "c.txt could not be written: the disk is full".to_owned(),
+            left_changed: vec!["/ws/app/src/a.txt".into(), "/ws/app/b.txt".into()],
+        };
+        assert_eq!(
+            not_renamed(&part, "/ws/app"),
+            "Renamed only in part: c.txt could not be written: the disk is full. \
+             Already changed on disk, and not put back: src/a.txt, b.txt."
+        );
     }
 
     #[test]

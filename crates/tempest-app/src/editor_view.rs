@@ -157,15 +157,42 @@ enum SaveError {
 
 /// Write a file's new contents where the file really is: through a link
 /// to what it points at, and with the permissions it had (a script stays
-/// one that can be run).
+/// one that can be run). A file the user may not write is not replaced.
 pub(crate) fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let Ok(metadata) = std::fs::metadata(&target) else {
         // A new file: as any other is made.
         return write_atomic(&target, bytes);
     };
+    replace(&target, &metadata, bytes)
+}
+
+/// Give new contents to a file that is there, at exactly this path: no
+/// link is followed. For a path that was looked at (found to be inside
+/// a workspace, say) and must be the one written, whatever has been put
+/// in its place since.
+pub(crate) fn replace_file(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(target)?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("it is not a file any more"));
+    }
+    replace(target, &metadata, bytes)
+}
+
+fn replace(
+    target: &std::path::Path,
+    metadata: &std::fs::Metadata,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    // Moving a new file over it needs only the folder's leave, and would
+    // replace a file the user may not write (read-only, or closed to them
+    // by an access list). Writing it where it is would fail; so does this.
+    // Opening it changes nothing of it.
+    if metadata.is_file() {
+        std::fs::OpenOptions::new().write(true).open(target)?;
+    }
     // Written beside the file and moved over it, so that no one reads
     // half of it. The copy is never more open than the file was: it is
     // made readable by its owner alone, and given the file's own
@@ -194,7 +221,7 @@ pub(crate) fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> std::io::R
         let mode = metadata.permissions().mode() & 0o7777;
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
-        std::fs::rename(&beside, &target)
+        std::fs::rename(&beside, target)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&beside);
@@ -1175,6 +1202,36 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
         // What is not a file is not read.
         assert!(read(&dir.path().to_path_buf()).is_err());
+    }
+
+    #[test]
+    fn a_file_the_user_may_not_write_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (locked, link) = (dir.path().join("locked.txt"), dir.path().join("link.txt"));
+        std::fs::write(&locked, "old\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::os::unix::fs::symlink(&locked, &link).unwrap();
+        // Its folder can be written, so a new file could be moved over
+        // it; a save fails all the same, as writing the file itself would.
+        for path in [&locked, &link] {
+            let error = write_in_place(path, b"new\n").unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        let error = replace_file(&locked, b"new\n").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_to_string(&locked).unwrap(), "old\n");
+        assert_eq!(locked.metadata().unwrap().permissions().mode() & 0o777, 0o444);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "nothing left beside it");
+        // Made writable, it is saved, and is the same kind of file after.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_in_place(&link, b"new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&locked).unwrap(), "new\n");
+        assert_eq!(locked.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+        // At exactly a path, a link is not written through.
+        assert!(replace_file(&link, b"newer\n").is_err());
+        assert!(replace_file(&dir.path().join("missing.txt"), b"x").is_err());
+        assert_eq!(std::fs::read_to_string(&locked).unwrap(), "new\n");
     }
 
     #[test]

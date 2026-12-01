@@ -358,3 +358,237 @@ fn a_rename_reaches_open_editors_and_files_on_disk(cx: &mut TestAppContext) {
     assert_eq!(text_of(&behind, cx), "fresh two\n");
     assert_eq!(served.on_disk("c.txt"), "fresh three\n");
 }
+
+/// Rename the name at a byte of the text, by the keys, and return what is
+/// said of it: that it was done, or why it was not.
+fn rename_by_keys(
+    view: &Entity<EditorView>,
+    at: usize,
+    new: &str,
+    cx: &mut VisualTestContext,
+) -> (Option<String>, Option<String>) {
+    view.update(cx, |view, _| (view.said, view.notice) = (None, None));
+    cursor_to(view, at, cx);
+    cx.simulate_keystrokes("f2");
+    eventually(cx, "the new name is asked for", |cx| {
+        view.read_with(cx, |view, _| view.rename.is_some())
+    });
+    cx.simulate_input(new);
+    cx.simulate_keystrokes("enter");
+    eventually(cx, "the rename is done or refused", |cx| {
+        view.read_with(cx, |view, _| view.said.is_some() || view.notice.is_some())
+    });
+    view.read_with(cx, |view, _| (view.said.clone(), view.notice.clone()))
+}
+
+#[gpui_kit::test]
+fn a_rename_goes_by_the_servers_versions_and_stays_in_the_workspace(cx: &mut TestAppContext) {
+    let Some(served) = served() else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let (view, cx) = served.window(cx, "a.txt", "old - one\n");
+    let open = served.file("b.txt", "old two\n");
+    served.file("c.txt", "old three\n");
+    let behind = served.behind(cx, &open, true);
+
+    // The server says which version of each open document its edits are
+    // of. One that is not the version it was last told: nothing is done.
+    let (said, notice) = rename_by_keys(&view, 1, "outdated", cx);
+    assert_eq!(
+        (said, notice.as_deref()),
+        (None, Some("Not renamed: a.txt is not at the version the language server answered for."))
+    );
+    assert_eq!(text_of(&view, cx), "old - one\n");
+    assert_eq!(text_of(&behind, cx), "old two\n");
+    assert_eq!(served.on_disk("c.txt"), "old three\n");
+
+    // The versions it was told (and none for the file that is not open).
+    let (said, notice) = rename_by_keys(&view, 1, "versioned", cx);
+    assert_eq!(
+        (said.as_deref(), notice),
+        (Some("Renamed old to versioned: 3 places in 3 files, 1 of them changed on disk."), None)
+    );
+    assert_eq!(text_of(&view, cx), "versioned - one\n");
+    assert_eq!(text_of(&behind, cx), "versioned two\n");
+    assert_eq!(served.on_disk("c.txt"), "versioned three\n");
+
+    // A link in the workspace to a file of another checkout: the server
+    // follows it, and names the file by the link. All of it is refused.
+    let sibling = served.root.parent().unwrap().join("sibling");
+    std::fs::create_dir(&sibling).unwrap();
+    let theirs = sibling.join("theirs.txt");
+    std::fs::write(&theirs, "versioned, but theirs\n").unwrap();
+    let link = served.root.join("link.txt");
+    std::os::unix::fs::symlink(&theirs, &link).unwrap();
+    let (said, notice) = rename_by_keys(&view, 1, "reached", cx);
+    assert_eq!(
+        (said, notice),
+        (
+            None,
+            Some(format!(
+                "Not renamed: {} leads to {}, outside the workspace.",
+                link.display(),
+                theirs.display()
+            ))
+        )
+    );
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "versioned, but theirs\n");
+    assert_eq!(text_of(&view, cx), "versioned - one\n");
+    assert_eq!(text_of(&behind, cx), "versioned two\n");
+    assert_eq!(served.on_disk("c.txt"), "versioned three\n");
+}
+
+/// A server's answer to a rename: `new` put for the first three columns
+/// of a line of each of these files of the workspace, or of anywhere.
+fn answer(served: &Served, places: &[(&str, u64)]) -> serde_json::Value {
+    use serde_json::json;
+    let mut changes = serde_json::Map::new();
+    for (name, line) in places {
+        let uri = crate::lsp::file_uri(&served.root.join(name).to_string_lossy());
+        let edits = changes.entry(uri).or_insert_with(|| json!([]));
+        edits.as_array_mut().unwrap().push(json!({
+            "range": {
+                "start": { "line": line, "character": 0 },
+                "end": { "line": line, "character": 3 },
+            },
+            "newText": "new",
+        }));
+    }
+    json!({ "changes": changes })
+}
+
+/// How the editors stand now: what a server asked now would answer for.
+fn stand(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> super::Asked {
+    view.update(cx, |view, cx| view.asked_now(cx)).unwrap()
+}
+
+/// Make a server's answer, asked for when the editors stood as `asked`.
+fn make(
+    view: &Entity<EditorView>,
+    edit: serde_json::Value,
+    asked: super::Asked,
+    cx: &mut VisualTestContext,
+) -> Result<(usize, usize, usize), crate::workspace_edit::Failed> {
+    let outcome = Rc::new(RefCell::new(None));
+    let (own, out) = (view.downgrade(), outcome.clone());
+    cx.update(|window, cx| {
+        window
+            .spawn(cx, async move |cx| {
+                let made = super::make_workspace_edit(own, edit, asked, cx).await;
+                *out.borrow_mut() = Some(made);
+            })
+            .detach()
+    });
+    eventually(cx, "the change is made or refused", |_| outcome.borrow().is_some());
+    outcome.take().unwrap()
+}
+
+/// Tell the editor's server of its text now, not a moment later.
+fn tell_server(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| {
+        if let (Some(sync), Content::Ready(state)) = (&view.sync, &view.content) {
+            sync.flush(&state.read(cx).value());
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn an_answer_is_made_only_where_every_file_is_as_the_server_knew_it(cx: &mut TestAppContext) {
+    let Some(served) = served() else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let refused = |why: &str| Err(crate::workspace_edit::Failed::from(why.to_owned()));
+    let (view, cx) = served.window(cx, "a.txt", "old one\nold again\n");
+    let open = served.file("b.txt", "old two\n");
+    served.file("c.txt", "old three\n");
+    let behind = served.behind(cx, &open, true);
+    let type_in = |text: &str, cx: &mut VisualTestContext| {
+        behind.update_in(cx, |view, window, cx| view.apply_server_text(text, window, cx));
+        cx.run_until_parked();
+    };
+    let all = [("a.txt", 0), ("b.txt", 0), ("c.txt", 0)];
+    let untouched = |cx: &mut VisualTestContext| {
+        assert_eq!(text_of(&view, cx), "old one\nold again\n");
+        assert_eq!(served.on_disk("c.txt"), "old three\n");
+    };
+
+    // Typed in the other open file while the server was answering: its
+    // places are in the text as it was, and are not put on the new one.
+    let asked = stand(&view, cx);
+    type_in("an old two\n", cx);
+    assert_eq!(
+        make(&view, answer(&served, &all), asked, cx),
+        refused("b.txt was changed meanwhile")
+    );
+    assert_eq!(text_of(&behind, cx), "an old two\n");
+    untouched(cx);
+
+    // Typed and typed back, the server told of each: the text is the
+    // same, but the answer may be about the one in between.
+    let asked = stand(&view, cx);
+    type_in("an older two\n", cx);
+    tell_server(&behind, cx);
+    type_in("an old two\n", cx);
+    tell_server(&behind, cx);
+    assert_eq!(
+        make(&view, answer(&served, &all), asked, cx),
+        refused("b.txt was changed meanwhile")
+    );
+    assert_eq!(text_of(&behind, cx), "an old two\n");
+    untouched(cx);
+
+    // A file of another checkout, named outright.
+    let theirs = served.root.parent().unwrap().join("theirs.txt");
+    std::fs::write(&theirs, "old, but theirs\n").unwrap();
+    let asked = stand(&view, cx);
+    let reaching = answer(&served, &[("a.txt", 0), ("../theirs.txt", 0), ("c.txt", 0)]);
+    let made = make(&view, reaching, asked, cx).unwrap_err();
+    assert!(
+        made.why.ends_with(&format!("{}, outside the workspace", theirs.display())),
+        "{made:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "old, but theirs\n");
+    untouched(cx);
+
+    // One file by two names, its own and a link's: the edits by both are
+    // made, where the second would have undone the first.
+    std::os::unix::fs::symlink(served.root.join("a.txt"), served.root.join("alias.txt")).unwrap();
+    let asked = stand(&view, cx);
+    let twice = answer(&served, &[("a.txt", 0), ("alias.txt", 1), ("c.txt", 0)]);
+    assert_eq!(make(&view, twice, asked, cx), Ok((3, 2, 1)));
+    assert_eq!(text_of(&view, cx), "new one\nnew again\n");
+    assert_eq!(served.on_disk("c.txt"), "new three\n");
+    assert_eq!(text_of(&behind, cx), "an old two\n");
+
+    // Closed while the server was answering: what it answered for may
+    // never have been saved, and is not what is on disk.
+    let asked = stand(&view, cx);
+    drop(behind);
+    cx.update(|_, _| {});
+    cx.run_until_parked();
+    let after = answer(&served, &[("b.txt", 0), ("c.txt", 0)]);
+    assert_eq!(make(&view, after, asked, cx), refused("b.txt was closed meanwhile"));
+    assert_eq!(served.on_disk("b.txt"), "old two\n");
+    assert_eq!(served.on_disk("c.txt"), "new three\n");
+}
+
+#[gpui_kit::test]
+fn a_file_in_two_tabs_is_still_followed_when_one_is_closed(cx: &mut TestAppContext) {
+    let Some(served) = served() else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let (view, cx) = served.window(cx, "a.txt", "def one\n");
+    let second = served.behind(cx, &served.root.join("a.txt"), true);
+    drop(second);
+    cx.update(|_, _| {});
+    cx.run_until_parked();
+    // The tab that is left is typed in; its server hears of it.
+    cursor_to(&view, 8, cx);
+    cx.simulate_input("def two\n");
+    cx.simulate_keystrokes("cmd-shift-o");
+    eventually(cx, "the symbols are listed", |cx| !labels(&view, cx).is_empty());
+    assert_eq!(labels(&view, cx), ["one", "two"]);
+}

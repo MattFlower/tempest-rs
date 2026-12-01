@@ -227,6 +227,12 @@ impl DocumentSync {
         self.registry.state(&self.workspace_path, &self.language_id).map(|state| state.id)
     }
 
+    /// The version of the file the server was last told: what an answer
+    /// of its is about, if nothing has been told it since.
+    pub fn told_version(&self) -> Option<i64> {
+        self.registry.document_version(&self.workspace_path, &self.language_id, &self.uri)
+    }
+
     /// The workspace the file's server works in.
     pub fn workspace_path(&self) -> &str {
         &self.workspace_path

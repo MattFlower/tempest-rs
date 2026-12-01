@@ -25,6 +25,8 @@ mod theme;
 mod vcs_view;
 mod workspace_edit;
 
+use std::time::Duration;
+
 use gpui_kit::{
     Action, App, AppContext, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions,
     actions, px, size,
@@ -157,6 +159,19 @@ fn main() {
             // screenshot of it shows its first frame. This brings it in
             // front for the length of the run, still without the keyboard.
             native::show_windows_without_focus();
+        }
+        // Development aid: TEMPEST_SMOKE_CLOSE=seconds presses the window's
+        // close button that long after startup, to see what closing it does.
+        if let Some(delay) =
+            std::env::var("TEMPEST_SMOKE_CLOSE").ok().and_then(|s| s.parse::<f64>().ok())
+        {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs_f64(delay)).await;
+                // On the main thread, between updates: AppKit asks the
+                // window whether to close, and that updates the app.
+                native::press_close_buttons();
+            })
+            .detach();
         }
     });
 }

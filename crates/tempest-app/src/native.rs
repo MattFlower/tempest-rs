@@ -66,6 +66,32 @@ pub fn show_windows_without_focus() {
 #[cfg(not(target_os = "macos"))]
 pub fn show_windows_without_focus() {}
 
+/// Press each of the app's windows' close buttons, as a person would: the
+/// window is asked whether it should close. For smoke runs. Main thread only.
+#[cfg(target_os = "macos")]
+pub fn press_close_buttons() {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    // SAFETY: plain AppKit calls on the main thread; `windows` is an
+    // NSArray whose objects are NSWindows. The array is copied first, as
+    // closing a window changes the app's own.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let windows: *mut AnyObject = msg_send![app, windows];
+        let windows: *mut AnyObject = msg_send![windows, copy];
+        let count: usize = msg_send![windows, count];
+        for index in 0..count {
+            let window: *mut AnyObject = msg_send![windows, objectAtIndex: index];
+            let _: () = msg_send![window, performClose: std::ptr::null_mut::<AnyObject>()];
+        }
+        let _: () = msg_send![windows, release];
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn press_close_buttons() {}
+
 /// Show a notification banner.
 pub fn post_notification(title: &str, body: &str) {
     if !cfg!(target_os = "macos") {

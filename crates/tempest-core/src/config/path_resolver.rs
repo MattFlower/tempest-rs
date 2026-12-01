@@ -1,7 +1,6 @@
 //! Finding the external programs Tempest drives (`git`, `jj`, `gh`, the agents).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 use super::home_dir;
@@ -39,12 +38,21 @@ fn with_additional_paths(mut path: String, home: &Path) -> String {
 
 fn capture_login_shell_path() -> String {
     let fallback = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-    let captured = Command::new("/bin/zsh")
-        .args(["-l", "-c", "echo $PATH"])
-        .output()
-        .ok()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|path| !path.is_empty());
+    // A login shell runs the user's start-up files, which can take as long
+    // as they like, or wait for something. The first caller may be the
+    // main thread: it is given a few seconds, then the usual places.
+    let command = ["/bin/zsh", "-l", "-c", "echo $PATH"].map(str::to_owned);
+    let captured = crate::process::run_with_timeout(
+        &command,
+        None,
+        None,
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .filter(|ran| !ran.timed_out)
+    // Start-up files may print things of their own first.
+    .and_then(|ran| ran.stdout.lines().last().map(|line| line.trim().to_owned()))
+    .filter(|path| !path.is_empty());
     with_additional_paths(captured.unwrap_or_else(|| fallback.to_owned()), &home_dir())
 }
 

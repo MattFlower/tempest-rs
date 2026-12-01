@@ -178,6 +178,31 @@ pub fn login_line(program: &str, arguments: &[String]) -> String {
     format!("exec \"${{SHELL:-/bin/sh}}\" -lc {}", shell_quote(&format!("exec {command}")))
 }
 
+/// The program and arguments that start an agent on another machine:
+/// `kind` is claude, codex, pi or antigravity; `resume` picks up its last
+/// conversation in that folder; `configured` are the arguments the
+/// settings give that agent. Nothing of this machine's is passed: no
+/// hooks, no MCP server and no keys, which are files and secrets here.
+pub fn agent_command(kind: &str, resume: bool, configured: &[String]) -> Option<Vec<String>> {
+    let (program, resuming): (&str, &[&str]) = match kind {
+        "claude" => ("claude", &["-c"]),
+        "codex" => ("codex", &["resume", "--last"]),
+        "pi" => ("pi", &["--continue"]),
+        "antigravity" => ("agy", &["--continue"]),
+        _ => return None,
+    };
+    let mut arguments: Vec<String> = Vec::new();
+    // Codex takes its subcommand first.
+    if resume && kind == "codex" {
+        arguments.extend(resuming.iter().map(|word| (*word).to_owned()));
+    }
+    arguments.extend(configured.iter().cloned());
+    if resume && kind != "codex" {
+        arguments.extend(resuming.iter().map(|word| (*word).to_owned()));
+    }
+    Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), login_line(program, &arguments)])
+}
+
 const MAX_INCLUDE_DEPTH: usize = 8;
 
 /// Split a config line into words, honouring double quotes.
@@ -378,6 +403,29 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&ran.stdout), "it's|two words|$HOME|");
+    }
+
+    #[test]
+    fn an_agent_on_another_machine_is_its_plain_program() {
+        let line = |kind: &str, resume: bool, configured: &[&str]| {
+            let configured: Vec<String> =
+                configured.iter().map(|word| (*word).to_owned()).collect();
+            agent_command(kind, resume, &configured).map(|command| command[2].clone())
+        };
+        assert_eq!(line("claude", false, &[]).unwrap(), login_line("claude", &[]));
+        assert_eq!(
+            line("claude", true, &["--model", "opus"]).unwrap(),
+            login_line("claude", &["--model".into(), "opus".into(), "-c".into()])
+        );
+        assert_eq!(
+            line("codex", true, &["-m", "gpt"]).unwrap(),
+            login_line("codex", &["resume".into(), "--last".into(), "-m".into(), "gpt".into()])
+        );
+        assert_eq!(
+            line("antigravity", true, &[]).unwrap(),
+            login_line("agy", &["--continue".into()])
+        );
+        assert_eq!(line("shell", false, &[]), None);
     }
 
     fn config(home: &Path, files: &[(&str, &str)]) {

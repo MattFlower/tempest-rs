@@ -507,16 +507,24 @@ impl AppView {
                     .tooltip("More")
                     .dropdown_menu(move |menu, _, _| {
                         let view = view.clone();
-                        menu.item(PopupMenuItem::new("Add Remote Repository…").on_click(
-                            move |_, window, cx| {
-                                let view = view.clone();
-                                window.defer(cx, move |window, cx| {
-                                    let _ = view.update(cx, |this, cx| {
-                                        this.run_command("clone-repo", window, cx)
+                        let mut menu = menu;
+                        for (label, command) in [
+                            ("Add Remote Repository…", "clone-repo"),
+                            ("Add SSH Host…", "add-host"),
+                        ] {
+                            let view = view.clone();
+                            menu = menu.item(PopupMenuItem::new(label).on_click(
+                                move |_, window, cx| {
+                                    let view = view.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.run_command(command, window, cx)
+                                        });
                                     });
-                                });
-                            },
-                        ))
+                                },
+                            ));
+                        }
+                        menu
                     }),
             )
             .into_any_element()

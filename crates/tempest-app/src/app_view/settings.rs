@@ -814,6 +814,7 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
         notifications_page,
         agents,
         environment_page(view),
+        super::hosts::hosts_page(view),
         keyboard_page(view),
         programs,
     ]

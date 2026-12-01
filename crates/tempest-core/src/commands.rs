@@ -128,6 +128,8 @@ pub const COMMANDS: &[Command] = &[
     command("run-pane.toggle", "Toggle Run Pane", View, None, false),
     command("add-repo", "Add Repository", Repo, None, false),
     command("clone-repo", "Add Remote Repository", Repo, None, false),
+    // Not in tempest2: another machine to run terminals and agents on.
+    command("add-host", "Add SSH Host…", Repo, None, false),
     command("open-plan", "Open Current Plan", Claude, None, true),
     command("open-user-claude-settings", "Open User Claude Settings", Claude, None, true),
     command("open-workspace-claude-settings", "Open Workspace Claude Settings", Claude, None, true),

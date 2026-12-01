@@ -56,6 +56,20 @@ pub(super) enum Dialog {
         /// With jj: keep a `.git` beside `.jj`, for tools that want one.
         colocate: bool,
     },
+    /// Another machine to add: how ssh reaches it.
+    AddHost {
+        target: Entity<InputState>,
+        /// The host aliases of `~/.ssh/config`, to pick from.
+        aliases: Vec<String>,
+        /// The machine has no herdr-core, or one too old: confirming
+        /// copies it there.
+        install: bool,
+    },
+    /// A folder on a host to work in.
+    AddHostFolder {
+        machine: String,
+        path: Entity<InputState>,
+    },
     /// The address of an existing pull request, to make it the workspace's.
     LinkPr {
         workspace: String,
@@ -134,6 +148,8 @@ impl AppView {
             Dialog::NewEntry { name, .. } => Some(name.clone()),
             Dialog::Onboarding { root, .. } => Some(root.clone()),
             Dialog::LinkPr { url, .. } => Some(url.clone()),
+            Dialog::AddHost { target, .. } => Some(target.clone()),
+            Dialog::AddHostFolder { path, .. } => Some(path.clone()),
             Dialog::ReviewPr { number, .. } => Some(number.clone()),
             Dialog::Clone { url, path, .. } => {
                 self.submit_on_enter(path, window, cx);
@@ -473,6 +489,14 @@ impl AppView {
                     });
                 })
                 .detach();
+            }
+            Dialog::AddHost { target, install, .. } => {
+                let (target, install) = (target.read(cx).value().trim().to_owned(), *install);
+                self.submit_add_host(target, install, window, cx);
+            }
+            Dialog::AddHostFolder { machine, path } => {
+                let (machine, path) = (machine.clone(), path.read(cx).value().trim().to_owned());
+                self.submit_add_host_folder(machine, path, window, cx);
             }
             Dialog::LinkPr { workspace, url } => {
                 let url = url.read(cx).value().trim().to_owned();
@@ -1043,6 +1067,58 @@ impl AppView {
                     })
                     .into_any_element();
                 ("Add Remote Repository".into(), body, "Clone")
+            }
+            Dialog::AddHost { target, aliases, install } => {
+                let mut chips = div().flex().flex_wrap().gap_1();
+                for alias in aliases {
+                    let (target, name) = (target.clone(), alias.clone());
+                    chips = chips.child(
+                        crate::vcs_view::button(
+                            SharedString::from(format!("host-alias-{alias}")),
+                            alias.clone(),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                target.update(cx, |input, cx| {
+                                    input.set_value(name.clone(), window, cx)
+                                });
+                                // Another host: whether it needs herdr-core is not known yet.
+                                if let Some(state) = &mut this.dialog {
+                                    state.error = None;
+                                    if let Dialog::AddHost { install, .. } = &mut state.dialog {
+                                        *install = false;
+                                    }
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_size(px(12.)).text_color(theme::overlay()).child(
+                        "Terminals and agents can run on another machine you reach with ssh. \
+                             Its keys, jump hosts and options stay in your ssh configuration.",
+                    ))
+                    .child(label("Host"))
+                    .child(field(target))
+                    .when(!aliases.is_empty(), |body| {
+                        body.child(label("From ~/.ssh/config")).child(chips)
+                    })
+                    .into_any_element();
+                ("Add SSH Host".into(), body, if *install { "Install and Add" } else { "Add" })
+            }
+            Dialog::AddHostFolder { machine, path } => {
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("Folder on that machine"))
+                    .child(field(path))
+                    .into_any_element();
+                (format!("Add a Folder on {machine}").into(), body, "Add")
             }
             Dialog::LinkPr { url, .. } => {
                 let body = div()

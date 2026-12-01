@@ -16,6 +16,7 @@ mod dialogs;
 mod files;
 mod find;
 mod history;
+mod hosts;
 mod layout;
 mod pr;
 mod run;
@@ -110,6 +111,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "toggle-sidebar",
     "add-repo",
     "clone-repo",
+    "add-host",
     "dashboard-view",
     "terminal-view",
     "open-plan",
@@ -176,6 +178,7 @@ struct Loaded {
     host: Option<SessionHost>,
     running: BTreeMap<String, HcTerminal>,
     layout: layout::Layout,
+    host_folders: tempest_core::hosts::HostFolders,
 }
 
 /// On first run of a development build, start from a copy of the installed
@@ -226,7 +229,8 @@ fn load(paths: Paths, live: bool) -> Loaded {
         let _ = host.purge_finished(&|id| referenced.contains(id));
     }
     let layout = layout::Layout::load(&load_paths);
-    Loaded { manager, session, scrollback_store, scrollback, host, running, layout }
+    let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
+    Loaded { manager, session, scrollback_store, scrollback, host, running, layout, host_folders }
 }
 
 /// Connect to herdr-core, which hosts terminals so they outlive the app.
@@ -391,6 +395,10 @@ pub struct AppView {
     git_list_width: Option<f32>,
     jj_list_width: Option<f32>,
     ai_panel_ratio: Option<f32>,
+    /// The other machines herdr-core has, and whether it has a line to each.
+    machines: Vec<tempest_hc::Machine>,
+    /// The folders on those machines that are workspaces here.
+    host_folders: tempest_core::hosts::HostFolders,
     /// The directories that were open in each workspace's file tree when
     /// the layout was last read.
     remembered_directories: BTreeMap<String, Vec<String>>,
@@ -553,6 +561,8 @@ impl AppView {
             git_list_width: None,
             jj_list_width: None,
             ai_panel_ratio: None,
+            machines: Vec::new(),
+            host_folders: Default::default(),
             remembered_directories: BTreeMap::new(),
             tree_focus: cx.focus_handle(),
             tree_cursor: None,
@@ -582,8 +592,17 @@ impl AppView {
     }
 
     fn finish_loading(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
-        let Loaded { manager, session, scrollback_store, scrollback, host, running, layout } =
-            loaded;
+        let Loaded {
+            manager,
+            session,
+            scrollback_store,
+            scrollback,
+            host,
+            running,
+            layout,
+            host_folders,
+        } = loaded;
+        self.host_folders = host_folders;
         self.apply_layout(layout);
         self.host = host;
         // Known before anything is drawn, so a tab whose terminal is still
@@ -604,6 +623,7 @@ impl AppView {
             self.watch_subscriptions(cx);
             self.offer_onboarding(window, cx);
             self.offer_to_stop_previous_sessions(window, cx);
+            self.watch_machines(cx);
         }
         // Which apps a workspace can be opened in; looked up once, off this thread.
         cx.spawn(async move |this, cx| {
@@ -629,7 +649,12 @@ impl AppView {
         for repo in &self.repos {
             self.workspaces.insert(repo.id.clone(), manager.workspaces(&repo.id));
         }
-        let known: Vec<String> = manager.all_workspaces().into_iter().map(|ws| ws.path).collect();
+        let known: Vec<String> = manager
+            .all_workspaces()
+            .into_iter()
+            .map(|ws| ws.path)
+            .chain(self.host_workspace_paths())
+            .collect();
         let remembered = session
             .state()
             .and_then(|state| state.selected_workspace_path.clone())
@@ -1261,6 +1286,9 @@ impl AppView {
         if let Some(view) = self.terminals.get(&id) {
             return Some(view.clone());
         }
+        if tempest_core::hosts::is_host_path(workspace_path) {
+            return self.host_terminal_for(tab, &id, workspace_path, cx);
+        }
         let (mut launch, kind) = self.launch_for_tab(tab, &id, workspace_path, cx)?;
         let workspace =
             self.workspaces.values().flatten().find(|workspace| workspace.path == workspace_path);
@@ -1613,6 +1641,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refused_on_host(command_id, cx) {
+            return;
+        }
         match command_id {
             "palette.toggle" => self.toggle_palette(window, cx),
             "help.keymap" => self.show_single_tab(PaneTabKind::KeymapHelp, window, cx),
@@ -1710,6 +1741,7 @@ impl AppView {
             }
             "add-repo" => self.add_repo(cx),
             "clone-repo" => self.open_clone_repo(window, cx),
+            "add-host" => self.open_add_host(window, cx),
             // Code Review is a tab here, not a mode of the window: the
             // key that toggled the mode brings the tab to the front.
             "dashboard-view" => {
@@ -2871,6 +2903,7 @@ impl AppView {
             }
         }
 
+        let list = list.children(self.render_hosts(cx));
         div().size_full().flex().flex_col().child(list).into_any_element()
     }
 
@@ -3514,7 +3547,9 @@ impl Render for AppView {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .children(self.render_workspace_toolbar(cx))
+                    .children(
+                        self.render_workspace_toolbar(cx).or_else(|| self.render_host_toolbar(cx)),
+                    )
                     .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(main))
                     .children(run_pane),
             )

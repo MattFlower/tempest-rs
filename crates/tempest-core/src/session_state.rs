@@ -225,7 +225,9 @@ impl SessionStateStore {
         }
 
         let mut cleaned = false;
-        let exists = |path: &str| Path::new(path).exists();
+        // A folder on another machine cannot be looked for from here; it
+        // goes when the user takes it out of the sidebar.
+        let exists = |path: &str| crate::hosts::is_host_path(path) || Path::new(path).exists();
 
         let before = state.workspaces.len();
         state.workspaces.retain(|path, _| exists(path));
@@ -355,6 +357,20 @@ impl SessionStateStore {
         let changed =
             Self::set_membership(&mut self.ensure().collapsed_repo_ids, repo_id, collapsed);
         self.dirty = was_dirty || changed;
+    }
+
+    /// Forget a workspace's saved tabs and recent files.
+    pub fn forget_workspace(&mut self, workspace_path: &str) {
+        let Some(state) = &mut self.state else { return };
+        let mut changed = state.workspaces.remove(workspace_path).is_some();
+        if let Some(recent) = &mut state.recent_files_by_workspace {
+            changed |= recent.remove(workspace_path).is_some();
+        }
+        if state.selected_workspace_path.as_deref() == Some(workspace_path) {
+            state.selected_workspace_path = None;
+            changed = true;
+        }
+        self.dirty |= changed;
     }
 
     pub fn set_workspace_hidden(&mut self, workspace_path: &str, hidden: bool) {

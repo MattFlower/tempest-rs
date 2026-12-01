@@ -70,6 +70,8 @@ pub struct EditorView {
     changed_on_disk: bool,
     /// Held by the save that is running; the next waits for it.
     saving: std::sync::Arc<futures::lock::Mutex<()>>,
+    /// How many times a save has found the file changed on disk.
+    conflicts: u64,
     /// How to reach the file's language server, if servers are in use.
     lsp: Option<LspContext>,
     /// The link to that server, once the file is open and has one.
@@ -136,13 +138,36 @@ enum SaveError {
 /// to what it points at, and with the permissions it had (a script stays
 /// one that can be run).
 fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let permissions = std::fs::metadata(&target).ok().map(|metadata| metadata.permissions());
-    write_atomic(&target, bytes)?;
-    if let Some(permissions) = permissions {
-        std::fs::set_permissions(&target, permissions)?;
+    let Ok(metadata) = std::fs::metadata(&target) else {
+        // A new file: as any other is made.
+        return write_atomic(&target, bytes);
+    };
+    // Written beside the file and moved over it, so that no one reads
+    // half of it. The copy is never more open than the file was: it is
+    // made readable by its owner alone, and given the file's own
+    // permissions before it takes the file's place.
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let beside = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&beside)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let mode = metadata.permissions().mode() & 0o7777;
+        std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(mode))?;
+        std::fs::rename(&beside, &target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
     }
-    Ok(())
+    written
 }
 
 fn read(path: &PathBuf) -> Result<String, String> {
@@ -222,6 +247,7 @@ impl EditorView {
             disk: None,
             changed_on_disk: false,
             saving: Default::default(),
+            conflicts: 0,
             lsp,
             sync: None,
             sync_scheduled: false,
@@ -523,13 +549,17 @@ impl EditorView {
 
     /// Replace the text with the file's, keeping the cursor where it was.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Asked for over unsaved changes (the banner's button), it gives
+        // them up; started for a clean file, it gives way to what is typed
+        // while the file is read.
+        let over_changes = self.dirty;
         let path = self.path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let text = cx.background_executor().spawn(async move { read(&path) }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // Typed in while the file was being read: what was typed
                 // stays, and the user is asked, as for any unsaved change.
-                if this.dirty {
+                if this.dirty && !over_changes {
                     this.changed_on_disk = true;
                     cx.notify();
                     return;
@@ -693,11 +723,20 @@ impl EditorView {
         let settings = self.format.clone();
         let lsp = self.sync.as_ref().map(|sync| sync.format_handle());
         let saving = self.saving.clone();
+        let conflicts = self.conflicts;
         cx.spawn_in(window, async move |this, cx| {
             // One save of a file at a time, in the order they were asked
             // for: a slow one must not land on top of a later one.
             let _turn = saving.lock().await;
-            let known = this.update(cx, |this, _| this.disk).ok().flatten();
+            // A save asked for before a change on disk was found must not
+            // go ahead once it has been: only one asked for after, by
+            // someone who has been told, writes over it.
+            let Ok((known, seen)) = this.update(cx, |this, _| (this.disk, this.conflicts)) else {
+                return false;
+            };
+            if seen != conflicts {
+                return false;
+            }
             let before = original.clone();
             let (text, note, written) = cx
                 .background_executor()
@@ -738,6 +777,7 @@ impl EditorView {
                         true
                     }
                     Err(SaveError::ChangedOnDisk(now)) => {
+                        this.conflicts += 1;
                         this.disk = now;
                         this.changed_on_disk = true;
                         this.notice = Some(
@@ -998,6 +1038,13 @@ mod tests {
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_to_string(&script).unwrap(), "new\n");
         assert_eq!(script.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        // A private file stays private, and nothing is left beside it.
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, "old").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_in_place(&secret, b"new").unwrap();
+        assert_eq!(secret.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
         // What is not a file is not read.
         assert!(read(&dir.path().to_path_buf()).is_err());
     }

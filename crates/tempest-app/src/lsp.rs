@@ -330,7 +330,22 @@ impl DefinitionProvider for Provider {
         cx: &mut App,
     ) -> Task<Result<Vec<LocationLink>>> {
         let answer = self.0.request("textDocument/definition", text, offset, Value::Null, cx);
-        cx.background_executor().spawn(async move { Ok(definition_links(answer.await?)) })
+        // A place in this same document is in the server's columns, which
+        // the editor would take for its own.
+        let wide = text.to_string();
+        let wide = has_wide_characters(&wide).then_some(wide);
+        let own = self.0.uri.clone();
+        cx.background_executor().spawn(async move {
+            let mut links = definition_links(answer.await?);
+            if let Some(text) = &wide {
+                for link in links.iter_mut().filter(|link| link.target_uri.as_str() == own) {
+                    link.target_range = range_in_characters(text, link.target_range);
+                    link.target_selection_range =
+                        range_in_characters(text, link.target_selection_range);
+                }
+            }
+            Ok(links)
+        })
     }
 }
 

@@ -3174,25 +3174,7 @@ impl AppView {
                     ),
             );
         }
-        let add_pane_id = pane.id.clone();
-        tab_bar = tab_bar.child(
-            div()
-                .id(SharedString::from(format!("add-{}", pane.id)))
-                .size(px(22.))
-                .mx_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_color(theme::overlay())
-                .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let tab = default_workspace_tab(Some(PaneTabKind::Shell));
-                    this.add_tab(&add_pane_id, tab, window, cx)
-                }))
-                .child(Icon::new(IconName::Plus).with_size(px(13.))),
-        );
+        tab_bar = tab_bar.child(self.render_new_tab_button(&pane.id, cx));
 
         let content: AnyElement = match pane.selected_tab() {
             Some(tab) if self.is_builtin_editor(tab) => match self.editors.get(&tab.id) {
@@ -3530,6 +3512,28 @@ mod tests {
     use super::test_support::app_on_repo;
     use super::*;
     use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn the_plus_of_a_pane_opens_what_is_chosen_in_that_pane(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let first = view.read_with(cx, |app, _| app.current_pane().unwrap().id.clone());
+        // A second pane, which is then the one in front.
+        view.update_in(cx, |app, window, cx| {
+            app.open_tab_of_kind(PaneTabKind::KeymapHelp, false, true, window, cx)
+        });
+        view.read_with(cx, |app, _| assert_ne!(app.current_pane().unwrap().id, first));
+        // Chosen from the first pane's plus, it opens there, in front.
+        view.update_in(cx, |app, window, cx| {
+            app.open_tab_in_pane(&first, PaneTabKind::HistoryViewer, false, window, cx)
+        });
+        view.read_with(cx, |app, _| {
+            let (_, tree) = app.current_tree().unwrap();
+            let pane = tree.find_pane(&first).unwrap();
+            assert_eq!(pane.tabs.len(), 2);
+            assert_eq!(pane.selected_tab().unwrap().kind, PaneTabKind::HistoryViewer);
+            assert_eq!(app.current_pane().unwrap().id, first);
+        });
+    }
 
     #[gpui_kit::test]
     fn a_workspace_is_put_out_of_the_way_and_brought_back(cx: &mut TestAppContext) {

@@ -52,6 +52,68 @@ const NEW_ITEMS: [(&str, PaneTabKind, bool); 11] = [
 ];
 
 impl AppView {
+    /// The plus at the end of a pane's tabs: a menu of what can be opened
+    /// in that pane, as tempest2 has it (the same list as the toolbar's New).
+    pub(super) fn render_new_tab_button(
+        &self,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = cx.entity().downgrade();
+        let pane_id = pane_id.to_owned();
+        div()
+            .mx_1()
+            .flex_none()
+            .child(
+                Button::new(SharedString::from(format!("add-{pane_id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .tooltip("New Tab")
+                    .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                        for (index, (label, kind, resume)) in NEW_ITEMS.into_iter().enumerate() {
+                            // The viewers come after the things that run.
+                            if index == 9 {
+                                menu = menu.separator();
+                            }
+                            let (view, pane_id) = (view.clone(), pane_id.clone());
+                            menu = menu.item(
+                                PopupMenuItem::new(label).icon(Icon::new(tab_icon(kind))).on_click(
+                                    move |_, window, cx| {
+                                        let (view, pane_id) = (view.clone(), pane_id.clone());
+                                        // After the menu has closed and given focus back.
+                                        window.defer(cx, move |window, cx| {
+                                            let _ = view.update(cx, |this, cx| {
+                                                this.open_tab_in_pane(
+                                                    &pane_id, kind, resume, window, cx,
+                                                )
+                                            });
+                                        });
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Open a tab of a kind in one pane, which comes to the front.
+    pub(super) fn open_tab_in_pane(
+        &mut self,
+        pane_id: &str,
+        kind: PaneTabKind,
+        resume: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = self.selected.clone() {
+            self.focused_panes.insert(path, pane_id.to_owned());
+        }
+        self.open_tab_of_kind(kind, resume, false, window, cx);
+    }
+
     /// Open a tab of a kind, in the pane in front or in a new pane beside it.
     pub(super) fn open_tab_of_kind(
         &mut self,

@@ -25,6 +25,9 @@ pub struct Layout {
     pub jj_list_width: Option<f32>,
     /// The share of the height the AI Context panel takes under a diff.
     pub ai_panel_ratio: Option<f32>,
+    /// The offer to install herdr-core was turned down: it is not made
+    /// again at launch.
+    pub core_install_declined: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -82,6 +85,7 @@ mod tests {
             git_list_width: Some(340.),
             jj_list_width: None,
             ai_panel_ratio: Some(0.25),
+            core_install_declined: true,
         };
         std::fs::write(&file, serde_json::to_string(&layout).unwrap()).unwrap();
         assert_eq!(Layout::load_from(&file), layout);

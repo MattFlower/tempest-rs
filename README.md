@@ -22,7 +22,8 @@ What is there:
 - **Workspaces** for each repository (git worktrees, jj workspaces), with
   prepare and archive scripts, and a sidebar that shows each one's branch,
   changes and how its agents are doing.
-- **Terminals** that outlive the app (hosted by `herdr-core`), with search,
+- **Terminals** that outlive the app (hosted by `herdr-core`, which Tempest
+  offers to install if it is missing), with search,
   clickable links, and files dropped in as paths.
 - **SSH hosts**: terminals and agents on another machine reached with ssh,
   in folders that sit in the sidebar beside the local workspaces.

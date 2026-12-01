@@ -11,6 +11,7 @@
 mod agents;
 mod browser;
 mod chrome;
+mod core_install;
 mod cutover;
 mod dialogs;
 mod files;
@@ -114,6 +115,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "add-repo",
     "clone-repo",
     "add-host",
+    "install-herdr-core",
     "dashboard-view",
     "terminal-view",
     "open-plan",
@@ -183,6 +185,8 @@ struct Loaded {
     host_folders: tempest_core::hosts::HostFolders,
     /// Sessions an earlier Tempest's daemon still keeps.
     previous: Vec<tempest_core::previous_sessions::PreviousDaemon>,
+    /// herdr-core is not on this machine.
+    core_missing: bool,
 }
 
 /// On first run of a development build, start from a copy of the installed
@@ -225,6 +229,9 @@ fn load(paths: Paths, live: bool) -> Loaded {
     scrollback_store.gc(&ids.into_iter().collect());
 
     let host = if live { connect_session_host() } else { None };
+    // Not there at all, as against there and not starting.
+    let core_missing =
+        live && host.is_none() && PathResolver::default().resolve("hc", None).is_err();
     // What is still running from last time, by the terminal id its tab uses.
     let running = host.as_ref().and_then(|host| host.hosted().ok()).unwrap_or_default();
     // Programs that ended and whose tabs are gone leave nothing worth keeping.
@@ -249,6 +256,7 @@ fn load(paths: Paths, live: bool) -> Loaded {
         layout,
         host_folders,
         previous,
+        core_missing,
     }
 }
 
@@ -416,6 +424,8 @@ pub struct AppView {
     ai_panel_ratio: Option<f32>,
     /// The other machines herdr-core has, and whether it has a line to each.
     machines: Vec<tempest_hc::Machine>,
+    /// The offer to install herdr-core was turned down.
+    core_install_declined: bool,
     /// The folders on those machines that are workspaces here.
     host_folders: tempest_core::hosts::HostFolders,
     /// The directories that were open in each workspace's file tree when
@@ -581,6 +591,7 @@ impl AppView {
             jj_list_width: None,
             ai_panel_ratio: None,
             machines: Vec::new(),
+            core_install_declined: false,
             host_folders: Default::default(),
             remembered_directories: BTreeMap::new(),
             tree_focus: cx.focus_handle(),
@@ -621,6 +632,7 @@ impl AppView {
             layout,
             host_folders,
             previous,
+            core_missing,
         } = loaded;
         self.host_folders = host_folders;
         self.apply_layout(layout);
@@ -647,10 +659,14 @@ impl AppView {
             // ends what the user may expect to find running.
             let wanted = !std::env::var("TEMPEST_NO_DAEMON").is_ok_and(|value| value == "1");
             if wanted && self.host.is_none() {
-                self.notice = Some(
-                    "herdr-core (hc) was not found or did not start. Terminals and agents will end when Tempest quits, and SSH hosts are not available, until it is installed."
-                        .to_owned(),
-                );
+                if core_missing {
+                    self.offer_core_install(window, cx);
+                } else {
+                    self.notice = Some(
+                        "herdr-core (hc) is installed but did not start. Terminals and agents will end when Tempest quits, and SSH hosts are not available."
+                            .to_owned(),
+                    );
+                }
             }
         }
         // Which apps a workspace can be opened in; looked up once, off this thread.
@@ -1798,6 +1814,7 @@ impl AppView {
             "add-repo" => self.add_repo(cx),
             "clone-repo" => self.open_clone_repo(window, cx),
             "add-host" => self.open_add_host(window, cx),
+            "install-herdr-core" => self.ask_core_install(window, cx),
             // Code Review is a tab here, not a mode of the window: the
             // key that toggled the mode brings the tab to the front.
             "dashboard-view" => {

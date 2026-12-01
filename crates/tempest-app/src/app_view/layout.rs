@@ -19,6 +19,7 @@ impl AppView {
             git_list_width: self.git_list_width,
             jj_list_width: self.jj_list_width,
             ai_panel_ratio: self.ai_panel_ratio,
+            core_install_declined: self.core_install_declined,
         }
     }
 
@@ -36,6 +37,7 @@ impl AppView {
         self.git_list_width = layout.git_list_width.filter(|width| width.is_finite());
         self.jj_list_width = layout.jj_list_width.filter(|width| width.is_finite());
         self.ai_panel_ratio = layout.ai_panel_ratio.filter(|ratio| ratio.is_finite());
+        self.core_install_declined = layout.core_install_declined;
         self.saved_layout = self.layout();
     }
 

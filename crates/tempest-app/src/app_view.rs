@@ -2904,13 +2904,71 @@ impl AppView {
             None => div().into_any_element(),
         };
 
+        div().size_full().flex().flex_col().bg(theme::terminal_background()).child(tab_bar).child(
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .relative()
+                .pl_2()
+                .pt_1()
+                .child(content)
+                // A tab dropped on a side of the pane makes a pane of
+                // its own there.
+                .child(self.split_drop_zone(&pane.id, true, cx))
+                .child(self.split_drop_zone(&pane.id, false, cx)),
+        )
+    }
+
+    /// A quarter of a pane, at its left or right, that takes a dragged tab
+    /// and puts it in a new pane on that side. It shows only while a tab
+    /// is over it.
+    fn split_drop_zone(
+        &self,
+        pane_id: &str,
+        before: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let target = pane_id.to_owned();
         div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme::terminal_background())
-            .child(tab_bar)
-            .child(div().flex_1().overflow_hidden().pl_2().pt_1().child(content))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(gpui_kit::relative(0.25))
+            .map(|zone| if before { zone.left_0() } else { zone.right_0() })
+            .drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::blue().opacity(0.18)))
+            .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                this.split_with_tab(dragged, &target, before, window, cx);
+            }))
+    }
+
+    /// Put a dragged tab in a new pane beside another.
+    fn split_with_tab(
+        &mut self,
+        dragged: &DraggedTab,
+        beside: &str,
+        before: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, tree)) = self.current_tree() else {
+            return;
+        };
+        // A pane's only tab is already a pane of its own beside nothing.
+        let alone = tree.find_pane(&dragged.pane_id).is_none_or(|pane| pane.tabs.len() <= 1);
+        if tree.find_pane(beside).is_none() || (alone && dragged.pane_id == beside) {
+            return;
+        }
+        let path = path.to_owned();
+        let new_pane = Pane::new(None);
+        let tree = if before {
+            tree.adding_pane_before(&new_pane, beside)
+        } else {
+            tree.adding_pane(&new_pane, beside)
+        };
+        let tree = tree.moving_tab(&dragged.tab_id, &dragged.pane_id, &new_pane.id, None);
+        self.focused_panes.insert(path.clone(), new_pane.id.clone());
+        self.maximized_panes.remove(&path);
+        self.set_tree(tree, window, cx);
     }
 }
 
@@ -3191,5 +3249,23 @@ mod tests {
             view.update_in(cx, |app, window, cx| app.move_tab(&dragged, &first, None, window, cx));
         }
         assert_eq!(layout(cx), [vec![Shell, HistoryViewer, KeymapHelp]]);
+
+        // Dropped on the left of the pane, a tab becomes a pane there;
+        // a pane's only tab stays where it is.
+        let dragged = tab(HistoryViewer, cx);
+        view.update_in(cx, |app, window, cx| {
+            app.split_with_tab(&dragged, &first, true, window, cx)
+        });
+        assert_eq!(layout(cx), [vec![HistoryViewer], vec![Shell, KeymapHelp]]);
+        let dragged = tab(HistoryViewer, cx);
+        let own = dragged.pane_id.clone();
+        view.update_in(cx, |app, window, cx| app.split_with_tab(&dragged, &own, false, window, cx));
+        assert_eq!(layout(cx), [vec![HistoryViewer], vec![Shell, KeymapHelp]]);
+        // On the right of the other pane, and its own pane is gone.
+        let dragged = tab(HistoryViewer, cx);
+        view.update_in(cx, |app, window, cx| {
+            app.split_with_tab(&dragged, &first, false, window, cx)
+        });
+        assert_eq!(layout(cx), [vec![Shell, KeymapHelp], vec![HistoryViewer]]);
     }
 }

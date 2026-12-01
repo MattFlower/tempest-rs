@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::agents::shell_quote;
+use crate::agents::{
+    antigravity_args_override_settings, antigravity_remote_trust_settings, shell_quote,
+};
 use crate::config::{Paths, write_atomic};
 
 const PREFIX: &str = "ssh://";
@@ -222,9 +224,16 @@ pub fn login_line(program: &str, arguments: &[String]) -> String {
 /// The program and arguments that start an agent on another machine:
 /// `kind` is claude, codex, pi or antigravity; `resume` picks up its last
 /// conversation in that folder; `configured` are the arguments the
-/// settings give that agent. Nothing of this machine's is passed: no
+/// settings give that agent; `folder` is the working directory on that
+/// machine (used by Antigravity to trust the folder for this session only,
+/// without touching its config). Nothing of this machine's is passed: no
 /// hooks, no MCP server and no keys, which are files and secrets here.
-pub fn agent_command(kind: &str, resume: bool, configured: &[String]) -> Option<Vec<String>> {
+pub fn agent_command(
+    kind: &str,
+    resume: bool,
+    configured: &[String],
+    folder: Option<&str>,
+) -> Option<Vec<String>> {
     let (program, resuming): (&str, &[&str]) = match kind {
         "claude" => ("claude", &["-c"]),
         "codex" => ("codex", &["resume", "--last"]),
@@ -236,6 +245,12 @@ pub fn agent_command(kind: &str, resume: bool, configured: &[String]) -> Option<
     // Codex takes its subcommand first.
     if resume && kind == "codex" {
         arguments.extend(resuming.iter().map(|word| (*word).to_owned()));
+    }
+    if kind == "antigravity"
+        && !antigravity_args_override_settings(configured)
+        && let Some(settings) = folder.and_then(antigravity_remote_trust_settings)
+    {
+        arguments.extend(["--settings".to_owned(), settings]);
     }
     arguments.extend(configured.iter().cloned());
     if resume && kind != "codex" {
@@ -487,25 +502,49 @@ mod tests {
 
     #[test]
     fn an_agent_on_another_machine_is_its_plain_program() {
-        let line = |kind: &str, resume: bool, configured: &[&str]| {
+        let line = |kind: &str, resume: bool, configured: &[&str], folder: Option<&str>| {
             let configured: Vec<String> =
                 configured.iter().map(|word| (*word).to_owned()).collect();
-            agent_command(kind, resume, &configured).map(|command| command[2].clone())
+            agent_command(kind, resume, &configured, folder).map(|command| command[2].clone())
         };
-        assert_eq!(line("claude", false, &[]).unwrap(), login_line("claude", &[]));
         assert_eq!(
-            line("claude", true, &["--model", "opus"]).unwrap(),
+            line("claude", false, &[], Some("/home/me/app")).unwrap(),
+            login_line("claude", &[])
+        );
+        assert_eq!(
+            line("claude", true, &["--model", "opus"], Some("/home/me/app")).unwrap(),
             login_line("claude", &["--model".into(), "opus".into(), "-c".into()])
         );
         assert_eq!(
-            line("codex", true, &["-m", "gpt"]).unwrap(),
+            line("codex", true, &["-m", "gpt"], Some("/home/me/app")).unwrap(),
             login_line("codex", &["resume".into(), "--last".into(), "-m".into(), "gpt".into()])
         );
         assert_eq!(
-            line("antigravity", true, &[]).unwrap(),
+            line("antigravity", true, &[], None).unwrap(),
             login_line("agy", &["--continue".into()])
         );
-        assert_eq!(line("shell", false, &[]), None);
+        assert_eq!(
+            line("antigravity", true, &[], Some("/home/me/app")).unwrap(),
+            login_line(
+                "agy",
+                &[
+                    "--settings".into(),
+                    r#"{"trustedWorkspaces":["/home/me/app"]}"#.into(),
+                    "--continue".into(),
+                ]
+            )
+        );
+        assert_eq!(
+            line(
+                "antigravity",
+                false,
+                &["--settings", r#"{"effort":"high"}"#],
+                Some("/home/me/app")
+            )
+            .unwrap(),
+            login_line("agy", &["--settings".into(), r#"{"effort":"high"}"#.into()])
+        );
+        assert_eq!(line("shell", false, &[], None), None);
     }
 
     fn config(home: &Path, files: &[(&str, &str)]) {

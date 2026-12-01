@@ -224,6 +224,8 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Option<Entity<TerminalView>> {
         let (machine, there) = hosts::parse_host_path(workspace_path)?;
+        // Where the shell last was, if it said; else the folder.
+        let cwd = tab.shell_cwd.clone().unwrap_or_else(|| there.to_owned());
         let (kind, command) = match tab.kind {
             PaneTabKind::Shell => ("shell", Vec::new()),
             PaneTabKind::Claude
@@ -238,7 +240,7 @@ impl AppView {
                 };
                 let resume = tab.resume || tab.session_id.is_some();
                 let configured = configured.map(Vec::as_slice).unwrap_or_default();
-                (kind, hosts::agent_command(kind, resume, configured)?)
+                (kind, hosts::agent_command(kind, resume, configured, Some(&cwd))?)
             }
             _ => return None,
         };
@@ -253,8 +255,7 @@ impl AppView {
         let spec = OpenSpec {
             terminal_id: id.to_owned(),
             command,
-            // Where the shell last was, if it said; else the folder.
-            cwd: Some(tab.shell_cwd.clone().unwrap_or_else(|| there.to_owned())),
+            cwd: Some(cwd),
             env: BTreeMap::from([
                 ("TERM".to_owned(), "xterm-256color".to_owned()),
                 ("COLORTERM".to_owned(), "truecolor".to_owned()),

@@ -8,7 +8,7 @@
 //! - Codex: `-c hooks=…` overrides, with the trust hashes Codex itself
 //!   reports for them.
 //! - Antigravity: `.agents/hooks.json` in a private directory passed with
-//!   `--add-dir`.
+//!   `--add-dir`, and `--settings` for session-only workspace trust.
 //! - Pi: an extension loaded with `-e`.
 //!
 //! Building a command can run a subprocess (the Codex probe) and read the
@@ -426,6 +426,51 @@ pub fn injection_sorts_after_workspace(injection_dir: &Path, workspace_path: &Pa
     })
 }
 
+/// True when the user's own Antigravity arguments pass `--settings`.
+/// `agy` keeps only the last `--settings` flag, so Tempest omits its own
+/// workspace-trust override when the user supplied one.
+pub fn antigravity_args_override_settings(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--settings"
+            || arg == "-settings"
+            || arg.starts_with("--settings=")
+            || arg.starts_with("-settings=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The `--settings` JSON that trusts `workspace_path` for this `agy`
+/// session only (never saved to `~/.gemini/antigravity-cli/settings.json`),
+/// skipping the folder-trust prompt without changing tool permissions.
+///
+/// Includes the symlink-resolved path when it differs from `workspace_path`,
+/// because `agy` compares against its canonicalized working directory.
+pub fn antigravity_trust_settings(workspace_path: &str) -> Option<String> {
+    if workspace_path.is_empty() {
+        return None;
+    }
+    let mut paths = Vec::with_capacity(2);
+    if let Ok(real) = Path::new(workspace_path).canonicalize() {
+        paths.push(real.to_string_lossy().into_owned());
+    }
+    if !paths.iter().any(|p| p == workspace_path) {
+        paths.push(workspace_path.to_owned());
+    }
+    Some(json!({ "trustedWorkspaces": paths }).to_string())
+}
+
+/// Like [`antigravity_trust_settings`], without touching the local
+/// filesystem: used for a folder on an SSH host.
+pub fn antigravity_remote_trust_settings(folder: &str) -> Option<String> {
+    (!folder.is_empty()).then(|| json!({ "trustedWorkspaces": [folder] }).to_string())
+}
+
 /// Write `.agents/hooks.json` and an empty `.agents/mcp_config.json` under
 /// `injection_dir`, private to the user. A file that is not wanted is
 /// written empty, so one from an earlier launch cannot linger.
@@ -799,7 +844,13 @@ impl<'a> AgentLauncher<'a> {
             }
         }
 
-        parts.extend(self.config.antigravity_args.clone().unwrap_or_default());
+        let user_args = self.config.antigravity_args.clone().unwrap_or_default();
+        if !antigravity_args_override_settings(&user_args)
+            && let Some(settings) = antigravity_trust_settings(&params.workspace_path)
+        {
+            parts.extend(["--settings".to_owned(), settings]);
+        }
+        parts.extend(user_args);
         if let Some(model) = &params.model {
             parts.extend(["--model".to_owned(), model.clone()]);
         }
@@ -1382,6 +1433,11 @@ mod tests {
         assert!(line.ends_with("'--prompt-interactive' 'hello'"));
         let injected = PathBuf::from(value_after(line, "--add-dir"));
         assert!(injected.ends_with("11111111-2222-3333-4444-555555555555"));
+        let settings: Value = serde_json::from_str(value_after(line, "--settings")).unwrap();
+        let trusted = settings["trustedWorkspaces"].as_array().unwrap();
+        assert!(trusted.iter().any(
+            |entry| entry.as_str() == Some(workspace.canonicalize().unwrap().to_str().unwrap())
+        ));
         let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&injected), 0o700);
         assert_eq!(mode(&injected.join(".agents/hooks.json")), 0o600);
@@ -1404,6 +1460,83 @@ mod tests {
         assert!(!command.hooks_active);
         assert!(command.hooks_disabled_reason.as_ref().unwrap().contains("sorts before workspace"));
         assert!(!shell_line(&command).contains("--add-dir"));
+        // Workspace trust does not depend on hook injection.
+        assert!(shell_line(&command).contains("'--settings' '"));
+    }
+
+    #[test]
+    fn antigravity_trusts_only_the_workspace_for_this_session() {
+        let fixture = Fixture::new();
+        let real_ws = fixture.dir.path().join("real-workspace");
+        let link_ws = fixture.dir.path().join("link-workspace");
+        std::fs::create_dir_all(&real_ws).unwrap();
+        std::os::unix::fs::symlink(&real_ws, &link_ws).unwrap();
+
+        let params = LaunchParams {
+            workspace_path: link_ws.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let command = fixture.launcher().antigravity(&params).unwrap();
+        let settings: Value =
+            serde_json::from_str(value_after(shell_line(&command), "--settings")).unwrap();
+        let object = settings.as_object().unwrap();
+        assert_eq!(object.len(), 1, "only trustedWorkspaces may be set, never permissions/mode");
+        let trusted: Vec<&str> = object["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let canonical = real_ws.canonicalize().unwrap().to_string_lossy().into_owned();
+        assert!(trusted.contains(&canonical.as_str()));
+        assert!(trusted.contains(&link_ws.to_string_lossy().as_ref()));
+
+        // No workspace path: no --settings flag.
+        let empty = fixture.launcher().antigravity(&LaunchParams::default()).unwrap();
+        assert!(!shell_line(&empty).contains("--settings"));
+
+        // Special characters (spaces and single quote) survive shell quoting and JSON escaping.
+        let tricky = fixture.dir.path().join("it's a workspace");
+        std::fs::create_dir_all(&tricky).unwrap();
+        let tricky_cmd = fixture
+            .launcher()
+            .antigravity(&LaunchParams {
+                workspace_path: tricky.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        let expected_json = antigravity_trust_settings(&tricky.to_string_lossy()).unwrap();
+        assert!(
+            shell_line(&tricky_cmd)
+                .contains(&format!("'--settings' {}", shell_quote(&expected_json)))
+        );
+    }
+
+    #[test]
+    fn antigravity_skips_trust_settings_when_user_passes_settings() {
+        let s = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
+        assert!(antigravity_args_override_settings(&s(&["--settings", "{}"])));
+        assert!(antigravity_args_override_settings(&s(&["-settings", "/tmp/s.json"])));
+        assert!(antigravity_args_override_settings(&s(&["--settings={}"])));
+        assert!(antigravity_args_override_settings(&s(&["-settings=/tmp/s.json"])));
+        assert!(!antigravity_args_override_settings(&s(&["--model", "pro"])));
+        assert!(!antigravity_args_override_settings(&s(&["--", "--settings", "{}"])));
+
+        let mut fixture = Fixture::new();
+        fixture.config.antigravity_args =
+            Some(vec!["--settings".into(), r#"{"effort":"high"}"#.into()]);
+        let workspace = fixture.dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let command = fixture
+            .launcher()
+            .antigravity(&LaunchParams {
+                workspace_path: workspace.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        let line = shell_line(&command);
+        assert_eq!(line.matches("'--settings'").count(), 1);
+        assert_eq!(value_after(line, "--settings"), r#"{"effort":"high"}"#);
     }
 
     #[test]

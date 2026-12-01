@@ -1,0 +1,548 @@
+//! The Session panel: what the agent in front has done so far. Its
+//! environment, how full its context window is, the files it changed,
+//! the pages it showed, the pull requests it opened and what it looked up.
+//!
+//! The transcript is read off the main thread, every few seconds while
+//! the panel is open, and only what was appended since the last read.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, Context, EventEmitter, Hsla, SharedString, Window, div, px, relative};
+use parking_lot::Mutex;
+use tempest_core::attention::elapsed;
+use tempest_core::config::home_dir;
+use tempest_core::time::{now_ms, parse_iso8601};
+use tempest_history::insights::service::{AgentKind, Insights, Request, Service};
+use tempest_history::insights::{ArtifactKind, ContextKey, SourceKind};
+
+use crate::ai_context_view::History;
+use crate::theme;
+
+pub(crate) const WIDTH: f32 = 300.;
+const POLL: Duration = Duration::from_secs(3);
+
+pub enum SessionPanelEvent {
+    /// Open this file (an absolute path) in the editor.
+    OpenFile(String),
+    /// Open this address in a browser.
+    OpenUrl(String),
+}
+
+/// The agent tab the panel is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub request: Request,
+    /// The tab's label, shown until the session has a title.
+    pub label: String,
+}
+
+pub struct SessionPanel {
+    history: History,
+    service: Arc<Mutex<Service>>,
+    target: Option<Target>,
+    insights: Option<Insights>,
+    /// Counts requests, so an answer about another tab is ignored.
+    request: u64,
+}
+
+impl EventEmitter<SessionPanelEvent> for SessionPanel {}
+
+/// A token count in few characters: `950`, `1.5k`, `42k`, `1.2M`.
+fn format_tokens(count: u64) -> String {
+    let trim = |value: f64| format!("{value:.1}").trim_end_matches(".0").to_owned();
+    match count {
+        1_000_000.. => format!("{}M", trim(count as f64 / 1_000_000.)),
+        10_000.. => format!("{}k", (count as f64 / 1000.).round()),
+        1000.. => format!("{}k", trim(count as f64 / 1000.)),
+        _ => count.to_string(),
+    }
+}
+
+/// A path as the panel shows it: relative to where the session runs,
+/// or with `~` for the home directory.
+fn display_path(path: &str, cwd: &str, home: &str) -> String {
+    let below = |dir: &str| path.strip_prefix(dir).filter(|rest| rest.starts_with('/'));
+    if !cwd.is_empty()
+        && let Some(rest) = below(cwd.trim_end_matches('/'))
+    {
+        return rest.trim_start_matches('/').to_owned();
+    }
+    if !home.is_empty() && (path == home || below(home).is_some()) {
+        return format!("~{}", &path[home.len()..]);
+    }
+    path.to_owned()
+}
+
+/// An address as its host and the rest.
+fn url_label(url: &str) -> (String, String) {
+    let Some((_, after)) = url.split_once("://") else {
+        return (url.to_owned(), String::new());
+    };
+    let after = after.split('#').next().unwrap_or(after);
+    match after.find(['/', '?']) {
+        Some(at) => {
+            let rest = &after[at..];
+            (after[..at].to_owned(), if rest == "/" { String::new() } else { rest.to_owned() })
+        }
+        None => (after.to_owned(), String::new()),
+    }
+}
+
+/// How long ago, for a row: `now`, `5m`, `3h`, `2d`.
+fn relative_time(timestamp: Option<&str>, now: u64) -> String {
+    match timestamp.and_then(parse_iso8601) {
+        Some(then) if then >= 0 && now.saturating_sub(then as u64) < 60_000 => "now".to_owned(),
+        Some(then) if then >= 0 => elapsed(then as u64, now),
+        _ => String::new(),
+    }
+}
+
+fn category_color(key: ContextKey) -> Hsla {
+    match key {
+        ContextKey::System => theme::overlay(),
+        ContextKey::Attachments => gpui_kit::rgb(0xc9a0ff).into(),
+        ContextKey::User => theme::green(),
+        ContextKey::Assistant => theme::blue(),
+        ContextKey::ToolCalls => gpui_kit::rgb(0xf0c674).into(),
+        ContextKey::ToolResults => theme::red(),
+    }
+}
+
+impl SessionPanel {
+    pub fn new(history: History, service: Arc<Mutex<Service>>, cx: &mut Context<Self>) -> Self {
+        // A running session keeps writing: read what is new.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self { history, service, target: None, insights: None, request: 0 }
+    }
+
+    /// Point the panel at an agent tab, or at none.
+    pub fn set_target(&mut self, target: Option<Target>, cx: &mut Context<Self>) {
+        if self.target == target {
+            return;
+        }
+        // Another session: what is shown is no longer about it.
+        let same_session =
+            self.target.as_ref().map(|t| &t.request) == target.as_ref().map(|t| &t.request);
+        self.target = target;
+        if !same_session {
+            self.insights = None;
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.request += 1;
+        let request = self.request;
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let (history, service) = (self.history.clone(), self.service.clone());
+        cx.spawn(async move |this, cx| {
+            let insights = cx
+                .background_executor()
+                .spawn(async move { service.lock().insights(&mut history.lock(), &target.request) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.request == request && this.insights.as_ref() != Some(&insights) {
+                    this.insights = Some(insights);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    // --- Rendering ---
+
+    fn section(title: &str, count: Option<usize>) -> gpui_kit::Div {
+        let title = match count {
+            Some(count) => format!("{}  {count}", title.to_uppercase()),
+            None => title.to_uppercase(),
+        };
+        div().px_3().pt_3().pb_1().text_size(px(11.)).text_color(theme::overlay()).child(title)
+    }
+
+    fn key_value(label: &'static str, value: String) -> gpui_kit::Div {
+        div()
+            .px_3()
+            .py_0p5()
+            .flex()
+            .gap_2()
+            .text_size(px(12.))
+            .child(div().w(px(72.)).flex_none().text_color(theme::overlay()).child(label))
+            .child(div().flex_1().truncate().child(value))
+    }
+
+    fn row(id: String) -> gpui_kit::Stateful<gpui_kit::Div> {
+        div()
+            .id(SharedString::from(id))
+            .mx_1()
+            .px_2()
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded_sm()
+            .text_size(px(12.))
+            .hover(|style| style.bg(theme::surface0()))
+    }
+
+    fn empty(text: &'static str) -> gpui_kit::Div {
+        div().px_3().py_1().text_size(px(12.)).text_color(theme::overlay()).child(text)
+    }
+
+    fn render_context(insights: &Insights) -> gpui_kit::Div {
+        let Some(context) = &insights.context else {
+            return div().child(Self::section("Context", None)).child(Self::empty(
+                if insights.session_id.is_some() {
+                    "No usage reported yet"
+                } else {
+                    "No session yet"
+                },
+            ));
+        };
+        let window = context.window_tokens.max(1) as f32;
+        let percent = (context.used_tokens as f32 / window * 100.).round();
+        let mut bar =
+            div().mx_3().h(px(8.)).flex().rounded_sm().overflow_hidden().bg(theme::surface0());
+        let mut legend = div().pt_1();
+        for category in &context.categories {
+            let color = category_color(category.key);
+            bar = bar.child(div().h_full().w(relative(category.tokens as f32 / window)).bg(color));
+            legend = legend.child(
+                div()
+                    .px_3()
+                    .py_0p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .child(div().size(px(8.)).flex_none().rounded_sm().bg(color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(theme::subtext())
+                            .child(category.label),
+                    )
+                    .child(
+                        div().text_color(theme::overlay()).child(format_tokens(category.tokens)),
+                    ),
+            );
+        }
+        let mut summary = format!(
+            "{} of {} ({percent}%)",
+            format_tokens(context.used_tokens),
+            format_tokens(context.window_tokens)
+        );
+        if context.compactions > 0 {
+            summary.push_str(&format!(" · compacted {}×", context.compactions));
+        }
+        div()
+            .child(Self::section("Context", None))
+            .child(div().px_3().pb_1().text_size(px(12.)).child(summary))
+            .child(bar)
+            .child(legend)
+    }
+
+    fn render_body(&self, insights: &Insights, cx: &mut Context<Self>) -> AnyElement {
+        let home = home_dir().to_string_lossy().into_owned();
+        let now = now_ms();
+        let mut body = div().id("session-panel-body").flex_1().overflow_y_scroll().pb_3();
+
+        // Environment
+        let mut environment = div()
+            .child(Self::section("Environment", None))
+            .child(Self::key_value(
+                "Machine",
+                format!("{}@{}", insights.machine.user, insights.machine.hostname),
+            ))
+            .child(Self::key_value("Folder", display_path(&insights.cwd, "", &home)));
+        if let Some(branch) = &insights.git_branch {
+            let worktree = if insights.is_worktree == Some(true) { " (worktree)" } else { "" };
+            environment =
+                environment.child(Self::key_value("Branch", format!("{branch}{worktree}")));
+        }
+        if let Some(model) = &insights.model {
+            environment = environment.child(Self::key_value("Model", model.clone()));
+        }
+        for dir in &insights.additional_directories {
+            environment =
+                environment.child(Self::key_value("Added dir", display_path(dir, "", &home)));
+        }
+        if insights.turns > 0 || insights.tool_calls > 0 {
+            environment = environment.child(Self::key_value(
+                "Activity",
+                format!("{} turns · {} tool calls", insights.turns, insights.tool_calls),
+            ));
+        }
+        body = body.child(environment).child(Self::render_context(insights));
+
+        // Changes
+        body = body.child(Self::section("Changes", Some(insights.files.len())));
+        if insights.files.is_empty() {
+            body = body.child(Self::empty("No files changed"));
+        }
+        for file in &insights.files {
+            let path = file.path.clone();
+            let shown = display_path(&file.path, &insights.cwd, &home);
+            let (name, dir) =
+                shown.rsplit_once('/').map_or((shown.as_str(), ""), |(dir, name)| (name, dir));
+            body = body.child(
+                Self::row(format!("changed-{}", file.path))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(SessionPanelEvent::OpenFile(path.clone()))
+                    }))
+                    .child(div().flex_none().max_w(px(150.)).truncate().child(name.to_owned()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child(dir.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(theme::green())
+                            .child(format!("+{}", file.added)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(theme::red())
+                            .child(format!("−{}", file.removed)),
+                    ),
+            );
+        }
+
+        // Artifacts
+        if !insights.artifacts.is_empty() {
+            body = body.child(Self::section("Artifacts", Some(insights.artifacts.len())));
+        }
+        for (index, artifact) in insights.artifacts.iter().enumerate() {
+            let kind = match artifact.kind {
+                ArtifactKind::Webpage => "page",
+                ArtifactKind::Markdown => "doc",
+                ArtifactKind::Mermaid => "diagram",
+                ArtifactKind::Published => "published",
+            };
+            // A published page opens where it is; the others open their rendered file.
+            let event = match (&artifact.url, &artifact.file_path) {
+                (Some(url), _) => Some(SessionPanelEvent::OpenUrl(url.clone())),
+                (None, Some(file)) => Some(SessionPanelEvent::OpenUrl(format!("file://{file}"))),
+                (None, None) => None,
+            };
+            let mut row = Self::row(format!("artifact-{index}"))
+                .child(div().flex_1().truncate().child(artifact.title.clone()))
+                .child(
+                    div().flex_none().text_size(px(11.)).text_color(theme::overlay()).child(kind),
+                );
+            if artifact.updates > 1 {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(theme::overlay())
+                        .child(format!("×{}", artifact.updates)),
+                );
+            }
+            if let Some(event) = event {
+                let event = std::rc::Rc::new(event);
+                row = row.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(match &*event {
+                        SessionPanelEvent::OpenUrl(url) => SessionPanelEvent::OpenUrl(url.clone()),
+                        SessionPanelEvent::OpenFile(file) => {
+                            SessionPanelEvent::OpenFile(file.clone())
+                        }
+                    })
+                }));
+            } else {
+                row = row.text_color(theme::overlay());
+            }
+            body = body.child(row);
+        }
+
+        // Pull requests
+        if !insights.pull_requests.is_empty() {
+            body = body.child(Self::section("Pull Requests", Some(insights.pull_requests.len())));
+        }
+        for pull_request in &insights.pull_requests {
+            let url = pull_request.url.clone();
+            body = body.child(
+                Self::row(format!("pr-{}", pull_request.url))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(SessionPanelEvent::OpenUrl(url.clone()))
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme::blue())
+                            .child(format!("#{}", pull_request.number)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(theme::subtext())
+                            .child(pull_request.repo.clone()),
+                    ),
+            );
+        }
+
+        // Sources
+        if !insights.sources.is_empty() {
+            body = body.child(Self::section("Sources", Some(insights.sources.len())));
+        }
+        for (index, source) in insights.sources.iter().enumerate() {
+            let mut row = Self::row(format!("source-{index}"));
+            row = match source.kind {
+                SourceKind::Search => row
+                    .child(div().flex_none().text_color(theme::overlay()).child("search"))
+                    .child(div().flex_1().truncate().child(source.target.clone())),
+                SourceKind::Fetch => {
+                    let (host, rest) = url_label(&source.target);
+                    let url = source.target.clone();
+                    row.cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(SessionPanelEvent::OpenUrl(url.clone()))
+                        }))
+                        .child(div().flex_none().max_w(px(140.)).truncate().child(host))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .child(rest),
+                        )
+                }
+            };
+            let mut detail = relative_time(source.last_at.as_deref(), now);
+            if source.count > 1 {
+                detail = format!("×{} {detail}", source.count);
+            }
+            body = body.child(row.child(
+                div().flex_none().text_size(px(11.)).text_color(theme::overlay()).child(detail),
+            ));
+        }
+        body.into_any_element()
+    }
+}
+
+impl Render for SessionPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = div()
+            .w(px(WIDTH))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(theme::surface0())
+            .bg(theme::crust());
+        let Some(target) = &self.target else {
+            return panel.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .text_color(theme::overlay())
+                    .child(div().text_size(px(13.)).child("No agent in this workspace"))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .child("Open a Claude, Codex, Pi or Antigravity tab."),
+                    ),
+            );
+        };
+        let agent = match target.request.agent_kind {
+            Some(AgentKind::Claude) => "Claude",
+            Some(AgentKind::Codex) => "Codex",
+            Some(AgentKind::Pi) => "Pi",
+            Some(AgentKind::Antigravity) => "Antigravity",
+            None => "Agent",
+        };
+        let title = self.insights.as_ref().and_then(|insights| insights.title.clone());
+        let session = match &target.request.session_id {
+            Some(id) => format!("{agent} · {}", id.rsplit('/').next().unwrap_or(id)),
+            None => format!("{agent} · no session yet"),
+        };
+        let header = div()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme::surface0())
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(13.))
+                    .child(title.unwrap_or_else(|| target.label.clone())),
+            )
+            .child(div().truncate().text_size(px(11.)).text_color(theme::overlay()).child(session));
+        let body = match self.insights.clone() {
+            Some(insights) => self.render_body(&insights, cx),
+            None => Self::empty("Reading the session…").into_any_element(),
+        };
+        panel.child(header).child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_paths_and_addresses_are_shortened() {
+        let shown: Vec<String> =
+            [950, 1000, 1500, 9999, 10_000, 42_400, 999_999, 1_000_000, 1_250_000]
+                .map(format_tokens)
+                .into();
+        assert_eq!(shown, ["950", "1k", "1.5k", "10k", "10k", "42k", "1000k", "1M", "1.3M"]);
+
+        assert_eq!(display_path("/ws/app/src/a.rs", "/ws/app", "/Users/me"), "src/a.rs");
+        assert_eq!(display_path("/ws/app/src/a.rs", "/ws/app/", "/Users/me"), "src/a.rs");
+        assert_eq!(
+            display_path("/ws/application/a.rs", "/ws/app", "/Users/me"),
+            "/ws/application/a.rs"
+        );
+        assert_eq!(display_path("/Users/me/notes/a.md", "/ws/app", "/Users/me"), "~/notes/a.md");
+        assert_eq!(display_path("/Users/me", "", "/Users/me"), "~");
+        assert_eq!(display_path("/etc/hosts", "/ws/app", "/Users/me"), "/etc/hosts");
+
+        let label = |url: &str| url_label(url);
+        assert_eq!(
+            label("https://example.com/docs/a?x=1#top"),
+            ("example.com".into(), "/docs/a?x=1".into())
+        );
+        assert_eq!(label("https://example.com/"), ("example.com".into(), String::new()));
+        assert_eq!(label("https://example.com"), ("example.com".into(), String::new()));
+        assert_eq!(label("not a url"), ("not a url".into(), String::new()));
+
+        let now = 1_767_323_045_000; // 2026-01-02T03:04:05Z
+        assert_eq!(relative_time(Some("2026-01-02T03:03:35Z"), now), "now");
+        assert_eq!(relative_time(Some("2026-01-02T02:04:05Z"), now), "1h");
+        assert_eq!(relative_time(Some("soon"), now), "");
+        assert_eq!(relative_time(None, now), "");
+    }
+}

@@ -62,6 +62,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "palette.toggle",
     "help.keymap",
     "history",
+    "session-panel.toggle",
     "palette.files",
     "find-in-files",
     "vcs-view",
@@ -303,6 +304,11 @@ pub struct AppView {
     history: crate::ai_context_view::History,
     /// The Chat History view, shared by every history tab.
     history_view: Option<Entity<crate::history_view::HistoryView>>,
+    /// The Session panel, once it has been shown, and whether it is showing.
+    session_panel: Option<Entity<crate::session_panel::SessionPanel>>,
+    session_panel_visible: bool,
+    /// The agent tab the panel was last about, by workspace.
+    session_panel_tabs: HashMap<String, String>,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
     /// The file tree of each workspace it has been shown for.
@@ -390,6 +396,9 @@ impl AppView {
             jj_views: HashMap::new(),
             history,
             history_view: None,
+            session_panel: None,
+            session_panel_visible: false,
+            session_panel_tabs: HashMap::new(),
             sidebar_mode: SidebarMode::Workspaces,
             file_trees: HashMap::new(),
             file_menu: None,
@@ -1245,6 +1254,10 @@ impl AppView {
             "palette.toggle" => self.toggle_palette(window, cx),
             "help.keymap" => self.show_single_tab(PaneTabKind::KeymapHelp, window, cx),
             "history" => self.show_single_tab(PaneTabKind::HistoryViewer, window, cx),
+            "session-panel.toggle" => {
+                self.session_panel_visible = !self.session_panel_visible;
+                cx.notify();
+            }
             "palette.files" => self.open_file_palette(None, window, cx),
             "find-in-files" => self.toggle_find(window, cx),
             "vcs-view" => self.toggle_vcs_view(window, cx),
@@ -2368,6 +2381,7 @@ impl Render for AppView {
         }
         self.sync_editors(window, cx);
         self.sync_history(window, cx);
+        self.sync_session_panel(window, cx);
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }
@@ -2418,6 +2432,7 @@ impl Render for AppView {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_divider_drag(cx)))
             .when(self.sidebar_visible, |root| root.child(self.render_sidebar(cx)))
             .child(div().flex_1().h_full().overflow_hidden().child(main))
+            .children(self.session_panel.clone().filter(|_| self.session_panel_visible))
             .children(palette)
             .children(find)
             .children(self.render_context_menu(cx))

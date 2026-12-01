@@ -658,6 +658,11 @@ mod tests {
 
     #[test]
     fn what_does_not_count_is_left_out() {
+        // A directory added with `~` and named in full is one directory.
+        let mut dirs = Accumulator::default();
+        dirs.add_directory("~/code/x");
+        dirs.add_directory(&tempest_core::config::home_dir().join("code/x").to_string_lossy());
+        assert_eq!(dirs.additional_dirs.len(), 1);
         // A link from a command that did not create a pull request.
         let acc = claude_acc(&[
             assistant(json!([tool_use("b", "Bash", json!({"command": "gh pr list"}))]), None),

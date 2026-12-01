@@ -8,6 +8,8 @@ use tempest_history::ProviderId;
 
 use super::AppView;
 use crate::history_view::{HistoryView, HistoryViewEvent};
+use crate::session_panel::{SessionPanel, SessionPanelEvent, Target};
+use tempest_history::insights::service::{AgentKind, Request, Service};
 
 impl AppView {
     /// Show the workspace's tab of this kind, opening one if there is none.
@@ -82,5 +84,81 @@ impl AppView {
         tab.session_id = Some(session);
         tab.resume = true;
         self.add_tab(&pane_id, tab, window, cx);
+    }
+
+    /// The agent tab the Session panel is about: the one in front if it
+    /// is an agent's, else the one it was last about, else the first.
+    fn session_panel_target(&mut self) -> Option<Target> {
+        let agent_kind = |kind: PaneTabKind| match kind {
+            PaneTabKind::Claude => Some(AgentKind::Claude),
+            PaneTabKind::Codex => Some(AgentKind::Codex),
+            PaneTabKind::Pi => Some(AgentKind::Pi),
+            PaneTabKind::Antigravity => Some(AgentKind::Antigravity),
+            _ => None,
+        };
+        let (path, tree) = self.current_tree()?;
+        let path = path.to_owned();
+        let agents: Vec<&PaneTab> = tree
+            .all_panes()
+            .into_iter()
+            .flat_map(|pane| &pane.tabs)
+            .filter(|tab| agent_kind(tab.kind).is_some())
+            .collect();
+        let in_front =
+            self.current_pane().and_then(|pane| pane.selected_tab()).map(|tab| tab.id.as_str());
+        let last = self.session_panel_tabs.get(&path).map(String::as_str);
+        let tab = agents
+            .iter()
+            .find(|tab| Some(tab.id.as_str()) == in_front)
+            .or_else(|| agents.iter().find(|tab| Some(tab.id.as_str()) == last))
+            .or(agents.first())?;
+        let target = Target {
+            request: Request {
+                workspace_path: path.clone(),
+                agent_kind: agent_kind(tab.kind),
+                session_id: tab.session_id.clone(),
+            },
+            label: tab.label.clone(),
+        };
+        let tab_id = tab.id.clone();
+        self.session_panel_tabs.insert(path, tab_id);
+        Some(target)
+    }
+
+    /// Make the Session panel when it is first shown, and keep it on the
+    /// agent in front.
+    pub(super) fn sync_session_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.session_panel_visible {
+            return;
+        }
+        let target = self.session_panel_target();
+        let panel = match &self.session_panel {
+            Some(panel) => panel.clone(),
+            None => {
+                let home = tempest_core::config::home_dir();
+                let service = Service::new(
+                    home.join(".claude"),
+                    home.join(".codex"),
+                    home.join(".gemini/antigravity-cli/brain"),
+                );
+                let history = self.history.clone();
+                let service = std::sync::Arc::new(parking_lot::Mutex::new(service));
+                let panel = cx.new(|cx| SessionPanel::new(history, service, cx));
+                cx.subscribe_in(
+                    &panel,
+                    window,
+                    |this, _, event: &SessionPanelEvent, window, cx| match event {
+                        SessionPanelEvent::OpenFile(file) => {
+                            this.open_file(file, None, None, window, cx)
+                        }
+                        SessionPanelEvent::OpenUrl(url) => cx.open_url(url),
+                    },
+                )
+                .detach();
+                self.session_panel = Some(panel.clone());
+                panel
+            }
+        };
+        panel.update(cx, |panel, cx| panel.set_target(target, cx));
     }
 }

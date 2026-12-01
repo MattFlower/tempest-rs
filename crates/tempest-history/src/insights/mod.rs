@@ -202,7 +202,14 @@ impl Accumulator {
     }
 
     pub fn add_directory(&mut self, dir: &str) {
-        let dir = dir.trim();
+        // `/add-dir ~/x` and the environment's `/Users/me/x` are one directory.
+        let expanded = match dir.trim().strip_prefix("~/") {
+            Some(rest) => {
+                tempest_core::config::home_dir().join(rest).to_string_lossy().into_owned()
+            }
+            None => dir.trim().to_owned(),
+        };
+        let dir = expanded.as_str();
         if dir.is_empty()
             || self.cwd.as_deref() == Some(dir)
             || self.additional_dirs.iter().any(|d| d == dir)

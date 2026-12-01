@@ -16,6 +16,7 @@ mod jj_view;
 mod lsp;
 mod native;
 mod palette;
+mod session_panel;
 mod terminal_view;
 mod theme;
 mod vcs_view;

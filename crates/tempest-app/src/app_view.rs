@@ -287,6 +287,10 @@ pub struct AppView {
     terminals: HashMap<String, Entity<TerminalView>>,
     /// A session write is already on its way.
     save_scheduled: bool,
+    /// How many snapshots of the session state have been taken to write,
+    /// and the number of the latest one on disk.
+    session_snapshot: u64,
+    session_written: Arc<parking_lot::Mutex<u64>>,
     keybinding_overrides: Option<KeybindingOverrides>,
     keymap: Keymap,
     /// Bumped on every chord start, so a stale timeout does nothing.
@@ -460,6 +464,8 @@ impl AppView {
             focused_panes: HashMap::new(),
             terminals: HashMap::new(),
             save_scheduled: false,
+            session_snapshot: 0,
+            session_written: Default::default(),
             keybinding_overrides: None,
             keymap: Keymap::new(None),
             chord_generation: 0,
@@ -633,12 +639,13 @@ impl AppView {
                 lsp.stop_all();
             }
             let session = this.session.as_mut().and_then(SessionStateStore::take_pending_write);
+            let session = session.map(|(file, bytes)| this.session_write(file, bytes));
             let scrollback = this.scrollback_job(cx);
             // With "keep", hosted terminals simply run on in herdr-core.
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
             cx.background_executor().spawn(async move {
-                if let Some((file, bytes)) = session {
-                    let _ = write_atomic(&file, &bytes);
+                if let Some(write) = session {
+                    let _ = write();
                 }
                 if let Some(job) = scrollback {
                     job();
@@ -752,17 +759,14 @@ impl AppView {
                         if pending.is_none() {
                             this.save_scheduled = false;
                         }
-                        pending
+                        pending.map(|(file, bytes)| this.session_write(file, bytes))
                     })
                     .ok()
                     .flatten();
-                let Some((file, bytes)) = pending else {
+                let Some(write) = pending else {
                     return;
                 };
-                let written = cx
-                    .background_executor()
-                    .spawn(async move { write_atomic(&file, &bytes) })
-                    .await;
+                let written = cx.background_executor().spawn(async move { write() }).await;
                 if written.is_err() {
                     // Left for the next change, or for quitting, to write.
                     let _ = this.update(cx, |this, _| {
@@ -776,6 +780,28 @@ impl AppView {
             }
         })
         .detach();
+    }
+
+    /// The writing of one snapshot of the session state, to be done off
+    /// the main thread. Snapshots are numbered as they are taken, and an
+    /// older one never lands on a newer: quitting writes on its own, while
+    /// a save from a moment before may still be on its way.
+    fn session_write(
+        &mut self,
+        file: PathBuf,
+        bytes: Vec<u8>,
+    ) -> Box<dyn FnOnce() -> std::io::Result<()> + Send> {
+        self.session_snapshot += 1;
+        let (number, written) = (self.session_snapshot, self.session_written.clone());
+        Box::new(move || {
+            let mut written = written.lock();
+            if *written > number {
+                return Ok(());
+            }
+            write_atomic(&file, &bytes)?;
+            *written = number;
+            Ok(())
+        })
     }
 
     fn save_tree(&mut self, workspace_path: &str, cx: &mut Context<Self>) {

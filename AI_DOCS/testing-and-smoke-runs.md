@@ -70,6 +70,22 @@ app in the state to be looked at (`TEMPEST_REVIEW_SPLIT`,
 `TEMPEST_HISTORY_SELECT`, the `debug.repo-settings` command are examples)
 and say so in CLAUDE.md.
 
+For the browser pane (`TEMPEST_OPEN_URL=address` opens a tab) there are
+three such aids. Serve the pages from 127.0.0.1 yourself:
+
+- `TEMPEST_BROWSER_SCRIPT=script` runs it in the open pages after 3 s:
+  `document.getElementById('link').click()` follows a link.
+- `TEMPEST_BROWSER_KEYS="cmd-= cmd-f"` gives the page in front the keyboard
+  after 4 s and dispatches those keys as GPUI would. It shows that the
+  pane's bindings apply from the page's focus; it does not go through
+  AppKit, so it does not show a real key press arriving.
+- `TEMPEST_DOWNLOADS_DIR=dir` saves downloads there instead of
+  `~/Downloads`. Always set it in a smoke run that downloads.
+
+A test window has no WKWebView (`NativeView::new` fails there), so a
+harness test of the browser hands `BrowserView::page_event` the events a
+page would send; see the tests in `app_view/browser.rs`.
+
 ## Review agents
 
 Large changes have been reviewed by a second model (Codex through the

@@ -131,6 +131,10 @@ impl AppView {
                             this.browser_moved(&tab_id, url, label, cx);
                         }
                         BrowserViewEvent::Changed => {}
+                        BrowserViewEvent::Notice(text) => {
+                            this.notice = Some(text.clone());
+                            cx.notify();
+                        }
                         BrowserViewEvent::OpenExternally(url) => cx.open_url(url),
                         BrowserViewEvent::EditFile(file) => {
                             let kind = if this.builtin_editor_is_default() {
@@ -144,6 +148,13 @@ impl AppView {
                 },
             )
             .detach();
+            // A page made for the tab the user is on takes the keyboard,
+            // as the tab's content does when it is chosen. A page made
+            // elsewhere (an agent's, in the pane beside) leaves it alone.
+            let current = self.current_pane().and_then(|pane| pane.selected_tab());
+            if current.is_some_and(|current| current.id == tab.id) {
+                self.refocus = true;
+            }
             self.browsers.insert(tab.id, view);
         }
     }
@@ -274,4 +285,197 @@ impl AppView {
 /// The kinds of tab whose content is a page.
 fn is_page_tab(kind: PaneTabKind) -> bool {
     matches!(kind, PaneTabKind::Browser | PaneTabKind::MarkdownViewer | PaneTabKind::ImageViewer)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use super::super::AppView;
+    use super::super::test_support::{app_on_repo, eventually};
+    use crate::browser_view::{BrowserView, DownloadReply, PageEvent};
+
+    /// A browser tab with no address, so nothing is asked of the network.
+    /// (A test window has no page behind it either.)
+    fn browser_tab(view: &Entity<AppView>, cx: &mut VisualTestContext) -> Entity<BrowserView> {
+        view.update_in(cx, |app, window, cx| app.run_command("new-browser", window, cx));
+        eventually(cx, "the browser tab has its view", |cx| {
+            view.read_with(cx, |app, _| app.browsers.len() == 1)
+        });
+        view.read_with(cx, |app, _| app.browsers.values().next().unwrap().clone())
+    }
+
+    fn address_focused(browser: &Entity<BrowserView>, cx: &mut VisualTestContext) -> bool {
+        browser.update_in(cx, |browser, window, cx| browser.address_is_focused(window, cx))
+    }
+
+    #[gpui_kit::test]
+    fn a_browser_pane_has_its_own_keys(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        // A new tab waits in its address field, so the keys apply at once.
+        eventually(cx, "the address field has the keyboard", |cx| address_focused(&browser, cx));
+
+        cx.simulate_keystrokes("cmd-=");
+        assert_eq!(browser.read_with(cx, |browser, _| browser.zoom()), 1.1);
+        cx.simulate_keystrokes("cmd-+");
+        assert_eq!(browser.read_with(cx, |browser, _| browser.zoom()), 1.25);
+        cx.simulate_keystrokes("cmd--");
+        assert_eq!(browser.read_with(cx, |browser, _| browser.zoom()), 1.1);
+        cx.simulate_keystrokes("cmd-0");
+        assert_eq!(browser.read_with(cx, |browser, _| browser.zoom()), 1.);
+
+        cx.simulate_keystrokes("cmd-f");
+        assert!(browser.read_with(cx, |browser, _| browser.find_is_open()));
+        assert!(!address_focused(&browser, cx));
+        // Escape in the bar puts it away, and the pane keeps the keyboard.
+        cx.simulate_keystrokes("escape");
+        assert!(!browser.read_with(cx, |browser, _| browser.find_is_open()));
+        cx.simulate_keystrokes("cmd-g");
+        assert!(browser.read_with(cx, |browser, _| browser.find_is_open()));
+        cx.simulate_keystrokes("cmd-l");
+        assert!(address_focused(&browser, cx));
+    }
+
+    #[gpui_kit::test]
+    fn reload_in_a_browser_pane_tries_a_failed_address_again(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        eventually(cx, "the address field has the keyboard", |cx| address_focused(&browser, cx));
+        // A page that could not be reached is being shown.
+        let address = "http://no-such-host.invalid/";
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(
+                PageEvent::Failed {
+                    url: address.to_owned(),
+                    domain: "NSURLErrorDomain".to_owned(),
+                    code: -1003,
+                    detail: "A server with the specified hostname could not be found.".to_owned(),
+                },
+                window,
+                cx,
+            );
+            // The page that says so arrives.
+            browser.page_event(PageEvent::Committed, window, cx);
+        });
+        let failed = |cx: &mut VisualTestContext| {
+            browser.read_with(cx, |browser, _| browser.failed_address().map(str::to_owned))
+        };
+        assert_eq!(failed(cx).as_deref(), Some(address));
+        assert_eq!(browser.read_with(cx, |browser, _| browser.url().to_owned()), address);
+        eventually(cx, "the tab remembers the address", |cx| {
+            view.read_with(cx, |app, _| {
+                let (_, tree) = app.current_tree().unwrap();
+                tree.all_panes()
+                    .iter()
+                    .flat_map(|pane| &pane.tabs)
+                    .any(|tab| tab.browser_url.as_deref() == Some(address))
+            })
+        });
+        // ⌘R tries the address again, here, rather than refreshing the
+        // Git view as it does elsewhere in the app.
+        cx.simulate_keystrokes("cmd-r");
+        assert_eq!(failed(cx), None);
+        assert_eq!(browser.read_with(cx, |browser, _| browser.url().to_owned()), address);
+        // And any other page arriving ends the failure too.
+        browser.update_in(cx, |browser, window, cx| {
+            let failure = PageEvent::Failed {
+                url: address.to_owned(),
+                domain: "NSURLErrorDomain".to_owned(),
+                code: -1004,
+                detail: String::new(),
+            };
+            browser.page_event(failure, window, cx);
+            browser.page_event(PageEvent::Committed, window, cx);
+            browser.page_event(PageEvent::Committed, window, cx);
+        });
+        assert_eq!(failed(cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn an_error_that_is_no_failure_shows_nothing(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        browser.update_in(cx, |browser, window, cx| {
+            // A load that was stopped, and one that became a download.
+            for (domain, code) in [("NSURLErrorDomain", -999), ("WebKitErrorDomain", 102)] {
+                browser.page_event(
+                    PageEvent::Failed {
+                        url: "http://127.0.0.1:1/".to_owned(),
+                        domain: domain.to_owned(),
+                        code,
+                        detail: String::new(),
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+        assert!(browser.read_with(cx, |browser, _| browser.failed_address().is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_new_window_opens_where_it_is_if_it_is_a_page(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        let ask = |address: &str, cx: &mut VisualTestContext| {
+            browser.update_in(cx, |browser, window, cx| {
+                browser.page_event(PageEvent::NewWindow(address.to_owned()), window, cx);
+                browser.url().to_owned()
+            })
+        };
+        assert_eq!(ask("javascript:alert(1)", cx), "");
+        assert_eq!(ask("file:///etc/passwd", cx), "");
+        assert_eq!(ask("http://127.0.0.1:1/next", cx), "http://127.0.0.1:1/next");
+    }
+
+    #[gpui_kit::test]
+    fn a_download_is_saved_under_a_name_of_its_own_and_told_of(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        let downloads = scratch.config.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join("report.pdf"), "already here").unwrap();
+        browser.update(cx, |browser, _| browser.set_downloads_dir(downloads.clone()));
+
+        let answers: Rc<RefCell<Vec<Option<PathBuf>>>> = Rc::default();
+        let ask = |id: usize, cx: &mut VisualTestContext| {
+            let heard = answers.clone();
+            let reply = DownloadReply::new(move |path: Option<&Path>| {
+                heard.borrow_mut().push(path.map(Path::to_owned))
+            });
+            browser.update_in(cx, |browser, window, cx| {
+                let suggested = "../report.pdf".to_owned();
+                browser.page_event(PageEvent::DownloadAsked { id, suggested, reply }, window, cx);
+            });
+        };
+        // Two at once, for a name that is taken: each gets its own.
+        ask(1, cx);
+        ask(2, cx);
+        eventually(cx, "both downloads are answered", |_| answers.borrow().len() == 2);
+        let mut places = answers.borrow().clone();
+        places.sort();
+        assert_eq!(
+            places,
+            [Some(downloads.join("report (1).pdf")), Some(downloads.join("report (2).pdf"))]
+        );
+        assert_eq!(std::fs::read_to_string(downloads.join("report.pdf")).unwrap(), "already here");
+
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(PageEvent::DownloadFinished(1), window, cx)
+        });
+        let notice = view.read_with(cx, |app, _| app.notice.clone()).unwrap();
+        assert!(notice.starts_with("Saved “report ("), "{notice}");
+        assert!(notice.contains(&downloads.to_string_lossy().into_owned()), "{notice}");
+        browser.update_in(cx, |browser, window, cx| {
+            let detail = "The network connection was lost.".to_owned();
+            browser.page_event(PageEvent::DownloadFailed { id: 2, detail }, window, cx)
+        });
+        let notice = view.read_with(cx, |app, _| app.notice.clone()).unwrap();
+        assert!(notice.starts_with("Could not download “report ("), "{notice}");
+    }
 }

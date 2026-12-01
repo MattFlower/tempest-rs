@@ -112,7 +112,9 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 struct Inner {
     name: String,
     events: Box<dyn Events>,
-    stdin: Mutex<Option<ChildStdin>>,
+    /// Messages on their way to the server. A thread of their own writes
+    /// them, so that a server that has stopped reading stalls no one.
+    outbox: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     child: Mutex<Option<Child>>,
     pid: Option<u32>,
     next_id: AtomicI64,
@@ -146,13 +148,13 @@ impl Inner {
     }
 
     fn write(&self, message: &Value) -> Result<(), RequestError> {
-        let mut stdin = self.stdin.lock().unwrap();
-        let Some(pipe) = stdin.as_mut() else {
+        let outbox = self.outbox.lock().unwrap();
+        let Some(outbox) = outbox.as_ref() else {
             return Err(RequestError::NotRunning("Server not started".into()));
         };
-        pipe.write_all(&jsonrpc::encode(message)).and_then(|()| pipe.flush()).map_err(|error| {
-            RequestError::NotRunning(format!("{} is not running: {error}", self.name))
-        })
+        outbox
+            .send(jsonrpc::encode(message))
+            .map_err(|_| RequestError::NotRunning(format!("{} is not running", self.name)))
     }
 
     fn dispatch(&self, message: Value) {
@@ -215,7 +217,7 @@ impl Inner {
 
     /// The process is gone: nobody waiting will get an answer.
     fn exited(&self, code: Option<i32>) {
-        *self.stdin.lock().unwrap() = None;
+        *self.outbox.lock().unwrap() = None;
         let code = code.map_or("unknown".to_owned(), |code| code.to_string());
         let waiting: Vec<_> = self.pending.lock().unwrap().drain().collect();
         for (_, waiter) in waiting {
@@ -268,6 +270,15 @@ pub struct ServerProcess {
     inner: Arc<Inner>,
 }
 
+/// Write each message to the server as it comes, until either end goes.
+fn write_messages(mut pipe: ChildStdin, messages: mpsc::Receiver<Vec<u8>>) {
+    for message in messages {
+        if pipe.write_all(&message).and_then(|()| pipe.flush()).is_err() {
+            break;
+        }
+    }
+}
+
 impl ServerProcess {
     /// Spawn the server and run the `initialize` handshake. Returns once the
     /// server is ready for documents.
@@ -297,10 +308,15 @@ impl ServerProcess {
         };
         let (stdin, stdout, stderr) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let outbox = stdin.map(|pipe| {
+            let (outbox, messages) = mpsc::channel::<Vec<u8>>();
+            std::thread::spawn(move || write_messages(pipe, messages));
+            outbox
+        });
         let inner = Arc::new(Inner {
             name: name.clone(),
             events,
-            stdin: Mutex::new(stdin),
+            outbox: Mutex::new(outbox),
             pid: Some(child.id()),
             child: Mutex::new(Some(child)),
             next_id: AtomicI64::new(1),
@@ -340,10 +356,22 @@ impl ServerProcess {
                         }
                     }
                 }
-                // Output closed: the process is finishing. Reap it.
-                let child = inner.child.lock().unwrap().take();
-                let code =
-                    child.and_then(|mut child| child.wait().ok()).and_then(|status| status.code());
+                // Output closed: the process is finishing. Reap it, leaving
+                // it where `kill` can reach it for as long as that takes: a
+                // server may close its output and stay.
+                let code = loop {
+                    let mut child = inner.child.lock().unwrap();
+                    match child.as_mut().map(Child::try_wait) {
+                        Some(Ok(None)) => {}
+                        Some(Ok(Some(status))) => {
+                            child.take();
+                            break status.code();
+                        }
+                        Some(Err(_)) | None => break None,
+                    }
+                    drop(child);
+                    std::thread::sleep(Duration::from_millis(50));
+                };
                 inner.exited(code);
             });
         }
@@ -425,16 +453,30 @@ impl ServerProcess {
 
     /// Shut the server down as the protocol asks: `shutdown`, then `exit`.
     /// One that does not go is killed.
+    /// Nothing here waits: the caller may be the main thread.
     pub fn stop(&self) {
         // First, so the exit that follows is not taken for a crash.
         self.inner.set_status(Status::Stopped, None);
+        let server = self.clone();
+        std::thread::spawn(move || server.stop_and_wait());
+    }
+
+    /// The same, returning once the server is gone: two seconds at most.
+    pub fn stop_and_wait(&self) {
+        self.inner.set_status(Status::Stopped, None);
         let _ = self.call("shutdown", Value::Null, Duration::from_millis(1500));
         self.notify("exit", Value::Null);
-        let server = self.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
-            server.kill();
-        });
+        let gone = || {
+            let mut child = self.inner.child.lock().unwrap();
+            !matches!(child.as_mut().map(Child::try_wait), Some(Ok(None)))
+        };
+        for _ in 0..10 {
+            if gone() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.kill();
     }
 }
 

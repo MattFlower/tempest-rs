@@ -635,9 +635,7 @@ impl AppView {
         // On quit, write the layout and every terminal's contents before exiting.
         cx.on_app_quit(|this, cx| {
             // Language servers are children of this process; do not leave them.
-            if let Some(lsp) = this.lsp.clone() {
-                lsp.stop_all();
-            }
+            let lsp = this.lsp.clone();
             let session = this.session.as_mut().and_then(SessionStateStore::take_pending_write);
             let session = session.map(|(file, bytes)| this.session_write(file, bytes));
             let scrollback = this.scrollback_job(cx);
@@ -647,11 +645,16 @@ impl AppView {
                 if let Some(write) = session {
                     let _ = write();
                 }
+                // After the layout is safe: this may take a moment.
+                let servers = lsp.map(|lsp| std::thread::spawn(move || lsp.stop_all_and_wait()));
                 if let Some(job) = scrollback {
                     job();
                 }
                 if let Some(host) = stop.flatten() {
                     let _ = host.close_all();
+                }
+                if let Some(servers) = servers {
+                    let _ = servers.join();
                 }
             })
         })

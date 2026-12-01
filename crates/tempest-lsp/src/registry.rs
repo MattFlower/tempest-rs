@@ -236,6 +236,14 @@ pub struct Registry {
     inner: Arc<Inner>,
 }
 
+/// A number no other start of any server has had: an entry stopped and
+/// made again must not be mistaken for the one whose start is still
+/// under way.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Registry {
     pub fn new(
         recipes: &'static [Recipe],
@@ -292,7 +300,8 @@ impl Registry {
         {
             let mut servers = self.inner.servers.lock().unwrap();
             let entry = servers.entry(id.clone()).or_insert_with(|| {
-                started = Some(0);
+                let generation = next_generation();
+                started = Some(generation);
                 Entry {
                     workspace_path: workspace_path.to_owned(),
                     language_id: language_id.to_owned(),
@@ -302,7 +311,7 @@ impl Registry {
                     status: first_status(recipe),
                     last_error: None,
                     restart_count: 0,
-                    generation: 0,
+                    generation,
                 }
             });
             // Recorded whatever the server's state, so a change made while
@@ -456,6 +465,22 @@ impl Registry {
         self.remove(ids);
     }
 
+    /// Stop every server and return when they are gone, for quitting:
+    /// they are children of this process and must not outlive it. Each is
+    /// given two seconds; they go at the same time.
+    pub fn stop_all_and_wait(&self) {
+        let entries: Vec<Entry> =
+            std::mem::take(&mut *self.inner.servers.lock().unwrap()).into_values().collect();
+        let stopping: Vec<_> = entries
+            .into_iter()
+            .filter_map(|mut entry| entry.process.take())
+            .map(|process| std::thread::spawn(move || process.stop_and_wait()))
+            .collect();
+        for thread in stopping {
+            let _ = thread.join();
+        }
+    }
+
     /// Stop a server and start it afresh, replaying its open documents.
     pub fn restart(&self, id: &str) {
         let (old, generation, state) = {
@@ -463,7 +488,7 @@ impl Registry {
             let Some(entry) = servers.get_mut(id) else {
                 return;
             };
-            entry.generation += 1;
+            entry.generation = next_generation();
             entry.restart_count += 1;
             entry.last_error = None;
             entry.status = first_status(entry.recipe);

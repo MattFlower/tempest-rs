@@ -238,6 +238,24 @@ fn choice(
     )
 }
 
+/// The alert sounds macOS comes with, as tempest2 lists them.
+const SOUNDS: &[(&str, &str)] = &[
+    ("Basso", "Basso"),
+    ("Blow", "Blow"),
+    ("Bottle", "Bottle"),
+    ("Frog", "Frog"),
+    ("Funk", "Funk"),
+    ("Glass", "Glass"),
+    ("Hero", "Hero"),
+    ("Morse", "Morse"),
+    ("Ping", "Ping"),
+    ("Pop", "Pop"),
+    ("Purr", "Purr"),
+    ("Sosumi", "Sosumi"),
+    ("Submarine", "Submarine"),
+    ("Tink", "Tink"),
+];
+
 /// A line of text; for a path, empty means "find it".
 fn text(
     view: &WeakEntity<AppView>,
@@ -417,6 +435,22 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
                         |config, on| notify(config).play_sound = Some(on),
                     ),
                 ))
+                .item(
+                    SettingItem::new(
+                        "Sound",
+                        choice(
+                            view,
+                            SOUNDS,
+                            |config| notifications(config).sound_name.into(),
+                            |config, name| {
+                                // Chosen, it is heard, as in System Settings.
+                                crate::native::play_sound(&name);
+                                notify(config).sound_name = Some(name.to_string());
+                            },
+                        ),
+                    )
+                    .description("One of the system's alert sounds."),
+                )
                 .item(SettingItem::new(
                     "Count waiting agents on the Dock icon",
                     switch(

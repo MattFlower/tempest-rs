@@ -2077,7 +2077,59 @@ impl AppView {
 
     // --- Rendering ---
 
+    /// The sidebar with the bar under it that switches what it and the
+    /// main area show: tempest2's activity bar, as words.
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let vcs = self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
+        let run = self.selected.as_ref().is_some_and(|path| self.run_pane_visible(path));
+        let entry = |label: &'static str,
+                     command: &'static str,
+                     on: bool,
+                     cx: &mut Context<Self>| {
+            div()
+                .id(SharedString::from(format!("activity-{command}")))
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(if on { theme::text() } else { theme::overlay() })
+                .when(on, |entry| entry.bg(theme::surface0()))
+                .hover(|style| style.text_color(theme::text()))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.run_command(command, window, cx)),
+                )
+                .child(label)
+        };
+        let mode = self.sidebar_mode;
+        let bar = div()
+            .w(px(260.))
+            .flex_none()
+            .px_2()
+            .py_1()
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(theme::crust())
+            .border_t_1()
+            .border_r_1()
+            .border_color(theme::surface0())
+            .child(entry("Workspaces", "sidebar.workspaces", mode == SidebarMode::Workspaces, cx))
+            .child(entry("Files", "sidebar.files", mode == SidebarMode::Files, cx))
+            .child(entry("Review", "pr-dashboard", false, cx))
+            .child(entry("VCS", "vcs-view", vcs, cx))
+            .child(entry("Run", "run-pane.toggle", run, cx));
+        div()
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().child(self.render_sidebar_content(cx)))
+            .child(bar)
+            .into_any_element()
+    }
+
+    fn render_sidebar_content(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.sidebar_mode {
             SidebarMode::Attention => return self.render_attention_list(cx).into_any_element(),
             SidebarMode::Files => return self.render_file_tree(cx),

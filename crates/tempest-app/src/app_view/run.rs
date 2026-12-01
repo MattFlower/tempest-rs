@@ -49,6 +49,10 @@ impl AppView {
         }
     }
 
+    pub(super) fn run_pane_visible(&self, workspace: &str) -> bool {
+        self.run_panes.get(workspace).is_some_and(|pane| pane.visible)
+    }
+
     /// "Run Script": the palette, choosing among the workspace's scripts,
     /// the repository's own and those its build files declare.
     pub(super) fn open_script_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -291,16 +295,20 @@ impl AppView {
         let running = |tab: &RunTab| tab.view.read(cx).exit_code().is_none();
         let path = workspace.to_owned();
 
-        let mut toolbar = div()
-            .h(px(28.))
-            .flex_none()
-            .px_2()
-            .flex()
-            .items_center()
-            .gap_1()
-            .border_b_1()
-            .border_color(theme::surface0())
-            .child(div().mr_2().text_size(px(12.)).text_color(theme::subtext()).child("Run"));
+        let mut toolbar =
+            div()
+                .h(px(28.))
+                .flex_none()
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_1()
+                .border_b_1()
+                .border_color(theme::surface0())
+                .child(div().mr_2().text_size(px(12.)).text_color(theme::subtext()).child("Run"))
+                .child(button("run-new", "Run Script…").on_click(
+                    cx.listener(|this, _, window, cx| this.open_script_palette(window, cx)),
+                ));
         if let Some(tab) = active {
             let (workspace, id) = (path.clone(), tab.id.clone());
             toolbar = toolbar.child(button("run-restart", "Restart").on_click(
@@ -380,7 +388,7 @@ impl AppView {
                 .justify_center()
                 .text_size(px(12.))
                 .text_color(theme::overlay())
-                .child("No scripts running. Run Script in the command palette starts one.")
+                .child("No scripts running.")
                 .into_any_element(),
         };
         Some(

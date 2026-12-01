@@ -262,8 +262,8 @@ pub enum InstallSource {
     /// Installed by the Homebrew cask, which keeps track of the version:
     /// `brew upgrade --cask tempest` updates it.
     Homebrew,
-    /// Run from the disk image, or from where macOS moved it to run it
-    /// (App Translocation): there is nothing to replace.
+    /// Run from where macOS moved it to run it (App Translocation): there
+    /// is nothing to replace.
     NotInstalled,
     /// The folder it is in cannot be written to by this user.
     ReadOnly,
@@ -287,10 +287,10 @@ impl InstallSource {
                 "Tempest was installed with Homebrew. Run `brew upgrade --cask tempest` to update it."
             }
             InstallSource::NotInstalled => {
-                "Tempest is running from the disk image or a temporary location. Move it to the Applications folder to have it update itself."
+                "Tempest is running from a temporary location macOS moved it to. Move it to the Applications folder to have it update itself."
             }
             InstallSource::ReadOnly => {
-                "Tempest cannot write to the folder it is in, so it cannot update itself. Reinstall it with the install script, or move it to a folder you own."
+                "Tempest cannot write to the folder it is in (a disk image, or a folder you do not own), so it cannot update itself. Install it with the install script, or move it to the Applications folder."
             }
             InstallSource::Direct => "Tempest updates itself.",
         }
@@ -338,8 +338,9 @@ pub fn install_source(
     let Some(bundle) = bundle else {
         return InstallSource::NotBundled;
     };
-    let text = bundle.to_string_lossy();
-    if text.starts_with("/Volumes/") || text.contains("/AppTranslocation/") {
+    // Run from where macOS copied it to run it. (A disk image is a
+    // read-only folder, below.)
+    if bundle.to_string_lossy().contains("/AppTranslocation/") {
         return InstallSource::NotInstalled;
     }
     let cask_places =
@@ -427,7 +428,7 @@ fn last_line(ran: &crate::process::Ran) -> String {
 fn curl(address: &str, to: Option<&Path>, timeout: Duration) -> Result<String, String> {
     let mut command = vec![
         "/usr/bin/curl",
-        "--fail",
+        "--fail-with-body",
         "--silent",
         "--show-error",
         "--location",
@@ -446,7 +447,14 @@ fn curl(address: &str, to: Option<&Path>, timeout: Duration) -> Result<String, S
     command.push(address);
     let ran = run(&command, timeout + Duration::from_secs(5))?;
     if ran.exit_code != Some(0) {
-        return Err(format!("could not fetch {address}: {}", last_line(&ran)));
+        // GitHub says why in the body (a rate limit, most often).
+        let said = serde_json::from_str::<Value>(&ran.stdout)
+            .ok()
+            .and_then(|body| body.get("message").and_then(Value::as_str).map(str::to_owned));
+        return Err(match said {
+            Some(message) => format!("GitHub said: {message}"),
+            None => format!("could not fetch {address}: {}", last_line(&ran)),
+        });
     }
     Ok(ran.stdout)
 }
@@ -469,6 +477,38 @@ pub struct Staged {
 /// Where downloads wait to be installed.
 pub fn updates_dir() -> PathBuf {
     crate::config::home_dir().join("Library/Caches").join(BUNDLE_ID).join("Updates")
+}
+
+/// What the last swap said, kept outside [`updates_dir`] so that clearing
+/// old downloads does not lose it.
+pub fn swap_log() -> PathBuf {
+    crate::config::home_dir().join("Library/Caches").join(BUNDLE_ID).join("update.log")
+}
+
+/// Why the last swap did not happen, from its log: `None` when it worked
+/// or said nothing.
+pub fn swap_failure(log: &str) -> Option<String> {
+    let last = log.lines().rev().map(str::trim).find(|line| !line.is_empty())?;
+    if last.starts_with("updated ") {
+        return None;
+    }
+    Some(last.strip_prefix("not updated: ").unwrap_or(last).to_owned())
+}
+
+/// Remove downloads of this version or older, which are of no more use.
+/// A newer one is left: a swap may still be reading it.
+pub fn clear_old_downloads(dir: &Path, current: &Version) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let newer =
+            Version::parse(&name.to_string_lossy()).is_some_and(|version| version > *current);
+        if !newer {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Download a release's archive into `dir/<version>`, check it and unpack
@@ -569,9 +609,18 @@ pub fn verify_bundle(
         Some(team) => return Err(format!("it is signed by team {team}, not {team_id}")),
         None => return Err("it is not signed".to_owned()),
     }
-    let ran = run(&["/usr/sbin/spctl", "--assess", "--type", "execute", &path], TOOL_TIMEOUT)?;
+    let ran =
+        run(&["/usr/sbin/spctl", "--assess", "--type", "execute", "-vv", &path], TOOL_TIMEOUT)?;
     if ran.exit_code != Some(0) {
         return Err(format!("Gatekeeper refuses it: {}", last_line(&ran)));
+    }
+    // With assessments turned off, spctl accepts anything and names no
+    // source: notarisation was not checked, so the update is not used.
+    if !ran.stderr.lines().any(|line| line.trim() == "source=Notarized Developer ID") {
+        return Err(
+            "Gatekeeper did not confirm that Apple notarised it (are assessments turned off?)"
+                .to_owned(),
+        );
     }
     Ok(())
 }
@@ -579,33 +628,50 @@ pub fn verify_bundle(
 /// The script that puts a staged bundle in place once the app has quit:
 /// `sh -c SWAP_SCRIPT tempest-update PID NEW TARGET TEAM RELAUNCH`.
 ///
-/// It waits (up to two minutes) for PID to end, checks NEW's signature and
-/// team again (it waited in a folder this user can write to), copies it
-/// beside TARGET so the last step is a rename on one volume, moves TARGET
-/// aside, renames the copy into its place, and only then removes the old
-/// one; any failure puts TARGET back. With RELAUNCH=1 it opens the new app.
+/// It waits (up to two minutes) for PID to end, then takes the lock
+/// `.TARGET-NAME.lock` beside TARGET, which the install script takes too,
+/// so two installs never interleave. It refuses if Tempest was opened
+/// again from TARGET meanwhile, checks NEW's signature and team again (it
+/// waited in a folder this user can write to), copies it beside TARGET so
+/// the last step is a rename on one volume, moves TARGET aside, renames the
+/// copy into its place, and only then removes the old one. A failure puts
+/// TARGET back, and the copy is never moved into a TARGET that is there
+/// again. With RELAUNCH=1 it opens the new app. Its last line is
+/// `updated TARGET` or `not updated: why`.
 pub const SWAP_SCRIPT: &str = r#"set -u
 pid=$1 new=$2 target=$3 team=$4 relaunch=$5
+fail() { echo "not updated: $*"; exit 1; }
 waited=0
 while kill -0 "$pid" 2>/dev/null; do
     waited=$((waited + 1))
-    if [ "$waited" -gt 1200 ]; then echo "Tempest did not quit; not updating" >&2; exit 1; fi
+    [ "$waited" -le 1200 ] || fail "Tempest did not quit within two minutes"
     sleep 0.1
 done
-if ! codesign --verify --deep --strict "$new"; then echo "the update's signature is not valid" >&2; exit 1; fi
-if ! codesign -dv "$new" 2>&1 | grep -qx "TeamIdentifier=$team"; then echo "the update is not signed by $team" >&2; exit 1; fi
 parent=$(dirname "$target")
 name=$(basename "$target")
+lock="$parent/.$name.lock"
+waited=0
+until mkdir "$lock" 2>/dev/null; do
+    if [ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then rm -rf "$lock"; continue; fi
+    waited=$((waited + 1))
+    [ "$waited" -le 1200 ] || fail "another installation of Tempest was under way"
+    sleep 0.1
+done
+trap 'rm -rf "$lock"' EXIT
+if ps -axo comm= | grep -Fxq "$target/Contents/MacOS/tempest-app"; then
+    fail "Tempest was opened again before it could be updated"
+fi
+codesign --verify --deep --strict "$new" || fail "the update's signature is not valid"
+codesign -dv "$new" 2>&1 | grep -qx "TeamIdentifier=$team" || fail "the update is not signed by $team"
 incoming="$parent/.$name.incoming.$$"
 outgoing="$parent/.$name.outgoing.$$"
 rm -rf "$incoming"
-if ! ditto "$new" "$incoming"; then rm -rf "$incoming"; echo "could not copy the update beside $target" >&2; exit 1; fi
-if [ -e "$target" ] && ! mv "$target" "$outgoing"; then rm -rf "$incoming"; echo "could not move $target aside" >&2; exit 1; fi
-if ! mv "$incoming" "$target"; then
-    [ -e "$outgoing" ] && mv "$outgoing" "$target"
+ditto "$new" "$incoming" || { rm -rf "$incoming"; fail "could not copy the update beside $target"; }
+if [ -e "$target" ] && ! mv "$target" "$outgoing"; then rm -rf "$incoming"; fail "could not move $target aside"; fi
+if [ -e "$target" ] || ! mv "$incoming" "$target"; then
     rm -rf "$incoming"
-    echo "could not put the update in place" >&2
-    exit 1
+    if [ -e "$target" ]; then rm -rf "$outgoing"; elif [ -e "$outgoing" ]; then mv "$outgoing" "$target"; fi
+    fail "could not put the update in place"
 fi
 rm -rf "$outgoing"
 echo "updated $target"
@@ -636,12 +702,13 @@ pub fn swap_command(
 }
 
 /// Start the swap and leave it running: it outlives this process, which
-/// it waits for. What it says goes to `log`.
+/// it waits for. What it says goes to `log`, replacing what was there.
 pub fn spawn_swap(command: &[String], log: &Path) -> std::io::Result<std::process::Child> {
     use std::process::{Command, Stdio};
     let (program, arguments) =
         command.split_first().ok_or_else(|| std::io::Error::other("no command"))?;
-    let out = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+    // Only this swap's words, so its last line says how it ended.
+    let out = std::fs::File::create(log)?;
     let mut building = Command::new(program);
     building.args(arguments).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
     // Its own group, so nothing sent to the app's group reaches it.
@@ -777,6 +844,33 @@ mod tests {
     }
 
     #[test]
+    fn the_last_swaps_failure_is_read_from_its_log() {
+        assert_eq!(swap_failure(""), None);
+        assert_eq!(swap_failure("updated /Applications/Tempest.app\n"), None);
+        assert_eq!(
+            swap_failure("updated /A\nnot updated: Tempest did not quit within two minutes\n\n"),
+            Some("Tempest did not quit within two minutes".to_owned())
+        );
+        assert_eq!(swap_failure("codesign: odd\n"), Some("codesign: odd".to_owned()));
+    }
+
+    #[test]
+    fn old_downloads_are_cleared_and_newer_ones_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["0.26.0", "0.27.0", "0.28.0", "junk"] {
+            std::fs::create_dir_all(dir.path().join(name).join("unpacked")).unwrap();
+        }
+        clear_old_downloads(dir.path(), &v("0.27.0"));
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["0.28.0"]);
+        clear_old_downloads(&dir.path().join("missing"), &v("0.27.0"));
+    }
+
+    #[test]
     fn the_bundle_of_an_executable_is_found() {
         assert_eq!(
             bundle_of(Path::new("/Applications/Tempest.app/Contents/MacOS/tempest-app")),
@@ -808,9 +902,14 @@ mod tests {
             source(at("/Users/me/bin/Tempest.app"), true, true, true),
             InstallSource::Direct
         );
+        // A disk image cannot be written to; another volume can.
         assert_eq!(
-            source(at("/Volumes/Tempest/Tempest.app"), true, false, true),
-            InstallSource::NotInstalled
+            source(at("/Volumes/Tempest/Tempest.app"), true, false, false),
+            InstallSource::ReadOnly
+        );
+        assert_eq!(
+            source(at("/Volumes/Work/Apps/Tempest.app"), true, false, true),
+            InstallSource::Direct
         );
         assert_eq!(
             source(
@@ -859,7 +958,7 @@ mod tests {
 </dict></plist>"#,
         )
         .unwrap();
-        std::fs::copy("/usr/bin/true", at.join("Contents/MacOS/tempest-app")).unwrap();
+        std::fs::copy("/bin/sleep", at.join("Contents/MacOS/tempest-app")).unwrap();
         std::fs::create_dir_all(at.join("Contents/Resources")).unwrap();
         std::fs::write(at.join("Contents/Resources/marker"), marker).unwrap();
         let signed = std::process::Command::new("codesign")
@@ -925,6 +1024,34 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn the_swap_does_not_replace_a_tempest_opened_again_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, target) =
+            (dir.path().join("staged/Tempest.app"), dir.path().join("Apps/Tempest.app"));
+        fake_bundle(&new, "new");
+        fake_bundle(&target, "old");
+        // The old app, opened again (canonical path, as ps shows it).
+        let target = std::fs::canonicalize(&target).unwrap();
+        let mut reopened = std::process::Command::new(target.join("Contents/MacOS/tempest-app"))
+            .arg("30")
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let swapped = run_swap(999_999, &new, &target, "not set");
+        let _ = reopened.kill();
+        let _ = reopened.wait();
+        assert!(!swapped.status.success());
+        assert!(String::from_utf8_lossy(&swapped.stdout).contains("opened again"));
+        assert_eq!(
+            std::fs::read_to_string(target.join("Contents/Resources/marker")).unwrap(),
+            "old"
+        );
+        let left: Vec<_> = std::fs::read_dir(target.parent().unwrap()).unwrap().collect();
+        assert_eq!(left.len(), 1, "the lock is given back");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn the_swap_leaves_the_app_alone_when_the_update_is_not_ours() {
         let dir = tempfile::tempdir().unwrap();
         let (new, target) =
@@ -933,7 +1060,10 @@ mod tests {
         fake_bundle(&target, "old");
         let swapped = run_swap(999_999, &new, &target, TEAM_ID);
         assert!(!swapped.status.success());
-        assert!(String::from_utf8_lossy(&swapped.stderr).contains("not signed by"));
+        assert!(
+            String::from_utf8_lossy(&swapped.stdout)
+                .contains("not updated: the update is not signed by")
+        );
         assert_eq!(
             std::fs::read_to_string(target.join("Contents/Resources/marker")).unwrap(),
             "old"
@@ -1015,6 +1145,8 @@ mod tests {
         // Signed ad hoc and accepted as such, it unpacks; Gatekeeper is
         // what refuses it then.
         let feed = Feed { team_id: "not set".into(), ..Feed::default() };
+        // Gatekeeper refuses it, or (with assessments off) does not vouch
+        // for its notarisation: refused either way.
         let error = download(&release, &feed, &updates).unwrap_err();
         assert!(error.contains("Gatekeeper"), "{error}");
     }

@@ -45,9 +45,11 @@ confirm() {
     return 1
 }
 
-# The pids of processes running the app at this path.
+# The pids of processes running the app at this path (which may have
+# spaces in it: the whole of the command is compared, not its first word).
 running_pids() {
-    ps -axo pid=,comm= | awk -v exe="$1/Contents/MacOS/tempest-app" '$2 == exe { print $1 }'
+    ps -axo pid=,comm= | awk -v exe="$1/Contents/MacOS/tempest-app" '
+        { pid = $1; sub(/^ *[0-9]+ +/, ""); if ($0 == exe) print pid }'
 }
 
 fetch() {
@@ -59,6 +61,10 @@ main() {
     [ "$(uname -s)" = Darwin ] || die "Tempest runs on macOS only."
     major=$(sw_vers -productVersion | cut -d. -f1)
     [ "$major" -ge 13 ] 2>/dev/null || die "Tempest needs macOS 13 or later; this is $(sw_vers -productVersion)."
+    # The release is built for Apple silicon. (Not `uname -m`, which says
+    # x86_64 under Rosetta.)
+    [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] ||
+        die "Tempest is built for Macs with Apple silicon; this Mac has an Intel processor."
     [ "$(id -u)" != 0 ] || die "Run this as yourself, not as root: it installs for you and never needs sudo."
     for tool in curl ditto codesign spctl shasum plutil; do
         command -v "$tool" > /dev/null 2>&1 || die "$tool is missing."
@@ -100,8 +106,11 @@ main() {
     dir=$(cd "$dir" && pwd -P)
     app="$dir/Tempest.app"
 
-    # A copy Homebrew installed is Homebrew's to update.
-    if [ -z "${TEMPEST_INSTALL_DIR:-}" ] && [ -d "$app" ]; then
+    # A copy Homebrew installed is Homebrew's to update. The cask puts it
+    # in /Applications or ~/Applications, however this script was told
+    # where to go.
+    home_apps=$( (cd "$HOME/Applications" 2>/dev/null && pwd -P) || echo "$HOME/Applications")
+    if [ -d "$app" ] && { [ "$dir" = /Applications ] || [ "$dir" = "$home_apps" ]; }; then
         for caskroom in "${HOMEBREW_PREFIX:-/opt/homebrew}/Caskroom/tempest" /opt/homebrew/Caskroom/tempest /usr/local/Caskroom/tempest; do
             if [ -d "$caskroom" ]; then
                 die "Tempest in $dir was installed with Homebrew. Update it with: brew upgrade --cask tempest"
@@ -167,7 +176,7 @@ main() {
     # Not while it runs.
     pids=$(running_pids "$app")
     if [ -n "$pids" ]; then
-        if [ "${TEMPEST_QUIT:-}" = 1 ] || confirm "Tempest is running. Quit it now to update? Terminals and agents keep running in herdr-core."; then
+        if [ "${TEMPEST_QUIT:-}" = 1 ] || confirm "Tempest is running. Quit it now to update? Terminals and agents kept by herdr-core keep running; without herdr-core they end (and so does this script, if it runs in one of them)."; then
             step "Quitting Tempest"
             osascript -e "tell application \"$app\" to quit" > /dev/null 2>&1 || true
             waited=0
@@ -181,7 +190,28 @@ main() {
         fi
     fi
 
+    # One installation at a time: Tempest's own updater, which may have
+    # started as Tempest quit, takes the same lock.
+    lock="$dir/.Tempest.app.lock"
+    waited=0
+    until mkdir "$lock" 2> /dev/null; do
+        if [ -n "$(find "$lock" -maxdepth 0 -mmin +10 2> /dev/null)" ]; then
+            rm -rf "$lock"
+            continue
+        fi
+        [ "$waited" -eq 0 ] && say "    Waiting for Tempest's own update to finish"
+        waited=$((waited + 1))
+        [ "$waited" -le 120 ] || die "Another installation of Tempest is under way in $dir."
+        sleep 1
+    done
+    trap 'rm -rf "$work" "$lock"' EXIT INT TERM
+    if [ -n "$(running_pids "$app")" ]; then
+        die "Tempest was opened again. Quit it and run this again."
+    fi
+
     # Copy beside the old one, then swap with two renames on one volume.
+    # The copy is never moved into an app that is there again: mv would
+    # put it inside.
     incoming="$dir/.Tempest.app.incoming.$$"
     outgoing="$dir/.Tempest.app.outgoing.$$"
     rm -rf "$incoming"
@@ -189,9 +219,13 @@ main() {
     if [ -e "$app" ]; then
         mv "$app" "$outgoing" || { rm -rf "$incoming"; die "Could not move the old Tempest aside."; }
     fi
-    if ! mv "$incoming" "$app"; then
-        [ -e "$outgoing" ] && mv "$outgoing" "$app"
+    if [ -e "$app" ] || ! mv "$incoming" "$app"; then
         rm -rf "$incoming"
+        if [ -e "$app" ]; then
+            rm -rf "$outgoing"
+        elif [ -e "$outgoing" ]; then
+            mv "$outgoing" "$app"
+        fi
         die "Could not put Tempest in $dir."
     fi
     rm -rf "$outgoing"

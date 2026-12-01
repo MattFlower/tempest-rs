@@ -593,7 +593,10 @@ impl AppView {
                     Some(0) => SessionsOnQuit::Stop,
                     Some(1) => SessionsOnQuit::Keep,
                     _ => {
-                        let _ = this.update(cx, |this, _| this.quitting = false);
+                        let _ = this.update(cx, |this, _| {
+                            this.quitting = false;
+                            this.updates.quit_cancelled();
+                        });
                         return;
                     }
                 };

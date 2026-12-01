@@ -805,13 +805,14 @@ impl AppView {
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
             // An update agreed to is put in place once this process has
             // ended, by a script that waits for it.
-            let swap = this.updates.swap_on_quit();
+            let swap = this.update_swap_on_quit();
             cx.background_executor().spawn(async move {
                 if let Some(swap) = swap {
-                    let dir = tempest_core::update::updates_dir();
-                    let started = std::fs::create_dir_all(&dir).and_then(|()| {
-                        tempest_core::update::spawn_swap(&swap, &dir.join("update.log"))
-                    });
+                    let log = tempest_core::update::swap_log();
+                    let started = log
+                        .parent()
+                        .map_or(Ok(()), std::fs::create_dir_all)
+                        .and_then(|()| tempest_core::update::spawn_swap(&swap, &log));
                     if let Err(error) = started {
                         eprintln!("could not start the update: {error}");
                     }

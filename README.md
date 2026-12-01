@@ -50,7 +50,9 @@ first, every time, unless you turn on **Install updates when Tempest quits** in
 Settings → General. **Check for updates automatically**, on the same page,
 turns the background checks off. A copy installed with Homebrew isn't replaced:
 Tempest tells you to run `brew upgrade --cask tempest`. Development builds
-never update themselves.
+never update themselves, and neither does a Mac with Gatekeeper's assessments
+turned off, where notarisation can't be checked. If an update could not be put
+in place, Tempest says why the next time it opens.
 
 Tempest keeps your terminals in [herdr-core](https://herdr.dev). If herdr-core
 isn't installed, Tempest offers to install it the first time it opens.

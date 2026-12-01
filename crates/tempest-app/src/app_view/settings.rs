@@ -48,7 +48,11 @@ impl AppView {
         let quotas_were_off = self.config.subscription_quotas_disabled == Some(true);
         let servers_were_on = self.config.lsp_disabled != Some(true);
         let was_light = self.config.theme == Some(tempest_core::config::Theme::Light);
+        let updates_were = (self.config.check_for_updates, self.config.install_updates_on_quit);
         change(&mut self.config);
+        if updates_were != (self.config.check_for_updates, self.config.install_updates_on_quit) {
+            self.update_settings_changed(cx);
+        }
         let is_light = self.config.theme == Some(tempest_core::config::Theme::Light);
         if was_light != is_light {
             theme::set_light(is_light, cx);

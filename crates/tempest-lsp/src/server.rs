@@ -104,6 +104,8 @@ impl std::error::Error for RequestError {}
 
 type Answer = Result<Value, RequestError>;
 
+/// How many messages may wait to be written to a server.
+const OUTBOX_LIMIT: usize = 512;
 /// How many log lines are kept for the status popover.
 const LOG_LIMIT: usize = 200;
 /// A server that cannot answer `initialize` in this long is not coming up.
@@ -114,7 +116,7 @@ struct Inner {
     events: Box<dyn Events>,
     /// Messages on their way to the server. A thread of their own writes
     /// them, so that a server that has stopped reading stalls no one.
-    outbox: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    outbox: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
     child: Mutex<Option<Child>>,
     pid: Option<u32>,
     next_id: AtomicI64,
@@ -152,9 +154,16 @@ impl Inner {
         let Some(outbox) = outbox.as_ref() else {
             return Err(RequestError::NotRunning("Server not started".into()));
         };
-        outbox
-            .send(jsonrpc::encode(message))
-            .map_err(|_| RequestError::NotRunning(format!("{} is not running", self.name)))
+        // The queue has an end: a server that has stopped reading would
+        // otherwise have every edit of every document kept for it.
+        outbox.try_send(jsonrpc::encode(message)).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => {
+                RequestError::NotRunning(format!("{} is not taking messages", self.name))
+            }
+            mpsc::TrySendError::Disconnected(_) => {
+                RequestError::NotRunning(format!("{} is not running", self.name))
+            }
+        })
     }
 
     fn dispatch(&self, message: Value) {
@@ -270,6 +279,27 @@ pub struct ServerProcess {
     inner: Arc<Inner>,
 }
 
+/// Every server process started and not yet seen to end, whether or not
+/// it has finished starting.
+fn live() -> &'static Mutex<Vec<std::sync::Weak<Inner>>> {
+    static LIVE: std::sync::OnceLock<Mutex<Vec<std::sync::Weak<Inner>>>> =
+        std::sync::OnceLock::new();
+    LIVE.get_or_init(Default::default)
+}
+
+/// End every server process now, without the protocol's goodbye: for
+/// when the app is quitting and has no time to wait. Those still being
+/// started are ended too.
+pub fn kill_all() {
+    let mut live = live().lock().unwrap();
+    for inner in live.drain(..).filter_map(|inner| inner.upgrade()) {
+        *inner.status.lock().unwrap() = Status::Stopped;
+        if let Some(child) = inner.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+    }
+}
+
 /// Write each message to the server as it comes, until either end goes.
 fn write_messages(mut pipe: ChildStdin, messages: mpsc::Receiver<Vec<u8>>) {
     for message in messages {
@@ -309,7 +339,7 @@ impl ServerProcess {
         let (stdin, stdout, stderr) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let outbox = stdin.map(|pipe| {
-            let (outbox, messages) = mpsc::channel::<Vec<u8>>();
+            let (outbox, messages) = mpsc::sync_channel::<Vec<u8>>(OUTBOX_LIMIT);
             std::thread::spawn(move || write_messages(pipe, messages));
             outbox
         });
@@ -326,6 +356,7 @@ impl ServerProcess {
             log: Mutex::new(VecDeque::new()),
         });
 
+        live().lock().unwrap().push(Arc::downgrade(&inner));
         if let Some(stderr) = stderr {
             let inner = inner.clone();
             std::thread::spawn(move || {
@@ -372,6 +403,9 @@ impl ServerProcess {
                     drop(child);
                     std::thread::sleep(Duration::from_millis(50));
                 };
+                live().lock().unwrap().retain(|other| {
+                    other.upgrade().is_some_and(|other| !Arc::ptr_eq(&other, &inner))
+                });
                 inner.exited(code);
             });
         }

@@ -658,8 +658,9 @@ impl AppView {
                 if let Some(write) = session {
                     let _ = write();
                 }
-                // After the layout is safe: this may take a moment.
-                let servers = lsp.map(|lsp| std::thread::spawn(move || lsp.stop_all_and_wait()));
+                // Quitting is given a fraction of a second, which is not
+                // enough for a server to say goodbye in: they are ended.
+                let servers = lsp.map(|_| std::thread::spawn(tempest_lsp::server::kill_all));
                 if let Some(job) = scrollback {
                     job();
                 }

@@ -262,6 +262,43 @@ impl Backend for LocalPty {
     }
 }
 
+/// The `http` or `https` address that includes the character at `index`.
+pub fn url_at(text: &[char], index: usize) -> Option<String> {
+    let ends_address = |c: char| c.is_whitespace() || c == '\0' || "<>\"'`".contains(c);
+    if index >= text.len() || ends_address(text[index]) {
+        return None;
+    }
+    let start = text[..index].iter().rposition(|c| ends_address(*c)).map_or(0, |at| at + 1);
+    let end =
+        text[index..].iter().position(|c| ends_address(*c)).map_or(text.len(), |at| index + at);
+    let word: String = text[start..end].iter().collect();
+    // The address may start inside the word, as in "(https://…)".
+    let at = ["https://", "http://"].iter().filter_map(|scheme| word.find(scheme)).min()?;
+    let mut address = &word[at..];
+    // What follows an address in prose is not part of it; a bracket is,
+    // if the address opened it.
+    loop {
+        let last = address.chars().next_back()?;
+        let closes = match last {
+            ')' => Some('('),
+            ']' => Some('['),
+            '}' => Some('{'),
+            _ => None,
+        };
+        let unmatched = closes
+            .is_some_and(|open| address.matches(last).count() > address.matches(open).count());
+        if ".,;:!?".contains(last) || unmatched {
+            address = &address[..address.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    let clicked_byte: usize = text[start..index].iter().map(|c| c.len_utf8()).sum();
+    let has_host = address.split_once("://").is_some_and(|(_, rest)| !rest.is_empty());
+    (has_host && clicked_byte >= at && clicked_byte < at + address.len())
+        .then(|| address.to_owned())
+}
+
 /// Feeds a program's output into its terminal's emulator. Cheap to clone.
 #[derive(Clone)]
 pub struct Feeder {
@@ -551,6 +588,49 @@ impl Terminal {
         serialize::serialize(&self.term.lock(), max_lines)
     }
 
+    /// The web address at a cell: the hyperlink a program attached to it
+    /// (OSC 8), or an address printed there, across wrapped lines.
+    pub fn link_at(&self, cell: Cell) -> Option<String> {
+        let term = self.term.lock();
+        let point = Self::grid_point(&term, cell);
+        let grid = term.grid();
+        if let Some(link) = grid[point].hyperlink() {
+            return Some(link.uri().to_owned());
+        }
+        // The whole of the line as the program printed it.
+        let last = Column(term.columns().saturating_sub(1));
+        let wraps = |line: Line| grid[Point::new(line, last)].flags.contains(Flags::WRAPLINE);
+        let (mut first, mut final_line) = (point.line, point.line);
+        while first > grid.topmost_line() && wraps(first - 1) {
+            first -= 1;
+        }
+        while final_line < grid.bottommost_line() && wraps(final_line) {
+            final_line += 1;
+        }
+        let mut text = Vec::new();
+        let mut clicked = None;
+        let mut line = first;
+        while line <= final_line {
+            for column in 0..term.columns() {
+                let here = Point::new(line, Column(column));
+                let shown = &grid[here];
+                // The second half of a wide character has nothing of its own.
+                if shown.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    if here == point {
+                        clicked = Some(text.len().saturating_sub(1));
+                    }
+                    continue;
+                }
+                if here == point {
+                    clicked = Some(text.len());
+                }
+                text.push(shown.c);
+            }
+            line += 1;
+        }
+        url_at(&text, clicked?)
+    }
+
     /// The selected text, if anything is selected.
     pub fn selection_text(&self) -> Option<String> {
         self.term.lock().selection_to_string().filter(|text| !text.is_empty())
@@ -825,6 +905,47 @@ pub struct Snapshot {
 mod tests {
     use super::*;
     use futures::StreamExt;
+
+    #[test]
+    fn an_address_is_found_under_a_character() {
+        let at = |text: &str, index: usize| url_at(&text.chars().collect::<Vec<_>>(), index);
+        let text = "see https://example.com/a?b=1, or (http://x.org/p_(1)). é";
+        assert_eq!(at(text, 4).as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(at(text, 28).as_deref(), Some("https://example.com/a?b=1"));
+        // The comma after it, and the words around it, are not the address.
+        assert_eq!(at(text, 29), None);
+        assert_eq!(at(text, 0), None);
+        assert_eq!(at(text, 3), None);
+        // Brackets the address opened stay; the ones around it do not.
+        assert_eq!(at(text, 40).as_deref(), Some("http://x.org/p_(1)"));
+        assert_eq!(at(text, 34), None);
+        assert_eq!(at("https://", 2), None);
+        assert_eq!(at("ftp://example.com", 2), None);
+        assert_eq!(at("", 0), None);
+    }
+
+    #[test]
+    fn a_printed_address_is_found_across_a_wrap() {
+        let (terminal, _events) = Terminal::spawn(
+            SpawnOptions {
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'go https://example.com/abcdefghij ok'; sleep 2".into(),
+                ],
+                ..Default::default()
+            },
+            TermSize::new(20, 5),
+        )
+        .unwrap();
+        wait_for(&terminal, "ok");
+        let cell = |row, col| Cell { row, col, right_half: false };
+        let address = Some("https://example.com/abcdefghij".to_owned());
+        assert_eq!(terminal.link_at(cell(0, 5)), address);
+        assert_eq!(terminal.link_at(cell(1, 3)), address);
+        assert_eq!(terminal.link_at(cell(0, 0)), None);
+        assert_eq!(terminal.link_at(cell(3, 0)), None);
+    }
 
     fn wait_for(terminal: &Terminal, needle: &str) -> Snapshot {
         let deadline = Instant::now() + Duration::from_secs(5);

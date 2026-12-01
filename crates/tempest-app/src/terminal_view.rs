@@ -45,6 +45,11 @@ fn button(button: MouseButton) -> Option<Button> {
 pub enum TerminalViewEvent {
     /// The process has exited and the user pressed a key.
     CloseRequested,
+    /// A web address was clicked; with ⌘ held it is for a pane of ours.
+    OpenUrl {
+        url: String,
+        in_pane: bool,
+    },
     /// The user typed something that would answer a permission prompt.
     PromptAnswered,
     Cwd(String),
@@ -319,9 +324,15 @@ impl TerminalView {
             return;
         }
         if std::mem::take(&mut self.selecting) {
-            // A click that selected nothing clears the selection.
+            // A click that selected nothing clears the selection, and
+            // follows the address under it if there is one.
             if self.terminal.selection_text().is_none() {
                 self.terminal.clear_selection();
+                if let Some(url) = self.terminal.link_at(self.cell_at(event.position))
+                    && (url.starts_with("http://") || url.starts_with("https://"))
+                {
+                    cx.emit(TerminalViewEvent::OpenUrl { url, in_pane: event.modifiers.platform });
+                }
             }
             cx.notify();
         }

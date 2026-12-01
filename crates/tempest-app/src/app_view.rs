@@ -1109,6 +1109,14 @@ impl AppView {
                 self.terminal_notification(terminal_id, title, body.as_deref());
             }
             TerminalViewEvent::PromptAnswered => self.prompt_answered(terminal_id, cx),
+            TerminalViewEvent::OpenUrl { url, in_pane: false } => cx.open_url(url),
+            TerminalViewEvent::OpenUrl { url, in_pane: true } => {
+                // Beside the terminal, as a page an agent shows is.
+                if let Some((workspace, _, _)) = self.locate_terminal(terminal_id) {
+                    self.pages_to_show.push((workspace, terminal_id.to_owned(), url.clone()));
+                    cx.notify();
+                }
+            }
         }
     }
 

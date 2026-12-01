@@ -549,7 +549,7 @@ impl SessionPanel {
 impl Render for SessionPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
-            .w(px(WIDTH))
+            .w_full()
             .flex_none()
             .h_full()
             .flex()

@@ -347,6 +347,11 @@ pub struct AppView {
     scripts_loading: HashSet<String>,
     /// Where the pointer was when the Run pane's top edge was last moved.
     run_pane_drag: Option<Pixels>,
+    /// How wide the sidebar and the session panel are, and the edge of
+    /// one of them being dragged with where the pointer last was.
+    sidebar_width: f32,
+    session_panel_width: f32,
+    edge_drag: Option<(Edge, Pixels)>,
     /// What agents about to be started are to be told first, by terminal.
     first_prompts: HashMap<String, String>,
     /// Each repository's settings, as last read or saved.
@@ -481,6 +486,9 @@ impl AppView {
             scripts: HashMap::new(),
             scripts_loading: HashSet::new(),
             run_pane_drag: None,
+            sidebar_width: 260.,
+            session_panel_width: crate::session_panel::WIDTH,
+            edge_drag: None,
             repo_settings: HashMap::new(),
             saving_config: false,
             config_changed_while_saving: false,
@@ -2160,7 +2168,7 @@ impl AppView {
     // --- Dividers ---
 
     fn drag_divider(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.drag_run_pane(event, cx) {
+        if self.drag_run_pane(event, cx) || self.drag_edge(event, cx) {
             return;
         }
         let Some(drag) = &mut self.divider_drag else {
@@ -2188,6 +2196,7 @@ impl AppView {
 
     fn end_divider_drag(&mut self, cx: &mut Context<Self>) {
         self.run_pane_drag = None;
+        self.edge_drag = None;
         if self.divider_drag.take().is_some()
             && let Some(path) = self.selected.clone()
         {
@@ -2207,13 +2216,62 @@ impl AppView {
         cx.notify();
     }
 
+    /// Follow the pointer while the edge of the sidebar or of the session
+    /// panel is being dragged. Returns whether one is.
+    fn drag_edge(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        let Some((edge, last)) = self.edge_drag else {
+            return false;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.edge_drag = None;
+            return false;
+        }
+        let moved = f32::from(event.position.x - last);
+        match edge {
+            Edge::Sidebar => self.sidebar_width = (self.sidebar_width + moved).clamp(180., 520.),
+            // The panel is on the right: dragging left makes it wider.
+            Edge::SessionPanel => {
+                self.session_panel_width = (self.session_panel_width - moved).clamp(220., 640.)
+            }
+        }
+        self.edge_drag = Some((edge, event.position.x));
+        cx.notify();
+        true
+    }
+
+    /// The edge of a side panel, to drag.
+    fn render_edge(&self, edge: Edge, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id(match edge {
+                Edge::Sidebar => "sidebar-edge",
+                Edge::SessionPanel => "session-panel-edge",
+            })
+            .w(px(4.))
+            .h_full()
+            .flex_none()
+            // Over the panel's own border, so it takes no room of its own.
+            .mx(px(-2.))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(theme::blue().opacity(0.5)))
+            .when(self.edge_drag.is_some_and(|(dragged, _)| dragged == edge), |handle| {
+                handle.bg(theme::blue().opacity(0.5))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                    this.edge_drag = Some((edge, event.position.x));
+                    cx.stop_propagation();
+                }),
+            )
+    }
+
     // --- Rendering ---
 
     /// The sidebar: one of its three lists, and under the workspaces the
     /// way to add a repository.
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .w(px(260.))
+            .w(px(self.sidebar_width))
             .h_full()
             .flex_none()
             .flex()
@@ -2716,6 +2774,13 @@ impl AppView {
     }
 }
 
+/// An edge that can be dragged to resize what it bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edge {
+    Sidebar,
+    SessionPanel,
+}
+
 /// What the sidebar is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SidebarMode {
@@ -2827,7 +2892,9 @@ impl Render for AppView {
             .w_full()
             .flex()
             .child(self.render_activity_bar(cx))
-            .when(self.sidebar_visible, |body| body.child(self.render_sidebar(cx)))
+            .when(self.sidebar_visible, |body| {
+                body.child(self.render_sidebar(cx)).child(self.render_edge(Edge::Sidebar, cx))
+            })
             .child(
                 div()
                     .flex_1()
@@ -2839,7 +2906,16 @@ impl Render for AppView {
                     .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(main))
                     .children(run_pane),
             )
-            .children(self.session_panel.clone().filter(|_| self.session_panel_visible));
+            .children(self.session_panel.clone().filter(|_| self.session_panel_visible).map(
+                |panel| {
+                    div()
+                        .h_full()
+                        .flex_none()
+                        .flex()
+                        .child(self.render_edge(Edge::SessionPanel, cx))
+                        .child(div().w(px(self.session_panel_width)).h_full().child(panel))
+                },
+            ));
         div()
             .relative()
             .size_full()

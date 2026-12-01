@@ -1309,6 +1309,51 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_edges_of_the_side_panels_and_the_run_pane_drag(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, point};
+        let (scratch, view, cx) = app_on_repo(cx);
+        let drag = |from: gpui_kit::Point<gpui_kit::Pixels>,
+                    to: gpui_kit::Point<gpui_kit::Pixels>,
+                    cx: &mut gpui_kit::VisualTestContext| {
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+            cx.run_until_parked();
+        };
+        // The sidebar's edge is past the activity bar and the sidebar.
+        let edge = view.read_with(cx, |app, _| px(44.) + px(app.sidebar_width));
+        drag(point(edge, px(300.)), point(edge + px(60.), px(300.)), cx);
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.sidebar_width, 320.);
+            assert!(app.edge_drag.is_none());
+        });
+        // It stops at its narrowest.
+        drag(point(edge + px(60.), px(300.)), point(px(10.), px(300.)), cx);
+        view.read_with(cx, |app, _| assert_eq!(app.sidebar_width, 180.));
+
+        // The session panel's edge: dragging left widens it.
+        view.update_in(cx, |app, window, cx| app.run_command("session-panel.toggle", window, cx));
+        cx.run_until_parked();
+        let (width, height) = cx.update(|window, _| {
+            let size = window.viewport_size();
+            (size.width, size.height)
+        });
+        let edge = view.read_with(cx, |app, _| width - px(app.session_panel_width));
+        drag(point(edge, px(300.)), point(edge - px(40.), px(300.)), cx);
+        view.read_with(cx, |app, _| assert_eq!(app.session_panel_width, 340.));
+
+        // The Run pane's top edge: dragging up makes it taller.
+        let workspace = scratch.workspace.clone();
+        view.update_in(cx, |app, window, cx| app.run_command("run-pane.toggle", window, cx));
+        cx.run_until_parked();
+        let before = view.read_with(cx, |app, _| app.run_pane_height(&workspace));
+        // Above the status bar by the pane's height.
+        let top = height - px(34.) - px(before);
+        drag(point(px(600.), top + px(1.)), point(px(600.), top - px(49.)), cx);
+        view.read_with(cx, |app, _| assert_eq!(app.run_pane_height(&workspace), before + 50.));
+    }
+
+    #[gpui_kit::test]
     fn a_row_of_the_palette_can_be_clicked(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
         view.update_in(cx, |app, window, cx| app.run_command("palette.toggle", window, cx));

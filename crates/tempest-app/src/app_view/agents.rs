@@ -455,7 +455,7 @@ impl AppView {
                 .child(label)
         };
         div()
-            .w(px(260.))
+            .w_full()
             .flex_none()
             .h_full()
             .flex()

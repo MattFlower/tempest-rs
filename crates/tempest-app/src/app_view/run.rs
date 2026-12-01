@@ -191,6 +191,12 @@ impl AppView {
         self.scripts.remove(workspace);
     }
 
+    /// How tall a workspace's Run pane is.
+    #[cfg(test)]
+    pub(super) fn run_pane_height(&self, workspace: &str) -> f32 {
+        self.run_panes.get(workspace).and_then(|pane| pane.height).unwrap_or(HEIGHT)
+    }
+
     pub(super) fn run_pane_visible(&self, workspace: &str) -> bool {
         self.run_panes.get(workspace).is_some_and(|pane| pane.visible)
     }

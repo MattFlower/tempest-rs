@@ -10,6 +10,9 @@ pub struct OpenDocument {
     pub language_id: String,
     pub version: i64,
     pub text: String,
+    /// How many have it open: two tabs on one file are one document to
+    /// the server, which stays open until the last of them closes it.
+    pub openers: usize,
 }
 
 #[derive(Default)]
@@ -22,31 +25,48 @@ impl DocumentStore {
         DocumentStore::default()
     }
 
-    pub fn open(&mut self, uri: &str, language_id: &str, version: i64, text: &str) {
+    /// Note that a document was opened. Returns whether it was not open
+    /// before, which is when the server is to be told. Opened again, it
+    /// stays as the server knows it and has one more opener.
+    pub fn open(&mut self, uri: &str, language_id: &str, version: i64, text: &str) -> bool {
+        if let Some(document) = self.documents.get_mut(uri) {
+            document.openers += 1;
+            return false;
+        }
         let document = OpenDocument {
             uri: uri.to_owned(),
             language_id: language_id.to_owned(),
             version,
             text: text.to_owned(),
+            openers: 1,
         };
         self.documents.insert(uri.to_owned(), document);
+        true
     }
 
-    /// Record a new version of an open document. Returns false, and does
-    /// nothing, if it is not open.
-    pub fn update(&mut self, uri: &str, version: i64, text: &str) -> bool {
-        match self.documents.get_mut(uri) {
-            Some(document) => {
-                document.version = version;
-                document.text = text.to_owned();
-                true
-            }
-            None => false,
+    /// Record a new text of an open document, and return the version it
+    /// is recorded as: the one given, or the next after the last if that
+    /// is not later (two tabs on one file each count their own). `None`,
+    /// and nothing done, if the document is not open.
+    pub fn update(&mut self, uri: &str, version: i64, text: &str) -> Option<i64> {
+        let document = self.documents.get_mut(uri)?;
+        document.version = version.max(document.version + 1);
+        document.text = text.to_owned();
+        Some(document.version)
+    }
+
+    /// One opener closed the document. Returns whether it was the last,
+    /// which is when the document is forgotten and the server to be told.
+    pub fn close(&mut self, uri: &str) -> bool {
+        let Some(document) = self.documents.get_mut(uri) else {
+            return false;
+        };
+        document.openers -= 1;
+        if document.openers > 0 {
+            return false;
         }
-    }
-
-    pub fn close(&mut self, uri: &str) {
         self.documents.remove(uri);
+        true
     }
 
     pub fn get(&self, uri: &str) -> Option<&OpenDocument> {
@@ -83,24 +103,46 @@ mod tests {
         store.open("file:///b.ts", "typescript", 1, "let b;");
         assert_eq!(store.len(), 2);
 
-        assert!(store.update("file:///a.rs", 2, "fn a() { 1 }"));
+        assert_eq!(store.update("file:///a.rs", 2, "fn a() { 1 }"), Some(2));
         let a = store.get("file:///a.rs").unwrap();
         assert_eq!(
             (a.version, a.text.as_str(), a.language_id.as_str()),
             (2, "fn a() { 1 }", "rust")
         );
-        assert!(!store.update("file:///never-opened", 5, "x"), "an update needs an open document");
+        assert_eq!(
+            store.update("file:///never-opened", 5, "x"),
+            None,
+            "an update needs an open document"
+        );
         assert_eq!(store.len(), 2);
-
-        // Opening again replaces what was there.
-        store.open("file:///b.ts", "typescript", 7, "let c;");
-        assert_eq!(store.get("file:///b.ts").unwrap().version, 7);
         let uris: Vec<&str> = store.all().map(|document| document.uri.as_str()).collect();
         assert_eq!(uris, ["file:///a.rs", "file:///b.ts"]);
 
-        store.close("file:///a.rs");
+        assert!(store.close("file:///a.rs"));
         assert!(store.get("file:///a.rs").is_none());
+        assert!(!store.close("file:///a.rs"), "it was not open");
         store.clear();
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn a_document_opened_twice_is_open_until_both_have_closed_it() {
+        let mut store = DocumentStore::new();
+        assert!(store.open("file:///a.rs", "rust", 1, "one"));
+        assert_eq!(store.update("file:///a.rs", 4, "typed in the first tab"), Some(4));
+        // The second tab's text is the file's; the server keeps what it has.
+        assert!(!store.open("file:///a.rs", "rust", 1, "one"));
+        let a = store.get("file:///a.rs").unwrap();
+        assert_eq!((a.version, a.text.as_str(), a.openers), (4, "typed in the first tab", 2));
+        assert_eq!(store.len(), 1);
+        // Its count of versions starts behind the first tab's: the
+        // document's never goes back.
+        assert_eq!(store.update("file:///a.rs", 2, "typed in the second"), Some(5));
+
+        assert!(!store.close("file:///a.rs"), "one tab still has it");
+        assert_eq!(store.update("file:///a.rs", 3, "still followed"), Some(6));
+        assert_eq!(store.get("file:///a.rs").unwrap().text, "still followed");
+        assert!(store.close("file:///a.rs"), "the last one");
         assert!(store.is_empty());
     }
 }

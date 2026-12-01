@@ -316,9 +316,11 @@ impl Registry {
             });
             // Recorded whatever the server's state, so a change made while
             // it is still installing reaches it when it is ready.
-            entry.documents.open(uri, language_id, version, text);
-            if let (Status::Ready | Status::Indexing, Some(process)) =
-                (entry.status, &entry.process)
+            // A second tab on a file the server already has open is not
+            // news to it: a document is opened once.
+            let first = entry.documents.open(uri, language_id, version, text);
+            if let (true, Status::Ready | Status::Indexing, Some(process)) =
+                (first, entry.status, &entry.process)
             {
                 process.notify(
                     "textDocument/didOpen",
@@ -340,6 +342,8 @@ impl Registry {
     }
 
     /// A document's text changed. Sent whole: every server accepts that.
+    /// The version sent is the one given, or the next after the last sent
+    /// if that is not later.
     pub fn did_change(
         &self,
         workspace_path: &str,
@@ -355,9 +359,9 @@ impl Registry {
         let Some(entry) = servers.get_mut(&entry_id(workspace_path, recipe)) else {
             return;
         };
-        if !entry.documents.update(uri, version, text) {
+        let Some(version) = entry.documents.update(uri, version, text) else {
             return;
-        }
+        };
         if let (Status::Ready | Status::Indexing, Some(process)) = (entry.status, &entry.process) {
             process.notify(
                 "textDocument/didChange",
@@ -369,6 +373,8 @@ impl Registry {
         }
     }
 
+    /// One of a document's openers closed it. The server is told when the
+    /// last has.
     pub fn did_close(&self, workspace_path: &str, uri: &str, language_id: &str) {
         let Some(recipe) = self.recipe(language_id) else {
             return;
@@ -377,10 +383,27 @@ impl Registry {
         let Some(entry) = servers.get_mut(&entry_id(workspace_path, recipe)) else {
             return;
         };
-        entry.documents.close(uri);
+        // Another tab may still have it open, and go on changing it.
+        if !entry.documents.close(uri) {
+            return;
+        }
         if let (Status::Ready | Status::Indexing, Some(process)) = (entry.status, &entry.process) {
             process.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }));
         }
+    }
+
+    /// The version of an open document the server was last told (or will
+    /// be, when it is ready). An answer of the server's is about that
+    /// version, or an earlier one.
+    pub fn document_version(
+        &self,
+        workspace_path: &str,
+        language_id: &str,
+        uri: &str,
+    ) -> Option<i64> {
+        let id = entry_id(workspace_path, self.recipe(language_id)?);
+        let servers = self.inner.servers.lock().unwrap();
+        Some(servers.get(&id)?.documents.get(uri)?.version)
     }
 
     /// The process serving a language in a workspace, if it is ready.

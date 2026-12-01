@@ -266,6 +266,9 @@ pub fn rename_target(answer: &Value) -> Option<((Position, Position), Option<Str
 pub struct DocumentEdits {
     pub uri: String,
     pub edits: Value,
+    /// The version of the document the edits were worked out from, where
+    /// the server says: they mean nothing in any other.
+    pub version: Option<i64>,
 }
 
 /// A workspace edit (the answer to `textDocument/rename`) as edits for
@@ -274,20 +277,33 @@ pub struct DocumentEdits {
 /// delete a file.
 pub fn workspace_edit(edit: &Value) -> Result<Vec<DocumentEdits>, String> {
     let mut found: Vec<DocumentEdits> = Vec::new();
-    let mut add = |uri: &str, edits: &[Value]| {
+    let mut add = |uri: &str, version: Option<i64>, edits: &[Value]| {
         if edits.is_empty() {
-            return;
+            return Ok(());
         }
         let at = match found.iter().position(|document| document.uri == uri) {
             Some(at) => at,
             None => {
-                found.push(DocumentEdits { uri: uri.to_owned(), edits: Value::Array(Vec::new()) });
+                found.push(DocumentEdits {
+                    uri: uri.to_owned(),
+                    edits: Value::Array(Vec::new()),
+                    version,
+                });
                 found.len() - 1
             }
         };
-        if let Value::Array(list) = &mut found[at].edits {
+        let document = &mut found[at];
+        match (document.version, version) {
+            (Some(known), Some(version)) if known != version => {
+                return Err("it names two versions of one document");
+            }
+            (None, Some(_)) => document.version = version,
+            _ => {}
+        }
+        if let Value::Array(list) = &mut document.edits {
             list.extend(edits.iter().cloned());
         }
+        Ok(())
     };
     // Where both are given, `documentChanges` is the one to go by.
     if let Some(changes) = edit["documentChanges"].as_array() {
@@ -295,12 +311,15 @@ pub fn workspace_edit(edit: &Value) -> Result<Vec<DocumentEdits>, String> {
             if change.get("kind").is_some() {
                 return Err("it would create, rename or delete files".to_owned());
             }
-            let uri = change["textDocument"]["uri"].as_str().ok_or("it names no document")?;
-            add(uri, change["edits"].as_array().ok_or("it has no edits")?);
+            let document = &change["textDocument"];
+            let uri = document["uri"].as_str().ok_or("it names no document")?;
+            // Null for a document the server does not have open.
+            let version = document["version"].as_i64();
+            add(uri, version, change["edits"].as_array().ok_or("it has no edits")?)?;
         }
     } else if let Some(changes) = edit["changes"].as_object() {
         for (uri, edits) in changes {
-            add(uri, edits.as_array().ok_or("it has no edits")?);
+            add(uri, None, edits.as_array().ok_or("it has no edits")?)?;
         }
     }
     Ok(found)
@@ -467,6 +486,15 @@ mod tests {
         let uris: Vec<&str> = found.iter().map(|document| document.uri.as_str()).collect();
         assert_eq!(uris, ["file:///a.rs", "file:///b.rs"]);
         assert_eq!(found[0].edits.as_array().unwrap().len(), 2);
+        // The version the edits are of is kept, where there is one.
+        let versions: Vec<Option<i64>> = found.iter().map(|document| document.version).collect();
+        assert_eq!(versions, [Some(3), None]);
+        assert_eq!(workspace_edit(&plain).unwrap()[0].version, None);
+        let two = json!({ "documentChanges": [
+            { "textDocument": { "uri": "file:///a.rs", "version": 3 }, "edits": [edit(1, "x")] },
+            { "textDocument": { "uri": "file:///a.rs", "version": 4 }, "edits": [edit(7, "w")] },
+        ]});
+        assert_eq!(workspace_edit(&two).unwrap_err(), "it names two versions of one document");
         // Anything done to a file as a whole is refused, edits and all.
         let renames = json!({ "documentChanges": [
             { "textDocument": { "uri": "file:///a.rs", "version": 1 }, "edits": [edit(1, "x")] },

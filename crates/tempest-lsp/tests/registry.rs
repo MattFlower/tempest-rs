@@ -188,6 +188,78 @@ fn a_server_starts_on_first_open_and_follows_the_documents() {
 }
 
 #[test]
+fn a_document_open_in_two_tabs_is_followed_until_both_are_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = Recorder::default();
+    let Some(registry) = registry(dir.path(), events.clone()) else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    const URI: &str = "file:///ws/app/a.fake";
+    // What the server holds of the document: its text, its version, and
+    // how many times it was told the document was opened.
+    let held = || {
+        let answer = registry
+            .request(WS, "fake", "test/document", json!({ "uri": URI }), Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        (!answer.is_null()).then(|| {
+            (
+                answer["text"].as_str().unwrap().to_owned(),
+                answer["version"].as_i64().unwrap(),
+                answer["opened"].as_i64().unwrap(),
+            )
+        })
+    };
+    assert!(registry.did_open(WS, URI, "fake", 1, "first"));
+    events.saw(URI, "seen first");
+    registry.did_change(WS, URI, "fake", 5, "typed in one tab");
+    assert_eq!(registry.document_version(WS, "fake", URI), Some(5));
+
+    // A second tab on it: the server is not told it is opened again, and
+    // keeps what the first tab told it.
+    assert!(registry.did_open(WS, URI, "fake", 1, "first"));
+    assert_eq!(held(), Some(("typed in one tab".to_owned(), 5, 1)));
+    // The second tab counts its versions from 1; the server's never go back.
+    registry.did_change(WS, URI, "fake", 2, "typed in the other");
+    assert_eq!(held(), Some(("typed in the other".to_owned(), 6, 1)));
+
+    // One tab closes: the document stays open, and the other's changes
+    // still reach the server.
+    registry.did_close(WS, URI, "fake");
+    assert_eq!(held(), Some(("typed in the other".to_owned(), 6, 1)));
+    registry.did_change(WS, URI, "fake", 3, "typed after the first closed");
+    assert_eq!(held(), Some(("typed after the first closed".to_owned(), 7, 1)));
+
+    // A restart tells the new process of it once.
+    registry.restart("/ws/app::fake-ls");
+    wait_for("the document is replayed", || {
+        held_or_none(&registry, URI).filter(|(_, _, opened)| *opened == 1)
+    });
+
+    // The last tab closes: now the server is told, and forgets it.
+    registry.did_close(WS, URI, "fake");
+    assert_eq!(held(), None);
+    assert_eq!(registry.document_version(WS, "fake", URI), None);
+    registry.did_change(WS, URI, "fake", 9, "no one has it open");
+    assert_eq!(held(), None);
+    registry.stop_all();
+}
+
+/// As the server holds a document, or `None` while it is not ready or
+/// does not have it.
+fn held_or_none(registry: &Registry, uri: &str) -> Option<(String, i64, i64)> {
+    let answer = registry
+        .request(WS, "fake", "test/document", json!({ "uri": uri }), Duration::from_secs(10))?
+        .ok()?;
+    Some((
+        answer["text"].as_str()?.to_owned(),
+        answer["version"].as_i64()?,
+        answer["opened"].as_i64()?,
+    ))
+}
+
+#[test]
 fn a_server_that_cannot_be_found_is_an_error_that_can_be_retried() {
     let dir = tempfile::tempdir().unwrap();
     let events = Recorder::default();

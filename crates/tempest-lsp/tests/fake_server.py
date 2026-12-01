@@ -9,6 +9,8 @@ import urllib.parse
 
 cancelled = []
 documents = {}
+versions = {}
+opened = {}
 
 
 def path_of(uri):
@@ -100,11 +102,22 @@ while True:
               "params": {"type": 3, "message": "configuration: " + json.dumps(message.get("result"))}})
     elif method == "textDocument/didOpen":
         documents[params["textDocument"]["uri"]] = params["textDocument"]["text"]
+        versions[params["textDocument"]["uri"]] = params["textDocument"].get("version", 0)
+        opened[params["textDocument"]["uri"]] = opened.get(params["textDocument"]["uri"], 0) + 1
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
             "uri": params["textDocument"]["uri"],
             "diagnostics": [{"message": "seen " + params["textDocument"]["text"]}]}})
     elif method == "textDocument/didChange":
         documents[params["textDocument"]["uri"]] = params["contentChanges"][0]["text"]
+        versions[params["textDocument"]["uri"]] = params["textDocument"]["version"]
+    elif method == "textDocument/didClose":
+        documents.pop(params["textDocument"]["uri"], None)
+        versions.pop(params["textDocument"]["uri"], None)
+    elif method == "test/document":
+        # What it holds of a document: null if it is not open.
+        uri = params["uri"]
+        send({"jsonrpc": "2.0", "id": ident, "result": None if uri not in documents else {
+            "text": documents[uri], "version": versions[uri], "opened": opened.get(uri, 0)}})
     elif method == "textDocument/formatting":
         # "Formats" by upper-casing the first line of what it was last sent.
         text = documents.get(params["textDocument"]["uri"], "")
@@ -134,7 +147,15 @@ while True:
             changes = {}
             for where, place in occurrences(word[0], uri, True):
                 changes.setdefault(where, []).append({"range": place, "newText": params["newName"]})
-            send({"jsonrpc": "2.0", "id": ident, "result": {"changes": changes}})
+            if params["newName"] in ("versioned", "outdated"):
+                # With the version of each document it has open, and null
+                # for the rest; "outdated" claims the version before.
+                back = 1 if params["newName"] == "outdated" else 0
+                send({"jsonrpc": "2.0", "id": ident, "result": {"documentChanges": [
+                    {"textDocument": {"uri": where, "version": versions[where] - back if where in versions else None},
+                     "edits": edits} for where, edits in changes.items()]}})
+            else:
+                send({"jsonrpc": "2.0", "id": ident, "result": {"changes": changes}})
     elif method == "textDocument/documentSymbol":
         # Every "def name" is a function; an indented one is inside the last that was not.
         symbols = []

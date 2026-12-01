@@ -7,13 +7,31 @@
 use serde_json::Value;
 
 /// The byte offset of an LSP position. Past the end of a line it is the
-/// line's end; past the last line, the text's.
+/// line's end; past the last line, the text's. A column inside a
+/// character (between the two UTF-16 units of one) is the character's end:
+/// good enough to go somewhere, not to change text. For that there is
+/// [`edit_offset`].
 pub fn position_offset(text: &str, line: u64, character: u64) -> usize {
+    locate(text, line, character).0
+}
+
+/// The byte offset an edit starts or ends at: as [`position_offset`], but
+/// a column inside a character names no place in the text, and is `None`.
+/// Rounded to the character's end it would be a valid edit to other text
+/// than the server meant.
+pub fn edit_offset(text: &str, line: u64, character: u64) -> Option<usize> {
+    let (offset, exact) = locate(text, line, character);
+    exact.then_some(offset)
+}
+
+/// The byte offset of a position, and whether the position is that byte
+/// exactly (or past a line's or the text's end) and not inside a character.
+fn locate(text: &str, line: u64, character: u64) -> (usize, bool) {
     let mut start = 0;
     for _ in 0..line {
         match text[start..].find('\n') {
             Some(newline) => start += newline + 1,
-            None => return text.len(),
+            None => return (text.len(), true),
         }
     }
     let end = text[start..].find('\n').map_or(text.len(), |newline| start + newline);
@@ -22,11 +40,11 @@ pub fn position_offset(text: &str, line: u64, character: u64) -> usize {
     let mut units = 0;
     for (offset, c) in text[start..end].char_indices() {
         if units >= character {
-            return start + offset;
+            return (start + offset, units == character);
         }
         units += c.len_utf16() as u64;
     }
-    end
+    (end, units <= character)
 }
 
 /// The position of a byte offset, with the column in UTF-16 code units.
@@ -50,13 +68,14 @@ pub fn advertises_formatting(capabilities: &Value, range: bool) -> bool {
 }
 
 /// Apply `TextEdit[]` to `text`. `None` if the answer is not a list of
-/// edits or two of them overlap, in which case nothing should be changed.
+/// edits, two of them overlap, or one starts or ends inside a character,
+/// in which case nothing should be changed.
 pub fn apply_text_edits(text: &str, edits: &Value) -> Option<String> {
     let mut ranges: Vec<(usize, usize, &str)> = Vec::new();
     for edit in edits.as_array()? {
         let position = |end: &str| {
             let at = &edit["range"][end];
-            Some(position_offset(text, at["line"].as_u64()?, at["character"].as_u64()?))
+            edit_offset(text, at["line"].as_u64()?, at["character"].as_u64()?)
         };
         let (start, end) = (position("start")?, position("end")?);
         if start > end {
@@ -143,6 +162,31 @@ mod tests {
         assert_eq!(apply_text_edits("abc", &json!(null)), None);
         assert_eq!(apply_text_edits("abc", &json!([{ "range": {}, "newText": "x" }])), None);
         assert_eq!(apply_text_edits("abc", &json!([edit((0, 2), (0, 1), "x")])), None);
+    }
+
+    #[test]
+    fn an_edit_that_ends_inside_a_character_is_no_edit() {
+        // The emoji is UTF-16 units 2 and 3: column 3 is inside it.
+        let text = "a 😀 b\nnext\n";
+        assert_eq!(edit_offset(text, 0, 2), Some(2));
+        assert_eq!(edit_offset(text, 0, 3), None);
+        assert_eq!(edit_offset(text, 0, 4), Some(6));
+        assert_eq!(position_offset(text, 0, 3), 6, "to go there, its end will do");
+        // Past a line's end, or the text's, is still the end.
+        assert_eq!(edit_offset(text, 0, 99), Some(8));
+        assert_eq!(edit_offset(text, 9, 0), Some(text.len()));
+        assert_eq!(edit_offset("😀", 0, 1), None, "inside the last character of a line");
+        assert_eq!(edit_offset("😀", 0, 2), Some(4));
+        // Rounded forward, these would change ` b` and leave the emoji.
+        for (from, to) in [(3, 6), (2, 3), (3, 3)] {
+            let inside = json!([edit((0, from), (0, to), "x")]);
+            assert_eq!(apply_text_edits(text, &inside), None, "{from}..{to}");
+        }
+        // One bad edit among good ones: nothing is changed.
+        let mixed = json!([edit((1, 0), (1, 4), "last"), edit((0, 0), (0, 3), "x")]);
+        assert_eq!(apply_text_edits(text, &mixed), None);
+        let whole = json!([edit((0, 2), (0, 4), "x")]);
+        assert_eq!(apply_text_edits(text, &whole).unwrap(), "a x b\nnext\n");
     }
 
     #[test]

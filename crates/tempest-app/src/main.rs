@@ -105,6 +105,8 @@ fn main() {
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         // And a browser pane's own keys, which apply only inside one.
         cx.bind_keys(browser_view::key_bindings());
+        // And a terminal's: Tab is the program's, not a move to the next control.
+        cx.bind_keys(terminal_view::key_bindings());
         cx.set_menus(menus());
 
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);

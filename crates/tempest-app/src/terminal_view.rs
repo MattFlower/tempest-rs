@@ -18,13 +18,29 @@ use gpui_kit::{
     UTF16Selection, UnderlineStyle, Window, canvas, div, fill, font, point, prelude::*, px, rgb,
     size,
 };
-use gpui_kit::{Entity, Focusable};
+use gpui_kit::{Entity, Focusable, KeyBinding, actions};
 use tempest_term::keys::{Key, Mods};
 use tempest_term::mouse::{self, Button, MouseKind};
 use tempest_term::osc::ProgressState;
 use tempest_term::{
     Cell, ScrollAmount, SelectionKind, Snapshot, TermSize, Terminal, TerminalEvent, palette,
 };
+
+actions!(terminal, [SendTab, SendBackTab]);
+
+/// The key context of a terminal, for the keys it binds over the window's.
+pub const KEY_CONTEXT: &str = "Terminal";
+
+/// Tab and Shift-Tab belong to the program in the terminal (a shell's or an
+/// agent's completion), not to moving focus, which the window binds them to
+/// and which, as a binding, would take them before the terminal saw them.
+pub fn key_bindings() -> Vec<KeyBinding> {
+    let context = Some(KEY_CONTEXT);
+    vec![
+        KeyBinding::new("tab", SendTab, context),
+        KeyBinding::new("shift-tab", SendBackTab, context),
+    ]
+}
 
 /// Where the grid was last painted, for turning pointer positions into cells.
 #[derive(Clone, Copy)]
@@ -446,6 +462,23 @@ impl TerminalView {
         }
     }
 
+    /// Tab, or Shift-Tab, to the program. Only for the terminal itself: in
+    /// its search bar the keys are the bar's.
+    fn send_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) || !self.composing.borrow().is_empty() {
+            cx.propagate();
+            return;
+        }
+        self.terminal.clear_selection();
+        let key = Key {
+            key: "tab",
+            text: Some("\t"),
+            mods: Mods { control: false, alt: false, shift: back, platform: false },
+        };
+        self.terminal.send_key(key);
+        cx.notify();
+    }
+
     // --- Mouse ---
 
     /// The cell under a window position, clamped to the grid.
@@ -797,7 +830,14 @@ impl Render for TerminalView {
         div()
             .size_full()
             .bg(rgb(palette::DEFAULT_BG))
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|this, _: &SendTab, window, cx| this.send_tab(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SendBackTab, window, cx| this.send_tab(true, window, cx)),
+            )
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
@@ -1080,6 +1120,43 @@ mod tests {
         cx.simulate_input("x");
         cx.simulate_keystrokes("enter");
         wait_for(&terminal, cx, "^A^[[Ax");
+    }
+
+    #[gpui_kit::test]
+    fn tab_goes_to_the_program_not_to_the_next_control(cx: &mut TestAppContext) {
+        // As in the app: the component library's bindings, in which Tab
+        // moves focus, and the terminal inside the library's root view.
+        cx.update(gpui_kit::init);
+        cx.update(|cx| cx.bind_keys(key_bindings()));
+        cx.executor().allow_parking();
+        let script = "stty -echo; printf 'ready\\n'; cat -v";
+        let options = SpawnOptions {
+            command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            ..Default::default()
+        };
+        let (terminal, events) = Terminal::spawn(options, TermSize::new(80, 24)).unwrap();
+        let handle = terminal.clone();
+        let mut view = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let terminal_view = cx.new(|cx| TerminalView::new(handle, events, cx));
+            terminal_view.read(cx).focus_handle().focus(window, cx);
+            view = Some(terminal_view.clone());
+            gpui_kit::base::Root::new(terminal_view, window, cx)
+        });
+        let view = view.unwrap();
+        wait_for(&terminal, cx, "ready");
+
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("b");
+        cx.simulate_keystrokes("shift-tab enter");
+        // `cat -v` leaves a tab as it is; Shift-Tab is CSI Z.
+        wait_for(&terminal, cx, "b^[[Z");
+        let text: String = terminal.snapshot().runs.iter().map(|run| run.text.as_str()).collect();
+        // Once each: as a binding and as a key, Tab would come out twice.
+        assert!(text.contains("a\tb^[[Z"), "not one Tab between a and b: {text:?}");
+        let still_focused = cx.update(|window, cx| view.read(cx).focus_handle().is_focused(window));
+        assert!(still_focused, "Tab moved the focus away from the terminal");
     }
 
     #[gpui_kit::test]

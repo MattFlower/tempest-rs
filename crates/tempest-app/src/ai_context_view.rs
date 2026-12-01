@@ -405,7 +405,9 @@ pub(crate) fn mark<V: 'static>(
         let found = cx
             .background_executor()
             .spawn(async move {
-                ai_context::files_with_context(&mut history.lock(), &files, Some(&workspace))
+                // The history is let go between sessions, for the
+                // others that ask it things.
+                ai_context::files_with_context(|| history.lock(), &files, Some(&workspace))
             })
             .await;
         let _ = this.update(cx, |view, cx| {

@@ -5,9 +5,10 @@
 //! is not in front keeps its page and its state) and draws GPUI popups
 //! above it. macOS only for now.
 
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -17,7 +18,7 @@ use gpui_kit::{
     Context, Entity, EventEmitter, Focusable, KeyBinding, KeyDownEvent, Window, actions, div, px,
 };
 use tempest_core::browser::{
-    classify_failure, failure_page, opens_in_pane, path_for_display, unique_download_path,
+    DownloadPlace, DownloadPlaces, classify_failure, failure_page, opens_in_pane, path_for_display,
 };
 use tempest_core::url_utils::{host_of, is_navigable, resolve_omnibox_input};
 
@@ -62,17 +63,26 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 /// What a page tells of without being asked.
 pub(crate) enum PageEvent {
     /// A navigation failed before any of its page arrived. The error is
-    /// the system's: its domain, code and words.
+    /// the system's: its domain, code and words. `navigation` is how many
+    /// navigations the pane had begun when it failed (see
+    /// `BrowserView::navigation`).
     Failed {
         url: String,
         domain: String,
         code: i64,
         detail: String,
+        navigation: u64,
     },
     /// A page arrived and is being shown.
     Committed,
-    /// A link or a script asked for a new window on this address.
-    NewWindow(String),
+    /// A link or a script asked for a new window on this address. `from`
+    /// is where the frame that asked is, and `request` what WebKit would
+    /// have sent for the window.
+    NewWindow {
+        url: String,
+        from: String,
+        request: Option<native::Request>,
+    },
     /// A download wants to know where it is saved.
     DownloadAsked {
         id: usize,
@@ -148,9 +158,15 @@ pub struct BrowserView {
     refused: Option<String>,
     /// The address that could not be reached, while its failure is shown.
     failure: Option<Failure>,
+    /// How many navigations the pane has begun, by the user or by the
+    /// page. The page's delegate counts in it too. What a navigation has
+    /// to say when it fails is heard a moment later, and is only wanted
+    /// if no other has begun since.
+    navigation: Rc<Cell<u64>>,
     /// Where downloads are saved, and where each one under way is going.
+    /// The places are held among all panes until each download ends.
     downloads_dir: PathBuf,
-    downloads: HashMap<usize, PathBuf>,
+    downloads: HashMap<usize, DownloadPlace>,
     /// Set when this is a viewer of a file rather than a browser.
     viewer: Option<Viewer>,
     /// How much larger or smaller than life the page is shown.
@@ -205,7 +221,8 @@ impl BrowserView {
             }
         })
         .detach();
-        let page = native::Page::new(window, cx).map(|(page, mut events)| {
+        let navigation = Rc::new(Cell::new(0));
+        let page = native::Page::new(navigation.clone(), window, cx).map(|(page, mut events)| {
             // What the page tells of is acted on as it comes.
             cx.spawn_in(window, async move |this, cx| {
                 while let Some(event) = events.next().await {
@@ -229,6 +246,7 @@ impl BrowserView {
             state: PageState::default(),
             refused: None,
             failure: None,
+            navigation,
             downloads_dir,
             downloads: HashMap::new(),
             viewer: None,
@@ -343,6 +361,19 @@ impl BrowserView {
     }
 
     pub fn navigate(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.go(url, None, window, cx);
+    }
+
+    /// Go to an address: with the request WebKit made for it when there
+    /// is one (a form's fields go with it, and where it was asked from),
+    /// else with a plain one.
+    fn go(
+        &mut self,
+        url: &str,
+        request: Option<&native::Request>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let url = url.trim();
         if url.is_empty() {
             return;
@@ -356,8 +387,12 @@ impl BrowserView {
         self.refused = None;
         self.failure = None;
         self.state.url = url.to_owned();
-        if let Some(page) = &self.page {
-            page.load(url);
+        // Whatever an earlier navigation has yet to say is not about this one.
+        self.navigation.set(self.navigation.get() + 1);
+        match (&self.page, request) {
+            (Some(page), Some(request)) => page.load_request(request),
+            (Some(page), None) => page.load(url),
+            (None, _) => {}
         }
         self.address.update(cx, |input, cx| input.set_value(url.to_owned(), window, cx));
         cx.emit(BrowserViewEvent::Changed);
@@ -409,10 +444,15 @@ impl BrowserView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            PageEvent::Failed { url, domain, code, detail } => {
+            PageEvent::Failed { url, domain, code, detail, navigation } => {
                 let Some(kind) = classify_failure(&domain, code) else {
                     return;
                 };
+                // Another navigation began while this was on its way here:
+                // the pane is no longer trying to show what failed.
+                if navigation != self.navigation.get() {
+                    return;
+                }
                 let url = if url.is_empty() { self.state.url.clone() } else { url };
                 if let Some(page) = &self.page {
                     page.show_html(&failure_page(kind, &url, &detail), &url);
@@ -429,26 +469,28 @@ impl BrowserView {
                 Some(failure) if !failure.shown => failure.shown = true,
                 _ => self.failure = None,
             },
-            PageEvent::NewWindow(url) => {
+            PageEvent::NewWindow { url, from, request } => {
                 // There is no window to give it: it opens where it is.
-                if opens_in_pane(&url, &self.state.url) {
-                    self.navigate(&url, window, cx);
+                if opens_in_pane(&url, &from) {
+                    self.go(&url, request.as_ref(), window, cx);
                 }
             }
             PageEvent::DownloadAsked { id, suggested, reply } => {
                 self.place_download(id, suggested, reply, cx);
             }
             PageEvent::DownloadFinished(id) => {
-                if let Some(path) = self.downloads.remove(&id) {
+                if let Some(place) = self.downloads.remove(&id) {
+                    let path = place.path();
                     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    let folder = path.parent().unwrap_or(&path);
+                    let folder = path.parent().unwrap_or(path);
                     let folder = path_for_display(folder, &tempest_core::config::home_dir());
                     cx.emit(BrowserViewEvent::Notice(format!("Saved “{name}” to {folder}.")));
                 }
             }
             PageEvent::DownloadFailed { id, detail } => {
-                if let Some(path) = self.downloads.remove(&id) {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if let Some(place) = self.downloads.remove(&id) {
+                    let name =
+                        place.path().file_name().unwrap_or_default().to_string_lossy().into_owned();
                     cx.emit(BrowserViewEvent::Notice(format!(
                         "Could not download “{name}”: {detail}"
                     )));
@@ -458,8 +500,9 @@ impl BrowserView {
     }
 
     /// Choose where a download is saved: in the downloads folder, under a
-    /// name nothing there has and no other download under way is using.
-    /// The folder is read in the background; WebKit writes the file.
+    /// name nothing there has and no other download under way, in this
+    /// pane or another, is using. The folder is looked at in the
+    /// background; WebKit writes the file, and will not write over one.
     fn place_download(
         &mut self,
         id: usize,
@@ -469,30 +512,32 @@ impl BrowserView {
     ) {
         let dir = self.downloads_dir.clone();
         cx.spawn(async move |this, cx| {
-            let listing = dir.clone();
-            let names = cx
+            let (folder, name) = (dir.clone(), suggested.clone());
+            let place = cx
                 .background_executor()
                 .spawn(async move {
-                    std::fs::create_dir_all(&listing).ok()?;
-                    let entries = std::fs::read_dir(&listing).ok()?;
-                    Some(entries.flatten().map(|entry| entry.file_name()).collect::<HashSet<_>>())
+                    std::fs::create_dir_all(&folder).ok()?;
+                    // Asked of the disk as the place is chosen, so a file
+                    // that has just arrived is seen, in whatever case the
+                    // volume takes its name to be.
+                    let exists = |path: &Path| path.symlink_metadata().is_ok();
+                    Some(DownloadPlaces::shared().hold(&folder, &name, exists))
                 })
                 .await;
             let placed = this.update(cx, |this, cx| {
-                let Some(names) = names else {
+                let Some(place) = place else {
                     cx.emit(BrowserViewEvent::Notice(format!(
                         "Could not download “{suggested}”: {} cannot be written to.",
                         dir.display()
                     )));
                     return None;
                 };
-                let path = unique_download_path(&dir, &suggested, |path| {
-                    taken(path, &names) || this.downloads.values().any(|other| other == path)
-                });
-                this.downloads.insert(id, path.clone());
+                let path = place.path().to_owned();
+                this.downloads.insert(id, place);
                 Some(path)
             });
-            // Dropped unanswered when the pane has gone, which gives up.
+            // Dropped unanswered when the pane has gone, which gives up
+            // (and the place, dropped with it, is free again).
             reply.save_to(placed.ok().flatten().as_deref());
         })
         .detach();
@@ -1014,6 +1059,11 @@ impl BrowserView {
     pub(crate) fn set_downloads_dir(&mut self, dir: PathBuf) {
         self.downloads_dir = dir;
     }
+
+    /// How many navigations have begun: what a failure is sent with.
+    pub(crate) fn navigation(&self) -> u64 {
+        self.navigation.get()
+    }
 }
 
 #[cfg(test)]
@@ -1058,16 +1108,13 @@ mod tests {
     }
 }
 
-/// Whether a name in the downloads folder is in use.
-fn taken(path: &Path, names: &HashSet<OsString>) -> bool {
-    path.file_name().is_some_and(|name| names.contains(name))
-}
-
 #[cfg(target_os = "macos")]
 mod native {
+    use std::cell::{Cell, RefCell};
     use std::ffi::{CStr, CString, c_char};
     use std::path::Path;
     use std::ptr::NonNull;
+    use std::rc::Rc;
 
     use block2::Block;
     use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -1091,8 +1138,15 @@ mod native {
         web_view: Retained<AnyObject>,
         /// The web view holds its delegates weakly; this keeps the one
         /// object that is all three of them.
-        _delegate: Retained<Delegate>,
+        delegate: Retained<Delegate>,
     }
+
+    /// A request as WebKit made it for a new window: its address, its
+    /// method, the headers that say where it was asked from, and the
+    /// body of a form that posts to the window. (WebKit hands the body
+    /// over as bytes; one it kept to itself as a stream, as it may a
+    /// file being sent, would go without.)
+    pub(crate) struct Request(Retained<AnyObject>);
 
     fn ns_string(text: &str) -> Option<Retained<AnyObject>> {
         let text = CString::new(text).ok()?;
@@ -1139,6 +1193,11 @@ mod native {
 
     struct Ivars {
         events: UnboundedSender<PageEvent>,
+        /// How many navigations have begun; the pane counts in it too.
+        navigations: Rc<Cell<u64>>,
+        /// The navigation that began last. It is kept, so that no other
+        /// can be mistaken for it by being put where it was.
+        latest: RefCell<Option<Retained<AnyObject>>>,
     }
 
     define_class!(
@@ -1159,8 +1218,15 @@ mod native {
             /// A navigation failed before its page began to arrive: no
             /// such host, a refused connection, no network.
             #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
-            fn failed(&self, _: *mut AnyObject, _: *mut AnyObject, error: *mut AnyObject) {
-                if error.is_null() {
+            fn failed(
+                &self,
+                _: *mut AnyObject,
+                navigation: *mut AnyObject,
+                error: *mut AnyObject,
+            ) {
+                // A navigation that another took the place of has nothing
+                // to say about what the pane is showing.
+                if error.is_null() || !self.is_latest(navigation) {
                     return;
                 }
                 // SAFETY: `error` is a live NSError, whose `userInfo` is a
@@ -1179,9 +1245,16 @@ mod native {
                         domain: text_of(domain),
                         code: code as i64,
                         detail: text_of(detail),
+                        navigation: self.ivars().navigations.get(),
                     }
                 };
                 self.tell(event);
+            }
+
+            /// A navigation of the whole page began, whoever asked for it.
+            #[unsafe(method(webView:didStartProvisionalNavigation:))]
+            fn started(&self, _: *mut AnyObject, navigation: *mut AnyObject) {
+                self.began(navigation);
             }
 
             #[unsafe(method(webView:didCommitNavigation:))]
@@ -1287,15 +1360,22 @@ mod native {
                 action: *mut AnyObject,
                 _: *mut AnyObject,
             ) -> *mut AnyObject {
-                // SAFETY: `action` is a live WKNavigationAction.
-                let address = unsafe {
+                // SAFETY: `action` is a live WKNavigationAction, whose
+                // request is kept for as long as the event; its source
+                // frame is the one that asked.
+                let (url, from, request) = unsafe {
                     let request: *mut AnyObject = msg_send![action, request];
                     let url: *mut AnyObject =
                         if request.is_null() { request } else { msg_send![request, URL] };
-                    address_of(url)
+                    let frame: *mut AnyObject = msg_send![action, sourceFrame];
+                    let asked: *mut AnyObject =
+                        if frame.is_null() { frame } else { msg_send![frame, request] };
+                    let from: *mut AnyObject =
+                        if asked.is_null() { asked } else { msg_send![asked, URL] };
+                    (address_of(url), address_of(from), Retained::retain(request).map(Request))
                 };
-                if !address.is_empty() {
-                    self.tell(PageEvent::NewWindow(address));
+                if !url.is_empty() {
+                    self.tell(PageEvent::NewWindow { url, from, request });
                 }
                 std::ptr::null_mut()
             }
@@ -1357,8 +1437,13 @@ mod native {
     );
 
     impl Delegate {
-        fn new(events: UnboundedSender<PageEvent>, main: MainThreadMarker) -> Retained<Self> {
-            let this = Self::alloc(main).set_ivars(Ivars { events });
+        fn new(
+            events: UnboundedSender<PageEvent>,
+            navigations: Rc<Cell<u64>>,
+            main: MainThreadMarker,
+        ) -> Retained<Self> {
+            let latest = RefCell::new(None);
+            let this = Self::alloc(main).set_ivars(Ivars { events, navigations, latest });
             // SAFETY: NSObject's `init`, on the object just allocated.
             unsafe { msg_send![super(this), init] }
         }
@@ -1367,6 +1452,36 @@ mod native {
         /// pane has gone) is dropped, which answers what it had to answer.
         fn tell(&self, event: PageEvent) {
             let _ = self.ivars().events.unbounded_send(event);
+        }
+
+        /// Whether a navigation is the one that began last. One that is
+        /// not known (nil) is taken to be.
+        fn is_latest(&self, navigation: *mut AnyObject) -> bool {
+            let latest = self.ivars().latest.borrow();
+            match &*latest {
+                Some(latest) if !navigation.is_null() => {
+                    std::ptr::eq(Retained::as_ptr(latest), navigation)
+                }
+                _ => true,
+            }
+        }
+
+        /// A navigation began: WebKit said so, or returned it from what
+        /// started it (which is sooner). It is counted once.
+        fn began(&self, navigation: *mut AnyObject) {
+            if navigation.is_null() {
+                return;
+            }
+            let mut latest = self.ivars().latest.borrow_mut();
+            let known =
+                |latest: &Retained<AnyObject>| std::ptr::eq(Retained::as_ptr(latest), navigation);
+            if latest.as_ref().is_some_and(known) {
+                return;
+            }
+            // SAFETY: `navigation` is a live WKNavigation.
+            *latest = unsafe { Retained::retain(navigation) };
+            let navigations = &self.ivars().navigations;
+            navigations.set(navigations.get() + 1);
         }
 
         /// Hear how a download that has just begun goes on.
@@ -1384,6 +1499,7 @@ mod native {
         /// The page and what it will tell of; `None` where GPUI cannot
         /// composite a native view.
         pub fn new(
+            navigations: Rc<Cell<u64>>,
             window: &mut Window,
             cx: &mut App,
         ) -> Option<(Self, UnboundedReceiver<PageEvent>)> {
@@ -1410,7 +1526,7 @@ mod native {
             view.reserve_action::<super::Reload>();
             view.reserve_action::<super::FocusAddress>();
             let (events, heard) = unbounded();
-            let delegate = Delegate::new(events, main);
+            let delegate = Delegate::new(events, navigations, main);
             // SAFETY: WebKit calls on the main thread, on the view just
             // made. Both delegates are held weakly; `Page` keeps the
             // object. Two fingers swiped sideways go back and forward, as
@@ -1421,7 +1537,7 @@ mod native {
                 let _: () =
                     msg_send![&*web_view, setAllowsBackForwardNavigationGestures: Bool::YES];
             }
-            Some((Self { view, web_view, _delegate: delegate }, heard))
+            Some((Self { view, web_view, delegate }, heard))
         }
 
         pub fn element(&self) -> AnyElement {
@@ -1446,8 +1562,18 @@ mod native {
                 }
                 let request: *mut AnyObject =
                     msg_send![class!(NSURLRequest), requestWithURL: address];
-                let _: *mut AnyObject = msg_send![&*self.web_view, loadRequest: request];
+                let navigation: *mut AnyObject = msg_send![&*self.web_view, loadRequest: request];
+                self.delegate.began(navigation);
             }
+        }
+
+        /// Go where a request WebKit made would have gone.
+        pub fn load_request(&self, request: &Request) {
+            // SAFETY: a WebKit call on the main thread, given a live
+            // NSURLRequest.
+            let navigation: *mut AnyObject =
+                unsafe { msg_send![&*self.web_view, loadRequest: &*request.0] };
+            self.delegate.began(navigation);
         }
 
         /// Show a page made here as though it had come from `url`, so the
@@ -1460,25 +1586,29 @@ mod native {
             // is allowed.
             unsafe {
                 let base: *mut AnyObject = msg_send![class!(NSURL), URLWithString: &*url];
-                let _: *mut AnyObject =
+                let navigation: *mut AnyObject =
                     msg_send![&*self.web_view, loadHTMLString: &*html, baseURL: base];
+                self.delegate.began(navigation);
             }
         }
 
         pub fn go_back(&self) {
             // SAFETY: a WebKit call on the main thread; it does nothing when
             // there is nowhere to go.
-            let _: *mut AnyObject = unsafe { msg_send![&*self.web_view, goBack] };
+            let navigation: *mut AnyObject = unsafe { msg_send![&*self.web_view, goBack] };
+            self.delegate.began(navigation);
         }
 
         pub fn go_forward(&self) {
             // SAFETY: as `go_back`.
-            let _: *mut AnyObject = unsafe { msg_send![&*self.web_view, goForward] };
+            let navigation: *mut AnyObject = unsafe { msg_send![&*self.web_view, goForward] };
+            self.delegate.began(navigation);
         }
 
         pub fn reload(&self) {
             // SAFETY: as `go_back`.
-            let _: *mut AnyObject = unsafe { msg_send![&*self.web_view, reload] };
+            let navigation: *mut AnyObject = unsafe { msg_send![&*self.web_view, reload] };
+            self.delegate.began(navigation);
         }
 
         pub fn stop(&self) {
@@ -1529,6 +1659,9 @@ mod native {
 
 #[cfg(not(target_os = "macos"))]
 mod native {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use futures::channel::mpsc::UnboundedReceiver;
     use gpui_kit::{AnyElement, App, Window};
 
@@ -1536,10 +1669,18 @@ mod native {
 
     pub(super) struct Page;
 
+    /// There are no requests where there are no pages.
+    pub(crate) struct Request;
+
     impl Page {
-        pub fn new(_: &mut Window, _: &mut App) -> Option<(Self, UnboundedReceiver<PageEvent>)> {
+        pub fn new(
+            _: Rc<Cell<u64>>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<(Self, UnboundedReceiver<PageEvent>)> {
             None
         }
+        pub fn load_request(&self, _: &Request) {}
         pub fn element(&self) -> AnyElement {
             gpui_kit::div().into_any_element()
         }

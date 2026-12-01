@@ -340,6 +340,7 @@ impl AppView {
                     choice.script.as_deref(),
                     choice.script_path.as_deref(),
                     &parameters,
+                    &tempest_core::config::home_dir(),
                 );
                 let Some(launch) = launch else {
                     this.notice = Some(format!("{} has nothing to run", choice.name));
@@ -690,6 +691,30 @@ mod tests {
             let snapshot = tab.view.read(cx).terminal().snapshot();
             snapshot.runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>().join(" ")
         })
+    }
+
+    #[gpui_kit::test]
+    fn a_script_file_named_like_an_option_is_run_as_a_file(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let workspace = scratch.workspace.clone();
+        // The file Edit would have made for this path: in the workspace.
+        let file =
+            tempest_core::scripts::script_file("-n", &workspace, &tempest_core::config::home_dir());
+        assert_eq!(file, std::path::Path::new(&workspace).join("-n"));
+        std::fs::write(&file, "echo \"ran the $0 file\"\n").unwrap();
+        let choice = ScriptChoice {
+            source: "Custom",
+            name: "dash".to_owned(),
+            script: None,
+            script_path: Some("-n".to_owned()),
+            parameters: Vec::new(),
+        };
+        view.update_in(cx, |app, window, cx| app.run_script(workspace.clone(), choice, window, cx));
+        // zsh given `-n` alone would read it as "do not run commands".
+        eventually(cx, "the file is run", |cx| {
+            view.read_with(cx, |app, _| app.run_pane_visible(&workspace))
+                && output(&view, &workspace, cx).contains("ran the /")
+        });
     }
 
     #[gpui_kit::test]

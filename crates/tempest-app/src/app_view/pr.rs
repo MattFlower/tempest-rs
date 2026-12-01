@@ -376,6 +376,11 @@ impl AppView {
     /// Fetch a pull request's head and make a workspace on it, then go
     /// there. Without a `slug` (`owner/repo`) the pull request is one of
     /// the repository's `origin`.
+    ///
+    /// Making the workspace runs the repository's prepare script in the
+    /// pull request's files, which may be anyone's: when there is such a
+    /// script the user is asked first, wherever the check-out was asked
+    /// for (Code Review's Check Out, or the Session panel's Review…).
     pub(super) fn check_out_pr(
         &mut self,
         repo_id: String,
@@ -396,8 +401,44 @@ impl AppView {
             return;
         }
         let tools = self.pr_tools();
-        self.notice = Some(format!("Checking out pull request #{number}…"));
         cx.spawn_in(window, async move |this, cx| {
+            // What would be run is asked of where it is kept, which is
+            // what making the workspace reads.
+            let prepare = {
+                let (manager, path) = (manager.clone(), repo.path.clone());
+                cx.background_executor()
+                    .spawn(async move { manager.lock().repo_settings(&path).prepare_script })
+                    .await
+            };
+            let agreed = match prepare_question(&prepare) {
+                None => true,
+                Some(question) => {
+                    let answer = this.update_in(cx, |_, window, cx| {
+                        window.prompt(
+                            gpui_kit::PromptLevel::Warning,
+                            &format!("Check out pull request #{number}?"),
+                            Some(&question),
+                            &["Check Out", "Cancel"],
+                            cx,
+                        )
+                    });
+                    match answer {
+                        Ok(answer) => answer.await == Ok(0),
+                        Err(_) => false,
+                    }
+                }
+            };
+            let begun = this.update(cx, |this, cx| {
+                if agreed {
+                    this.notice = Some(format!("Checking out pull request #{number}…"));
+                } else {
+                    this.checking_out.remove(&checking_out);
+                }
+                cx.notify();
+            });
+            if !agreed || begun.is_err() {
+                return;
+            }
             let made = {
                 let repo_id = repo_id.clone();
                 cx.background_executor()
@@ -456,6 +497,28 @@ impl AppView {
     }
 }
 
+/// What to ask before a pull request is checked out in a repository
+/// with this prepare script; `None` when there is nothing to run and so
+/// nothing to ask.
+fn prepare_question(prepare: &str) -> Option<String> {
+    let prepare = prepare.trim();
+    if prepare.is_empty() {
+        return None;
+    }
+    // Enough of the script to know it by.
+    let mut lines = prepare.lines();
+    let mut shown: String = lines.by_ref().take(6).collect::<Vec<_>>().join("\n");
+    if shown.chars().count() > 400 {
+        shown = shown.chars().take(400).collect::<String>() + "…";
+    } else if lines.next().is_some() {
+        shown.push_str("\n…");
+    }
+    Some(format!(
+        "This repository’s prepare script will be run in the pull request’s files, which \
+         may not be yours to trust:\n\n{shown}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::{Modifiers, TestAppContext};
@@ -497,5 +560,58 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         view.read_with(cx, |app, _| assert!(app.dialog.is_none()));
+    }
+
+    #[test]
+    fn a_prepare_script_is_asked_about_and_nothing_else_is() {
+        assert_eq!(prepare_question(""), None);
+        assert_eq!(prepare_question("  \n "), None);
+        let question = prepare_question("npm install\n").unwrap();
+        assert!(question.contains("prepare script will be run in the pull request’s files"));
+        assert!(question.ends_with("\n\nnpm install"), "{question}");
+        // A long one is known by how it begins.
+        let long: String = (1..=20).map(|line| format!("step {line}\n")).collect();
+        let question = prepare_question(&long).unwrap();
+        assert!(question.contains("step 6\n…") && !question.contains("step 7"));
+        assert!(prepare_question(&"x".repeat(5000)).unwrap().chars().count() < 600);
+    }
+
+    #[gpui_kit::test]
+    fn reviewing_a_pull_request_asks_before_the_prepare_script_runs_in_it(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        // The repository prepares its workspaces with a script. Were it
+        // run, it would leave this file.
+        let ran = scratch.config.join("prepare-ran");
+        let (repo, manager) =
+            view.read_with(cx, |app, _| (app.repos[0].clone(), app.manager.clone().unwrap()));
+        let mut settings = manager.lock().repo_settings(&repo.path);
+        settings.prepare_script = format!("touch '{}'", ran.display());
+        manager.lock().save_repo_settings(&repo.path, &settings).unwrap();
+
+        // The Session panel's Review… dialog, given a number.
+        view.update_in(cx, |app, window, cx| app.open_review_pr(window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("12");
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the check-out is asked about", |cx| cx.has_pending_prompt());
+        view.read_with(cx, |app, _| {
+            assert!(app.dialog.is_none());
+            // Nothing has begun, and asking again would not ask twice.
+            assert_eq!(app.notice, None);
+            assert_eq!(app.checking_out.len(), 1);
+        });
+        let (message, detail) = cx.pending_prompt().unwrap();
+        assert_eq!(message, "Check out pull request #12?");
+        assert!(detail.contains("prepare script") && detail.contains("touch '"), "{detail}");
+
+        // Declined: nothing is fetched, made or run.
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.checking_out.is_empty());
+            assert_eq!(app.notice, None);
+            assert_eq!(app.workspaces[&repo.id].len(), 1);
+        });
+        assert!(!ran.exists());
     }
 }

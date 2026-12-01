@@ -223,6 +223,16 @@ impl HistoryProvider for ClaudeStore {
             .collect()
     }
 
+    fn may_have_edited(&mut self, session_file: &str, file_paths: &[String]) -> bool {
+        let Some(session) = self.cache.session_by_file_path(session_file).cloned() else {
+            return false;
+        };
+        let index = self.edit_index(&session);
+        file_paths.iter().any(|file_path| {
+            index.touches(file_path, file_path.rsplit('/').next().unwrap_or(file_path))
+        })
+    }
+
     fn refresh(&mut self) {
         self.cache.scan();
         self.prune_derived();

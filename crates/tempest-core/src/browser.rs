@@ -2,7 +2,9 @@
 //! failed navigation is called and what is shown for it, where a page may
 //! go, what is a download, and what a downloaded file is named.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::url_utils::{host_of, is_navigable};
 
@@ -178,7 +180,8 @@ pub fn page_may_go_to(url: &str) -> bool {
 }
 
 /// Whether a link that asks for a new window is followed in the pane it
-/// is in: to a web page always, to a file only from a file being shown,
+/// is in: to a web page always, to a file only when a file asks (`from`
+/// is the address of the frame that asked, not of the page around it),
 /// and never to a script or another program's address.
 pub fn opens_in_pane(target: &str, from: &str) -> bool {
     match scheme_of(target).as_deref() {
@@ -200,21 +203,42 @@ pub fn is_download(
     attachment || (for_main_frame && !can_be_shown)
 }
 
+/// The longest name a download is given, in bytes of UTF-8. A file's name
+/// may be 255 bytes (or, on older volumes, 255 UTF-16 units, which a name
+/// never has more of than bytes); this leaves room for the ` (12)` of a
+/// name in use.
+const NAME_BYTES: usize = 200;
+/// How much of that an extension may take.
+const EXTENSION_BYTES: usize = 40;
+
+/// The start of `text` that fits in `bytes` bytes, cut between characters.
+fn within_bytes(text: &str, bytes: usize) -> &str {
+    let mut end = text.len().min(bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// A name for a downloaded file that is only ever a name: the last part
 /// of what was suggested, without separators or control characters, never
-/// hidden, never empty.
+/// hidden, never empty, and never longer than a file's name may be.
 pub fn download_file_name(suggested: &str) -> String {
     let last = suggested.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String = last
         .chars()
         .map(|character| if character == ':' || character.is_control() { '_' } else { character })
         .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').trim();
+    // Dots and spaces are taken from the front together, so that taking
+    // one never leaves the other in front.
+    let leading = |character: char| character == '.' || character.is_whitespace();
+    let cleaned = cleaned.trim_start_matches(leading).trim_end();
     // Long names are cut, keeping what is after the last dot.
-    let cleaned: String = if cleaned.chars().count() > 200 {
+    let cleaned = if cleaned.len() > NAME_BYTES {
         let (stem, extension) = split_extension(cleaned);
-        let kept: String = stem.chars().take(200 - extension.chars().count().min(40)).collect();
-        format!("{kept}{}", extension.chars().take(40).collect::<String>())
+        let extension = within_bytes(extension, EXTENSION_BYTES);
+        let stem = within_bytes(stem, NAME_BYTES - extension.len()).trim_end();
+        format!("{stem}{extension}")
     } else {
         cleaned.to_owned()
     };
@@ -248,6 +272,69 @@ pub fn unique_download_path(dir: &Path, suggested: &str, taken: impl Fn(&Path) -
         .map(|number| dir.join(format!("{stem} ({number}){extension}")))
         .find(|path| !taken(path))
         .unwrap_or(first)
+}
+
+/// A path as it is compared with others: without regard to case, since
+/// the volumes downloads go to mostly have none (`Report.pdf` is
+/// `report.pdf` on APFS as it comes).
+fn folded(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+/// The places downloads under way are being saved to. WebKit will not
+/// write to a file that is there, so a place cannot be held by putting a
+/// file in it: it is held here instead, by every pane together, from when
+/// it is chosen until the download ends.
+#[derive(Clone, Default)]
+pub struct DownloadPlaces {
+    held: Arc<Mutex<HashSet<String>>>,
+}
+
+impl DownloadPlaces {
+    /// The places held by the whole program.
+    pub fn shared() -> &'static Self {
+        static SHARED: OnceLock<DownloadPlaces> = OnceLock::new();
+        SHARED.get_or_init(Self::default)
+    }
+
+    /// Choose where a download is saved in `dir` and hold the place: a
+    /// name no file there has (`exists` is asked while the places are
+    /// locked, so two downloads choosing at once cannot both be told a
+    /// name is free) and no other download holds, whatever its case.
+    /// Reads the disk through `exists`: not for the main thread.
+    pub fn hold(
+        &self,
+        dir: &Path,
+        suggested: &str,
+        exists: impl Fn(&Path) -> bool,
+    ) -> DownloadPlace {
+        let mut held = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = unique_download_path(dir, suggested, |path| {
+            held.contains(&folded(path)) || exists(path)
+        });
+        held.insert(folded(&path));
+        DownloadPlace { path, held: self.held.clone() }
+    }
+}
+
+/// Where one download is being saved. The place is held until this is
+/// dropped: when the download has ended, one way or the other.
+pub struct DownloadPlace {
+    path: PathBuf,
+    held: Arc<Mutex<HashSet<String>>>,
+}
+
+impl DownloadPlace {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DownloadPlace {
+    fn drop(&mut self) {
+        let mut held = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.remove(&folded(&self.path));
+    }
 }
 
 /// The path with the home directory written as `~`, for telling the user.
@@ -371,7 +458,75 @@ mod tests {
         assert_eq!(download_file_name("dir/"), "download");
         let long = format!("{}.pdf", "a".repeat(400));
         let name = download_file_name(&long);
-        assert!(name.chars().count() <= 200 && name.ends_with(".pdf"));
+        assert!(name.len() <= 200 && name.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn a_download_is_never_hidden_however_its_name_begins() {
+        assert_eq!(download_file_name(". .report.pdf"), "report.pdf");
+        assert_eq!(download_file_name(" . . ..  .report.pdf "), "report.pdf");
+        assert_eq!(download_file_name("x/. ."), "download");
+        assert_eq!(download_file_name(". \u{a0}.a"), "a");
+    }
+
+    #[test]
+    fn a_long_name_fits_in_a_file_name_whatever_it_is_written_in() {
+        // 130 characters, 520 bytes, 260 UTF-16 units.
+        let name = download_file_name(&format!("{}.pdf", "\u{1f600}".repeat(130)));
+        assert!(name.len() <= 200, "{}", name.len());
+        assert!(name.encode_utf16().count() <= 200);
+        assert!(name.ends_with(".pdf") && name.starts_with('\u{1f600}'));
+        // With room for the number of a name in use.
+        let numbered = unique_download_path(Path::new("/d"), &name, |path| {
+            !path.to_string_lossy().contains("(12)")
+        });
+        assert!(numbered.to_string_lossy().ends_with(" (12).pdf"));
+        assert!(numbered.file_name().unwrap().len() <= 255);
+        // A long extension is cut too, between characters.
+        let name = download_file_name(&format!("{}.{}", "a".repeat(300), "\u{e9}".repeat(100)));
+        assert!(name.len() <= 200 && name.contains('.') && name.ends_with('\u{e9}'));
+        // Nothing is cut from a name that fits.
+        let fits = format!("{}.pdf", "\u{1f600}".repeat(49));
+        assert_eq!(download_file_name(&fits), fits);
+    }
+
+    #[test]
+    fn two_downloads_never_share_a_place() {
+        let places = DownloadPlaces::default();
+        let (dir, none) = (Path::new("/d"), |_: &Path| false);
+        // Two panes, each with its own handle on the same places.
+        let (one_pane, another) = (places.clone(), places.clone());
+        let first = one_pane.hold(dir, "report.pdf", none);
+        let second = another.hold(dir, "report.pdf", none);
+        assert_eq!(first.path(), Path::new("/d/report.pdf"));
+        assert_eq!(second.path(), Path::new("/d/report (1).pdf"));
+        // Nor a name that differs only in its case.
+        let third = places.hold(dir, "Report.PDF", none);
+        assert_eq!(third.path(), Path::new("/d/Report (2).PDF"));
+        // What is on disk counts as well.
+        let on_disk = |path: &Path| path == Path::new("/d/report (3).pdf");
+        let fourth = places.hold(dir, "report.pdf", on_disk);
+        assert_eq!(fourth.path(), Path::new("/d/report (4).pdf"));
+        // A place is free again when its download has ended.
+        drop(second);
+        let again = places.hold(dir, "REPORT (1).pdf", none);
+        assert_eq!(again.path(), Path::new("/d/REPORT (1).pdf"));
+        // Another folder is another matter.
+        let elsewhere = places.hold(Path::new("/e"), "report.pdf", none);
+        assert_eq!(elsewhere.path(), Path::new("/e/report.pdf"));
+    }
+
+    #[test]
+    fn downloads_choosing_at_once_each_get_a_place() {
+        let places = DownloadPlaces::default();
+        let held: Vec<DownloadPlace> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| places.hold(Path::new("/d"), "a.txt", |_| false)))
+                .collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        let distinct: HashSet<&Path> = held.iter().map(DownloadPlace::path).collect();
+        assert_eq!(distinct.len(), 16);
     }
 
     #[test]

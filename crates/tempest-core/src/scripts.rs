@@ -226,6 +226,11 @@ pub struct Launch {
 /// How to run a script: inline text, or a script file. `None` when
 /// neither is given. `remote_repos` are the `owner/name` of the
 /// repository's remotes; `params` are the script's own parameters.
+///
+/// A script file is named to zsh by where it is (`script_file`), which
+/// is the file Edit opens: a path that begins with `/` is never read as
+/// an option, as a file called `-n` would be, and a `~` kept from before
+/// is the home directory, which zsh would not make of an argument.
 pub fn launch(
     workspace_path: &str,
     workspace_name: &str,
@@ -233,11 +238,15 @@ pub fn launch(
     script: Option<&str>,
     script_path: Option<&str>,
     params: &BTreeMap<String, String>,
+    home: &Path,
 ) -> Option<Launch> {
     let command =
         match (script_path.filter(|path| !path.is_empty()), script.filter(|text| !text.is_empty()))
         {
-            (Some(path), _) => vec!["/bin/zsh".to_owned(), "-l".to_owned(), path.to_owned()],
+            (Some(path), _) => {
+                let file = script_file(path, workspace_path, home);
+                vec!["/bin/zsh".to_owned(), "-l".to_owned(), file.to_string_lossy().into_owned()]
+            }
             (None, Some(text)) => {
                 vec!["/bin/zsh".to_owned(), "-l".to_owned(), "-c".to_owned(), text.to_owned()]
             }
@@ -268,11 +277,13 @@ pub fn kept_script_path(typed: &str, home: &Path) -> String {
     }
 }
 
-/// Where a script's file is: as given when the path is absolute,
-/// otherwise in the workspace, which is where the script is run from.
-pub fn script_file(script_path: &str, workspace_path: &str) -> PathBuf {
-    let path = Path::new(script_path);
-    if path.is_absolute() { path.to_owned() } else { Path::new(workspace_path).join(path) }
+/// Where a script's file is, for editing it and for running it alike: a
+/// leading `~` is the home directory (settings kept by tempest2 may
+/// still have one), an absolute path is as given, and any other is in
+/// the workspace, which is where the script is run from.
+pub fn script_file(script_path: &str, workspace_path: &str, home: &Path) -> PathBuf {
+    let path = PathBuf::from(kept_script_path(script_path, home));
+    if path.is_absolute() { path } else { Path::new(workspace_path).join(path) }
 }
 
 /// Make a script's file, with the directories above it, if it is not
@@ -431,20 +442,47 @@ mod tests {
     fn a_script_is_launched_in_a_login_shell_told_about_the_workspace() {
         let remotes = vec!["me/app".to_owned(), "upstream/app".to_owned()];
         let params = BTreeMap::from([("TARGET".to_owned(), "staging".to_owned())]);
+        let home = Path::new("/Users/me");
         let inline =
-            launch("/ws/app", "fix-login", &remotes, Some("make deploy"), None, &params).unwrap();
+            launch("/ws/app", "fix-login", &remotes, Some("make deploy"), None, &params, home)
+                .unwrap();
         assert_eq!(inline.command, ["/bin/zsh", "-l", "-c", "make deploy"]);
         assert_eq!(inline.cwd, "/ws/app");
         assert_eq!(inline.env["REMOTE_REPOS"], "me/app upstream/app");
         assert_eq!(inline.env["WORKSPACE_NAME"], "fix-login");
         assert_eq!(inline.env["TARGET"], "staging");
         // A script file wins over inline text.
+        let none = BTreeMap::new();
         let file =
-            launch("/ws/app", "x", &[], Some("ignored"), Some("/ws/app/run.sh"), &BTreeMap::new())
+            launch("/ws/app", "x", &[], Some("ignored"), Some("/ws/app/run.sh"), &none, home)
                 .unwrap();
         assert_eq!(file.command, ["/bin/zsh", "-l", "/ws/app/run.sh"]);
-        assert_eq!(launch("/ws/app", "x", &[], None, None, &BTreeMap::new()), None);
-        assert_eq!(launch("/ws/app", "x", &[], Some(""), Some(""), &BTreeMap::new()), None);
+        assert_eq!(launch("/ws/app", "x", &[], None, None, &none, home), None);
+        assert_eq!(launch("/ws/app", "x", &[], Some(""), Some(""), &none, home), None);
+    }
+
+    #[test]
+    fn a_script_file_is_run_from_where_it_is_edited() {
+        let home = Path::new("/Users/me");
+        for (kept, file) in [
+            // A name zsh would take for an option is a path to it.
+            ("-n", "/ws/app/-n"),
+            ("--version", "/ws/app/--version"),
+            ("scripts/run.sh", "/ws/app/scripts/run.sh"),
+            // As tempest2 kept them: the home directory, not a directory
+            // called `~` in the workspace.
+            ("~/scripts/build.sh", "/Users/me/scripts/build.sh"),
+            ("~", "/Users/me"),
+            ("/opt/run.sh", "/opt/run.sh"),
+            // Another user's home is not ours to guess.
+            ("~other/run.sh", "/ws/app/~other/run.sh"),
+        ] {
+            assert_eq!(script_file(kept, "/ws/app", home), Path::new(file), "{kept}");
+            let launched =
+                launch("/ws/app", "x", &[], None, Some(kept), &BTreeMap::new(), home).unwrap();
+            assert_eq!(launched.command, ["/bin/zsh", "-l", file], "{kept}");
+            assert_eq!(launched.cwd, "/ws/app");
+        }
     }
 
     #[test]
@@ -457,8 +495,11 @@ mod tests {
         // Another user's home is not ours to guess.
         assert_eq!(kept_script_path("~other/run.sh", home), "~other/run.sh");
 
-        assert_eq!(script_file("/opt/run.sh", "/ws/app"), Path::new("/opt/run.sh"));
-        assert_eq!(script_file("scripts/run.sh", "/ws/app"), Path::new("/ws/app/scripts/run.sh"));
+        assert_eq!(script_file("/opt/run.sh", "/ws/app", home), Path::new("/opt/run.sh"));
+        assert_eq!(
+            script_file("scripts/run.sh", "/ws/app", home),
+            Path::new("/ws/app/scripts/run.sh")
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("scripts/deploy.sh");
@@ -470,7 +511,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "echo mine\n");
         // And the launch runs the file as tempest2 does.
         let path = file.to_string_lossy();
-        let launched = launch("/ws/app", "x", &[], Some(""), Some(&path), &BTreeMap::new());
+        let launched = launch("/ws/app", "x", &[], Some(""), Some(&path), &BTreeMap::new(), home);
         assert_eq!(launched.unwrap().command, ["/bin/zsh", "-l", path.as_ref()]);
     }
 }

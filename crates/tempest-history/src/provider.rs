@@ -139,6 +139,14 @@ pub trait HistoryProvider: Send {
         workspace: Option<&str>,
     ) -> Vec<SessionSummary>;
 
+    /// Whether a session is worth reading to find out which of these
+    /// files the agent edited or wrote in it. A provider that keeps no
+    /// record of what its sessions edited says yes: the reading decides.
+    fn may_have_edited(&mut self, session_file: &str, file_paths: &[String]) -> bool {
+        let _ = (session_file, file_paths);
+        true
+    }
+
     /// Scan again for new and changed sessions.
     fn refresh(&mut self);
 
@@ -171,14 +179,30 @@ impl Aggregator {
     /// A session's messages, from whichever provider owns the file. A file
     /// nobody owns is tried as a Claude session.
     pub fn messages(&mut self, session_file: &str) -> Vec<SessionMessage> {
-        let owner =
-            self.providers.iter().position(|provider| provider.owns(session_file)).or_else(|| {
-                self.providers.iter().position(|provider| provider.id() == ProviderId::Claude)
-            });
-        match owner {
+        match self.owner(session_file) {
             Some(index) => self.providers[index].messages(session_file),
             None => Vec::new(),
         }
+    }
+
+    /// The provider that owns a session file; one nobody owns is Claude's.
+    fn owner(&self, session_file: &str) -> Option<usize> {
+        self.providers.iter().position(|provider| provider.owns(session_file)).or_else(|| {
+            self.providers.iter().position(|provider| provider.id() == ProviderId::Claude)
+        })
+    }
+
+    /// A session's messages, if it may have edited or written any of
+    /// these files: `None` when its provider knows that it did not. The
+    /// session is read once at most.
+    pub fn messages_if_edited(
+        &mut self,
+        session_file: &str,
+        file_paths: &[String],
+    ) -> Option<Vec<SessionMessage>> {
+        let owner = self.owner(session_file)?;
+        let provider = &mut self.providers[owner];
+        provider.may_have_edited(session_file, file_paths).then(|| provider.messages(session_file))
     }
 
     pub fn initialize_all(&mut self) {

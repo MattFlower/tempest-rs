@@ -309,6 +309,17 @@ mod tests {
         view.read_with(cx, |app, _| app.browsers.values().next().unwrap().clone())
     }
 
+    /// A navigation's failure, as the page tells of it now.
+    fn failure(browser: &BrowserView, address: &str, code: i64) -> PageEvent {
+        PageEvent::Failed {
+            url: address.to_owned(),
+            domain: "NSURLErrorDomain".to_owned(),
+            code,
+            detail: "A server with the specified hostname could not be found.".to_owned(),
+            navigation: browser.navigation(),
+        }
+    }
+
     fn address_focused(browser: &Entity<BrowserView>, cx: &mut VisualTestContext) -> bool {
         browser.update_in(cx, |browser, window, cx| browser.address_is_focused(window, cx))
     }
@@ -349,16 +360,7 @@ mod tests {
         // A page that could not be reached is being shown.
         let address = "http://no-such-host.invalid/";
         browser.update_in(cx, |browser, window, cx| {
-            browser.page_event(
-                PageEvent::Failed {
-                    url: address.to_owned(),
-                    domain: "NSURLErrorDomain".to_owned(),
-                    code: -1003,
-                    detail: "A server with the specified hostname could not be found.".to_owned(),
-                },
-                window,
-                cx,
-            );
+            browser.page_event(failure(browser, address, -1003), window, cx);
             // The page that says so arrives.
             browser.page_event(PageEvent::Committed, window, cx);
         });
@@ -383,13 +385,7 @@ mod tests {
         assert_eq!(browser.read_with(cx, |browser, _| browser.url().to_owned()), address);
         // And any other page arriving ends the failure too.
         browser.update_in(cx, |browser, window, cx| {
-            let failure = PageEvent::Failed {
-                url: address.to_owned(),
-                domain: "NSURLErrorDomain".to_owned(),
-                code: -1004,
-                detail: String::new(),
-            };
-            browser.page_event(failure, window, cx);
+            browser.page_event(failure(browser, address, -1004), window, cx);
             browser.page_event(PageEvent::Committed, window, cx);
             browser.page_event(PageEvent::Committed, window, cx);
         });
@@ -409,6 +405,7 @@ mod tests {
                         domain: domain.to_owned(),
                         code,
                         detail: String::new(),
+                        navigation: browser.navigation(),
                     },
                     window,
                     cx,
@@ -419,18 +416,54 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_failure_heard_late_does_not_take_the_place_of_a_newer_page(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        let (gone, next) = ("http://no-such-host.invalid/", "http://127.0.0.1:1/next");
+        browser.update_in(cx, |browser, window, cx| {
+            browser.navigate(gone, window, cx);
+            // It fails, and before that is heard the user goes elsewhere.
+            let late = failure(browser, gone, -1003);
+            browser.navigate(next, window, cx);
+            browser.page_event(late, window, cx);
+        });
+        browser.read_with(cx, |browser, _| {
+            assert_eq!(browser.failed_address(), None);
+            assert_eq!(browser.url(), next);
+        });
+        // The failure of what the pane is still going to is shown.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(failure(browser, next, -1004), window, cx);
+        });
+        assert_eq!(
+            browser
+                .read_with(cx, |browser, _| browser.failed_address().map(str::to_owned))
+                .as_deref(),
+            Some(next)
+        );
+    }
+
+    #[gpui_kit::test]
     fn a_new_window_opens_where_it_is_if_it_is_a_page(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
         let browser = browser_tab(&view, cx);
-        let ask = |address: &str, cx: &mut VisualTestContext| {
+        let ask = |address: &str, from: &str, cx: &mut VisualTestContext| {
             browser.update_in(cx, |browser, window, cx| {
-                browser.page_event(PageEvent::NewWindow(address.to_owned()), window, cx);
+                let (url, from) = (address.to_owned(), from.to_owned());
+                browser.page_event(PageEvent::NewWindow { url, from, request: None }, window, cx);
                 browser.url().to_owned()
             })
         };
-        assert_eq!(ask("javascript:alert(1)", cx), "");
-        assert_eq!(ask("file:///etc/passwd", cx), "");
-        assert_eq!(ask("http://127.0.0.1:1/next", cx), "http://127.0.0.1:1/next");
+        assert_eq!(ask("javascript:alert(1)", "http://127.0.0.1:1/", cx), "");
+        assert_eq!(ask("file:///etc/passwd", "http://127.0.0.1:1/", cx), "");
+        assert_eq!(ask("file:///tmp/b.html", "file:///tmp/a.html", cx), "file:///tmp/b.html");
+        // The pane is showing a file now, but it is the frame that asks
+        // that counts: a web page in a frame of it gets no file.
+        assert_eq!(ask("file:///etc/passwd", "http://127.0.0.1:1/frame", cx), "file:///tmp/b.html");
+        assert_eq!(ask("file:///etc/passwd", "about:srcdoc", cx), "file:///tmp/b.html");
+        assert_eq!(ask("file:///etc/passwd", "", cx), "file:///tmp/b.html");
+        let next = "http://127.0.0.1:1/next";
+        assert_eq!(ask(next, "file:///tmp/b.html", cx), next);
     }
 
     #[gpui_kit::test]
@@ -453,6 +486,14 @@ mod tests {
                 browser.page_event(PageEvent::DownloadAsked { id, suggested, reply }, window, cx);
             });
         };
+        // Another pane is saving a file here already, under a name that
+        // differs from the next one free only in its case.
+        let elsewhere = tempest_core::browser::DownloadPlaces::shared().hold(
+            &downloads,
+            "REPORT (1).PDF",
+            |path| path.exists(),
+        );
+        assert_eq!(elsewhere.path(), downloads.join("REPORT (1).PDF"));
         // Two at once, for a name that is taken: each gets its own.
         ask(1, cx);
         ask(2, cx);
@@ -461,8 +502,18 @@ mod tests {
         places.sort();
         assert_eq!(
             places,
-            [Some(downloads.join("report (1).pdf")), Some(downloads.join("report (2).pdf"))]
+            [Some(downloads.join("report (2).pdf")), Some(downloads.join("report (3).pdf"))]
         );
+        // A place is held until its download ends, and then is free.
+        let held = |name: &str| {
+            let place =
+                tempest_core::browser::DownloadPlaces::shared()
+                    .hold(&downloads, name, |path| path.exists());
+            place.path() != downloads.join(name)
+        };
+        assert!(held("Report (2).pdf"));
+        drop(elsewhere);
+        assert!(!held("report (1).pdf"));
         assert_eq!(std::fs::read_to_string(downloads.join("report.pdf")).unwrap(), "already here");
 
         browser.update_in(cx, |browser, window, cx| {
@@ -477,5 +528,6 @@ mod tests {
         });
         let notice = view.read_with(cx, |app, _| app.notice.clone()).unwrap();
         assert!(notice.starts_with("Could not download “report ("), "{notice}");
+        assert!(!held("report (2).pdf") && !held("report (3).pdf"));
     }
 }

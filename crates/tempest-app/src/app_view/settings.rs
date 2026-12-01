@@ -46,7 +46,18 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let quotas_were_off = self.config.subscription_quotas_disabled == Some(true);
+        let servers_were_on = self.config.lsp_disabled != Some(true);
         change(&mut self.config);
+        // Turned off, language servers stop now, not when their files are
+        // closed. (Turned on, they start with the next file opened.)
+        if servers_were_on && self.config.lsp_disabled == Some(true) {
+            for editor in self.editors.values() {
+                editor.update(cx, |editor, cx| editor.detach_lsp(cx));
+            }
+            if let Some(lsp) = &self.lsp {
+                lsp.stop_all();
+            }
+        }
         self.sessions_on_quit = self.config.sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         if quotas_were_off != (self.config.subscription_quotas_disabled == Some(true)) {
             self.refresh_subscriptions(false, cx);

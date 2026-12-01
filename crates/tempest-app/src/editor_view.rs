@@ -464,6 +464,15 @@ impl EditorView {
         self.sync.as_ref().map(|sync| sync.uri.as_str())
     }
 
+    /// Language servers were turned off: stop telling one about this file,
+    /// and take down what it had said of it.
+    pub fn detach_lsp(&mut self, cx: &mut Context<Self>) {
+        self.lsp = None;
+        if self.sync.take().is_some() {
+            self.set_diagnostics(&Value::Array(Vec::new()), cx);
+        }
+    }
+
     /// Show what the language server found wrong with the file.
     pub fn set_diagnostics(&mut self, diagnostics: &Value, cx: &mut Context<Self>) {
         let Content::Ready(state) = &self.content else {

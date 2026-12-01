@@ -219,7 +219,13 @@ impl Service {
             return None;
         }
         let found = match kind {
-            AgentKind::Pi => Path::new(session_id).exists().then(|| session_id.to_owned()),
+            // Pi's session id is its transcript's path: only a transcript
+            // will do, whatever a restored id says.
+            AgentKind::Pi => {
+                let path = Path::new(session_id);
+                (path.extension().is_some_and(|extension| extension == "jsonl") && path.is_file())
+                    .then(|| session_id.to_owned())
+            }
             AgentKind::Claude => self.find_claude_transcript(session_id, workspace_path),
             AgentKind::Codex => self.find_codex_rollout(session_id),
             AgentKind::Antigravity => {

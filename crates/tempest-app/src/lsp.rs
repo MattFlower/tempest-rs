@@ -85,16 +85,7 @@ pub struct DocumentSync {
 
 /// The `file://` URI of a path, as language servers name documents.
 pub fn file_uri(path: &str) -> String {
-    let mut uri = String::from("file://");
-    for byte in path.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                uri.push(byte as char)
-            }
-            other => uri.push_str(&format!("%{other:02X}")),
-        }
-    }
-    uri
+    tempest_lsp::file_uri(path)
 }
 
 /// The path a `file://` URI names, if it is one.

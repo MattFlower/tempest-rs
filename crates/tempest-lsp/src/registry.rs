@@ -188,7 +188,7 @@ impl Inner {
         let config = SpawnConfig {
             name: recipe.name.to_owned(),
             command,
-            root_uri: format!("file://{workspace_path}"),
+            root_uri: crate::file_uri(&workspace_path),
             workspace_folder_name: folder,
             language_id,
             env: BTreeMap::new(),

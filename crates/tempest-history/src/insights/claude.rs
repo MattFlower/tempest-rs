@@ -177,7 +177,7 @@ fn assistant(acc: &mut Accumulator, record: &Value, timestamp: Option<&str>) {
         ]
         .iter()
         .map(|key| number(usage.get(*key)))
-        .sum();
+        .fold(0, u64::saturating_add);
         if used > 0 {
             acc.used_tokens = Some(used);
         }

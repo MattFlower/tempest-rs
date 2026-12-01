@@ -50,7 +50,8 @@ pub fn ingest(acc: &mut Accumulator, record: &Value) {
             Some("token_count") if !payload["info"].is_null() => {
                 let info = &payload["info"];
                 let last = &info["last_token_usage"];
-                let used = number(&last["input_tokens"]) + number(&last["output_tokens"]);
+                let used =
+                    number(&last["input_tokens"]).saturating_add(number(&last["output_tokens"]));
                 if used > 0 {
                     acc.used_tokens = Some(used);
                 }

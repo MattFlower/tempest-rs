@@ -461,6 +461,10 @@ impl AppView {
         let Some(inside) = file.strip_prefix(&format!("{root}/")) else {
             return;
         };
+        // Nothing outside the workspace is opened up.
+        if inside.split('/').any(|part| part == "..") {
+            return;
+        }
         // Every directory between the workspace and the file.
         let mut dir = root.clone();
         let mut ancestors = Vec::new();

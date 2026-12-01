@@ -58,7 +58,9 @@ impl Ripgrep {
             return Vec::new();
         }
         let mut command = Command::new(program);
-        command.args(["--json", "-i", "--max-count", "3"]);
+        // Only the files' names are wanted: a matching line of a
+        // transcript can run to megabytes, and is not ours to hold.
+        command.args(["--files-with-matches", "-i"]);
         if options.hidden {
             command.arg("--hidden");
         }
@@ -84,7 +86,14 @@ impl Ripgrep {
             .stderr(Stdio::null())
             .output();
         match output {
-            Ok(output) => parse_matches(&String::from_utf8_lossy(&output.stdout)),
+            Ok(output) => {
+                let names: BTreeSet<String> = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                names.into_iter().collect()
+            }
             Err(_) => Vec::new(),
         }
     }

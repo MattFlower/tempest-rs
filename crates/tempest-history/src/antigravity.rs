@@ -28,7 +28,12 @@ pub struct TranscriptPaths {
 }
 
 pub fn transcript_paths_for(conversation_id: &str, brain_dir: &Path) -> TranscriptPaths {
-    let logs = brain_dir.join(conversation_id).join(".system_generated").join("logs");
+    // The id names one directory of the brain, and nothing outside it.
+    let one_name = !conversation_id.is_empty()
+        && !matches!(conversation_id, "." | "..")
+        && !conversation_id.contains(['/', '\\', '\0']);
+    let id = if one_name { conversation_id } else { "invalid-conversation-id" };
+    let logs = brain_dir.join(id).join(".system_generated").join("logs");
     TranscriptPaths {
         full: logs.join("transcript_full.jsonl"),
         truncated: logs.join("transcript.jsonl"),

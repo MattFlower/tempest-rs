@@ -11,6 +11,16 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ## Unreleased
 
+### Added
+
+### Fixed
+
+### Changed
+
+### Removed
+
+## [0.27.0] - 2026-12-01
+
 Tempest has been rewritten in Rust on GPUI. It is a native app: no web view
 for its own interface, no bundled Bun, and nothing to unpack on first
 launch. It reads the same `~/.config/tempest` files, so repositories,

@@ -252,7 +252,7 @@ pub fn normalize_reviewer(login: &str) -> Option<String> {
 
 // --- Running gh ---
 
-fn gh(tools: &Tools, args: &[&str]) -> Result<Output, String> {
+pub(super) fn gh(tools: &Tools, args: &[&str]) -> Result<Output, String> {
     tools
         .gh
         .output_with_env(args, &home_dir(), &[("GH_PROMPT_DISABLED", "1"), ("NO_COLOR", "1")])
@@ -260,7 +260,7 @@ fn gh(tools: &Tools, args: &[&str]) -> Result<Output, String> {
 }
 
 /// What gh said went wrong.
-fn gh_error(output: &Output, fallback: &str) -> String {
+pub(super) fn gh_error(output: &Output, fallback: &str) -> String {
     [output.stderr.trim(), output.stdout.trim()]
         .into_iter()
         .find(|text| !text.is_empty())
@@ -822,6 +822,16 @@ pub fn mark_ready(tools: &Tools, owner: &str, repo: &str, number: u64) -> Result
         &pr_args("ready", owner, repo, number),
         "Could not mark the pull request ready for review.",
     )
+}
+
+/// Put a pull request back into draft.
+pub fn mark_draft(tools: &Tools, owner: &str, repo: &str, number: u64) -> Result<(), String> {
+    if let Some(invalid) = invalid_ref(owner, repo, number) {
+        return Err(invalid.to_owned());
+    }
+    let mut args = pr_args("ready", owner, repo, number);
+    args.push("--undo".to_owned());
+    action(tools, &args, "Could not convert the pull request to a draft.")
 }
 
 /// Ask a user or a team for a review.

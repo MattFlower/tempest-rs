@@ -130,6 +130,8 @@ pub struct TerminalView {
     /// The search bar, while it is open, and whether the last search found anything.
     search: Option<Entity<InputState>>,
     search_missed: bool,
+    /// How the bar looks for what is typed in it.
+    search_options: tempest_term::SearchOptions,
     _events: Task<()>,
 }
 
@@ -189,6 +191,7 @@ impl TerminalView {
             cursor_bounds: Rc::default(),
             search: None,
             search_missed: false,
+            search_options: Default::default(),
             _events: task,
         }
     }
@@ -312,7 +315,8 @@ impl TerminalView {
 
     fn search_again(&mut self, input: &Entity<InputState>, forward: bool, cx: &mut Context<Self>) {
         let text = input.read(cx).value().to_string();
-        self.search_missed = !text.is_empty() && !self.terminal.search(&text, forward);
+        self.search_missed =
+            !text.is_empty() && !self.terminal.search_with(&text, forward, self.search_options);
         cx.notify();
     }
 
@@ -781,11 +785,39 @@ impl Render for TerminalView {
                             }))
                             .child(label)
                     };
+                let options = self.search_options;
+                let option =
+                    |id: &'static str,
+                     label: &'static str,
+                     tip: &'static str,
+                     on: bool,
+                     change: fn(&mut tempest_term::SearchOptions)| {
+                        let input = input.clone();
+                        div()
+                            .id(id)
+                            .px_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .when(on, |chip| chip.bg(rgb(0x585b70)))
+                            .when(!on, |chip| chip.text_color(rgb(0x7f849c)))
+                            .hover(|style| style.bg(rgb(0x45475a)))
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                change(&mut this.search_options);
+                                // Looked for again as it now stands, from the top.
+                                this.terminal.clear_selection();
+                                this.search_again(&input, true, cx);
+                            }))
+                            .child(label)
+                    };
                 div()
                     .absolute()
                     .top_1()
                     .right_3()
-                    .w(px(300.))
+                    .w(px(360.))
                     .px_1()
                     .flex()
                     .items_center()
@@ -800,6 +832,27 @@ impl Render for TerminalView {
                     // A click here is for the bar, not the terminal under it.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(div().flex_1().child(Input::new(input).appearance(false)))
+                    .child(option(
+                        "terminal-find-case",
+                        "Aa",
+                        "Match Case",
+                        options.case_sensitive,
+                        |o| o.case_sensitive = !o.case_sensitive,
+                    ))
+                    .child(option(
+                        "terminal-find-word",
+                        "W",
+                        "Whole Word",
+                        options.whole_word,
+                        |o| o.whole_word = !o.whole_word,
+                    ))
+                    .child(option(
+                        "terminal-find-regex",
+                        ".*",
+                        "Regular Expression",
+                        options.regex,
+                        |o| o.regex = !o.regex,
+                    ))
                     .child(step("terminal-find-previous", "↑", false))
                     .child(step("terminal-find-next", "↓", true))
                     .child(

@@ -682,22 +682,18 @@ impl Terminal {
     /// it and bring it into view. Case is ignored. Looks on from what is
     /// selected, so that asking again moves along, and wraps at the ends.
     pub fn search(&self, text: &str, forward: bool) -> bool {
+        self.search_with(text, forward, SearchOptions::default())
+    }
+
+    /// The same, looked for as the options say. A pattern that cannot be
+    /// read finds nothing.
+    pub fn search_with(&self, text: &str, forward: bool, options: SearchOptions) -> bool {
         use alacritty_terminal::index::{Boundary, Direction};
         use alacritty_terminal::term::search::RegexSearch;
         if text.is_empty() {
             return false;
         }
-        // The text itself, not a pattern.
-        let mut pattern = String::from("(?i)");
-        for c in text.chars() {
-            // Only ASCII punctuation means anything in a pattern; a backslash
-            // before any other symbol would itself be a mistake.
-            if c.is_ascii_punctuation() && c != '_' {
-                pattern.push('\\');
-            }
-            pattern.push(c);
-        }
-        let Ok(mut regex) = RegexSearch::new(&pattern) else {
+        let Ok(mut regex) = RegexSearch::new(&search_pattern(text, options)) else {
             return false;
         };
         let mut term = self.term.lock();
@@ -987,6 +983,36 @@ pub struct Cursor {
     pub shape: CursorKind,
 }
 
+/// How text is looked for in a terminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// `A` and `a` differ.
+    pub case_sensitive: bool,
+    /// Only where it is not part of a longer word.
+    pub whole_word: bool,
+    /// The text is a regular expression, not itself.
+    pub regex: bool,
+}
+
+/// The regular expression that finds some text as the options say.
+fn search_pattern(text: &str, options: SearchOptions) -> String {
+    let mut body = String::new();
+    if options.regex {
+        body.push_str(text);
+    } else {
+        for c in text.chars() {
+            // Only ASCII punctuation means anything in a pattern; a backslash
+            // before any other symbol would itself be a mistake.
+            if c.is_ascii_punctuation() && c != '_' {
+                body.push('\\');
+            }
+            body.push(c);
+        }
+    }
+    let case = if options.case_sensitive { "" } else { "(?i)" };
+    if options.whole_word { format!("{case}\\b(?:{body})\\b") } else { format!("{case}{body}") }
+}
+
 /// How a cursor is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorKind {
@@ -1034,6 +1060,18 @@ mod tests {
         assert_eq!(at("https://", 2), None);
         assert_eq!(at("ftp://example.com", 2), None);
         assert_eq!(at("", 0), None);
+    }
+
+    #[test]
+    fn a_search_is_made_as_its_options_say() {
+        let plain = SearchOptions::default();
+        assert_eq!(search_pattern("a.b", plain), "(?i)a\\.b");
+        let exact = SearchOptions { case_sensitive: true, ..plain };
+        assert_eq!(search_pattern("a.b", exact), "a\\.b");
+        let word = SearchOptions { whole_word: true, ..plain };
+        assert_eq!(search_pattern("cat", word), "(?i)\\b(?:cat)\\b");
+        let pattern = SearchOptions { regex: true, ..plain };
+        assert_eq!(search_pattern("a.b|c", pattern), "(?i)a.b|c");
     }
 
     #[test]

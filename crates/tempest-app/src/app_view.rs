@@ -330,6 +330,8 @@ pub struct AppView {
     /// Each workspace's Run pane, once it has been used.
     run_panes: HashMap<String, run::RunPane>,
     run_counter: u64,
+    /// Where the pointer was when the Run pane's top edge was last moved.
+    run_pane_drag: Option<Pixels>,
     /// What agents about to be started are to be told first, by terminal.
     first_prompts: HashMap<String, String>,
     /// Today's token usage, once it is known.
@@ -433,6 +435,7 @@ impl AppView {
             session_panel_visible: false,
             run_panes: HashMap::new(),
             run_counter: 0,
+            run_pane_drag: None,
             usage: None,
             first_prompts: HashMap::new(),
             session_panel_tabs: HashMap::new(),
@@ -2061,6 +2064,9 @@ impl AppView {
     // --- Dividers ---
 
     fn drag_divider(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.drag_run_pane(event, cx) {
+            return;
+        }
         let Some(drag) = &mut self.divider_drag else {
             return;
         };
@@ -2085,6 +2091,7 @@ impl AppView {
     }
 
     fn end_divider_drag(&mut self, cx: &mut Context<Self>) {
+        self.run_pane_drag = None;
         if self.divider_drag.take().is_some()
             && let Some(path) = self.selected.clone()
         {

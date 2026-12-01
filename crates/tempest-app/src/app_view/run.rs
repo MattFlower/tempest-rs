@@ -19,8 +19,11 @@ use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
 use crate::vcs_view::button;
 
-/// The height of the Run pane. tempest2's default; it is not yet resizable.
+/// The height of the Run pane until its top edge is dragged: tempest2's default.
 const HEIGHT: f32 = 280.;
+/// How small and how large it can be dragged.
+const MIN_HEIGHT: f32 = 80.;
+const MAX_HEIGHT: f32 = 900.;
 
 /// One script that was started.
 pub(super) struct RunTab {
@@ -37,6 +40,8 @@ pub(super) struct RunPane {
     tabs: Vec<RunTab>,
     active: Option<String>,
     visible: bool,
+    /// Set once the pane has been resized.
+    height: Option<f32>,
 }
 
 impl AppView {
@@ -47,6 +52,30 @@ impl AppView {
             pane.visible = !pane.visible;
             cx.notify();
         }
+    }
+
+    /// Follow the pointer while the Run pane's top edge is being dragged.
+    /// Returns whether it is.
+    pub(super) fn drag_run_pane(
+        &mut self,
+        event: &gpui_kit::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(last) = self.run_pane_drag else {
+            return false;
+        };
+        if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+            self.run_pane_drag = None;
+            return false;
+        }
+        if let Some(pane) = self.selected.clone().and_then(|path| self.run_panes.get_mut(&path)) {
+            // Dragging up makes the pane taller.
+            let height = pane.height.unwrap_or(HEIGHT) - f32::from(event.position.y - last);
+            pane.height = Some(height.clamp(MIN_HEIGHT, MAX_HEIGHT));
+            self.run_pane_drag = Some(event.position.y);
+            cx.notify();
+        }
+        true
     }
 
     pub(super) fn run_pane_visible(&self, workspace: &str) -> bool {
@@ -393,14 +422,31 @@ impl AppView {
         };
         Some(
             div()
-                .h(px(HEIGHT))
+                .h(px(pane.height.unwrap_or(HEIGHT)))
                 .w_full()
                 .flex_none()
                 .flex()
                 .flex_col()
-                .border_t_1()
-                .border_color(theme::surface0())
                 .bg(theme::base())
+                // The top edge, to drag.
+                .child(
+                    div()
+                        .id("run-pane-edge")
+                        .h(px(4.))
+                        .w_full()
+                        .flex_none()
+                        .cursor_row_resize()
+                        .border_t_1()
+                        .border_color(theme::surface0())
+                        .hover(|style| style.bg(theme::surface1()))
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                                this.run_pane_drag = Some(event.position.y);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
                 .child(toolbar)
                 .child(tabs)
                 .child(div().flex_1().min_h_0().px_2().pt_1().overflow_hidden().child(body))

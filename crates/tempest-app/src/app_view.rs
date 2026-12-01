@@ -370,6 +370,8 @@ pub struct AppView {
     show_ignored: bool,
     /// The settings are showing.
     settings_open: bool,
+    /// Where a new environment variable for an agent is typed.
+    env_inputs: Option<settings::EnvInputs>,
     /// The command whose shortcut the next key press sets.
     recording_key: Option<&'static str>,
     /// Whether this is the app proper rather than one under test.
@@ -505,6 +507,7 @@ impl AppView {
             config_changed_while_saving: false,
             show_ignored: false,
             settings_open: false,
+            env_inputs: None,
             recording_key: None,
             live,
             subscriptions: None,
@@ -1453,6 +1456,9 @@ impl AppView {
             "palette.recent-files" => self.open_recent_palette(window, cx),
             "open-settings" => {
                 self.settings_open = !self.settings_open;
+                if self.settings_open && self.env_inputs.is_none() {
+                    self.env_inputs = Some(settings::EnvInputs::new(window, cx));
+                }
                 cx.notify();
             }
             "run-pane.toggle" => self.toggle_run_pane(cx),

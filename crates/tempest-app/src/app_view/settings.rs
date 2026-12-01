@@ -4,15 +4,18 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::setting::{
     SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
 use gpui_kit::component::{Icon, Selectable, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, MouseButton, SharedString, WeakEntity, div, px};
+use gpui_kit::{Entity, Window};
 use tempest_core::commands::{COMMANDS, Command, CommandCategory, Keymap, effective_keystroke_for};
 use tempest_core::config::{AppConfig, McpToolConfig, NotificationsConfig, SessionsOnQuit};
 use tempest_core::keystroke::format_keystroke;
+use tempest_core::secrets::{MacKeychain, SecretStore};
 use tempest_core::types::PaneTabKind;
 
 use super::AppView;
@@ -505,7 +508,236 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
                 )),
         );
 
-    vec![general, editor, notifications_page, agents, keyboard_page(view), programs]
+    vec![
+        general,
+        editor,
+        notifications_page,
+        agents,
+        environment_page(view),
+        keyboard_page(view),
+        programs,
+    ]
+}
+
+/// The agents that can be given environment variables of their own.
+/// (Claude takes its own from its settings.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum EnvAgent {
+    Pi,
+    Codex,
+    Antigravity,
+}
+
+impl EnvAgent {
+    const ALL: [EnvAgent; 3] = [EnvAgent::Pi, EnvAgent::Codex, EnvAgent::Antigravity];
+
+    fn title(self) -> &'static str {
+        match self {
+            EnvAgent::Pi => "Pi",
+            EnvAgent::Codex => "Codex",
+            EnvAgent::Antigravity => "Antigravity",
+        }
+    }
+
+    fn names(self, config: &AppConfig) -> &Option<Vec<String>> {
+        match self {
+            EnvAgent::Pi => &config.pi_env_var_names,
+            EnvAgent::Codex => &config.codex_env_var_names,
+            EnvAgent::Antigravity => &config.antigravity_env_var_names,
+        }
+    }
+
+    fn names_mut(self, config: &mut AppConfig) -> &mut Option<Vec<String>> {
+        match self {
+            EnvAgent::Pi => &mut config.pi_env_var_names,
+            EnvAgent::Codex => &mut config.codex_env_var_names,
+            EnvAgent::Antigravity => &mut config.antigravity_env_var_names,
+        }
+    }
+}
+
+/// For each agent, where a new variable's name and value are typed.
+pub(super) struct EnvInputs(Vec<(EnvAgent, Entity<InputState>, Entity<InputState>)>);
+
+impl EnvInputs {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<AppView>) -> Self {
+        Self(
+            EnvAgent::ALL
+                .into_iter()
+                .map(|agent| {
+                    let name = cx.new(|cx| InputState::new(window, cx).placeholder("NAME"));
+                    let value =
+                        cx.new(|cx| InputState::new(window, cx).placeholder("value").masked(true));
+                    (agent, name, value)
+                })
+                .collect(),
+        )
+    }
+
+    fn of(&self, agent: EnvAgent) -> Option<(Entity<InputState>, Entity<InputState>)> {
+        self.0
+            .iter()
+            .find(|(candidate, _, _)| *candidate == agent)
+            .map(|(_, name, value)| (name.clone(), value.clone()))
+    }
+}
+
+impl AppView {
+    /// Give an agent an environment variable: the name goes in the
+    /// settings, the value in the Keychain, where the launcher finds it.
+    fn add_env_var(&mut self, agent: EnvAgent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((name_input, value_input)) = self.env_inputs.as_ref().and_then(|i| i.of(agent))
+        else {
+            return;
+        };
+        let name = name_input.read(cx).value().trim().to_owned();
+        let value = value_input.read(cx).value().to_string();
+        if !tempest_core::secrets::is_valid_env_var_name(&name) {
+            self.notice = Some(format!("“{name}” is not a name an environment variable can have."));
+            return cx.notify();
+        }
+        if value.is_empty() {
+            self.notice = Some(format!("{name} needs a value."));
+            return cx.notify();
+        }
+        name_input.update(cx, |input, cx| input.set_value("", window, cx));
+        value_input.update(cx, |input, cx| input.set_value("", window, cx));
+        cx.spawn(async move |this, cx| {
+            let stored = name.clone();
+            let kept = cx
+                .background_executor()
+                .spawn(async move {
+                    MacKeychain::new(tempest_core::agents::AGENT_ENV_SERVICE).set(&stored, &value)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match kept {
+                Ok(()) => this.change_config(
+                    |config| {
+                        let names = agent.names_mut(config).get_or_insert_with(Vec::new);
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    },
+                    cx,
+                ),
+                Err(error) => {
+                    this.notice = Some(format!("Could not keep {name} in the Keychain: {error}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Take a variable away from an agent. Its value leaves the Keychain
+    /// too, unless another agent is still given the same name.
+    fn remove_env_var(&mut self, agent: EnvAgent, name: String, cx: &mut Context<Self>) {
+        let removed = name.clone();
+        self.change_config(
+            |config| {
+                let names = agent.names_mut(config);
+                if let Some(list) = names {
+                    list.retain(|kept| *kept != removed);
+                    if list.is_empty() {
+                        *names = None;
+                    }
+                }
+            },
+            cx,
+        );
+        let still_used = EnvAgent::ALL
+            .iter()
+            .any(|agent| agent.names(&self.config).iter().flatten().any(|n| *n == name));
+        if !still_used {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = MacKeychain::new(tempest_core::agents::AGENT_ENV_SERVICE).delete(&name);
+                })
+                .detach();
+        }
+    }
+}
+
+/// Environment variables for the agents that take them from Tempest.
+fn environment_page(view: &WeakEntity<AppView>) -> SettingPage {
+    let mut page = SettingPage::new("Environment")
+        .icon(Icon::new(IconName::SquareTerminal))
+        .description(
+            "Variables an agent is started with, such as an API key. Names are kept in the settings; values in your Keychain.",
+        );
+    for agent in EnvAgent::ALL {
+        let view = view.clone();
+        page = page.group(
+            SettingGroup::new()
+                .title(agent.title())
+                .item(SettingItem::render(move |_, _, cx| environment_field(agent, &view, cx))),
+        );
+    }
+    page
+}
+
+fn environment_field(agent: EnvAgent, view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
+    let Some(app) = view.upgrade() else {
+        return div().into_any_element();
+    };
+    let app = app.read(cx);
+    let names: Vec<String> = agent.names(&app.config).clone().unwrap_or_default();
+    let mut body = div().w_full().flex().flex_col().gap_1p5();
+    if names.is_empty() {
+        body = body.child(div().text_size(px(12.)).text_color(theme::overlay()).child("None."));
+    }
+    for name in names {
+        let (remove, removed) = (view.clone(), name.clone());
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().font_family("Menlo").text_size(px(12.)).child(name.clone()))
+                .child(div().text_size(px(11.)).text_color(theme::overlay()).child("in Keychain"))
+                .child(
+                    Button::new(SharedString::from(format!("env-remove-{agent:?}-{name}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::X)
+                        .tooltip("Remove")
+                        .on_click(move |_, _, cx| {
+                            let _ = remove.update(cx, |this, cx| {
+                                this.remove_env_var(agent, removed.clone(), cx)
+                            });
+                        }),
+                ),
+        );
+    }
+    if let Some((name, value)) = app.env_inputs.as_ref().and_then(|inputs| inputs.of(agent)) {
+        let add = view.clone();
+        let boxed = |input: &Entity<InputState>| {
+            div()
+                .rounded_md()
+                .border_1()
+                .border_color(theme::surface1())
+                .child(Input::new(input).appearance(false))
+        };
+        body = body.child(
+            div()
+                .mt_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(boxed(&name).w(px(200.)))
+                .child(boxed(&value).flex_1())
+                .child(
+                    Button::new(SharedString::from(format!("env-add-{agent:?}")))
+                        .outline()
+                        .xsmall()
+                        .label("Add")
+                        .on_click(move |_, window, cx| {
+                            let _ = add.update(cx, |this, cx| this.add_env_var(agent, window, cx));
+                        }),
+                ),
+        );
+    }
+    body.into_any_element()
 }
 
 /// Every command and its shortcut, by category. A shortcut is changed by

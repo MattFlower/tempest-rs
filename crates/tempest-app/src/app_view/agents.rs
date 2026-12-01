@@ -706,10 +706,26 @@ impl AppView {
             return;
         }
         let workspace = terminal.labels.get(LABEL_WORKSPACE).cloned().unwrap_or_default();
+        if workspace.is_empty() {
+            return;
+        }
         let wants_focus = terminal.labels.get(labels::FOCUS).is_some_and(|focus| focus == "1");
-        let Some(tree) = self.trees.get(&workspace) else {
-            // Its workspace has not been opened yet; it gets its tab then.
+        if !tempest_core::hosts::is_host_path(&workspace)
+            && !self.workspaces.values().flatten().any(|ws| ws.path == workspace)
+        {
+            self.refresh_workspaces(cx);
+        }
+        if !self.trees.contains_key(&workspace) {
             self.running.insert(terminal_id.to_owned(), terminal);
+            if self.session.is_some() {
+                self.ensure_workspace_tree(&workspace, cx);
+                if wants_focus {
+                    self.focus_request = Some(terminal_id.to_owned());
+                }
+            }
+            return;
+        }
+        let Some(tree) = self.trees.get(&workspace) else {
             return;
         };
         let pane_id = self
@@ -732,6 +748,7 @@ impl AppView {
             pane
         });
         self.trees.insert(workspace.clone(), tree);
+        self.drop_closed_terminals();
         self.save_tree(&workspace, cx);
         if wants_focus {
             self.focus_request = Some(terminal_id.to_owned());
@@ -930,4 +947,293 @@ fn build_command(
         other => return Err(format!("{other:?} tabs do not run a program.")),
     }
     .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use gpui_kit::TestAppContext;
+    use serde_json::json;
+    use tempest_core::pane::{Pane, PaneNode, PaneTab};
+    use tempest_core::types::PaneTabKind;
+    use tempest_hc::{HcEvent, HcTerminal, labels};
+
+    use super::super::test_support::{app_on_repo, eventually, git};
+
+    fn launched_terminal(
+        address: &str,
+        terminal_id: &str,
+        workspace: &str,
+        kind: &str,
+        label: &str,
+        focus: bool,
+        created_ms: u64,
+    ) -> HcTerminal {
+        let mut terminal_labels = BTreeMap::from([
+            (labels::OWNER.to_owned(), "1".to_owned()),
+            (labels::TERMINAL.to_owned(), terminal_id.to_owned()),
+            (labels::WORKSPACE.to_owned(), workspace.to_owned()),
+            (labels::KIND.to_owned(), kind.to_owned()),
+            (labels::LABEL.to_owned(), label.to_owned()),
+        ]);
+        if focus {
+            terminal_labels.insert(labels::FOCUS.to_owned(), "1".to_owned());
+        }
+        HcTerminal {
+            address: address.to_owned(),
+            state: "live".to_owned(),
+            cwd: workspace.to_owned(),
+            labels: terminal_labels,
+            created_ms,
+            ..Default::default()
+        }
+    }
+
+    fn created_event(terminal: &HcTerminal) -> HcEvent {
+        HcEvent {
+            seq: 1,
+            kind: "created".to_owned(),
+            terminal: Some(terminal.address.clone()),
+            data: json!({
+                "address": terminal.address,
+                "state": terminal.state,
+                "cwd": terminal.cwd,
+                "labels": terminal.labels,
+                "created_ms": terminal.created_ms,
+            }),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn new_workspace_with_launched_agent_opens_only_that_tab(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let sibling = scratch.repo.parent().unwrap().join("sibling-ws");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling = sibling.to_string_lossy().into_owned();
+
+        let terminal = launched_terminal(
+            "t1",
+            "agent-antigravity-1",
+            &sibling,
+            "antigravity",
+            "Antigravity",
+            false,
+            100,
+        );
+        view.update(cx, |app, cx| app.apply_hosted_event(created_event(&terminal), cx));
+        view.update_in(cx, |app, window, cx| app.select_workspace(&sibling, window, cx));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            let tree = app.trees.get(&sibling).expect("workspace tree");
+            let panes = tree.all_panes();
+            assert_eq!(panes.len(), 1);
+            let tabs = &panes[0].tabs;
+            assert_eq!(
+                tabs.len(),
+                1,
+                "expected only the requested agent tab, got: {:?}",
+                tabs.iter().map(|tab| (tab.kind, &tab.label)).collect::<Vec<_>>()
+            );
+            assert_eq!(tabs[0].kind, PaneTabKind::Antigravity);
+            assert_eq!(tabs[0].label, "Antigravity");
+            assert_eq!(tabs[0].terminal_id.as_deref(), Some("agent-antigravity-1"));
+            assert_eq!(panes[0].selected_tab_id.as_deref(), Some(tabs[0].id.as_str()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn new_workspace_with_running_agent_at_startup_opens_only_that_tab(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let sibling = scratch.repo.parent().unwrap().join("startup-ws");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling = sibling.to_string_lossy().into_owned();
+
+        // Simulate a terminal already running in herdr-core when Tempest opened.
+        let terminal = launched_terminal(
+            "t2",
+            "agent-antigravity-2",
+            &sibling,
+            "antigravity",
+            "Antigravity",
+            false,
+            200,
+        );
+        view.update(cx, |app, cx| {
+            app.apply_hosted_snapshot(vec![terminal.clone()], cx);
+            app.running.insert("agent-antigravity-2".to_owned(), terminal);
+        });
+        view.update_in(cx, |app, window, cx| app.select_workspace(&sibling, window, cx));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            let tree = app.trees.get(&sibling).expect("workspace tree");
+            let panes = tree.all_panes();
+            assert_eq!(panes.len(), 1);
+            let tabs = &panes[0].tabs;
+            assert_eq!(
+                tabs.len(),
+                1,
+                "expected only the running agent tab, got: {:?}",
+                tabs.iter().map(|tab| (tab.kind, &tab.label)).collect::<Vec<_>>()
+            );
+            assert_eq!(tabs[0].kind, PaneTabKind::Antigravity);
+            assert_eq!(tabs[0].terminal_id.as_deref(), Some("agent-antigravity-2"));
+            assert_eq!(panes[0].selected_tab_id.as_deref(), Some(tabs[0].id.as_str()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn new_workspace_with_launched_agent_and_focus_switches_to_it(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let sibling = scratch.repo.parent().unwrap().join("focused-ws");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling = sibling.to_string_lossy().into_owned();
+
+        let terminal = launched_terminal(
+            "t3",
+            "agent-antigravity-3",
+            &sibling,
+            "antigravity",
+            "Worker",
+            true,
+            300,
+        );
+        view.update(cx, |app, cx| app.apply_hosted_event(created_event(&terminal), cx));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.selected.as_deref(), Some(sibling.as_str()));
+            let tree = app.trees.get(&sibling).expect("workspace tree");
+            let panes = tree.all_panes();
+            assert_eq!(panes.len(), 1);
+            assert_eq!(panes[0].tabs.len(), 1);
+            assert_eq!(panes[0].tabs[0].kind, PaneTabKind::Antigravity);
+            assert_eq!(panes[0].tabs[0].label, "Worker");
+            assert_eq!(panes[0].selected_tab_id.as_deref(), Some(panes[0].tabs[0].id.as_str()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn new_workspace_without_agent_keeps_default_tab(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let sibling = scratch.repo.parent().unwrap().join("plain-ws");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling = sibling.to_string_lossy().into_owned();
+
+        view.update_in(cx, |app, window, cx| app.select_workspace(&sibling, window, cx));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            let tree = app.trees.get(&sibling).expect("workspace tree");
+            let panes = tree.all_panes();
+            assert_eq!(panes.len(), 1);
+            assert_eq!(panes[0].tabs.len(), 1);
+            assert_eq!(panes[0].tabs[0].kind, PaneTabKind::Shell);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn workspace_with_saved_layout_keeps_saved_tabs_and_adopts_launched_agent(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let sibling = scratch.repo.parent().unwrap().join("saved-ws");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling = sibling.to_string_lossy().into_owned();
+
+        // Persist a layout for a workspace that has not been clicked yet in this run.
+        let saved_tree =
+            PaneNode::Leaf(Pane::new(Some(PaneTab::new(PaneTabKind::KeymapHelp, "Shortcuts"))));
+        view.update(cx, |app, _| {
+            app.session.as_mut().unwrap().save_pane_state(&sibling, saved_tree.to_state());
+        });
+
+        let terminal = launched_terminal(
+            "t4",
+            "agent-antigravity-4",
+            &sibling,
+            "antigravity",
+            "Antigravity",
+            false,
+            400,
+        );
+        view.update(cx, |app, cx| app.apply_hosted_event(created_event(&terminal), cx));
+        view.update_in(cx, |app, window, cx| app.select_workspace(&sibling, window, cx));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            let tree = app.trees.get(&sibling).expect("workspace tree");
+            let panes = tree.all_panes();
+            assert_eq!(panes.len(), 1);
+            let kinds: Vec<PaneTabKind> = panes[0].tabs.iter().map(|tab| tab.kind).collect();
+            assert_eq!(kinds, vec![PaneTabKind::KeymapHelp, PaneTabKind::Antigravity]);
+            assert_eq!(panes[0].selected_tab().unwrap().kind, PaneTabKind::KeymapHelp);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn already_open_workspace_keeps_existing_tab_and_adopts_launched_agent(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let open = scratch.workspace.clone();
+
+        let terminal =
+            launched_terminal("t5", "agent-codex-5", &open, "codex", "Codex", false, 500);
+        view.update(cx, |app, cx| app.apply_hosted_event(created_event(&terminal), cx));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            let tree = app.trees.get(&open).expect("workspace tree");
+            let panes = tree.all_panes();
+            assert_eq!(panes.len(), 1);
+            let kinds: Vec<PaneTabKind> = panes[0].tabs.iter().map(|tab| tab.kind).collect();
+            assert_eq!(kinds, vec![PaneTabKind::Shell, PaneTabKind::Codex]);
+            assert_eq!(panes[0].selected_tab().unwrap().kind, PaneTabKind::Shell);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn externally_created_worktree_with_agent_refreshes_sidebar_and_keeps_one_tab(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        // Create a real worktree outside `app.manager`, as `tempest-control` does
+        // in its own process when handling MCP/CLI `create_workspace`.
+        let worktree = scratch.repo.parent().unwrap().join("agent-branch");
+        let worktree_str = worktree.to_string_lossy().into_owned();
+        git(&scratch.repo, &["worktree", "add", "-q", "-b", "agent-branch", &worktree_str]);
+        let created_path = worktree.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let terminal = launched_terminal(
+            "t6",
+            "agent-antigravity-6",
+            &created_path,
+            "antigravity",
+            "Antigravity",
+            false,
+            600,
+        );
+        view.update(cx, |app, cx| app.apply_hosted_event(created_event(&terminal), cx));
+
+        eventually(cx, "sidebar lists the externally created worktree", |cx| {
+            view.read_with(cx, |app, _| {
+                app.workspaces.values().flatten().any(|ws| ws.path == created_path)
+            })
+        });
+
+        view.update_in(cx, |app, window, cx| app.select_workspace(&created_path, window, cx));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            let tree = app.trees.get(&created_path).expect("workspace tree");
+            let panes = tree.all_panes();
+            assert_eq!(panes.len(), 1);
+            assert_eq!(panes[0].tabs.len(), 1);
+            assert_eq!(panes[0].tabs[0].kind, PaneTabKind::Antigravity);
+            assert_eq!(panes[0].tabs[0].terminal_id.as_deref(), Some("agent-antigravity-6"));
+        });
+    }
 }

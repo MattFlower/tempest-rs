@@ -1051,53 +1051,91 @@ impl AppView {
 
     // --- Workspaces and panes ---
 
-    fn select_workspace(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.trees.contains_key(path) {
-            let saved = self.session.as_ref().and_then(|session| session.pane_state(path));
-            let tree = match saved {
-                Some(state) => {
-                    // Hand each tab what its terminal showed last time. The
-                    // tab gets a new terminal id, so the old file is moved on.
-                    let mut state = state.clone();
-                    let mut consumed = Vec::new();
-                    let on_host = tempest_core::hosts::is_host_path(path);
-                    state.for_each_tab_mut(&mut |tab| {
-                        let Some(old_id) = &tab.terminal_id else {
-                            return;
-                        };
-                        // On a host, a terminal that is not listed may only
-                        // be out of reach. The tab keeps its id and looks
-                        // again once the host answers; with a new id it
-                        // would start a second copy beside the first.
-                        if on_host {
-                            self.running.remove(old_id);
-                            tab.live = Some(true);
-                            return;
-                        }
-                        // Still running in herdr-core: the tab keeps its
-                        // terminal and attaches to the same process.
-                        if self.running.remove(old_id).is_some() {
-                            tab.live = Some(true);
-                            return;
-                        }
-                        if let Some(record) = self.saved_scrollback.remove(old_id) {
-                            tab.scrollback_content = Some(record.scrollback);
-                            tab.shell_cwd = tab.shell_cwd.take().or(record.cwd);
-                            consumed.push(old_id.clone());
-                        }
-                    });
-                    let tree = PaneNode::from_state(&state);
-                    self.discard_scrollback(consumed, cx);
-                    tree
-                }
-                None => new_workspace_tree(self.config.default_pane_kind),
-            };
-            let tree = self.adopt_running_terminals(tree, path);
-            self.trees.insert(path.to_owned(), tree);
-            self.drop_closed_terminals();
-            self.save_tree(path, cx);
-            self.save_scrollback(cx);
+    /// Build a workspace's pane tree if it has not been loaded yet.
+    ///
+    /// A saved layout is restored as before (with any still-running terminals
+    /// adopted alongside it). A workspace with no saved layout takes its tabs
+    /// from any terminals already running in it (such as an agent started by
+    /// `create_workspace`), falling back to the configured default tab only
+    /// when nothing is running there yet.
+    pub(super) fn ensure_workspace_tree(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.trees.contains_key(path) {
+            return;
         }
+        let saved = self.session.as_ref().and_then(|session| session.pane_state(path));
+        let tree = match saved {
+            Some(state) => {
+                // Hand each tab what its terminal showed last time. The
+                // tab gets a new terminal id, so the old file is moved on.
+                let mut state = state.clone();
+                let mut consumed = Vec::new();
+                let on_host = tempest_core::hosts::is_host_path(path);
+                state.for_each_tab_mut(&mut |tab| {
+                    let Some(old_id) = &tab.terminal_id else {
+                        return;
+                    };
+                    // On a host, a terminal that is not listed may only
+                    // be out of reach. The tab keeps its id and looks
+                    // again once the host answers; with a new id it
+                    // would start a second copy beside the first.
+                    if on_host {
+                        self.running.remove(old_id);
+                        tab.live = Some(true);
+                        return;
+                    }
+                    // Still running in herdr-core: the tab keeps its
+                    // terminal and attaches to the same process.
+                    if self.running.remove(old_id).is_some() {
+                        tab.live = Some(true);
+                        return;
+                    }
+                    if let Some(record) = self.saved_scrollback.remove(old_id) {
+                        tab.scrollback_content = Some(record.scrollback);
+                        tab.shell_cwd = tab.shell_cwd.take().or(record.cwd);
+                        consumed.push(old_id.clone());
+                    }
+                });
+                let tree = PaneNode::from_state(&state);
+                self.discard_scrollback(consumed, cx);
+                self.adopt_running_terminals(tree, path)
+            }
+            None => self
+                .tree_from_running_terminals(path)
+                .unwrap_or_else(|| new_workspace_tree(self.config.default_pane_kind)),
+        };
+        self.trees.insert(path.to_owned(), tree);
+        self.drop_closed_terminals();
+        self.save_tree(path, cx);
+        self.save_scrollback(cx);
+    }
+
+    /// Pick up worktrees created outside this window (for example by the
+    /// `tempest` CLI or MCP `create_workspace`) without waiting for the
+    /// periodic sidebar refresh.
+    pub(super) fn refresh_workspaces(&mut self, cx: &mut Context<Self>) {
+        let Some(manager) = self.manager.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let changes = cx
+                .background_executor()
+                .spawn(async move { manager.lock().check_for_workspace_changes() })
+                .await;
+            if changes.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                for (repo_id, workspaces) in changes {
+                    this.workspaces.insert(repo_id, workspaces);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_workspace(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_workspace_tree(path, cx);
         self.selected = Some(path.to_owned());
         if let Some(session) = &mut self.session {
             session.set_selected_workspace_path(path);
@@ -1172,28 +1210,64 @@ impl AppView {
         self.closed_terminals.extend(closed);
     }
 
-    /// Give a tab to any terminal still running for this workspace that no
-    /// saved tab refers to, so nothing runs out of sight.
-    fn adopt_running_terminals(&mut self, tree: PaneNode, workspace_path: &str) -> PaneNode {
-        let strays: Vec<String> = self
+    /// Remove and return every unclaimed running terminal belonging to
+    /// `workspace_path`, oldest first.
+    fn take_running_for(&mut self, workspace_path: &str) -> Vec<(String, HcTerminal)> {
+        let mut ids: Vec<(u64, String)> = self
             .running
             .iter()
             .filter(|(_, terminal)| {
                 terminal.labels.get(hosted::LABEL_WORKSPACE).map(String::as_str)
                     == Some(workspace_path)
             })
-            .map(|(id, _)| id.clone())
+            .map(|(id, terminal)| (terminal.created_ms, id.clone()))
             .collect();
+        ids.sort();
+        ids.into_iter()
+            .filter_map(|(_, id)| self.running.remove(&id).map(|terminal| (id, terminal)))
+            .collect()
+    }
+
+    /// A workspace with no saved layout takes its tabs from any terminals
+    /// already running in it instead of opening a default tab alongside them.
+    fn tree_from_running_terminals(&mut self, workspace_path: &str) -> Option<PaneNode> {
+        let strays = self.take_running_for(workspace_path);
+        if strays.is_empty() {
+            return None;
+        }
+        let mut selected = None;
+        let mut tabs = Vec::with_capacity(strays.len());
+        for (id, terminal) in strays {
+            let wants_focus =
+                terminal.labels.get(tempest_hc::labels::FOCUS).is_some_and(|focus| focus == "1");
+            let tab = agents::tab_for_stray(&id, &terminal);
+            if wants_focus || selected.is_none() {
+                selected = Some(tab.id.clone());
+            }
+            tabs.push(tab);
+        }
+        let mut pane = Pane::new(None);
+        pane.tabs = tabs;
+        pane.selected_tab_id = selected;
+        Some(PaneNode::Leaf(pane))
+    }
+
+    /// Give a tab to any terminal still running for this workspace that no
+    /// saved tab refers to, so nothing runs out of sight.
+    fn adopt_running_terminals(&mut self, tree: PaneNode, workspace_path: &str) -> PaneNode {
+        let strays = self.take_running_for(workspace_path);
         let Some(pane_id) = tree.all_panes().first().map(|pane| pane.id.clone()) else {
             return tree;
         };
-        strays.into_iter().fold(tree, |tree, id| {
-            let Some(terminal) = self.running.remove(&id) else {
-                return tree;
-            };
+        strays.into_iter().fold(tree, |tree, (id, terminal)| {
+            let wants_focus =
+                terminal.labels.get(tempest_hc::labels::FOCUS).is_some_and(|focus| focus == "1");
             let tab = agents::tab_for_stray(&id, &terminal);
             tree.updating_pane(&pane_id, &|pane| {
                 let mut pane = pane.clone();
+                if wants_focus || pane.selected_tab_id.is_none() {
+                    pane.selected_tab_id = Some(tab.id.clone());
+                }
                 pane.tabs.push(tab.clone());
                 pane
             })

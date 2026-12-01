@@ -454,6 +454,7 @@ impl AppView {
         self.config = manager.config().clone();
         self.start_lsp(cx);
         self.watch_usage(cx);
+        self.offer_onboarding(window, cx);
         // Which apps a workspace can be opened in; looked up once, off this thread.
         cx.spawn(async move |this, cx| {
             let apps = cx

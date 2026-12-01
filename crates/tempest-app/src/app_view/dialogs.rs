@@ -28,6 +28,12 @@ pub(super) enum Dialog {
     Archive {
         workspace: Workspace,
     },
+    /// The first run: where workspaces go, and which tools were found.
+    Onboarding {
+        root: Entity<InputState>,
+        /// Each program, whether it was found, and whether it can be done without.
+        programs: Vec<(&'static str, bool, bool)>,
+    },
     /// The app's settings, edited in a copy until saved.
     Settings {
         draft: Box<tempest_core::config::AppConfig>,
@@ -88,6 +94,7 @@ impl AppView {
             }
             Dialog::Rename { name, .. } => Some(name.clone()),
             Dialog::NewEntry { name, .. } => Some(name.clone()),
+            Dialog::Onboarding { root, .. } => Some(root.clone()),
             Dialog::ScriptParameters { values, .. } => {
                 for value in values.iter().skip(1) {
                     self.submit_on_enter(value, window, cx);
@@ -272,6 +279,35 @@ impl AppView {
                             this.close_dialog(window, cx);
                         }
                         Err(error) => this.fail_dialog(error.0, cx),
+                    });
+                })
+                .detach();
+            }
+            Dialog::Onboarding { root, programs } => {
+                let root = root.read(cx).value().trim().to_owned();
+                if programs.iter().any(|(_, found, optional)| !found && !optional) {
+                    return self
+                        .fail_dialog("Install the missing tools, then start Tempest again", cx);
+                }
+                if root.is_empty() {
+                    return self.fail_dialog("Choose where workspaces are kept", cx);
+                }
+                let mut config = self.config.clone();
+                config.workspace_root = root;
+                state.busy = true;
+                state.error = None;
+                cx.spawn_in(window, async move |this, cx| {
+                    let saving = config.clone();
+                    let saved = cx
+                        .background_executor()
+                        .spawn(async move { manager.lock().save_config(saving) })
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| match saved {
+                        Ok(()) => {
+                            this.config = config;
+                            this.close_dialog(window, cx);
+                        }
+                        Err(error) => this.fail_dialog(error.to_string(), cx),
                     });
                 })
                 .detach();
@@ -527,6 +563,40 @@ impl AppView {
                     ))
                     .into_any_element();
                 (format!("Archive {}?", workspace.name).into(), body, "Archive")
+            }
+            Dialog::Onboarding { root, programs } => {
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::overlay())
+                            .child("Parallel coding agents, each in their own workspace."),
+                    )
+                    .child(label("Workspace Root"))
+                    .child(field(root))
+                    .child(label("Tools"));
+                for (name, found, optional) in programs {
+                    let (mark, colour, note) = match (found, optional) {
+                        (true, _) => ("✓", theme::green(), ""),
+                        (false, true) => ("–", theme::overlay(), "Not installed"),
+                        (false, false) => ("✕", theme::red(), "Not found"),
+                    };
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(12.))
+                            .child(div().w(px(12.)).text_color(colour).child(mark))
+                            .child(div().font_family("Menlo").child(*name))
+                            .child(div().flex_1())
+                            .child(div().text_color(colour).child(note)),
+                    );
+                }
+                ("Welcome to Tempest".into(), body.into_any_element(), "Get Started")
             }
             Dialog::Settings { draft } => ("Settings".into(), settings_form(draft, cx), "Save"),
             Dialog::ScriptParameters { choice, values, .. } => {
@@ -947,4 +1017,44 @@ fn settings_form(draft: &AppConfig, cx: &mut Context<AppView>) -> AnyElement {
                 .child("Changes apply to tabs opened from now on."),
         )
         .into_any_element()
+}
+
+impl AppView {
+    /// On the first run (no config file yet), ask where workspaces go and
+    /// say which tools were found.
+    pub(super) fn offer_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let config = self.config.clone();
+        let config_file = self.paths.config_file();
+        cx.spawn_in(window, async move |this, cx| {
+            let programs = cx
+                .background_executor()
+                .spawn(async move {
+                    if config_file.exists() {
+                        return None;
+                    }
+                    let resolver = tempest_core::config::PathResolver::default();
+                    let found = |name: &str, configured: &Option<String>| {
+                        resolver.resolve(name, configured.as_deref()).is_ok()
+                    };
+                    Some(vec![
+                        ("git", found("git", &config.git_path), false),
+                        ("jj", found("jj", &config.jj_path), true),
+                        ("claude", found("claude", &config.claude_path), false),
+                        ("codex", found("codex", &config.codex_path), true),
+                        ("agy", found("agy", &config.antigravity_path), true),
+                        ("gh", found("gh", &config.gh_path), true),
+                    ])
+                })
+                .await;
+            let Some(programs) = programs else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let default = this.config.workspace_root.clone();
+                let root = cx.new(|cx| InputState::new(window, cx).default_value(default));
+                this.open_dialog(Dialog::Onboarding { root, programs }, window, cx);
+            });
+        })
+        .detach();
+    }
 }

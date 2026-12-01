@@ -740,26 +740,39 @@ impl AppView {
         self.save_scheduled = true;
         // Detached: the task clears the flag itself, and must not be
         // cancelled by anything it does to this view.
+        // One writer: the flag stays up until a write has finished, so a
+        // slow write can never land on top of a later one.
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_DELAY).await;
-            let pending = this
-                .update(cx, |this, _| {
-                    this.save_scheduled = false;
-                    this.session.as_mut().and_then(SessionStateStore::take_pending_write)
-                })
-                .ok()
-                .flatten();
-            let Some((file, bytes)) = pending else {
-                return;
-            };
-            let written =
-                cx.background_executor().spawn(async move { write_atomic(&file, &bytes) }).await;
-            if written.is_err() {
-                let _ = this.update(cx, |this, _| {
-                    if let Some(session) = &mut this.session {
-                        session.mark_dirty();
-                    }
-                });
+            loop {
+                cx.background_executor().timer(SAVE_DELAY).await;
+                let pending = this
+                    .update(cx, |this, _| {
+                        let pending =
+                            this.session.as_mut().and_then(SessionStateStore::take_pending_write);
+                        if pending.is_none() {
+                            this.save_scheduled = false;
+                        }
+                        pending
+                    })
+                    .ok()
+                    .flatten();
+                let Some((file, bytes)) = pending else {
+                    return;
+                };
+                let written = cx
+                    .background_executor()
+                    .spawn(async move { write_atomic(&file, &bytes) })
+                    .await;
+                if written.is_err() {
+                    // Left for the next change, or for quitting, to write.
+                    let _ = this.update(cx, |this, _| {
+                        this.save_scheduled = false;
+                        if let Some(session) = &mut this.session {
+                            session.mark_dirty();
+                        }
+                    });
+                    return;
+                }
             }
         })
         .detach();

@@ -802,6 +802,37 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_search_bar_finds_text_and_keeps_its_keys_to_itself(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (terminal, view, cx) = cat_terminal(cx);
+        cx.simulate_input("alpha beta");
+        cx.simulate_keystrokes("enter");
+        wait_for(&terminal, cx, "beta");
+        // Let the echo finish, so that anything more is from later keys.
+        std::thread::sleep(Duration::from_millis(300));
+        let received = terminal.bytes_read();
+
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("beta");
+        cx.run_until_parked();
+        // What was typed went to the bar, which found it.
+        assert_eq!(terminal.selection_text().as_deref(), Some("beta"));
+        view.read_with(cx, |view, _| assert!(view.search.is_some() && !view.search_missed));
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.search_missed));
+
+        // Escape closes the bar, and keys are the program's again.
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |view, _| assert!(view.search.is_none()));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(terminal.bytes_read(), received);
+        cx.simulate_input("gamma");
+        cx.simulate_keystrokes("enter");
+        wait_for(&terminal, cx, "gamma");
+    }
+
+    #[gpui_kit::test]
     fn composed_text_is_sent_only_when_committed(cx: &mut TestAppContext) {
         let (terminal, view, cx) = cat_terminal(cx);
         // An input method marks text while the user composes...

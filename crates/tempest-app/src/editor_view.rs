@@ -150,18 +150,29 @@ fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     // made readable by its owner alone, and given the file's own
     // permissions before it takes the file's place.
     let name = target.file_name().unwrap_or_default().to_string_lossy();
-    let beside = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    // A name no one else has, and made only if it is not there: what is
+    // already at a name is never opened, so never written through or cut
+    // short, whatever it is or points at.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (beside, mut file) = loop {
+        let number = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.subsec_nanos());
+        let beside =
+            target.with_file_name(format!(".{name}.{}.{number}.{stamp}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&beside) {
+            Ok(file) => break (beside, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && number < 1000 => {}
+            Err(error) => return Err(error),
+        }
+    };
     let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&beside)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        // Through the handle: the file this made, and no other.
         let mode = metadata.permissions().mode() & 0o7777;
-        std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(mode))?;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
         std::fs::rename(&beside, &target)
     })();
     if written.is_err() {
@@ -541,6 +552,9 @@ impl EditorView {
             return;
         }
         self.disk = written;
+        // A save asked for before this was seen must not go ahead on the
+        // strength of the new time: it has not seen the new contents.
+        self.conflicts += 1;
         if self.dirty {
             self.changed_on_disk = true;
             cx.notify();
@@ -554,14 +568,24 @@ impl EditorView {
         // Asked for over unsaved changes (the banner's button), it gives
         // them up; started for a clean file, it gives way to what is typed
         // while the file is read.
+        // Either way it replaces the text as it stood when it was asked
+        // for, and nothing typed since.
         let over_changes = self.dirty;
+        let asked_over = match &self.content {
+            Content::Ready(state) => state.read(cx).value().to_string(),
+            _ => String::new(),
+        };
         let path = self.path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let text = cx.background_executor().spawn(async move { read(&path) }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // Typed in while the file was being read: what was typed
                 // stays, and the user is asked, as for any unsaved change.
-                if this.dirty && !over_changes {
+                let typed_since = match &this.content {
+                    Content::Ready(state) => state.read(cx).value().as_ref() != asked_over,
+                    _ => false,
+                };
+                if typed_since || (this.dirty && !over_changes) {
                     this.changed_on_disk = true;
                     cx.notify();
                     return;

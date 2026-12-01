@@ -399,6 +399,7 @@ impl EditorView {
         });
         self.content = Content::Ready(state);
         language::register(cx.weak_entity(), cx);
+        self.show_for_smoke_run(window, cx);
         self.refresh_baseline(cx);
         cx.notify();
     }

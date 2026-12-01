@@ -362,6 +362,56 @@ impl EditorView {
         Some((state.value().to_string(), state.cursor()))
     }
 
+    /// A development aid, for smoke runs, which cannot press keys: with
+    /// `TEMPEST_EDITOR_SHOW=references|rename|symbols|signature`, do that
+    /// once the file's server is ready. `@7` after the word puts the
+    /// cursor at that column of its line first; `+5` waits that many
+    /// seconds more, for a server that is slow to read its project.
+    pub(super) fn show_for_smoke_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(wanted) = std::env::var("TEMPEST_EDITOR_SHOW") else {
+            return;
+        };
+        let (wanted, wait) = match wanted.split_once('+') {
+            Some((wanted, wait)) => (wanted.to_owned(), wait.parse().unwrap_or(0)),
+            None => (wanted, 0),
+        };
+        let (what, column) = match wanted.split_once('@') {
+            Some((what, column)) => (what.to_owned(), column.parse::<u32>().ok()),
+            None => (wanted, None),
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..240 {
+                let ready = this
+                    .read_with(cx, |this, _| {
+                        this.sync.as_ref().is_some_and(|sync| sync.capabilities().is_some())
+                    })
+                    .unwrap_or(false);
+                if ready {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            }
+            cx.background_executor().timer(std::time::Duration::from_secs(wait)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let (Content::Ready(state), Some(column)) = (&this.content, column) {
+                    state.update(cx, |state, cx| {
+                        let line = state.cursor_position().line;
+                        let position = gpui_kit::component::input::Position::new(line, column);
+                        state.set_cursor_position(position, window, cx);
+                    });
+                }
+                match what.as_str() {
+                    "references" => this.find_references(window, cx),
+                    "rename" => this.start_rename(window, cx),
+                    "symbols" => this.show_symbols(window, cx),
+                    "signature" => this.ask_signature(None, true, cx),
+                    _ => {}
+                }
+            });
+        })
+        .detach();
+    }
+
     // --- Keys ---
 
     /// The keys of the lists and popups here, and those that open them.

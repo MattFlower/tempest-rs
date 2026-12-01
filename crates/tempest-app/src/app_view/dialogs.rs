@@ -27,6 +27,12 @@ pub(super) enum Dialog {
     Archive {
         workspace: Workspace,
     },
+    /// A new file or folder in a directory of the file tree.
+    NewEntry {
+        dir: String,
+        folder: bool,
+        name: Entity<InputState>,
+    },
     OpenPr {
         workspace: Workspace,
         vcs: VcsType,
@@ -70,6 +76,7 @@ impl AppView {
                 Some(name.clone())
             }
             Dialog::Rename { name, .. } => Some(name.clone()),
+            Dialog::NewEntry { name, .. } => Some(name.clone()),
             Dialog::Archive { .. } => None,
             Dialog::OpenPr { bookmark, title, .. } => {
                 self.submit_on_enter(bookmark, window, cx);
@@ -248,6 +255,35 @@ impl AppView {
                             this.close_dialog(window, cx);
                         }
                         Err(error) => this.fail_dialog(error.0, cx),
+                    });
+                })
+                .detach();
+            }
+            Dialog::NewEntry { dir, folder, name } => {
+                let (dir, folder) = (std::path::PathBuf::from(dir), *folder);
+                let name = name.read(cx).value().trim().to_owned();
+                state.busy = true;
+                state.error = None;
+                cx.spawn_in(window, async move |this, cx| {
+                    let made = cx
+                        .background_executor()
+                        .spawn(async move {
+                            if folder {
+                                tempest_core::file_tree::create_directory(&dir, &name)
+                            } else {
+                                tempest_core::file_tree::create_file(&dir, &name)
+                            }
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| match made {
+                        Ok(path) => {
+                            this.close_dialog(window, cx);
+                            // A new file is opened, to be written in.
+                            if !folder {
+                                this.open_file(&path.to_string_lossy(), None, None, window, cx);
+                            }
+                        }
+                        Err(error) => this.fail_dialog(error.to_string(), cx),
                     });
                 })
                 .detach();
@@ -438,6 +474,18 @@ impl AppView {
                     ))
                     .into_any_element();
                 (format!("Archive {}?", workspace.name).into(), body, "Archive")
+            }
+            Dialog::NewEntry { dir, folder, name } => {
+                let shown = dir.rsplit('/').next().unwrap_or(dir).to_owned();
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("Name"))
+                    .child(field(name))
+                    .into_any_element();
+                let what = if *folder { "Folder" } else { "File" };
+                (format!("New {what} in {shown}").into(), body, "Create")
             }
             Dialog::OpenPr { workspace, vcs, bookmark, title, body, draft, uncommitted } => {
                 let is_jj = *vcs == VcsType::Jj;

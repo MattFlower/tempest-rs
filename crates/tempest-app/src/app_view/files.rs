@@ -115,6 +115,31 @@ impl AppView {
     }
 
     /// Move a file or folder to the Trash, once the user has agreed.
+    /// Ask for the name of a new file or folder: inside the directory
+    /// that was clicked, or beside the file that was.
+    fn open_new_entry(
+        &mut self,
+        entry: &DirEntry,
+        folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_menu = None;
+        let dir = if entry.is_directory {
+            entry.full_path.clone()
+        } else {
+            entry
+                .full_path
+                .rsplit_once('/')
+                .map_or_else(|| "/".to_owned(), |(dir, _)| dir.to_owned())
+        };
+        let placeholder = if folder { "folder-name" } else { "file-name.txt" };
+        let name = cx.new(|cx| {
+            gpui_kit::component::input::InputState::new(window, cx).placeholder(placeholder)
+        });
+        self.open_dialog(super::dialogs::Dialog::NewEntry { dir, folder, name }, window, cx);
+    }
+
     fn delete_entry(&mut self, entry: DirEntry, window: &mut Window, cx: &mut Context<Self>) {
         let what = if entry.is_directory { "folder and everything in it" } else { "file" };
         let answer = window.prompt(
@@ -322,6 +347,15 @@ impl AppView {
                 this.file_menu = None;
                 cx.notify();
             }))
+            .child(item("file-new-file", "New File…", false).on_click(cx.listener({
+                let entry = menu.entry.clone();
+                move |this, _, window, cx| this.open_new_entry(&entry, false, window, cx)
+            })))
+            .child(item("file-new-folder", "New Folder…", false).on_click(cx.listener({
+                let entry = menu.entry.clone();
+                move |this, _, window, cx| this.open_new_entry(&entry, true, window, cx)
+            })))
+            .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
             .child(item("file-reveal", "Reveal in Finder", false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.file_menu = None;

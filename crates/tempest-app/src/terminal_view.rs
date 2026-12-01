@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tempest_core::attention::answers_a_prompt;
 
+use crate::theme;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -119,6 +120,8 @@ pub struct TerminalView {
     last_reported_cell: Option<(u16, u16)>,
     /// The mouse is over a web address.
     over_link: bool,
+    /// Where the right-click menu is open, if it is.
+    menu: Option<Point<Pixels>>,
     scroll_remainder: f32,
     /// Text an input method is composing, not yet sent to the program.
     composing: Rc<RefCell<String>>,
@@ -180,6 +183,7 @@ impl TerminalView {
             reported_button: None,
             last_reported_cell: None,
             over_link: false,
+            menu: None,
             scroll_remainder: 0.,
             composing: Rc::default(),
             cursor_bounds: Rc::default(),
@@ -206,6 +210,73 @@ impl TerminalView {
     }
 
     /// Open the search bar, or go back to it.
+    /// The right-click menu: copy, paste, find.
+    fn render_menu(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let position = self.menu?;
+        let can_copy = self.terminal.selection_text().is_some();
+        let item = |id: &'static str, label: &'static str, keys: &'static str, enabled: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1p5()
+                .flex()
+                .items_center()
+                .gap_6()
+                .text_size(px(12.))
+                .text_color(if enabled { theme::text() } else { theme::overlay() })
+                .when(enabled, |item| {
+                    item.cursor_pointer().hover(|style| style.bg(theme::surface1()))
+                })
+                .child(div().flex_1().child(label))
+                .child(div().text_color(theme::overlay()).child(keys))
+        };
+        let list = div()
+            .min_w(px(170.))
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme::surface1())
+            .bg(theme::surface0())
+            .shadow_xl()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
+            .child(item("terminal-menu-copy", "Copy", "⌘C", can_copy).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.menu = None;
+                    if let Some(text) = this.terminal.selection_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(item("terminal-menu-paste", "Paste", "⌘V", true).on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.menu = None;
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        this.terminal.paste(&text);
+                    }
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                },
+            )))
+            .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
+            .child(item("terminal-menu-find", "Find…", "⌘F", true).on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.menu = None;
+                    this.open_search(window, cx);
+                    cx.notify();
+                },
+            )));
+        Some(
+            gpui_kit::deferred(gpui_kit::anchored().position(position).child(list))
+                .with_priority(2)
+                .into_any_element(),
+        )
+    }
+
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = match &self.search {
             Some(input) => input.clone(),
@@ -379,6 +450,12 @@ impl TerminalView {
         };
         if self.report(MouseKind::Press(button), event.position, event.modifiers) {
             self.reported_button = Some(button);
+            return;
+        }
+        // A right-click the program did not want opens the menu.
+        if button == Button::Right {
+            self.menu = Some(event.position);
+            cx.notify();
             return;
         }
         if button != Button::Left {
@@ -666,6 +743,7 @@ impl Render for TerminalView {
             }))
             .relative()
             .child(grid)
+            .children(self.render_menu(cx))
             .children(self.search.as_ref().map(|input| {
                 let step =
                     |id: &'static str, label: &'static str, forward: bool| {
@@ -895,6 +973,23 @@ mod tests {
     fn a_dropped_path_is_quoted_for_the_shell() {
         assert_eq!(shell_quoted("/a/b c.txt"), "'/a/b c.txt' ");
         assert_eq!(shell_quoted("/it's/$HOME"), "'/it'\\''s/$HOME' ");
+    }
+
+    #[gpui_kit::test]
+    fn a_right_click_opens_a_menu_that_pastes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (terminal, view, cx) = cat_terminal(cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("pasted-text".into()));
+        let place = point(px(60.), px(60.));
+        cx.simulate_mouse_down(place, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(place, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.menu, Some(place)));
+        // The second item, a little below where the menu opened.
+        cx.simulate_click(place + point(px(30.), px(44.)), Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.menu.is_none()));
+        wait_for(&terminal, cx, "pasted-text");
     }
 
     #[gpui_kit::test]

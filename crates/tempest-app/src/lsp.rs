@@ -18,6 +18,30 @@ use lsp_types::{CompletionContext, CompletionResponse, Hover, Location, Location
 use serde_json::{Value, json};
 use tempest_lsp::registry::{Registry, RegistryEvents, ServerState};
 
+/// Whether any character of the text takes two UTF-16 units: only then do
+/// a server's columns and the editor's differ.
+pub fn has_wide_characters(text: &str) -> bool {
+    text.chars().any(|c| c.len_utf16() > 1)
+}
+
+/// A range as a server gave it, columns in UTF-16 units, with its columns
+/// counted in characters as the editor counts them.
+pub fn range_in_characters(text: &str, range: lsp_types::Range) -> lsp_types::Range {
+    let convert = |position: lsp_types::Position| {
+        let line = text.split('\n').nth(position.line as usize).unwrap_or_default();
+        let (mut units, mut characters) = (0, 0);
+        for c in line.chars() {
+            if units >= position.character {
+                break;
+            }
+            units += c.len_utf16() as u32;
+            characters += 1;
+        }
+        lsp_types::Position::new(position.line, characters)
+    };
+    lsp_types::Range::new(convert(range.start), convert(range.end))
+}
+
 /// What the language servers report, on its way to the main thread.
 pub enum LspNotice {
     State(ServerState),
@@ -169,10 +193,17 @@ impl DocumentSync {
         if self.stale.get() {
             self.flush(&text.to_string());
         }
+        // The editor counts a column in characters; servers count it in
+        // UTF-16 units, which differ after an emoji and the like.
         let position = text.offset_to_position(offset);
+        let line_start = text.position_to_offset(&lsp_types::Position::new(position.line, 0));
+        let whole = text.to_string();
+        let column = whole
+            .get(line_start..offset)
+            .map_or(position.character, |before| before.encode_utf16().count() as u32);
         let mut params = json!({
             "textDocument": { "uri": self.uri },
-            "position": { "line": position.line, "character": position.character },
+            "position": { "line": position.line, "character": column },
         });
         if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
             params.extend(extra.clone());
@@ -329,12 +360,37 @@ impl CompletionProvider for Provider {
             json!({ "context": context }),
             cx,
         );
+        // Only a text with such characters in it needs its columns counted again.
+        let wide = text.to_string();
+        let wide = has_wide_characters(&wide).then_some(wide);
         cx.background_executor().spawn(async move {
             let answer = answer.await?;
-            Ok(serde_json::from_value::<Option<CompletionResponse>>(answer)
+            let mut response = serde_json::from_value::<Option<CompletionResponse>>(answer)
                 .ok()
                 .flatten()
-                .unwrap_or(CompletionResponse::Array(Vec::new())))
+                .unwrap_or(CompletionResponse::Array(Vec::new()));
+            if let Some(text) = &wide {
+                let items = match &mut response {
+                    CompletionResponse::Array(items) => items,
+                    CompletionResponse::List(list) => &mut list.items,
+                };
+                for item in items {
+                    match &mut item.text_edit {
+                        Some(lsp_types::CompletionTextEdit::Edit(edit)) => {
+                            edit.range = range_in_characters(text, edit.range);
+                        }
+                        Some(lsp_types::CompletionTextEdit::InsertAndReplace(edit)) => {
+                            edit.insert = range_in_characters(text, edit.insert);
+                            edit.replace = range_in_characters(text, edit.replace);
+                        }
+                        None => {}
+                    }
+                    for edit in item.additional_text_edits.iter_mut().flatten() {
+                        edit.range = range_in_characters(text, edit.range);
+                    }
+                }
+            }
+            Ok(response)
         })
     }
 
@@ -361,6 +417,23 @@ mod tests {
             Some("/plain/%zz"),
             "a stray % is kept"
         );
+    }
+
+    #[test]
+    fn a_servers_columns_become_the_editors() {
+        let text = "let a = 1;\nlet s = \"😀😀\"; x\n";
+        assert!(has_wide_characters(text) && !has_wide_characters("plain é"));
+        let at = |line, from, to| {
+            lsp_types::Range::new(
+                lsp_types::Position::new(line, from),
+                lsp_types::Position::new(line, to),
+            )
+        };
+        // `x` is at UTF-16 column 16, and is the 15th character.
+        assert_eq!(range_in_characters(text, at(1, 16, 17)), at(1, 14, 15));
+        // A plain line is as it was; a line that is not there is its start.
+        assert_eq!(range_in_characters(text, at(0, 4, 5)), at(0, 4, 5));
+        assert_eq!(range_in_characters(text, at(9, 3, 4)), at(9, 0, 0));
     }
 
     #[test]

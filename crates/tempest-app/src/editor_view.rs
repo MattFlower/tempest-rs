@@ -471,12 +471,18 @@ impl EditorView {
         };
         state.update(cx, |state, cx| {
             let text = state.text().clone();
+            // A server counts columns in UTF-16 units; the editor, in characters.
+            let wide = Some(text.to_string()).filter(|text| crate::lsp::has_wide_characters(text));
             if let Some(set) = state.diagnostics_mut() {
                 set.reset(&text);
                 for diagnostic in diagnostics.as_array().into_iter().flatten() {
-                    if let Ok(diagnostic) =
+                    if let Ok(mut diagnostic) =
                         serde_json::from_value::<lsp_types::Diagnostic>(diagnostic.clone())
                     {
+                        if let Some(wide) = &wide {
+                            diagnostic.range =
+                                crate::lsp::range_in_characters(wide, diagnostic.range);
+                        }
                         set.push(diagnostic);
                     }
                 }

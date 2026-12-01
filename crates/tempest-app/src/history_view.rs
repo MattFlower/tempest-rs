@@ -72,6 +72,63 @@ fn ago(timestamp: Option<&str>, now: u64) -> String {
     }
 }
 
+/// What is between `<tag>` and `</tag>`, if the text has them.
+fn tagged<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let after = text.split_once(&format!("<{tag}>"))?.1;
+    Some(after.split_once(&format!("</{tag}>"))?.0)
+}
+
+/// The text without a tag and what it holds, wherever it appears.
+fn without_tag(text: &str, tag: &str) -> String {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(&open) {
+        kept.push_str(before);
+        rest = after.split_once(&close).map_or("", |(_, after)| after);
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// The text without terminal colour codes.
+fn without_escapes(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            // Up to the letter that ends the sequence.
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+/// A message as a person would read it. Claude Code records slash
+/// commands, their output and its own notes to the model as tagged
+/// text: a command becomes `/name args`, its output loses its wrapper,
+/// and the notes are dropped.
+fn readable(text: &str) -> String {
+    if let Some(name) = tagged(text, "command-name") {
+        let args = tagged(text, "command-args").unwrap_or_default().trim();
+        return format!("{} {args}", name.trim()).trim().to_owned();
+    }
+    let mut text = without_tag(text, "local-command-caveat");
+    text = without_tag(&text, "system-reminder");
+    for tag in ["local-command-stdout", "local-command-stderr"] {
+        if let Some(inside) = tagged(&text, tag) {
+            text = inside.to_owned();
+        }
+    }
+    without_escapes(&text).trim().to_owned()
+}
+
 /// A message's text as it is shown: cut if it is very long.
 fn shown_text(text: &str) -> String {
     let text = text.trim();
@@ -193,6 +250,14 @@ impl HistoryView {
                     this.message_list.reset(0);
                 }
                 this.sessions = Rc::new(sessions);
+                // Development aid, for screenshots: TEMPEST_HISTORY_SELECT=1
+                // opens the newest session.
+                if this.selected.is_none()
+                    && std::env::var_os("TEMPEST_HISTORY_SELECT").is_some()
+                    && let Some(first) = this.sessions.first().map(|s| s.file_path.clone())
+                {
+                    this.select_session(first, cx);
+                }
                 cx.notify();
             });
         })
@@ -215,7 +280,8 @@ impl HistoryView {
                     // What has nothing to show is left out here, once.
                     messages
                         .into_iter()
-                        .filter(|m| !m.text.trim().is_empty() || !m.tool_calls.is_empty())
+                        .map(|message| SessionMessage { text: readable(&message.text), ..message })
+                        .filter(|m| !m.text.is_empty() || !m.tool_calls.is_empty())
                         .collect::<Vec<_>>()
                 })
                 .await;
@@ -520,6 +586,29 @@ mod tests {
         assert_eq!(ago(Some("not a time"), now), "");
         assert_eq!(ago(None, now), "");
         assert_eq!(shown_text("  short  "), "short");
+        // Claude Code's own records read as what was typed and what came back.
+        assert_eq!(
+            readable(
+                "<command-name>/add-dir</command-name>\n <command-message>add-dir</command-message>\n <command-args>~/code/x</command-args>"
+            ),
+            "/add-dir ~/code/x"
+        );
+        assert_eq!(
+            readable("<command-name>/model</command-name><command-args></command-args>"),
+            "/model"
+        );
+        assert_eq!(readable("<local-command-caveat>Not for you.</local-command-caveat>"), "");
+        assert_eq!(
+            readable(
+                "<local-command-stdout>Added \u{1b}[1m/x\u{1b}[22m as a directory</local-command-stdout>"
+            ),
+            "Added /x as a directory"
+        );
+        assert_eq!(
+            readable("Fix it<system-reminder>hidden</system-reminder> please"),
+            "Fix it please"
+        );
+        assert_eq!(readable("a < b, Vec<String>"), "a < b, Vec<String>");
         let long = "x".repeat(MAX_MESSAGE_CHARS + 10);
         assert!(shown_text(&long).ends_with("\n…"));
         let _ = open_history(&Paths::new("/nonexistent"));

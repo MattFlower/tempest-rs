@@ -138,6 +138,11 @@ fn main() {
         // not take the keyboard from them: TEMPEST_NO_ACTIVATE=1.
         if std::env::var_os("TEMPEST_NO_ACTIVATE").is_none() {
             cx.activate(true);
+        } else if std::env::var_os("TEMPEST_SMOKE_FRONT").is_some() {
+            // A window macOS counts as hidden is never drawn, so a
+            // screenshot of it shows its first frame. This brings it in
+            // front for the length of the run, still without the keyboard.
+            native::show_windows_without_focus();
         }
     });
 }

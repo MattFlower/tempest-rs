@@ -175,6 +175,8 @@ impl GitView {
             view.selected = Some((path.clone(), false));
             view.scoped_selected = Some(path);
         }
+        // TEMPEST_VCS_COMMIT=hash chooses the commit the Commit scope shows.
+        view.commit = std::env::var("TEMPEST_VCS_COMMIT").ok();
         view.side_by_side = std::env::var_os("TEMPEST_VCS_SPLIT").is_some();
         view.scope = match std::env::var("TEMPEST_VCS_SCOPE").as_deref() {
             Ok("commit") => DiffScope::SingleCommit,

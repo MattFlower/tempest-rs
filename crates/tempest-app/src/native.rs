@@ -42,6 +42,30 @@ pub fn set_dock_badge(label: &str) {
 #[cfg(not(target_os = "macos"))]
 pub fn set_dock_badge(_label: &str) {}
 
+/// Put the app's windows in front of other apps' without making the app
+/// active, so that they are drawn and nothing typed goes to them. For
+/// smoke runs. Main thread only.
+#[cfg(target_os = "macos")]
+pub fn show_windows_without_focus() {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    // SAFETY: plain AppKit calls on the main thread; `windows` is an
+    // NSArray whose objects are NSWindows.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let windows: *mut AnyObject = msg_send![app, windows];
+        let count: usize = msg_send![windows, count];
+        for index in 0..count {
+            let window: *mut AnyObject = msg_send![windows, objectAtIndex: index];
+            let _: () = msg_send![window, orderFrontRegardless];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn show_windows_without_focus() {}
+
 /// Show a notification banner.
 pub fn post_notification(title: &str, body: &str) {
     if !cfg!(target_os = "macos") {

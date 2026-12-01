@@ -49,7 +49,19 @@ fn main() {
     let config = tempest_core::config::AppConfig::load(&Paths::from_env());
     let given =
         [&config.pi_env_var_names, &config.codex_env_var_names, &config.antigravity_env_var_names];
-    for name in given.into_iter().flatten().flatten() {
+    // Those the settings name now, and those the agent was started with,
+    // which the settings may since have stopped naming.
+    let started_with = std::env::var(tempest_core::agents::GIVEN_ENV_NAMES).unwrap_or_default();
+    let names = given
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(String::as_str)
+        .chain(started_with.split(','))
+        // Only what can be a variable's name: anything else in a settings
+        // file is not ours to act on (and would stop the program).
+        .filter(|name| tempest_core::secrets::is_valid_env_var_name(name));
+    for name in names {
         // SAFETY: nothing else is running yet; this is the first thing
         // the program does, before any thread is started.
         unsafe { std::env::remove_var(name) };

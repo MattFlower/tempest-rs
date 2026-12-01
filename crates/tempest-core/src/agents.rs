@@ -408,6 +408,10 @@ fn write_antigravity_injection(
 
 // --- MCP ---
 
+/// The variable that lists the names of the keys an agent was started
+/// with, with commas between.
+pub const GIVEN_ENV_NAMES: &str = "TEMPEST_AGENT_ENV_NAMES";
+
 /// The name agents know Tempest's MCP server by.
 pub const MCP_SERVER_NAME: &str = "tempest";
 /// Longer than the longest `wait_for_agent` (300 s); Codex allows 60 s by default.
@@ -584,7 +588,18 @@ impl<'a> AgentLauncher<'a> {
         let (Some(secrets), Some(names)) = (self.secrets, names) else {
             return BTreeMap::new();
         };
-        names.iter().filter_map(|name| Some((name.clone(), secrets.get(name).ok()??))).collect()
+        let mut env: BTreeMap<String, String> = names
+            .iter()
+            .filter_map(|name| Some((name.clone(), secrets.get(name).ok()??)))
+            .collect();
+        // Which they are goes with them, so that the `tempest` command
+        // line can keep them from what it starts even after the settings
+        // have stopped naming them.
+        if !env.is_empty() {
+            let given: Vec<&str> = env.keys().map(String::as_str).collect();
+            env.insert(GIVEN_ENV_NAMES.to_owned(), given.join(","));
+        }
+        env
     }
 
     fn push_prompt(parts: &mut Vec<String>, flag: &str, prompt: &Option<String>) {
@@ -1230,7 +1245,11 @@ mod tests {
         fixture.config.pi_env_var_names = names.clone();
         fixture.config.antigravity_env_var_names = names;
         let launcher = AgentLauncher { secrets: Some(&FakeSecrets), ..fixture.launcher() };
-        let expected = BTreeMap::from([("OPENAI_API_KEY".to_owned(), "sk-it's secret".to_owned())]);
+        // The key, and the note of which keys were given.
+        let expected = BTreeMap::from([
+            ("OPENAI_API_KEY".to_owned(), "sk-it's secret".to_owned()),
+            (GIVEN_ENV_NAMES.to_owned(), "OPENAI_API_KEY".to_owned()),
+        ]);
         for command in [
             launcher.codex(&LaunchParams::default()).unwrap(),
             launcher.pi(&LaunchParams::default()).unwrap(),

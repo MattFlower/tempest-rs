@@ -37,6 +37,9 @@ pub(super) enum Dialog {
         /// A custom script to add: its name and what it runs.
         script_name: Entity<InputState>,
         script_command: Entity<InputState>,
+        /// What the script asks for when it is run: `NAME` or
+        /// `NAME=What to call it`, with commas between.
+        script_parameters: Entity<InputState>,
     },
     /// The address of an existing pull request, to make it the workspace's.
     LinkPr {
@@ -107,9 +110,10 @@ impl AppView {
             Dialog::NewEntry { name, .. } => Some(name.clone()),
             Dialog::Onboarding { root, .. } => Some(root.clone()),
             Dialog::LinkPr { url, .. } => Some(url.clone()),
-            Dialog::RepoSettings { script_name, script_command, .. } => {
+            Dialog::RepoSettings { script_name, script_command, script_parameters, .. } => {
                 self.submit_on_enter(script_name, window, cx);
                 self.submit_on_enter(script_command, window, cx);
+                self.submit_on_enter(script_parameters, window, cx);
                 None
             }
             Dialog::ScriptParameters { values, .. } => {
@@ -300,12 +304,24 @@ impl AppView {
                 })
                 .detach();
             }
-            Dialog::RepoSettings { repo, draft, prepare, archive, script_name, script_command } => {
+            Dialog::RepoSettings {
+                repo,
+                draft,
+                prepare,
+                archive,
+                script_name,
+                script_command,
+                script_parameters,
+            } => {
                 let mut settings = (**draft).clone();
                 settings.prepare_script = prepare.read(cx).value().to_string();
                 settings.archive_script = archive.read(cx).value().to_string();
                 let name = script_name.read(cx).value().trim().to_owned();
                 let command = script_command.read(cx).value().trim().to_owned();
+                let parameters = match parse_parameters(&script_parameters.read(cx).value()) {
+                    Ok(parameters) => parameters,
+                    Err(error) => return self.fail_dialog(&error, cx),
+                };
                 match (name.is_empty(), command.is_empty()) {
                     (true, true) => {}
                     (false, false) => {
@@ -314,7 +330,7 @@ impl AppView {
                             name,
                             script: command,
                             script_path: None,
-                            parameters: None,
+                            parameters: (!parameters.is_empty()).then_some(parameters),
                             show_output: None,
                             run_mode: None,
                         })
@@ -617,7 +633,15 @@ impl AppView {
                     .into_any_element();
                 (format!("Archive {}?", workspace.name).into(), body, "Archive")
             }
-            Dialog::RepoSettings { repo, draft, prepare, archive, script_name, script_command } => {
+            Dialog::RepoSettings {
+                repo,
+                draft,
+                prepare,
+                archive,
+                script_name,
+                script_command,
+                script_parameters,
+            } => {
                 let area = |input: &Entity<TextareaState>| {
                     div()
                         .h(px(64.))
@@ -691,6 +715,17 @@ impl AppView {
                             .gap_2()
                             .text_size(px(12.))
                             .child(div().flex_none().child(script.name.clone()))
+                            .children(script.parameters.as_ref().filter(|p| !p.is_empty()).map(
+                                |parameters| {
+                                    let names: Vec<&str> =
+                                        parameters.iter().map(|p| p.name.as_str()).collect();
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(10.))
+                                        .text_color(theme::blue())
+                                        .child(format!("asks for {}", names.join(", ")))
+                                },
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -732,6 +767,7 @@ impl AppView {
                             .child(div().w(px(120.)).flex_none().child(field(script_name)))
                             .child(div().flex_1().child(field(script_command))),
                     )
+                    .child(field(script_parameters))
                     .child(label("Language servers"))
                     .child(toggle(
                         "repo-lsp",
@@ -1012,8 +1048,20 @@ impl AppView {
         let archive = area(&draft.archive_script, "e.g. docker compose down", window, cx);
         let script_name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         let script_command = cx.new(|cx| InputState::new(window, cx).placeholder("Command"));
+        let script_parameters = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Asks for (optional): TICKET, BRANCH_NAME=Branch name")
+        });
         self.open_dialog(
-            Dialog::RepoSettings { repo, draft, prepare, archive, script_name, script_command },
+            Dialog::RepoSettings {
+                repo,
+                draft,
+                prepare,
+                archive,
+                script_name,
+                script_command,
+                script_parameters,
+            },
             window,
             cx,
         );
@@ -1185,6 +1233,29 @@ impl AppView {
     }
 }
 
+/// What a script asks for, as typed: `NAME` or `NAME=What to call it`,
+/// with commas between. A name is an environment variable's.
+fn parse_parameters(typed: &str) -> Result<Vec<tempest_core::config::ScriptParameter>, String> {
+    let mut parameters = Vec::new();
+    for part in typed.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+        let (name, shown) = match part.split_once('=') {
+            Some((name, shown)) => (name.trim(), shown.trim()),
+            None => (part, part),
+        };
+        if !tempest_core::secrets::is_valid_env_var_name(name) {
+            return Err(format!("“{name}” cannot be the name of a parameter"));
+        }
+        if parameters.iter().any(|known: &tempest_core::config::ScriptParameter| known.name == name)
+        {
+            return Err(format!("{name} is asked for twice"));
+        }
+        let display_name = if shown.is_empty() { name } else { shown }.to_owned();
+        parameters
+            .push(tempest_core::config::ScriptParameter { name: name.to_owned(), display_name });
+    }
+    Ok(parameters)
+}
+
 /// The existing branches that match what has been typed, to pick from.
 /// Nothing is listed once the text is a branch's whole name.
 fn branch_suggestions(
@@ -1301,6 +1372,22 @@ mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
     use tempest_core::types::PaneTabKind;
+
+    #[test]
+    fn a_scripts_parameters_are_read_as_typed() {
+        let read = |typed: &str| {
+            parse_parameters(typed)
+                .map(|all| all.into_iter().map(|p| (p.name, p.display_name)).collect::<Vec<_>>())
+        };
+        let pair = |name: &str, shown: &str| (name.to_owned(), shown.to_owned());
+        assert_eq!(read(""), Ok(vec![]));
+        assert_eq!(
+            read(" TICKET, BRANCH_NAME = Branch name ,"),
+            Ok(vec![pair("TICKET", "TICKET"), pair("BRANCH_NAME", "Branch name")])
+        );
+        assert!(read("two words").is_err());
+        assert!(read("A, A=again").is_err());
+    }
 
     #[test]
     fn branches_are_suggested_by_what_was_typed() {

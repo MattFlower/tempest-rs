@@ -975,9 +975,21 @@ mod tests {
     fn cat_terminal(
         cx: &mut TestAppContext,
     ) -> (Terminal, gpui_kit::Entity<TerminalView>, &mut VisualTestContext) {
+        // `-v` shows control characters as text, for the tests to see.
+        terminal_running("cat -v", cx)
+    }
+
+    /// A terminal view on a program that repeats what it is sent. It is
+    /// returned once the program is ready: sent sooner, text would be
+    /// echoed by the terminal itself, or reach the program in pieces.
+    fn terminal_running<'a>(
+        program: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Terminal, gpui_kit::Entity<TerminalView>, &'a mut VisualTestContext) {
         cx.executor().allow_parking();
+        let script = format!("stty -echo; printf 'ready\\n'; {program}");
         let options = SpawnOptions {
-            command: vec!["/bin/sh".into(), "-c".into(), "stty -echo; cat -v".into()],
+            command: vec!["/bin/sh".into(), "-c".into(), script],
             ..Default::default()
         };
         let (terminal, events) = Terminal::spawn(options, TermSize::new(80, 24)).unwrap();
@@ -987,6 +999,7 @@ mod tests {
             view.focus_handle().focus(window, cx);
             view
         });
+        wait_for(&terminal, cx, "ready");
         (terminal, view, cx)
     }
 
@@ -1059,7 +1072,8 @@ mod tests {
     fn a_right_click_opens_a_menu_that_pastes(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (terminal, view, cx) = cat_terminal(cx);
-        cx.write_to_clipboard(ClipboardItem::new_string("pasted-text".into()));
+        // With its line ending: the program is given whole lines.
+        cx.write_to_clipboard(ClipboardItem::new_string("pasted-text\n".into()));
         let place = point(px(60.), px(60.));
         cx.simulate_mouse_down(place, MouseButton::Right, Modifiers::default());
         cx.simulate_mouse_up(place, MouseButton::Right, Modifiers::default());
@@ -1074,15 +1088,19 @@ mod tests {
 
     #[gpui_kit::test]
     fn composed_text_is_sent_only_when_committed(cx: &mut TestAppContext) {
-        let (terminal, view, cx) = cat_terminal(cx);
+        // Plain `cat`: with `-v`, a character whose bytes arrive in two
+        // reads is shown as its bytes.
+        let (terminal, view, cx) = terminal_running("cat", cx);
         // An input method marks text while the user composes...
         view.update_in(cx, |view, window, cx| {
             view.replace_and_mark_text_in_range(None, "nihon", None, window, cx);
             assert_eq!(view.marked_text_range(window, cx), Some(0..5));
         });
         // ...during which keys go to the input method, not the program.
+        let before = terminal.bytes_read();
         cx.simulate_keystrokes("backspace");
-        assert_eq!(terminal.bytes_read(), 0);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(terminal.bytes_read(), before);
         // Committing sends the result and ends the composition.
         view.update_in(cx, |view, window, cx| {
             view.replace_text_in_range(None, "日本", window, cx);

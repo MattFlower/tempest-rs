@@ -10,6 +10,7 @@
 
 mod agents;
 mod browser;
+mod chrome;
 mod dialogs;
 mod files;
 mod find;
@@ -30,6 +31,7 @@ use std::time::{Duration, Instant};
 use tempest_core::agents::{AgentCommand, terminal_context_env};
 use tempest_core::attention::Attention;
 
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::{
     AnyElement, Context, CursorStyle, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
@@ -2005,6 +2007,11 @@ impl AppView {
     }
 
     fn split_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_pane_with(default_workspace_tab(Some(PaneTabKind::Shell)), window, cx);
+    }
+
+    /// A new pane beside the one in front, holding a tab.
+    fn split_pane_with(&mut self, tab: PaneTab, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, tree)) = self.current_tree() else {
             return;
         };
@@ -2012,7 +2019,7 @@ impl AppView {
             return;
         };
         let path = path.to_owned();
-        let new_pane = Pane::new(Some(default_workspace_tab(Some(PaneTabKind::Shell))));
+        let new_pane = Pane::new(Some(tab));
         let tree = tree.adding_pane(&new_pane, &anchor);
         self.focused_panes.insert(path.clone(), new_pane.id.clone());
         self.maximized_panes.remove(&path);
@@ -2143,55 +2150,20 @@ impl AppView {
 
     // --- Rendering ---
 
-    /// The sidebar with the bar under it that switches what it and the
-    /// main area show: tempest2's activity bar, as words.
+    /// The sidebar: one of its three lists, and under the workspaces the
+    /// way to add a repository.
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let vcs = self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
-        let run = self.selected.as_ref().is_some_and(|path| self.run_pane_visible(path));
-        let entry = |label: &'static str,
-                     command: &'static str,
-                     on: bool,
-                     cx: &mut Context<Self>| {
-            div()
-                .id(SharedString::from(format!("activity-{command}")))
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_size(px(11.))
-                .text_color(if on { theme::text() } else { theme::overlay() })
-                .when(on, |entry| entry.bg(theme::surface0()))
-                .hover(|style| style.text_color(theme::text()))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.run_command(command, window, cx)),
-                )
-                .child(label)
-        };
-        let mode = self.sidebar_mode;
-        let bar = div()
-            .w(px(260.))
-            .flex_none()
-            .px_2()
-            .py_1()
-            .flex()
-            .items_center()
-            .justify_between()
-            .bg(theme::crust())
-            .border_t_1()
-            .border_r_1()
-            .border_color(theme::surface0())
-            .child(entry("Workspaces", "sidebar.workspaces", mode == SidebarMode::Workspaces, cx))
-            .child(entry("Files", "sidebar.files", mode == SidebarMode::Files, cx))
-            .child(entry("Review", "pr-dashboard", false, cx))
-            .child(entry("VCS", "vcs-view", vcs, cx))
-            .child(entry("Run", "run-pane.toggle", run, cx));
         div()
+            .w(px(260.))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
+            .bg(theme::crust())
             .child(div().flex_1().min_h_0().child(self.render_sidebar_content(cx)))
-            .child(bar)
+            .when(self.sidebar_mode == SidebarMode::Workspaces, |sidebar| {
+                sidebar.child(self.render_sidebar_foot(cx))
+            })
             .into_any_element()
     }
 
@@ -2233,7 +2205,14 @@ impl AppView {
                             cx.notify();
                         })
                     })
-                    .child(if repo.is_expanded { "▾" } else { "▸" })
+                    .child(
+                        gpui_kit::component::Icon::new(if repo.is_expanded {
+                            gpui_kit::assets::IconName::ChevronDown
+                        } else {
+                            gpui_kit::assets::IconName::ChevronRight
+                        })
+                        .with_size(px(12.)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2252,7 +2231,10 @@ impl AppView {
                                 cx.stop_propagation();
                                 this.open_new_workspace(&repo_id, window, cx);
                             }))
-                            .child("+")
+                            .child(
+                                gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Plus)
+                                    .with_size(px(12.)),
+                            )
                     }),
             );
             if !repo.is_expanded {
@@ -2275,7 +2257,7 @@ impl AppView {
             .child(
                 div()
                     .px_4()
-                    .pt_8()
+                    .pt_3()
                     .pb_2()
                     .text_size(px(11.))
                     .text_color(theme::overlay())
@@ -2443,9 +2425,22 @@ impl AppView {
                     .gap_2()
                     .cursor_pointer()
                     .text_size(px(12.))
+                    .relative()
+                    .border_r_1()
+                    .border_color(theme::surface0())
                     .text_color(if selected { theme::text() } else { theme::overlay() })
-                    .when(selected, |tab| tab.bg(theme::terminal_background()))
+                    .when(selected, |tab| {
+                        // The tab in front is lit along its top edge.
+                        tab.bg(theme::terminal_background()).child(
+                            div().absolute().top_0().left_0().right_0().h(px(2.)).bg(theme::blue()),
+                        )
+                    })
                     .hover(|style| style.text_color(theme::text()))
+                    .child(
+                        gpui_kit::component::Icon::new(chrome::tab_icon(tab.kind))
+                            .with_size(px(13.))
+                            .text_color(if selected { theme::subtext() } else { theme::overlay() }),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(&pane_id, &tab_id, window, cx)
                     }))
@@ -2496,7 +2491,10 @@ impl AppView {
                     .child(
                         div()
                             .id(SharedString::from(format!("close-{}", tab.id)))
-                            .px_1()
+                            .size(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .rounded_sm()
                             .text_color(theme::overlay())
                             .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
@@ -2504,7 +2502,10 @@ impl AppView {
                                 cx.stop_propagation();
                                 this.close_tab(&close_pane_id, &close_tab_id, window, cx)
                             }))
-                            .child("×"),
+                            .child(
+                                gpui_kit::component::Icon::new(gpui_kit::assets::IconName::X)
+                                    .with_size(px(11.)),
+                            ),
                     ),
             );
         }
@@ -2512,8 +2513,11 @@ impl AppView {
         tab_bar = tab_bar.child(
             div()
                 .id(SharedString::from(format!("add-{}", pane.id)))
-                .px_2()
+                .size(px(22.))
                 .mx_1()
+                .flex()
+                .items_center()
+                .justify_center()
                 .rounded_sm()
                 .cursor_pointer()
                 .text_color(theme::overlay())
@@ -2522,7 +2526,10 @@ impl AppView {
                     let tab = default_workspace_tab(Some(PaneTabKind::Shell));
                     this.add_tab(&add_pane_id, tab, window, cx)
                 }))
-                .child("+"),
+                .child(
+                    gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Plus)
+                        .with_size(px(13.)),
+                ),
         );
 
         let content: AnyElement = match pane.selected_tab() {
@@ -2696,17 +2703,13 @@ impl Render for AppView {
             deferred(anchored().position(point(left, px(90.))).child(list)).with_priority(1)
         });
 
-        div()
-            .relative()
-            .size_full()
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .flex()
-            .bg(theme::base())
-            .text_color(theme::text())
-            .track_focus(&self.focus)
-            .capture_key_down(cx.listener(Self::on_key))
-            .on_mouse_move(cx.listener(Self::drag_divider))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_divider_drag(cx)))
-            .when(self.sidebar_visible, |root| root.child(self.render_sidebar(cx)))
+            .child(self.render_activity_bar(cx))
+            .when(self.sidebar_visible, |body| body.child(self.render_sidebar(cx)))
             .child(
                 div()
                     .flex_1()
@@ -2715,10 +2718,23 @@ impl Render for AppView {
                     .flex()
                     .flex_col()
                     .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(main))
-                    .children(run_pane)
-                    .children(self.render_footer()),
+                    .children(run_pane),
             )
-            .children(self.session_panel.clone().filter(|_| self.session_panel_visible))
+            .children(self.session_panel.clone().filter(|_| self.session_panel_visible));
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::base())
+            .text_color(theme::text())
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::on_key))
+            .on_mouse_move(cx.listener(Self::drag_divider))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_divider_drag(cx)))
+            .child(self.render_title_bar(cx))
+            .child(body)
+            .child(self.render_status_bar(cx))
             .children(palette)
             .children(find)
             .children(self.render_context_menu(cx))

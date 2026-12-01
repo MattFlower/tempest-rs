@@ -25,3 +25,34 @@ colors! {
     red = 0xeb6f92;
     terminal_background = 0x242424;
 }
+
+/// Give the component library's buttons, menus and tooltips these colours,
+/// so that what it draws sits with what the app draws itself.
+pub fn apply_to_components(cx: &mut gpui_kit::App) {
+    gpui_kit::component::Theme::update(cx, |theme| {
+        let colors = &mut theme.colors;
+        colors.background = base();
+        colors.foreground = text();
+        colors.border = surface0();
+        colors.muted = surface0();
+        colors.muted_foreground = subtext();
+        colors.accent = surface1();
+        colors.accent_foreground = text();
+        colors.popover = surface0();
+        colors.popover_foreground = text();
+        colors.secondary = surface0();
+        colors.secondary_hover = surface1();
+        colors.secondary_active = surface1();
+        colors.secondary_foreground = text();
+        colors.primary = blue();
+        colors.primary_hover = blue().opacity(0.9);
+        colors.primary_active = blue().opacity(0.8);
+        colors.primary_foreground = crust();
+        colors.list_hover = surface1();
+        colors.list_active = surface1();
+        colors.title_bar = crust();
+        colors.title_bar_border = surface0();
+        colors.ring = blue();
+        colors.input = surface1();
+    });
+}

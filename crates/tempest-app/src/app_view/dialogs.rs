@@ -1474,6 +1474,42 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_toolbar_opens_tabs_and_panes(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let panes = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, _| {
+                let (_, tree) = app.current_tree().unwrap();
+                tree.all_panes()
+                    .iter()
+                    .map(|pane| pane.tabs.iter().map(|tab| tab.kind).collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(panes(cx), [[PaneTabKind::Shell]]);
+        // New: a tab in the pane in front. Split: a pane beside it.
+        view.update_in(cx, |app, window, cx| {
+            app.open_tab_of_kind(PaneTabKind::HistoryViewer, false, false, window, cx)
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.open_tab_of_kind(PaneTabKind::KeymapHelp, false, true, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            panes(cx),
+            [vec![PaneTabKind::Shell, PaneTabKind::HistoryViewer], vec![PaneTabKind::KeymapHelp]]
+        );
+        // The frame draws with every part of it showing.
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("run-pane.toggle", window, cx);
+            app.run_command("session-panel.toggle", window, cx);
+            app.run_command("sidebar.files", window, cx);
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| app.run_command("sidebar.attention", window, cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
     fn a_row_of_the_palette_can_be_clicked(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
         view.update_in(cx, |app, window, cx| app.run_command("palette.toggle", window, cx));

@@ -9,6 +9,7 @@
 
 mod ai_context_view;
 mod app_view;
+mod assets;
 mod bench;
 mod browser_view;
 mod code_review_view;
@@ -90,19 +91,21 @@ fn main() {
         return bench::run(bench::Args { mode, background });
     }
 
-    gpui_kit::application().run(|cx: &mut App| {
+    gpui_kit::application().with_assets(assets::AppAssets).run(|cx: &mut App| {
         gpui_kit::init(cx);
         // Tempest is dark until its light theme is ported; without this the
         // component library follows the system and can come up light.
         gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        theme::apply_to_components(cx);
         // Everything but quitting goes through Tempest's own keymap; see AppView::on_key.
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.set_menus(menus());
 
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
+        // The title bar is the app's own: it holds the workspace's toolbar.
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..Default::default()
+            ..gpui_kit::component::TitleBar::window_options()
         };
         let (window, view) = gpui_kit::open_window(options, cx, |window, cx| {
             window.set_window_title("Tempest");

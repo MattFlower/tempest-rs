@@ -17,7 +17,9 @@ use super::dialogs::Dialog;
 use crate::palette::{FileList, ScriptChoice};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
-use crate::vcs_view::button;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Icon, Sizable};
 
 /// The height of the Run pane until its top edge is dragged: tempest2's default.
 const HEIGHT: f32 = 280.;
@@ -354,34 +356,54 @@ impl AppView {
         let running = |tab: &RunTab| tab.view.read(cx).exit_code().is_none();
         let path = workspace.to_owned();
 
-        let mut toolbar =
-            div()
-                .h(px(28.))
-                .flex_none()
-                .px_2()
-                .flex()
-                .items_center()
-                .gap_1()
-                .border_b_1()
-                .border_color(theme::surface0())
-                .child(div().mr_2().text_size(px(12.)).text_color(theme::subtext()).child("Run"))
-                .child(button("run-new", "Run Script…").on_click(
-                    cx.listener(|this, _, window, cx| this.open_script_palette(window, cx)),
-                ));
+        let tool = |id: &'static str, icon: IconName, tip: &'static str| {
+            Button::new(id).ghost().xsmall().icon(icon).tooltip(tip)
+        };
+        let mut toolbar = div()
+            .h(px(30.))
+            .flex_none()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .border_b_1()
+            .border_color(theme::surface0())
+            .child(
+                div()
+                    .mr_1()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(11.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(theme::subtext())
+                    .child(Icon::new(IconName::Terminal).with_size(px(13.)))
+                    .child("RUN"),
+            )
+            .child(
+                Button::new("run-new")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Play).text_color(theme::green()))
+                    .label("Run Script…")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_script_palette(window, cx)),
+                    ),
+            );
         if let Some(tab) = active {
             let (workspace, id) = (path.clone(), tab.id.clone());
-            toolbar = toolbar.child(button("run-restart", "Restart").on_click(
+            toolbar = toolbar.child(tool("run-restart", IconName::RotateCw, "Restart").on_click(
                 cx.listener(move |this, _, _, cx| this.restart_run_tab(&workspace, &id, cx)),
             ));
             if running(tab) {
                 let (workspace, id) = (path.clone(), tab.id.clone());
-                toolbar = toolbar.child(button("run-stop", "Stop").on_click(
+                toolbar = toolbar.child(tool("run-stop", IconName::Square, "Stop").on_click(
                     cx.listener(move |this, _, _, cx| this.stop_run_tab(&workspace, &id, cx)),
                 ));
             }
         }
         let toolbar = toolbar.child(div().flex_1()).child(
-            button("run-hide", "Hide")
+            tool("run-hide", IconName::ChevronDown, "Hide Run Pane")
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_run_pane(cx))),
         );
 
@@ -534,63 +556,6 @@ impl AppView {
             }
         })
         .detach();
-    }
-
-    /// The footer: usage today across every agent, and Claude's in the
-    /// workspace in front. Absent until there is something to show.
-    pub(super) fn render_footer(&self) -> Option<AnyElement> {
-        let shown = self.usage.as_ref()?;
-        let today = shown.data.daily_totals?;
-        let project = self
-            .selected
-            .as_ref()
-            .and_then(|path| shown.data.project_breakdowns.get(&usage::project_slug(path)));
-        let stale = shown.is_stale;
-        let pill = |label: &'static str, tokens: &usage::UsageTokens| {
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .when(stale, |pill| pill.opacity(0.6))
-                .child(div().text_size(px(10.)).text_color(theme::overlay()).child(label))
-                .child(usage::format_cost(tokens.total_cost))
-                .child(
-                    div()
-                        .text_color(theme::overlay())
-                        .child(format!("{} tokens", usage::format_tokens(tokens.total_tokens))),
-                )
-        };
-        // The agents behind today's figure, dearest first.
-        let agents = usage::sort_agent_breakdowns(&shown.data.agent_breakdowns);
-        let shares = (agents.len() > 1).then(|| {
-            agents
-                .iter()
-                .map(|(name, tokens)| format!("{name} {}", usage::format_cost(tokens.total_cost)))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        });
-        Some(
-            div()
-                .h(px(24.))
-                .w_full()
-                .flex_none()
-                .px_3()
-                .flex()
-                .items_center()
-                .gap_4()
-                .border_t_1()
-                .border_color(theme::surface0())
-                .text_size(px(11.))
-                .text_color(theme::subtext())
-                .child(div().flex_1())
-                .children(
-                    shares
-                        .map(|shares| div().truncate().text_color(theme::overlay()).child(shares)),
-                )
-                .child(pill("TODAY", &today))
-                .children(project.map(|project| pill("PROJECT", project)))
-                .into_any_element(),
-        )
     }
 }
 

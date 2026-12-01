@@ -16,6 +16,9 @@ use tempest_core::types::VcsType;
 use tempest_core::vcs::git_changes::{ChangeType, GitChanges};
 use tempest_core::vcs::jj_changes::JjChanges;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, Sizable as _};
+
 use super::AppView;
 use crate::theme;
 
@@ -348,9 +351,9 @@ impl AppView {
         for entry in entries {
             let expanded = entry.is_directory && tree.expanded.contains(&entry.full_path);
             let marker = match (entry.is_directory, expanded) {
-                (true, true) => "▾",
-                (true, false) => "▸",
-                (false, _) => "",
+                (true, true) => Some(IconName::ChevronDown),
+                (true, false) => Some(IconName::ChevronRight),
+                (false, _) => None,
             };
             let (click_workspace, clicked) = (workspace.to_owned(), entry.clone());
             let menu_entry = entry.clone();
@@ -393,7 +396,22 @@ impl AppView {
                             cx.notify();
                         }),
                     )
-                    .child(div().w(px(10.)).flex_none().text_color(theme::overlay()).child(marker))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .flex_none()
+                            .text_color(theme::overlay())
+                            .children(marker.map(|icon| Icon::new(icon).with_size(px(12.)))),
+                    )
+                    .child(
+                        Icon::new(if entry.is_directory {
+                            if expanded { IconName::FolderOpen } else { IconName::Folder }
+                        } else {
+                            IconName::File
+                        })
+                        .with_size(px(13.))
+                        .text_color(theme::overlay()),
+                    )
                     .child(div().flex_1().truncate().child(entry.name.clone()))
                     .children(tree.badges.get(&entry.full_path).map(|badge| {
                         let colour = match badge {
@@ -447,24 +465,12 @@ impl AppView {
             .child(
                 div()
                     .px_4()
-                    .pt_8()
+                    .pt_3()
                     .pb_2()
                     .flex()
                     .items_center()
                     .text_size(px(11.))
-                    .child(div().flex_1().truncate().text_color(theme::overlay()).child(title))
-                    .child(
-                        div()
-                            .id("files-back")
-                            .cursor_pointer()
-                            .text_color(theme::subtext())
-                            .hover(|style| style.text_color(theme::text()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar_mode = super::SidebarMode::Workspaces;
-                                cx.notify();
-                            }))
-                            .child("Workspaces"),
-                    ),
+                    .child(div().flex_1().truncate().text_color(theme::overlay()).child(title)),
             )
             .child(
                 div()

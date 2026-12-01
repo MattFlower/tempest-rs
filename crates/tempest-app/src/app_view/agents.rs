@@ -466,7 +466,7 @@ impl AppView {
             .child(
                 div()
                     .px_4()
-                    .pt_8()
+                    .pt_3()
                     .pb_2()
                     .flex()
                     .items_center()
@@ -476,13 +476,7 @@ impl AppView {
                     .child(
                         link("attention-silence", if silenced { "Unsilence" } else { "Silence" })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_silence(cx))),
-                    )
-                    .child(link("attention-back", "Workspaces").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.sidebar_mode = super::SidebarMode::Workspaces;
-                            cx.notify();
-                        },
-                    ))),
+                    ),
             )
             .child(list)
     }

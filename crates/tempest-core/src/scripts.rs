@@ -5,7 +5,7 @@
 //! them: what is found is what is written down.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -251,6 +251,44 @@ pub fn launch(
     Some(Launch { command, cwd: workspace_path.to_owned(), env })
 }
 
+/// What a script file made here starts as.
+pub const NEW_SCRIPT_FILE: &str = "#!/bin/zsh\n\n";
+
+/// A script file's path as it is kept (`scriptPath`, as tempest2 keeps
+/// it): what was typed, with a leading `~` made the home directory. The
+/// path is handed to zsh as an argument, where `~` would not be
+/// expanded.
+pub fn kept_script_path(typed: &str, home: &Path) -> String {
+    let typed = typed.trim();
+    let home = home.to_string_lossy();
+    match typed.strip_prefix('~') {
+        Some("") => home.into_owned(),
+        Some(rest) if rest.starts_with('/') => format!("{}{rest}", home.trim_end_matches('/')),
+        _ => typed.to_owned(),
+    }
+}
+
+/// Where a script's file is: as given when the path is absolute,
+/// otherwise in the workspace, which is where the script is run from.
+pub fn script_file(script_path: &str, workspace_path: &str) -> PathBuf {
+    let path = Path::new(script_path);
+    if path.is_absolute() { path.to_owned() } else { Path::new(workspace_path).join(path) }
+}
+
+/// Make a script's file, with the directories above it, if it is not
+/// there yet. One that exists is left exactly as it is. Blocks.
+pub fn ensure_script_file(file: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(file) {
+        Ok(mut made) => made.write_all(NEW_SCRIPT_FILE.as_bytes()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +445,32 @@ mod tests {
         assert_eq!(file.command, ["/bin/zsh", "-l", "/ws/app/run.sh"]);
         assert_eq!(launch("/ws/app", "x", &[], None, None, &BTreeMap::new()), None);
         assert_eq!(launch("/ws/app", "x", &[], Some(""), Some(""), &BTreeMap::new()), None);
+    }
+
+    #[test]
+    fn a_script_file_is_found_and_made_where_its_path_says() {
+        let home = Path::new("/Users/me");
+        assert_eq!(kept_script_path(" ~/bin/run.sh ", home), "/Users/me/bin/run.sh");
+        assert_eq!(kept_script_path("~", home), "/Users/me");
+        assert_eq!(kept_script_path("/opt/run.sh", home), "/opt/run.sh");
+        assert_eq!(kept_script_path("scripts/run.sh", home), "scripts/run.sh");
+        // Another user's home is not ours to guess.
+        assert_eq!(kept_script_path("~other/run.sh", home), "~other/run.sh");
+
+        assert_eq!(script_file("/opt/run.sh", "/ws/app"), Path::new("/opt/run.sh"));
+        assert_eq!(script_file("scripts/run.sh", "/ws/app"), Path::new("/ws/app/scripts/run.sh"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scripts/deploy.sh");
+        ensure_script_file(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), NEW_SCRIPT_FILE);
+        // One that is there is not written over.
+        std::fs::write(&file, "echo mine\n").unwrap();
+        ensure_script_file(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "echo mine\n");
+        // And the launch runs the file as tempest2 does.
+        let path = file.to_string_lossy();
+        let launched = launch("/ws/app", "x", &[], Some(""), Some(&path), &BTreeMap::new());
+        assert_eq!(launched.unwrap().command, ["/bin/zsh", "-l", path.as_ref()]);
     }
 }

@@ -37,6 +37,9 @@ pub(super) enum Dialog {
         /// A custom script to add: its name and what it runs.
         script_name: Entity<InputState>,
         script_command: Entity<InputState>,
+        /// Or the file it is kept in, when `script_from_file`.
+        script_file: Entity<InputState>,
+        script_from_file: bool,
         /// What the script asks for when it is run: `NAME` or
         /// `NAME=What to call it`, with commas between.
         script_parameters: Entity<InputState>,
@@ -99,6 +102,9 @@ pub(super) struct DialogState {
     pub dialog: Dialog,
     pub error: Option<String>,
     pub busy: bool,
+    /// A script's file to open in the editor once the repository's
+    /// settings are saved.
+    pub then_edit: Option<String>,
 }
 
 /// The menu shown by right-clicking a workspace.
@@ -133,9 +139,16 @@ impl AppView {
                 self.submit_on_enter(path, window, cx);
                 Some(url.clone())
             }
-            Dialog::RepoSettings { script_name, script_command, script_parameters, .. } => {
+            Dialog::RepoSettings {
+                script_name,
+                script_command,
+                script_file,
+                script_parameters,
+                ..
+            } => {
                 self.submit_on_enter(script_name, window, cx);
                 self.submit_on_enter(script_command, window, cx);
+                self.submit_on_enter(script_file, window, cx);
                 self.submit_on_enter(script_parameters, window, cx);
                 None
             }
@@ -159,7 +172,7 @@ impl AppView {
             None => self.focus.focus(window, cx),
         }
         self.context_menu = None;
-        self.dialog = Some(DialogState { dialog, error: None, busy: false });
+        self.dialog = Some(DialogState { dialog, error: None, busy: false, then_edit: None });
         cx.notify();
     }
 
@@ -334,30 +347,48 @@ impl AppView {
                 archive,
                 script_name,
                 script_command,
+                script_file,
+                script_from_file,
                 script_parameters,
                 ..
             } => {
+                // Asked for by a script's Edit; not kept if this fails.
+                let then_edit = state.then_edit.take();
                 let mut settings = (**draft).clone();
                 settings.prepare_script = prepare.read(cx).value().to_string();
                 settings.archive_script = archive.read(cx).value().to_string();
                 let name = script_name.read(cx).value().trim().to_owned();
-                let command = script_command.read(cx).value().trim().to_owned();
+                // What the script runs: a command, or the file it is kept
+                // in, written down as tempest2 does (`scriptPath`, and an
+                // empty `script`).
+                let from_file = *script_from_file;
+                let runs = if from_file {
+                    tempest_core::scripts::kept_script_path(
+                        &script_file.read(cx).value(),
+                        &tempest_core::config::home_dir(),
+                    )
+                } else {
+                    script_command.read(cx).value().trim().to_owned()
+                };
                 let parameters = match parse_parameters(&script_parameters.read(cx).value()) {
                     Ok(parameters) => parameters,
                     Err(error) => return self.fail_dialog(&error, cx),
                 };
-                match (name.is_empty(), command.is_empty()) {
+                match (name.is_empty(), runs.is_empty()) {
                     (true, true) => {}
                     (false, false) => {
                         settings.custom_scripts.get_or_insert_with(Vec::new).push(CustomScript {
                             id: format!("script-{}", tempest_core::time::now_ms()),
                             name,
-                            script: command,
-                            script_path: None,
+                            script: if from_file { String::new() } else { runs.clone() },
+                            script_path: from_file.then_some(runs),
                             parameters: (!parameters.is_empty()).then_some(parameters),
                             show_output: None,
                             run_mode: None,
                         })
+                    }
+                    _ if from_file => {
+                        return self.fail_dialog("A script needs both a name and a file", cx);
                     }
                     _ => return self.fail_dialog("A script needs both a name and a command", cx),
                 }
@@ -374,10 +405,13 @@ impl AppView {
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| match saved {
                         Ok(()) => {
-                            this.repo_settings.insert(path, kept);
+                            this.repo_settings.insert(path.clone(), kept);
                             // The toolbar's menu of scripts follows.
                             this.refresh_scripts(cx);
-                            this.close_dialog(window, cx)
+                            this.close_dialog(window, cx);
+                            if let Some(script_path) = then_edit {
+                                this.edit_script_file(&path, script_path, window, cx);
+                            }
                         }
                         Err(error) => this.fail_dialog(error.to_string(), cx),
                     });
@@ -730,6 +764,8 @@ impl AppView {
                 archive,
                 script_name,
                 script_command,
+                script_file,
+                script_from_file,
                 script_parameters,
                 declared,
             } => {
@@ -830,6 +866,30 @@ impl AppView {
                                         script.script_path.clone().unwrap_or(script.script.clone()),
                                     ),
                             )
+                            // A script kept in a file is edited there, in a tab.
+                            .children(script.script_path.clone().map(|script_path| {
+                                div()
+                                    .id(SharedString::from(format!("repo-script-edit-{index}")))
+                                    .debug_selector(move || format!("repo-script-edit-{index}"))
+                                    .flex_none()
+                                    .cursor_pointer()
+                                    .text_color(theme::blue())
+                                    .tooltip(|window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(
+                                            "Save, and open the file in the editor",
+                                        )
+                                        .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(state) =
+                                            this.dialog.as_mut().filter(|state| !state.busy)
+                                        {
+                                            state.then_edit = Some(script_path.clone());
+                                        }
+                                        this.submit_dialog(window, cx);
+                                    }))
+                                    .child("Edit")
+                            }))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("repo-script-remove-{index}")))
@@ -852,14 +912,60 @@ impl AppView {
                             ),
                     );
                 }
+                // A new script runs a command, or a file.
+                let from_file = *script_from_file;
+                let kind =
+                    |id: &'static str, text: &'static str, file: bool, cx: &mut Context<Self>| {
+                        crate::vcs_view::button(id, text)
+                            .debug_selector(move || id.to_owned())
+                            .when(file == from_file, |button| {
+                                button.bg(theme::surface1()).text_color(theme::text())
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(DialogState {
+                                    dialog: Dialog::RepoSettings { script_from_file, .. },
+                                    ..
+                                }) = &mut this.dialog
+                                {
+                                    *script_from_file = file;
+                                    cx.notify();
+                                }
+                            }))
+                    };
+                let runs = if from_file {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(field(script_file)))
+                        .child(crate::vcs_view::button("repo-script-browse", "Browse…").on_click(
+                            cx.listener({
+                                let script_file = script_file.clone();
+                                move |this, _, window, cx| {
+                                    this.browse_for_file(script_file.clone(), window, cx)
+                                }
+                            }),
+                        ))
+                } else {
+                    div().flex_1().child(field(script_command))
+                };
                 let body = body
-                    .child(label("Add a script"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().flex_1().child(label("Add a script")))
+                            .child(kind("repo-script-command", "Command", false, cx))
+                            .child(kind("repo-script-file", "File", true, cx)),
+                    )
                     .child(
                         div()
                             .flex()
                             .gap_2()
                             .child(div().w(px(120.)).flex_none().child(field(script_name)))
-                            .child(div().flex_1().child(field(script_command))),
+                            .child(runs),
                     )
                     .child(field(script_parameters))
                     .child(label("Language servers"))
@@ -1240,6 +1346,9 @@ impl AppView {
         let archive = area(&draft.archive_script, "e.g. docker compose down", window, cx);
         let script_name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         let script_command = cx.new(|cx| InputState::new(window, cx).placeholder("Command"));
+        let script_file = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("/path/to/script.sh, or one in the workspace")
+        });
         let script_parameters = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Asks for (optional): TICKET, BRANCH_NAME=Branch name")
@@ -1252,6 +1361,8 @@ impl AppView {
                 archive,
                 script_name,
                 script_command,
+                script_file,
+                script_from_file: false,
                 script_parameters,
                 declared: Vec::new(),
             },
@@ -1314,6 +1425,74 @@ impl AppView {
             };
             let _ = input.update_in(cx, |input, window, cx| {
                 input.set_value(path.to_string_lossy().into_owned(), window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Let the user pick a file in the system's own panel, and put its
+    /// path in an input.
+    fn browse_for_file(
+        &mut self,
+        input: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = input.update_in(cx, |input, window, cx| {
+                input.set_value(path.to_string_lossy().into_owned(), window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Open a custom script's file in an editor tab, making it first if
+    /// it is not there yet. A path that is not absolute is in the
+    /// workspace, where the script is run from.
+    pub(super) fn edit_script_file(
+        &mut self,
+        repo_path: &str,
+        script_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The workspace in front, if it is one of this repository's.
+        let workspace = self
+            .selected
+            .as_ref()
+            .filter(|selected| {
+                self.workspaces.values().flatten().any(|workspace| {
+                    &workspace.path == *selected && workspace.repo_path == repo_path
+                })
+            })
+            .cloned()
+            .unwrap_or_else(|| repo_path.to_owned());
+        let file = tempest_core::scripts::script_file(&script_path, &workspace);
+        cx.spawn_in(window, async move |this, cx| {
+            let made = {
+                let file = file.clone();
+                cx.background_executor()
+                    .spawn(async move { tempest_core::scripts::ensure_script_file(&file) })
+                    .await
+            };
+            let _ = this.update_in(cx, |this, window, cx| match made {
+                Ok(()) => this.open_file(&file.to_string_lossy(), None, None, window, cx),
+                Err(error) => {
+                    this.notice = Some(format!("Could not make {}: {error}", file.display()));
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -2057,6 +2236,99 @@ mod tests {
             view.read_with(cx, |app, _| app.dialog.is_none())
         });
         assert_eq!(offered(cx), ["package.json/dev"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_script_can_be_kept_in_a_file_and_edited_in_a_tab(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        // One as tempest2 writes it: a file in the workspace, by a relative path.
+        let from_tempest2: RepoSettings = serde_json::from_value(serde_json::json!({
+            "prepareScript": "", "archiveScript": "",
+            "customScripts": [{ "id": "a", "name": "deploy", "script": "", "scriptPath": "scripts/deploy.sh" }],
+        }))
+        .unwrap();
+        view.update(cx, |app, _| app.repo_settings.insert(repo.path.clone(), from_tempest2));
+        std::fs::create_dir_all(scratch.repo.join("scripts")).unwrap();
+        std::fs::write(scratch.repo.join("scripts/deploy.sh"), "echo deploying\n").unwrap();
+
+        // Add another, kept in a file that is not there yet.
+        let lint = scratch.config.join("lint.sh");
+        view.update_in(cx, |app, window, cx| app.open_repo_settings(repo.clone(), window, cx));
+        cx.run_until_parked();
+        let choose = cx.debug_bounds("repo-script-file").expect("the kinds are drawn").center();
+        cx.simulate_click(choose, gpui_kit::Modifiers::default());
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState {
+                dialog:
+                    Dialog::RepoSettings { draft, script_name, script_file, script_from_file, .. },
+                ..
+            }) = &mut app.dialog
+            else {
+                panic!("the dialog is not open");
+            };
+            assert!(*script_from_file);
+            let kept: Vec<_> = draft.custom_scripts.iter().flatten().collect();
+            assert_eq!(kept[0].script_path.as_deref(), Some("scripts/deploy.sh"));
+            script_name.update(cx, |input, cx| input.set_value("lint", window, cx));
+            let script_file = script_file.clone();
+            // A name without a file is refused.
+            app.submit_dialog(window, cx);
+            assert_eq!(
+                app.dialog.as_ref().unwrap().error.as_deref(),
+                Some("A script needs both a name and a file")
+            );
+            let path = lint.to_string_lossy().into_owned();
+            script_file.update(cx, |input, cx| input.set_value(path, window, cx));
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the settings are saved", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        // On disk as tempest2 keeps it: `scriptPath`, and no inline text.
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(scratch.config.join("repo-settings.json")).unwrap(),
+        )
+        .unwrap();
+        let scripts = saved[&repo.path]["customScripts"].as_array().unwrap();
+        assert_eq!(scripts.len(), 2);
+        assert_eq!(scripts[0]["scriptPath"], "scripts/deploy.sh");
+        assert_eq!(scripts[1]["name"], "lint");
+        assert_eq!(scripts[1]["script"], "");
+        assert_eq!(scripts[1]["scriptPath"], lint.to_string_lossy().as_ref());
+        assert!(!lint.exists(), "nothing is made until it is edited");
+
+        // Edit saves, makes the file that is missing, and opens it in a tab.
+        let open_files = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, _| {
+                let (_, tree) = app.current_tree().unwrap();
+                tree.all_panes()
+                    .iter()
+                    .flat_map(|pane| &pane.tabs)
+                    .filter_map(|tab| tab.editor_file_path.clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+        for (index, file) in [(1, lint.clone()), (0, scratch.repo.join("scripts/deploy.sh"))] {
+            view.update_in(cx, |app, window, cx| app.open_repo_settings(repo.clone(), window, cx));
+            cx.run_until_parked();
+            let edit = cx
+                .debug_bounds(Box::leak(format!("repo-script-edit-{index}").into_boxed_str()))
+                .expect("a script in a file can be edited")
+                .center();
+            cx.simulate_click(edit, gpui_kit::Modifiers::default());
+            let wanted = file.to_string_lossy().into_owned();
+            eventually(cx, "the script's file is open in a tab", |cx| {
+                open_files(cx).contains(&wanted)
+            });
+            view.read_with(cx, |app, _| assert!(app.dialog.is_none()));
+        }
+        assert_eq!(std::fs::read_to_string(&lint).unwrap(), tempest_core::scripts::NEW_SCRIPT_FILE);
+        // The one that was there is as it was.
+        assert_eq!(
+            std::fs::read_to_string(scratch.repo.join("scripts/deploy.sh")).unwrap(),
+            "echo deploying\n"
+        );
     }
 
     #[gpui_kit::test]

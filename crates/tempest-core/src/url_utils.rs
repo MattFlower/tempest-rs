@@ -71,7 +71,12 @@ pub fn repo_name_from_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
     let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
     let name = trimmed.rsplit(['/', ':']).next().unwrap_or_default();
-    if name.is_empty() { "repo".to_owned() } else { name.to_owned() }
+    // A name for a folder: never one that means "here" or "up".
+    if name.is_empty() || name == "." || name == ".." || name.starts_with('-') {
+        "repo".to_owned()
+    } else {
+        name.to_owned()
+    }
 }
 
 /// Text with its `%XX` escapes turned back into the bytes they stand
@@ -125,6 +130,8 @@ mod tests {
         assert_eq!(repo_name_from_url("https://example.com/owner/app/"), "app");
         assert_eq!(repo_name_from_url("host:app"), "app");
         assert_eq!(repo_name_from_url(""), "repo");
+        assert_eq!(repo_name_from_url("https://example.com/owner/.."), "repo");
+        assert_eq!(repo_name_from_url("host:."), "repo");
     }
 
     #[test]

@@ -299,27 +299,49 @@ impl WorkspaceManager {
             Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
             _ => PathBuf::from(local_path),
         };
+        // One place, said in full: a relative path would be one thing to
+        // us and another to the tool, and a `..` in it could name a
+        // directory that is already someone's.
+        let plain = target.is_absolute()
+            && target.components().all(|part| {
+                matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_))
+            })
+            && target.file_name().is_some();
+        if !plain {
+            return Err(VcsError::new(format!(
+                "Give the whole path of a new folder, without “..”: {}",
+                target.display()
+            )));
+        }
+        if url.trim().is_empty() || url.starts_with('-') {
+            return Err(VcsError::new("That is not a repository's address"));
+        }
         if target.exists() {
             return Err(VcsError::new(format!("Path already exists: {}", target.display())));
         }
         let parent = target.parent().unwrap_or(Path::new("/"));
         std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
 
-        let target_str = target.to_string_lossy().into_owned();
+        // Cloned beside where it is to go, under a name of our own, and
+        // moved there when it is whole. A clone that fails leaves nothing
+        // of ours behind, and nothing that was there is ever removed.
+        let staging =
+            parent.join(format!(".tempest-clone-{}-{}", std::process::id(), crate::time::now_ms()));
+        let staging_str = staging.to_string_lossy().into_owned();
         let (tool, args): (Tool, Vec<&str>) = match vcs_type {
             VcsType::Jj => {
                 let flag = if colocate { "--colocate" } else { "--no-colocate" };
                 let tool = Tool::new("jj", self.config.jj_path.clone(), self.resolver.clone());
-                (tool, vec!["git", "clone", flag, url, &target_str])
+                (tool, vec!["git", "clone", flag, "--", url, &staging_str])
             }
             VcsType::Git => {
                 let tool = Tool::new("git", self.config.git_path.clone(), self.resolver.clone());
-                (tool, vec!["clone", url, &target_str])
+                (tool, vec!["clone", "--", url, &staging_str])
             }
         };
         let output = tool.output(&args, parent)?;
         if output.code != 0 {
-            let _ = std::fs::remove_dir_all(&target);
+            let _ = std::fs::remove_dir_all(&staging);
             let detail = if output.stderr.is_empty() { output.stdout } else { output.stderr };
             return Err(VcsError::new(format!(
                 "Clone failed (exit {}):\n{}",
@@ -327,6 +349,16 @@ impl WorkspaceManager {
                 detail.trim()
             )));
         }
+        // Not over anything that has appeared there meanwhile.
+        if target.exists() {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(VcsError::new(format!("Path already exists: {}", target.display())));
+        }
+        if let Err(error) = std::fs::rename(&staging, &target) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(VcsError::new(format!("Could not put the clone in place: {error}")));
+        }
+        let target_str = target.to_string_lossy().into_owned();
         self.add_repo(&target_str)
     }
 
@@ -894,6 +926,26 @@ mod tests {
             manager.clone_repo(VcsType::Git, "/no/such/repo", missing.to_str().unwrap(), false);
         assert!(failed.unwrap_err().0.starts_with("Clone failed (exit "));
         assert!(!missing.exists());
+        // Nothing of ours is left beside it either.
+        let leftovers = std::fs::read_dir(missing.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tempest-clone-"))
+            .count();
+        assert_eq!(leftovers, 0);
+        // A place said in part, or by way of `..`, is refused before
+        // anything is made or removed: what is there stays.
+        let kept = missing.parent().unwrap().join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("file"), "mine").unwrap();
+        for place in ["relative/copy".to_owned(), format!("{}/x/..", kept.display())] {
+            let refused = manager.clone_repo(VcsType::Git, "/no/such/repo", &place, false);
+            assert!(refused.unwrap_err().0.starts_with("Give the whole path"), "{place}");
+        }
+        let refused =
+            manager.clone_repo(VcsType::Git, "--upload-pack=x", missing.to_str().unwrap(), false);
+        assert_eq!(refused.unwrap_err().0, "That is not a repository's address");
+        assert_eq!(std::fs::read_to_string(kept.join("file")).unwrap(), "mine");
 
         sh(&target, "git remote set-url origin git@github.com:Owner/App.git");
         assert_eq!(manager.remote_repos(&repo.path), ["Owner/App"]);

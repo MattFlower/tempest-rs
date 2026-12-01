@@ -748,7 +748,14 @@ impl CodeReviewView {
                 if detail.body.trim().is_empty() {
                     div().text_size(px(12.)).text_color(theme::overlay()).child("No description")
                 } else {
-                    div().text_size(px(12.)).child(detail.body.trim().to_owned())
+                    // Written in markdown, and read as it.
+                    div().text_size(px(13.)).child(
+                        gpui_kit::component::text::TextView::markdown(
+                            "review-description",
+                            detail.body.trim().to_owned(),
+                        )
+                        .selectable(true),
+                    )
                 },
             ),
         );

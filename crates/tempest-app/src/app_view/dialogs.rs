@@ -1209,3 +1209,64 @@ impl AppView {
         .detach();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{app_on_repo, eventually, git};
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn settings_are_saved_and_a_repository_is_refreshed_and_removed(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+
+        // Settings: edited in a copy, written on Save.
+        view.update_in(cx, |app, window, cx| app.run_command("open-settings", window, cx));
+        view.update_in(cx, |app, _, cx| {
+            edit_settings(app, cx, |config| {
+                config.editor = Some("nvim".to_owned());
+                config.lsp_disabled = Some(true);
+            });
+            assert_eq!(app.config.editor.as_deref(), Some("monaco"));
+        });
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "the settings are saved", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.is_none() && app.config.lsp_disabled == Some(true)
+            })
+        });
+        let saved = std::fs::read_to_string(scratch.config.join("config.json")).unwrap();
+        assert!(
+            saved.contains(r#""editor": "nvim""#) && saved.contains(r#""lspDisabled": true"#),
+            "{saved}"
+        );
+        // What the dialog does not show is kept.
+        assert!(saved.contains(r#""defaultPaneKind": "shell""#), "{saved}");
+
+        // A worktree made outside Tempest appears on Refresh Workspaces.
+        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let other = scratch.repo.parent().unwrap().join("other");
+        git(&scratch.repo, &["worktree", "add", "-q", "-b", "other", &other.to_string_lossy()]);
+        view.read_with(cx, |app, _| assert_eq!(app.workspaces[&repo.id].len(), 1));
+        view.update_in(cx, |app, _, cx| app.refresh_repo_workspaces(repo.id.clone(), cx));
+        eventually(cx, "the worktree is listed", |cx| {
+            view.read_with(cx, |app, _| app.workspaces[&repo.id].len() == 2)
+        });
+
+        // Removing asks first, and leaves the files alone.
+        view.update_in(cx, |app, window, cx| app.remove_repository(repo.clone(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| assert_eq!(app.repos.len(), 1));
+        view.update_in(cx, |app, window, cx| app.remove_repository(repo.clone(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Remove");
+        eventually(cx, "the repository is gone", |cx| {
+            view.read_with(cx, |app, _| app.repos.is_empty() && app.selected.is_none())
+        });
+        assert!(scratch.repo.join("notes.txt").exists());
+        let listed = std::fs::read_to_string(scratch.config.join("repos.json")).unwrap();
+        assert!(!listed.contains("repo"), "{listed}");
+    }
+}

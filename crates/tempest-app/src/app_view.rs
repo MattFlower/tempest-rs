@@ -16,6 +16,8 @@ mod find;
 mod history;
 mod pr;
 mod run;
+#[cfg(test)]
+mod test_support;
 mod vcs;
 
 use std::cell::RefCell;

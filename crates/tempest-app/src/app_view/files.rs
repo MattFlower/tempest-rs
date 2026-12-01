@@ -556,3 +556,74 @@ impl AppView {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{app_on_repo, eventually};
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use tempest_core::types::PaneTabKind;
+
+    #[gpui_kit::test]
+    fn the_tree_marks_changes_makes_files_and_reverts(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let (root, notes) = (scratch.workspace.clone(), format!("{}/notes.txt", scratch.workspace));
+        std::fs::write(&notes, "one\nTWO\n").unwrap();
+        std::fs::write(scratch.repo.join("extra.txt"), "new\n").unwrap();
+
+        view.update_in(cx, |app, window, cx| app.run_command("sidebar.files", window, cx));
+        let badge = |file: &str, cx: &mut gpui_kit::VisualTestContext| {
+            let path = format!("{root}/{file}");
+            view.read_with(cx, |app, _| app.file_trees[&root].badges.get(&path).copied())
+        };
+        eventually(cx, "the changes are marked", |cx| {
+            badge("notes.txt", cx) == Some('M') && badge("extra.txt", cx) == Some('U')
+        });
+        let entry = |name: &str, cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, _| {
+                let listed = app.file_trees[&root].children[&root].as_ref().unwrap();
+                listed.iter().find(|entry| entry.name == name).cloned().unwrap()
+            })
+        };
+
+        // New File beside a file: named in a dialog, made, and opened.
+        let beside = entry("notes.txt", cx);
+        view.update_in(cx, |app, window, cx| app.open_new_entry(&beside, false, window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("made.txt");
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the new file is open", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.is_none()
+                    && app.current_pane().and_then(|pane| pane.selected_tab()).is_some_and(|tab| {
+                        tab.kind == PaneTabKind::Editor
+                            && tab.editor_file_path.as_deref() == Some(&format!("{root}/made.txt"))
+                    })
+            })
+        });
+        assert!(scratch.repo.join("made.txt").exists());
+        eventually(cx, "the new file is marked", |cx| badge("made.txt", cx) == Some('U'));
+
+        // A name that is taken is refused, and the dialog stays.
+        view.update_in(cx, |app, window, cx| app.open_new_entry(&beside, false, window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("made.txt");
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the dialog says why", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.as_ref().is_some_and(|state| state.error.is_some())
+            })
+        });
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+
+        // Revert puts a changed file back, once agreed to.
+        view.update_in(cx, |app, window, cx| app.revert_entry(beside.clone(), window, cx));
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Revert");
+        eventually(cx, "the file is as committed", |cx| {
+            std::fs::read_to_string(&notes).unwrap() == "one\ntwo\n"
+                && badge("notes.txt", cx).is_none()
+        });
+    }
+}

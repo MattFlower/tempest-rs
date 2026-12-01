@@ -566,28 +566,9 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{app_on_repo, eventually};
     use super::*;
     use gpui_kit::{TestAppContext, VisualTestContext};
-    use std::time::{Duration, Instant};
-    use tempest_core::config::{PathResolver, Paths};
-    use tempest_core::workspace::WorkspaceManager;
-
-    /// Wait for something that background work brings about.
-    fn eventually(
-        cx: &mut VisualTestContext,
-        what: &str,
-        mut done: impl FnMut(&mut VisualTestContext) -> bool,
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            cx.run_until_parked();
-            if done(cx) {
-                return;
-            }
-            assert!(Instant::now() < deadline, "never happened: {what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
 
     fn output(view: &Entity<AppView>, workspace: &str, cx: &mut VisualTestContext) -> String {
         view.read_with(cx, |app, cx| {
@@ -600,38 +581,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_script_runs_in_the_run_pane_and_can_be_run_again(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.executor().allow_parking();
-        let dir = tempfile::tempdir().unwrap();
-        let (config, repo) = (dir.path().join("config"), dir.path().join("repo"));
-        std::fs::create_dir_all(&config).unwrap();
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = std::process::Command::new("git")
-            .args(["init", "-q", "-b", "main"])
-            .current_dir(&repo)
-            .status()
-            .unwrap();
-        assert!(git.success());
-        std::fs::write(
-            config.join("config.json"),
-            r#"{"workspaceRoot":"/tmp","defaultPaneKind":"history-viewer"}"#,
-        )
-        .unwrap();
-        let paths = Paths::new(&config);
-        let workspace = {
-            let mut manager =
-                WorkspaceManager::load(paths.clone(), PathResolver::default(), &|_| false);
-            let added = manager.add_repo(&repo.to_string_lossy()).unwrap();
-            manager.workspaces(&added.id)[0].path.clone()
-        };
-
-        let (view, cx) =
-            cx.add_window_view(|window, cx| AppView::with_paths(paths, false, window, cx));
-        eventually(cx, "the repository is listed", |cx| {
-            view.read_with(cx, |app, _| !app.repos.is_empty())
-        });
-        view.update_in(cx, |app, window, cx| app.select_workspace(&workspace, window, cx));
-
+        let (scratch, view, cx) = app_on_repo(cx);
+        let workspace = scratch.workspace.clone();
         // A script with a parameter asks for it first.
         let choice = ScriptChoice {
             source: "Custom",

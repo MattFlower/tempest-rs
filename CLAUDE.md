@@ -47,6 +47,11 @@ cargo fmt --all && cargo clippy --workspace --all-targets
 # TEMPEST_RUN_COMMANDS=vcs-view with TEMPEST_VCS_SELECT=path, TEMPEST_VCS_SPLIT=1 or TEMPEST_VCS_SCOPE=commit|trunk sets up the Git view
 ```
 
+Tests can drive the whole app: `app_view/test_support.rs` makes it on a scratch
+repository, keeping to itself (see the tests in `app_view/run.rs`, `files.rs`,
+`dialogs.rs`). Prefer one of those to a smoke run for anything that needs a
+click or a key.
+
 Rust is pinned in `rust-toolchain.toml`; GPUI is pinned through `gpui-kit`.
 Upgrade either deliberately, between phases.
 

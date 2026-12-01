@@ -1,0 +1,89 @@
+//! The app on a scratch repository, for tests that drive it.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use tempest_core::config::{PathResolver, Paths};
+use tempest_core::workspace::WorkspaceManager;
+
+use super::AppView;
+
+pub(super) fn git(dir: &std::path::Path, args: &[&str]) {
+    let done = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+}
+
+/// Wait for something that background work brings about.
+pub(super) fn eventually(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub(super) struct Scratch {
+    /// Holds everything; removed when dropped.
+    pub _dir: tempfile::TempDir,
+    pub config: PathBuf,
+    pub repo: PathBuf,
+    /// The path of the repository's own workspace.
+    pub workspace: String,
+}
+
+/// The app, keeping to itself, on a new git repository with one commit
+/// (`notes.txt`), its workspace selected. New workspaces open with a
+/// shell, never an agent, and files open in the built-in editor.
+pub(super) fn app_on_repo(
+    cx: &mut TestAppContext,
+) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
+    cx.update(gpui_kit::init);
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    // The path as the tools report it, without symbolic links.
+    let root = dir.path().canonicalize().unwrap();
+    let (config, repo) = (root.join("config"), root.join("repo"));
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    for (key, value) in
+        [("user.name", "Tester"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")]
+    {
+        git(&repo, &["config", key, value]);
+    }
+    std::fs::write(repo.join("notes.txt"), "one\ntwo\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    std::fs::write(
+        config.join("config.json"),
+        r#"{"workspaceRoot":"/tmp","defaultPaneKind":"shell","editor":"monaco"}"#,
+    )
+    .unwrap();
+    let paths = Paths::new(&config);
+    let workspace = {
+        let mut manager =
+            WorkspaceManager::load(paths.clone(), PathResolver::default(), &|_| false);
+        let added = manager.add_repo(&repo.to_string_lossy()).unwrap();
+        manager.workspaces(&added.id)[0].path.clone()
+    };
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::with_paths(paths, false, window, cx));
+    eventually(cx, "the repository is listed", |cx| {
+        view.read_with(cx, |app, _| !app.repos.is_empty())
+    });
+    // No test may start an agent by leaving the default in place.
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.config.default_pane_kind, Some(tempest_core::types::PaneTabKind::Shell))
+    });
+    view.update_in(cx, |app, window, cx| app.select_workspace(&workspace, window, cx));
+    cx.run_until_parked();
+    (Scratch { _dir: dir, config, repo, workspace }, view, cx)
+}

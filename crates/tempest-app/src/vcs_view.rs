@@ -799,7 +799,7 @@ impl GitView {
                                 this.amend = !this.amend;
                                 cx.notify();
                             }))
-                            .child(if self.amend { "☑" } else { "☐" })
+                            .child(check_box(self.amend))
                             .child("Amend"),
                     )
                     .child(div().flex_1())
@@ -953,6 +953,26 @@ pub(crate) fn button(
         .text_color(theme::subtext())
         .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
         .child(label.into())
+}
+
+/// A check box as drawn beside an on-or-off choice: filled and ticked when on.
+pub(crate) fn check_box(on: bool) -> gpui_kit::Div {
+    use gpui_kit::component::Sizable as _;
+    div()
+        .size(px(14.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(if on { theme::blue() } else { theme::overlay() })
+        .when(on, |square| {
+            square.bg(theme::blue()).text_color(theme::crust()).child(
+                gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Check)
+                    .with_size(px(11.)),
+            )
+        })
 }
 
 pub(crate) fn section(title: String) -> gpui_kit::Div {

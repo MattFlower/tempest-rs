@@ -5,7 +5,9 @@ use gpui_kit::{
     AnyElement, Context, Entity, IntoElement, MouseButton, Pixels, Point, SharedString, Window,
     anchored, deferred, div, prelude::*, px,
 };
-use tempest_core::config::{AppConfig, CustomScript, McpToolConfig, RepoSettings, SessionsOnQuit};
+use tempest_core::config::{
+    AppConfig, CustomScript, McpToolConfig, NotificationsConfig, RepoSettings, SessionsOnQuit,
+};
 use tempest_core::types::{PaneTabKind, VcsType};
 use tempest_core::vcs::VcsError;
 use tempest_core::workspace::{SourceRepo, Workspace};
@@ -668,7 +670,7 @@ impl AppView {
                                 cx.notify();
                             }
                         }))
-                        .child(if on { "☑" } else { "☐" })
+                        .child(crate::vcs_view::check_box(on))
                         .child(text)
                 };
                 let shown = |hidden: Option<bool>| hidden != Some(true);
@@ -885,7 +887,7 @@ impl AppView {
                                     cx.notify();
                                 }
                             }))
-                            .child(if draft { "☑" } else { "☐" })
+                            .child(crate::vcs_view::check_box(draft))
                             .child("Open as a draft"),
                     )
                     .into_any_element();
@@ -1260,7 +1262,7 @@ fn settings_form(draft: &AppConfig, cx: &mut Context<AppView>) -> AnyElement {
             .cursor_pointer()
             .text_size(px(12.))
             .on_click(cx.listener(move |this, _, _, cx| edit_settings(this, cx, &change)))
-            .child(if on { "☑" } else { "☐" })
+            .child(crate::vcs_view::check_box(on))
             .child(label)
             .into_any_element()
     }
@@ -1312,7 +1314,21 @@ fn settings_form(draft: &AppConfig, cx: &mut Context<AppView>) -> AnyElement {
         })
     };
 
+    let notifications = NotificationsConfig::resolve(draft.notifications.as_ref());
+    let notify = |id,
+                  label,
+                  on: bool,
+                  cx: &mut Context<AppView>,
+                  set: fn(&mut NotificationsConfig, bool)| {
+        toggle(id, label, on, cx, move |config| {
+            set(config.notifications.get_or_insert_with(Default::default), !on)
+        })
+    };
+
     div()
+        .id("settings-form")
+        .max_h(px(520.))
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap_2()
@@ -1343,6 +1359,42 @@ fn settings_form(draft: &AppConfig, cx: &mut Context<AppView>) -> AnyElement {
                 config.sessions_on_quit =
                     Some(if keep { SessionsOnQuit::Stop } else { SessionsOnQuit::Keep })
             },
+        ))
+        .child(heading("Notifications"))
+        .child(notify(
+            "settings-notify-input",
+            "When an agent needs input",
+            notifications.notify_on_needs_input,
+            cx,
+            |n, on| n.notify_on_needs_input = Some(on),
+        ))
+        .child(notify(
+            "settings-notify-turn",
+            "When an agent finishes a turn",
+            notifications.notify_on_turn_finished,
+            cx,
+            |n, on| n.notify_on_turn_finished = Some(on),
+        ))
+        .child(notify(
+            "settings-notify-sound",
+            "Play a sound",
+            notifications.play_sound,
+            cx,
+            |n, on| n.play_sound = Some(on),
+        ))
+        .child(notify(
+            "settings-notify-badge",
+            "Count waiting agents on the Dock icon",
+            notifications.show_dock_badge,
+            cx,
+            |n, on| n.show_dock_badge = Some(on),
+        ))
+        .child(notify(
+            "settings-notify-silence",
+            "Silence all notifications",
+            notifications.silenced,
+            cx,
+            |n, on| n.silenced = Some(on),
         ))
         .child(heading("Tools offered to agents"))
         .child(tool("settings-tool-web", "Show a web page", tools.show_webpage, cx, |tools, on| {

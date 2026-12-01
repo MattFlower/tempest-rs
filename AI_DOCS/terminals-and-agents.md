@@ -125,3 +125,15 @@ or `git` it starts does not inherit them.
   into a terminal without trampling a person's unsent draft. The inbox
   (`tempest-control::inbox`) is a file per agent, locked across processes
   for the read-modify-write.
+- **`terminal.send` always presses Enter.** To put text in an agent's
+  prompt without sending it (the browser pick's ⇧Enter), use
+  `Control::paste`: it attaches, reads bracketed paste mode from the
+  repaint, and writes one bracketed paste. Writing raw bytes with
+  newlines would submit at the first newline. The repaint begins by
+  resetting every mode (`?2004l` and the rest) and only then sets the live
+  ones, so read the *last* setting. A program that has just started may
+  not have asked for bracketed paste yet.
+- **The app sends to agents through `tempest-control`** (the browser
+  pick, `app_view/browser.rs`), with a `Control` made on a background
+  thread over the session host's client. Tests swap in a stand-in through
+  `AppView::pick_post`, so no test types into a real terminal.

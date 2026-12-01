@@ -83,6 +83,9 @@ pub struct JjView {
     /// Count requests, so an answer to an older one is ignored.
     files_request: u64,
     diff_request: u64,
+    /// How wide the lists are, and where a drag of their edge last was.
+    left_width: f32,
+    width_drag: Option<gpui_kit::Pixels>,
     ai: AiContext,
 }
 
@@ -141,6 +144,8 @@ impl JjView {
             toast_count: 0,
             files_request: 0,
             diff_request: 0,
+            left_width: LEFT_WIDTH,
+            width_drag: None,
             ai: AiContext::new(history),
         };
         // Development aids, for screenshots: TEMPEST_VCS_SCOPE=recent starts
@@ -911,7 +916,7 @@ impl JjView {
             .id("jj-overlay")
             .absolute()
             .top(px(40.))
-            .left(px(LEFT_WIDTH + 12.))
+            .left(px(self.left_width + 12.))
             .w(px(420.))
             .max_h(px(420.))
             .overflow_y_scroll()
@@ -1060,7 +1065,7 @@ impl JjView {
 impl Render for JjView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let left = div()
-            .w(px(LEFT_WIDTH))
+            .w(px(self.left_width))
             .flex_none()
             .h_full()
             .flex()
@@ -1070,15 +1075,54 @@ impl Render for JjView {
             .child(self.render_log(cx))
             .children(self.render_detail(cx))
             .child(self.render_files(cx));
+        // The edge between the lists and the diff, to drag.
+        let dragging = self.width_drag.is_some();
+        let edge = div()
+            .id("lists-edge")
+            .w(px(4.))
+            .h_full()
+            .flex_none()
+            .mx(px(-2.))
+            .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(theme::blue().opacity(0.5)))
+            .when(dragging, |edge| edge.bg(theme::blue().opacity(0.5)))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                    this.width_drag = Some(event.position.x);
+                    cx.stop_propagation();
+                }),
+            );
         div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(theme::base())
+            .on_mouse_move(cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                let Some(last) = this.width_drag else {
+                    return;
+                };
+                if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+                    this.width_drag = None;
+                    return;
+                }
+                let moved = f32::from(event.position.x - last);
+                this.left_width = (this.left_width + moved).clamp(200., 900.);
+                this.width_drag = Some(event.position.x);
+                cx.notify();
+            }))
+            .on_mouse_up(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.width_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.render_toolbar(cx))
             .child(
-                div().flex_1().flex().overflow_hidden().child(left).child(
+                div().flex_1().flex().overflow_hidden().child(left).child(edge).child(
                     div()
                         .flex_1()
                         .h_full()

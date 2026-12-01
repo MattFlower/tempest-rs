@@ -43,6 +43,7 @@ cargo fmt --all && cargo clippy --workspace --all-targets
 # Smoke runs: TEMPEST_NO_ACTIVATE=1 keeps the window from taking the keyboard; TEMPEST_OPEN_FILE=path[:line] opens a file, TEMPEST_OPEN_URL=address a browser tab
 # A window macOS counts as hidden is not drawn: add TEMPEST_SMOKE_FRONT=1 to put it in front (still without the keyboard) for a screenshot
 # TEMPEST_RUN_COMMANDS=pr-dashboard with TEMPEST_REVIEW_SELECT=owner/repo#12 (and TEMPEST_REVIEW_PAGE=changes, TEMPEST_REVIEW_SPLIT=1 for two columns) opens a pull request in Code Review
+# TEMPEST_RUN_COMMANDS=history with TEMPEST_HISTORY_SELECT=1 opens the first session (and TEMPEST_HISTORY_OPEN_CALLS=1 its first tool calls in full)
 # TEMPEST_TERMINAL_FIND=text opens the search bar of the terminal in front and looks for it
 # TEMPEST_RUN_COMMANDS=run-script with TEMPEST_RUN_SCRIPT=name runs that script in the Run pane
 # TEMPEST_RUN_COMMANDS=vcs-view with TEMPEST_VCS_SELECT=path, TEMPEST_VCS_SPLIT=1 or TEMPEST_VCS_SCOPE=commit|trunk sets up the Git view

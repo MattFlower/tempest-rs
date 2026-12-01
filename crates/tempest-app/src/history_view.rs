@@ -55,6 +55,8 @@ pub struct HistoryView {
     selected: Option<String>,
     messages: Rc<Vec<SessionMessage>>,
     message_list: ListState,
+    /// The tool calls shown in full: the message's place, and the call's in it.
+    open_calls: Rc<std::collections::HashSet<(usize, usize)>>,
     /// Count requests, so an answer to an older one is ignored.
     sessions_request: u64,
     messages_request: u64,
@@ -179,6 +181,7 @@ impl HistoryView {
             selected: None,
             messages: Rc::new(Vec::new()),
             message_list: ListState::new(0, ListAlignment::Top, px(600.)),
+            open_calls: Default::default(),
             sessions_request: 0,
             messages_request: 0,
             rescan: false,
@@ -288,6 +291,15 @@ impl HistoryView {
             let _ = this.update(cx, |this, cx| {
                 if this.messages_request != request {
                     return;
+                }
+                this.open_calls = Default::default();
+                // Development aid, for screenshots: TEMPEST_HISTORY_OPEN_CALLS=1
+                // shows the first few messages' tool calls in full.
+                if std::env::var_os("TEMPEST_HISTORY_OPEN_CALLS").is_some() {
+                    let all = messages.iter().enumerate().take(12).flat_map(|(index, message)| {
+                        (0..message.tool_calls.len()).map(move |call| (index, call))
+                    });
+                    this.open_calls = Rc::new(all.collect());
                 }
                 this.message_list.reset(messages.len());
                 this.messages = Rc::new(messages);
@@ -494,8 +506,9 @@ impl HistoryView {
                     .child("Resume in new tab"),
             );
         let messages = self.messages.clone();
+        let (open, view) = (self.open_calls.clone(), cx.weak_entity());
         let stream = list(self.message_list.clone(), move |index, _, _| {
-            message_row(&messages[index], index).into_any_element()
+            message_row(&messages[index], index, &open, &view).into_any_element()
         })
         .size_full();
         div()
@@ -508,7 +521,25 @@ impl HistoryView {
     }
 }
 
-fn message_row(message: &SessionMessage, index: usize) -> gpui_kit::Div {
+impl HistoryView {
+    /// Show a tool call in full, or fold it back to its summary.
+    fn toggle_call(&mut self, message: usize, call: usize, cx: &mut Context<Self>) {
+        let calls = Rc::make_mut(&mut self.open_calls);
+        if !calls.remove(&(message, call)) {
+            calls.insert((message, call));
+        }
+        // That row is another height now.
+        self.message_list.remeasure_items(message..message + 1);
+        cx.notify();
+    }
+}
+
+fn message_row(
+    message: &SessionMessage,
+    index: usize,
+    open: &Rc<std::collections::HashSet<(usize, usize)>>,
+    view: &gpui_kit::WeakEntity<HistoryView>,
+) -> gpui_kit::Div {
     let (who, color) = match message.kind.as_str() {
         "user" => ("You", theme::green()),
         "assistant" => ("Agent", theme::blue()),
@@ -551,13 +582,24 @@ fn message_row(message: &SessionMessage, index: usize) -> gpui_kit::Div {
                 }),
         );
     }
-    for call in &message.tool_calls {
+    for (number, call) in message.tool_calls.iter().enumerate() {
+        // A call with more to it than its summary opens to show all of it.
+        let whole = call.input.as_deref().filter(|input| !input.trim().is_empty());
+        let is_open = whole.is_some() && open.contains(&(index, number));
+        let view = view.clone();
         row = row.child(
             div()
+                .id(SharedString::from(format!("history-call-{index}-{number}")))
                 .px_2()
                 .flex()
                 .gap_2()
                 .text_size(px(11.))
+                .when(whole.is_some(), |line| {
+                    line.cursor_pointer().rounded_sm().hover(|style| style.bg(theme::surface0()))
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.toggle_call(index, number, cx));
+                })
                 .child(div().flex_none().text_color(theme::blue()).child(call.tool.clone()))
                 .child(
                     div()
@@ -568,6 +610,22 @@ fn message_row(message: &SessionMessage, index: usize) -> gpui_kit::Div {
                         .child(call.summary.lines().next().unwrap_or_default().to_owned()),
                 ),
         );
+        if let (true, Some(whole)) = (is_open, whole) {
+            row = row.child(
+                div()
+                    .mx_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme::mantle())
+                    .border_1()
+                    .border_color(theme::surface0())
+                    .font_family("Menlo")
+                    .text_size(px(11.))
+                    .text_color(theme::subtext())
+                    .child(shown_text(whole)),
+            );
+        }
     }
     row
 }

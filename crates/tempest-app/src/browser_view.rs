@@ -251,11 +251,7 @@ impl BrowserView {
         cx.spawn(async move |this, cx| {
             let bookmarks = cx
                 .background_executor()
-                .spawn(async move {
-                    let mut bookmarks = Bookmarks::load(&dir, &repo_path);
-                    change(&mut bookmarks);
-                    bookmarks.all().to_vec()
-                })
+                .spawn(async move { tempest_core::bookmarks::change(&dir, &repo_path, change) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.bookmarks = bookmarks;

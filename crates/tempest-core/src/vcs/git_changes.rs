@@ -194,7 +194,10 @@ impl<'a> GitChanges<'a> {
     }
 
     fn output(&self, args: &[&str]) -> Result<super::Output, VcsError> {
-        let mut full = vec!["-c", "color.ui=never"];
+        // Paths are named, not matched: `draft[1].txt` must not also mean
+        // `draft1.txt`. And they are printed as they are, not escaped.
+        let mut full =
+            vec!["--literal-pathspecs", "-c", "color.ui=never", "-c", "core.quotePath=false"];
         full.extend_from_slice(args);
         self.tool.output(&full, self.workspace)
     }
@@ -278,6 +281,11 @@ impl<'a> GitChanges<'a> {
             if entries.iter().any(|entry| entry.staged) {
                 staged.insert(path.clone());
             }
+            // A renamed file goes back under its old name too.
+            for old in entries.iter().filter_map(|entry| entry.old_path.clone()) {
+                staged.insert(old.clone());
+                tracked.insert(old);
+            }
             if entries.iter().any(|entry| entry.change_type != ChangeType::Untracked) {
                 tracked.insert(path.clone());
             } else {
@@ -287,11 +295,13 @@ impl<'a> GitChanges<'a> {
         let list = |set: BTreeSet<String>| set.into_iter().collect::<Vec<_>>();
         self.with_paths(&["restore", "--staged"], &list(staged))?;
         // A file added and never committed has nothing to go back to.
-        let (committed, added): (Vec<String>, Vec<String>) =
-            list(tracked).into_iter().partition(|path| {
-                self.output(&["cat-file", "-e", &format!("HEAD:{path}")])
-                    .is_ok_and(|out| out.code == 0)
-            });
+        // Asked before anything is deleted: if git cannot be asked, a
+        // committed file must not be taken for a new one.
+        let (mut committed, mut added) = (Vec::new(), Vec::new());
+        for path in list(tracked) {
+            let known = self.output(&["cat-file", "-e", &format!("HEAD:{path}")])?.code == 0;
+            if known { committed.push(path) } else { added.push(path) }
+        }
         self.with_paths(&["checkout", "HEAD"], &committed)?;
         for path in untracked.iter().chain(&added) {
             let _ = std::fs::remove_file(self.workspace.join(path));
@@ -505,16 +515,29 @@ impl<'a> GitChanges<'a> {
     }
 
     pub fn push_branch(&self, branch: &str, remote: &str) -> OpResult {
+        not_an_option(branch)?;
+        not_an_option(remote)?;
         self.op(&["push", "--set-upstream", remote, branch], "Push failed", true)
     }
 
     pub fn merge(&self, branch: &str) -> OpResult {
+        not_an_option(branch)?;
         self.op(&["merge", "--no-edit", branch], "Merge failed", false)
     }
 
     pub fn rebase_onto(&self, branch: &str) -> OpResult {
+        not_an_option(branch)?;
         self.op(&["rebase", branch], "Rebase failed", false)
     }
+}
+
+/// A branch or remote named like an option (`--abort`) would be taken by
+/// git for one. Such a name is refused rather than passed on.
+fn not_an_option(name: &str) -> Result<(), String> {
+    if name.starts_with('-') || name.is_empty() {
+        return Err(format!("“{name}” cannot be used here: it reads as an option, not a name."));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -563,6 +586,80 @@ mod tests {
 
         fn changes(&self) -> GitChanges<'_> {
             GitChanges::new(&self.tool, self.dir.path())
+        }
+    }
+
+    #[test]
+    fn only_the_files_named_are_touched_whatever_they_are_called() {
+        let repo = Repo::new();
+        for name in ["draft[1].txt", "draft1.txt", "café.txt", "a b.txt", "*.txt"] {
+            repo.write(name, "committed\n");
+        }
+        repo.commit_all("first");
+        for name in ["draft[1].txt", "draft1.txt", "café.txt", "a b.txt", "*.txt"] {
+            repo.write(name, "changed\n");
+        }
+        let changes = repo.changes();
+        // Names come back as they are, not escaped.
+        let listed: Vec<String> =
+            changes.status().unwrap().files.into_iter().map(|f| f.path).collect();
+        assert!(
+            listed.contains(&"café.txt".to_owned()) && listed.contains(&"draft[1].txt".to_owned()),
+            "{listed:?}"
+        );
+
+        // Brackets and stars are part of a name, not a pattern.
+        changes.revert(&paths(&["draft[1].txt"])).unwrap();
+        changes.revert(&paths(&["*.txt"])).unwrap();
+        let read = |name: &str| std::fs::read_to_string(repo.dir.path().join(name)).unwrap();
+        assert_eq!(read("draft[1].txt"), "committed\n");
+        assert_eq!(read("*.txt"), "committed\n");
+        for untouched in ["draft1.txt", "café.txt", "a b.txt"] {
+            assert_eq!(read(untouched), "changed\n", "{untouched} was reverted too");
+        }
+        changes.stage(&paths(&["café.txt"])).unwrap();
+        let staged: Vec<String> = changes
+            .status()
+            .unwrap()
+            .files
+            .into_iter()
+            .filter(|f| f.staged)
+            .map(|f| f.path)
+            .collect();
+        assert_eq!(staged, ["café.txt"]);
+        changes.revert(&paths(&["café.txt", "a b.txt"])).unwrap();
+        assert_eq!(
+            (read("café.txt"), read("a b.txt")),
+            ("committed\n".to_owned(), "committed\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn reverting_a_renamed_file_puts_the_old_one_back() {
+        let repo = Repo::new();
+        repo.write("old.txt", "text\n");
+        repo.commit_all("first");
+        repo.git(&["mv", "old.txt", "new.txt"]);
+        let changes = repo.changes();
+        changes.revert(&paths(&["new.txt"])).unwrap();
+        assert!(repo.dir.path().join("old.txt").exists());
+        assert!(!repo.dir.path().join("new.txt").exists());
+        assert!(changes.status().unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn a_name_that_reads_as_an_option_is_refused() {
+        let repo = Repo::new();
+        repo.write("a.txt", "one\n");
+        repo.commit_all("first");
+        let changes = repo.changes();
+        for attempt in [
+            changes.merge("--abort"),
+            changes.rebase_onto("--abort"),
+            changes.push_branch("-f", "origin"),
+            changes.push_branch("main", "--mirror"),
+        ] {
+            assert!(attempt.unwrap_err().contains("reads as an option"));
         }
     }
 

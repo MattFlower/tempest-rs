@@ -204,12 +204,12 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
         match line.chars().next() {
             Some('+') => {
                 file.rows.push(row(RowKind::Added, None, Some(new_no), &line[1..]));
-                new_no += 1;
+                new_no = new_no.saturating_add(1);
                 file.additions += 1;
             }
             Some('-') => {
                 file.rows.push(row(RowKind::Removed, Some(old_no), None, &line[1..]));
-                old_no += 1;
+                old_no = old_no.saturating_add(1);
                 file.deletions += 1;
             }
             // "\ No newline at end of file"
@@ -217,8 +217,8 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
             _ => {
                 let text = line.get(1..).unwrap_or_default();
                 file.rows.push(row(RowKind::Context, Some(old_no), Some(new_no), text));
-                old_no += 1;
-                new_no += 1;
+                old_no = old_no.saturating_add(1);
+                new_no = new_no.saturating_add(1);
             }
         }
     }

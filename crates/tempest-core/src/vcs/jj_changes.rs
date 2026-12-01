@@ -290,7 +290,9 @@ impl<'a> JjChanges<'a> {
     pub fn push(&self, bookmark: Option<&str>, all_tracked: bool) -> Result<(), String> {
         let mut args = vec!["git", "push"];
         match bookmark {
-            _ if all_tracked => args.push("--all"),
+            // Tracked ones only. `--all` would also publish bookmarks that
+            // have never been pushed, which is not what "all tracked" says.
+            _ if all_tracked => args.push("--tracked"),
             Some(bookmark) => args.extend(["-b", bookmark]),
             None => {}
         }
@@ -340,7 +342,10 @@ impl<'a> JjChanges<'a> {
 
     /// Take a file's contents in one revision from another.
     pub fn restore(&self, target: &str, source: &str, file_path: &str) -> Result<(), String> {
-        self.op(&["restore", "--from", source, "--to", target, file_path])
+        // The path exactly, as a quoted fileset after `--`: a name like
+        // `--restore-descendants` or `glob:*` must be neither an option
+        // nor a pattern. With no file named at all, jj restores every one.
+        self.op(&["restore", "--from", source, "--to", target, "--", &exact_file(file_path)])
     }
 
     /// The files a revision changed.
@@ -356,7 +361,10 @@ impl<'a> JjChanges<'a> {
 
     /// A file as it is in a revision; empty if it is not there.
     fn show(&self, revision: &str, file_path: &str) -> String {
-        match self.tool.output(&["file", "show", "-r", revision, "--", file_path], self.workspace) {
+        match self
+            .tool
+            .output(&["file", "show", "-r", revision, "--", &exact_file(file_path)], self.workspace)
+        {
             Ok(output) if output.code == 0 => output.stdout,
             _ => String::new(),
         }
@@ -393,6 +401,12 @@ impl<'a> JjChanges<'a> {
             .map(|out| parse_bookmarks(&out))
             .unwrap_or_default()
     }
+}
+
+/// A path from the workspace's root as a fileset that means that file
+/// and nothing else.
+pub fn exact_file(path: &str) -> String {
+    format!("root-file:\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 #[cfg(test)]
@@ -545,6 +559,57 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_file_is_named_exactly() {
+        assert_eq!(exact_file("src/a b.rs"), "root-file:\"src/a b.rs\"");
+        assert_eq!(exact_file("--restore-descendants"), "root-file:\"--restore-descendants\"");
+        assert_eq!(exact_file("a\"b\\c"), "root-file:\"a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn restoring_a_strangely_named_file_restores_only_that_file() {
+        let resolver = PathResolver::default();
+        if resolver.resolve("jj", None).is_err() {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let done = Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(root)
+            .env("JJ_USER", "Tester")
+            .env("JJ_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(done.status.success());
+        let tool = Tool::new("jj", None, resolver);
+        let changes = JjChanges::new(&tool, root);
+        let names = ["--restore-descendants", "glob:*", "plain.txt"];
+        for name in names {
+            std::fs::write(root.join(name), "first\n").unwrap();
+        }
+        changes.describe("@", "first").unwrap();
+        changes.new_change(&[]).unwrap();
+        for name in names {
+            std::fs::write(root.join(name), "second\n").unwrap();
+        }
+        let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+        changes.restore("@", "@-", "--restore-descendants").unwrap();
+        assert_eq!(read("--restore-descendants"), "first\n");
+        assert_eq!(
+            (read("glob:*"), read("plain.txt")),
+            ("second\n".to_owned(), "second\n".to_owned())
+        );
+        changes.restore("@", "@-", "glob:*").unwrap();
+        assert_eq!(
+            (read("glob:*"), read("plain.txt")),
+            ("first\n".to_owned(), "second\n".to_owned())
+        );
+        // And each can be read back for a diff.
+        assert_eq!(changes.file_diff("@", "plain.txt").original_content, "first\n");
     }
 
     #[test]

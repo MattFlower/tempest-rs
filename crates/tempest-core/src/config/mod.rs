@@ -18,8 +18,12 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // A name of its own for every write: two writers of one file must
+    // not share a temporary, or one renames what the other is writing.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(".tmp-{}", std::process::id()));
+    temporary.push(format!(".tmp-{}-{write}", std::process::id()));
     std::fs::write(&temporary, contents)?;
     std::fs::rename(&temporary, path)
 }

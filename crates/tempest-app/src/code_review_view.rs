@@ -38,7 +38,7 @@ pub enum CodeReviewEvent {
     /// Go to the workspace that has the pull request checked out.
     ShowWorkspace(String),
     /// Make a workspace for reviewing a pull request of this repository.
-    CheckOut { repo_id: String, number: u64 },
+    CheckOut { repo_id: String, slug: String, number: u64 },
     /// Start an agent in the pull request's workspace with this prompt.
     AskAgent { workspace: String, kind: PaneTabKind, label: String, prompt: String },
 }
@@ -596,9 +596,14 @@ impl CodeReviewView {
                 asking = Some(ask);
             } else {
                 let (repo_id, number) = (local.repo_id.clone(), detail.number);
+                let slug = format!("{}/{}", detail.owner, detail.repo);
                 row = row.child(button("review-check-out", "Check Out").on_click(cx.listener(
                     move |_, _, _, cx| {
-                        cx.emit(CodeReviewEvent::CheckOut { repo_id: repo_id.clone(), number })
+                        cx.emit(CodeReviewEvent::CheckOut {
+                            repo_id: repo_id.clone(),
+                            slug: slug.clone(),
+                            number,
+                        })
                     },
                 )));
             }

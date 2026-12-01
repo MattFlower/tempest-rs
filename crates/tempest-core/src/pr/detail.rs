@@ -71,7 +71,12 @@ pub fn transform(raw: &Value, comments: CommentCounts) -> PrDetail {
     let count = |verdict: &str| latest.values().filter(|state| **state == verdict).count() as u32;
     let (mut checks_passed, mut checks_failed) = (0, 0);
     for check in raw["statusCheckRollup"].as_array().into_iter().flatten() {
-        match check["conclusion"].as_str().filter(|c| !c.is_empty()).or(check["status"].as_str()) {
+        // A check run has a conclusion (or, while running, a status); an
+        // older commit status has only a state.
+        let outcome = ["conclusion", "state", "status"]
+            .iter()
+            .find_map(|key| check[*key].as_str().filter(|value| !value.is_empty()));
+        match outcome {
             Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => checks_passed += 1,
             Some("FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED") => checks_failed += 1,
             _ => {}
@@ -130,9 +135,9 @@ pub fn fetch(tools: &Tools, repo_path: &Path, branch: &str) -> Option<PrDetail> 
     let owner_repo = parse_github_remote(&remote)?;
     let (owner, repo) = owner_repo.split_once('/')?;
     let fields = "number,url,state,title,createdAt,mergedAt,isDraft,reviews,statusCheckRollup";
-    let viewed =
-        run(&tools.gh, &["pr", "view", branch, "--repo", &owner_repo, "--json", fields], repo_path)
-            .ok()?;
+    let arguments = super::view_by_branch(branch, &owner_repo, fields);
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let viewed = run(&tools.gh, &arguments, repo_path).ok()?;
     let raw: Value = serde_json::from_str(&viewed).ok()?;
     let query = format!("query={}", threads_query(owner, repo, raw["number"].as_u64()?));
     // Without the threads the rest is still worth showing.

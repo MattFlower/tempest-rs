@@ -58,6 +58,23 @@ pub fn normalize_url(raw: &str) -> String {
     format!("{}://{authority}{path}{tail}", scheme.to_lowercase())
 }
 
+/// Held while bookmarks are read, changed and written, so that two tabs
+/// changing them at once do not each write over the other's change.
+static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Read a repository's bookmarks, change them, and write them back, as
+/// one step. Returns them as they then are. Blocks.
+pub fn change(
+    bookmarks_dir: &Path,
+    repo_path: &str,
+    change: impl FnOnce(&mut Bookmarks),
+) -> Vec<Bookmark> {
+    let _held = CHANGING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut bookmarks = Bookmarks::load(bookmarks_dir, repo_path);
+    change(&mut bookmarks);
+    bookmarks.all().to_vec()
+}
+
 /// One repository's bookmarks. Reading and writing touch the disk: keep
 /// it off the main thread.
 pub struct Bookmarks {

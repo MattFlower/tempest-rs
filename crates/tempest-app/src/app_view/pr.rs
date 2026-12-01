@@ -331,8 +331,8 @@ impl AppView {
                             let path = path.clone();
                             this.select_workspace(&path, window, cx);
                         }
-                        CodeReviewEvent::CheckOut { repo_id, number } => {
-                            this.check_out_pr(repo_id.clone(), *number, window, cx)
+                        CodeReviewEvent::CheckOut { repo_id, slug, number } => {
+                            this.check_out_pr(repo_id.clone(), slug.clone(), *number, window, cx)
                         }
                         CodeReviewEvent::AskAgent { workspace, kind, label, prompt } => {
                             // A new agent tab in the pull request's workspace,
@@ -361,6 +361,7 @@ impl AppView {
     fn check_out_pr(
         &mut self,
         repo_id: String,
+        slug: String,
         number: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -380,6 +381,7 @@ impl AppView {
                         let review = pr::review::fetch_review_branch(
                             &tools,
                             &PathBuf::from(&repo.path),
+                            Some(&slug),
                             number,
                         )?;
                         let mut manager = manager.lock();

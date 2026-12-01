@@ -643,17 +643,45 @@ pub struct ReviewBranch {
     pub url: String,
 }
 
+/// The name of the remote that is a GitHub repository, from `git remote -v`.
+pub fn remote_for_slug(remotes: &str, slug: &str) -> Option<String> {
+    remotes.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let (name, url) = (parts.next()?, parts.next()?);
+        parse_github_remote(url).filter(|found| found.eq_ignore_ascii_case(slug))?;
+        Some(name.to_owned())
+    })
+}
+
 /// Fetch a pull request's head into `tempest/pr-<number>` in a local
 /// repository, ready for a workspace to be made on it.
+///
+/// `slug` is the `owner/repo` the pull request belongs to, when it is
+/// known: the fetch is from the remote that is that repository, which in
+/// a clone of a fork is not `origin`. Pull request 42 of the fork and of
+/// the repository it was forked from are different pull requests.
 pub fn fetch_review_branch(
     tools: &Tools,
     repo_path: &Path,
+    slug: Option<&str>,
     number: u64,
 ) -> Result<ReviewBranch, String> {
-    let remote = super::run(&tools.git, &["remote", "get-url", "origin"], repo_path)
-        .map_err(|error| format!("Could not get git remote: {error}"))?;
-    let slug = parse_github_remote(&remote)
-        .ok_or_else(|| format!("Could not parse GitHub remote from '{remote}'"))?;
+    let (remote_name, slug) = match slug {
+        Some(slug) => {
+            let remotes = super::run(&tools.git, &["remote", "-v"], repo_path)
+                .map_err(|error| format!("Could not list git remotes: {error}"))?;
+            let name = remote_for_slug(&remotes, slug)
+                .ok_or_else(|| format!("No remote of this repository is {slug}."))?;
+            (name, slug.to_owned())
+        }
+        None => {
+            let remote = super::run(&tools.git, &["remote", "get-url", "origin"], repo_path)
+                .map_err(|error| format!("Could not get git remote: {error}"))?;
+            let slug = parse_github_remote(&remote)
+                .ok_or_else(|| format!("Could not parse GitHub remote from '{remote}'"))?;
+            ("origin".to_owned(), slug)
+        }
+    };
     let output = gh(
         tools,
         &["pr", "view", &number.to_string(), "--repo", &slug, "--json", "title,headRefName,url"],
@@ -668,9 +696,9 @@ pub fn fetch_review_branch(
     // GitHub keeps every pull request's head under refs/pull, forks'
     // too. A remote that does not is asked for the branch itself.
     let from_pull = format!("+refs/pull/{number}/head:refs/heads/{branch}");
-    if super::run(&tools.git, &["fetch", "origin", &from_pull], repo_path).is_err() {
+    if super::run(&tools.git, &["fetch", &remote_name, &from_pull], repo_path).is_err() {
         let from_branch = format!("+refs/heads/{}:refs/heads/{branch}", text("headRefName"));
-        super::run(&tools.git, &["fetch", "origin", &from_branch], repo_path)
+        super::run(&tools.git, &["fetch", &remote_name, &from_branch], repo_path)
             .map_err(|error| format!("Failed to fetch PR #{number} head: {error}"))?;
     }
     Ok(ReviewBranch {
@@ -836,6 +864,16 @@ pub fn agent_prompt(detail: &Detail, question: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_remote_that_is_the_pull_requests_repository_is_found() {
+        let remotes = "origin\tgit@github.com:me/fork.git (fetch)\norigin\tgit@github.com:me/fork.git (push)\n\
+                       upstream\thttps://github.com/Them/Project.git (fetch)\nmirror\t/srv/git/project (fetch)\n";
+        assert_eq!(remote_for_slug(remotes, "them/project").as_deref(), Some("upstream"));
+        assert_eq!(remote_for_slug(remotes, "me/fork").as_deref(), Some("origin"));
+        assert_eq!(remote_for_slug(remotes, "nobody/else"), None);
+        assert_eq!(remote_for_slug("", "me/fork"), None);
+    }
     use serde_json::json;
 
     #[test]

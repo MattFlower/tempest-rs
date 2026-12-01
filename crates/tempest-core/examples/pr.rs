@@ -92,7 +92,7 @@ fn main() {
         // Fetches the pull request's head into tempest/pr-<number> in the workspace's repository.
         "fetch-review" => {
             let number = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(0);
-            tempest_core::pr::review::fetch_review_branch(&tools, workspace, number)
+            tempest_core::pr::review::fetch_review_branch(&tools, workspace, None, number)
                 .map(|review| format!("{review:#?}"))
         }
         "review" => {

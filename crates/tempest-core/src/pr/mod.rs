@@ -76,6 +76,48 @@ fn origin(tools: &Tools, repo_path: &Path) -> Result<String, VcsError> {
         .ok_or_else(|| VcsError::new(format!("Could not parse GitHub remote from '{remote}'")))
 }
 
+/// The `gh` arguments that show a branch's pull request as JSON. Most
+/// branches are simply named; one that `gh pr view` would take for
+/// something else (`123` is pull request 123, `-x` an option) is looked
+/// up as the head of a pull request instead. Either way the answer is one
+/// object, or nothing.
+pub(crate) fn view_by_branch<'a>(
+    branch: &'a str,
+    owner_repo: &'a str,
+    fields: &'a str,
+) -> Vec<String> {
+    let ambiguous = branch.starts_with('-')
+        || branch.chars().all(|c| c.is_ascii_digit())
+        || branch.contains("://");
+    let arguments: Vec<String> = if ambiguous {
+        vec![
+            "pr".into(),
+            "list".into(),
+            format!("--head={branch}"),
+            "--state=all".into(),
+            "--limit=1".into(),
+            "--repo".into(),
+            owner_repo.into(),
+            "--json".into(),
+            fields.into(),
+            // One object, as `pr view` gives; nothing when there is none.
+            "--jq".into(),
+            ".[0] // empty".into(),
+        ]
+    } else {
+        vec![
+            "pr".into(),
+            "view".into(),
+            branch.into(),
+            "--repo".into(),
+            owner_repo.into(),
+            "--json".into(),
+            fields.into(),
+        ]
+    };
+    arguments
+}
+
 /// The address of the pull request a branch has, or why there is none
 /// to give, in words for the user.
 pub fn lookup_pr_url(tools: &Tools, repo_path: &Path, branch: &str) -> Result<String, String> {
@@ -85,7 +127,13 @@ pub fn lookup_pr_url(tools: &Tools, repo_path: &Path, branch: &str) -> Result<St
         .ok_or_else(|| format!("Could not parse GitHub remote from '{remote}'"))?;
     let output = tools
         .gh
-        .output(&["pr", "view", branch, "--repo", &owner_repo, "--json", "url"], repo_path)
+        .output(
+            &view_by_branch(branch, &owner_repo, "url")
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            repo_path,
+        )
         .map_err(|_| "gh CLI not found. Install it with: brew install gh".to_owned())?;
     if output.code != 0 {
         let said = output.stderr.trim();

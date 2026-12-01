@@ -13,6 +13,16 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+### Fixed
+
+### Changed
+
+### Removed
+
+## [0.28.0] - 2026-12-01
+
+### Added
+
 - **Install with one command.** `curl -fsSL https://gotempest.net/install.sh | sh` installs Tempest, or updates it. It downloads the latest release (or the one `TEMPEST_VERSION` names) and checks it before installing anything: the SHA-256 the release publishes, the code signature (Tempest's Developer ID team), and Gatekeeper, which requires Apple's notarisation. It installs into `/Applications`, or `~/Applications` if `/Applications` isn't writable, and never uses sudo. It links the `tempest` command line into `~/.local/bin` without replacing anything there that isn't Tempest's, and asks before quitting a running Tempest. It refuses to replace a copy Homebrew manages.
 - **Tempest updates itself.** A released Tempest looks for a new release a minute after it opens and every six hours after that, and shows it in the status bar. **Check for Updates…**, in the command palette and the Tempest menu, looks at once. Installing asks first: Install and Restart, Install When I Quit, Skip This Version or Not Now. The update is checked the same way as by the install script, and the app is replaced only after it has quit. Settings → General has **Check for updates automatically** (`checkForUpdates`, on by default) and **Install updates when Tempest quits** (`installUpdatesOnQuit`, off by default), which installs without asking each time. A copy installed with Homebrew is told to run `brew upgrade --cask tempest`; development builds never update.
 - Releases publish `SHA256SUMS`, the SHA-256 of `Tempest.dmg` and `Tempest.zip`.
@@ -24,10 +34,6 @@ here. `PORTING.md` has the full account of what was carried over and how.
 - Clicking a notification opened Script Editor. Tempest now posts its notifications as itself, through the macOS notification centre. Clicking one brings Tempest forward at the tab it is about, opening that tab's workspace if it isn't open yet. An agent's "needs input" or "finished" notification goes away once you've looked at its tab, and the "sessions are still running" one goes away when Tempest reopens. macOS asks whether Tempest may show notifications when it first starts. (A build run outside its app bundle still posts through `osascript`.)
 - Antigravity (`agy`) sessions launched by Tempest no longer stop at the interactive folder-trust prompt ("Do you trust the contents of this project?"). Tempest passes `--settings '{"trustedWorkspaces":[…]}'` for the workspace folder (both locally and on SSH hosts), which applies to that session only without changing tool permissions or touching `~/.gemini/antigravity-cli/settings.json`.
 - Creating a workspace with an agent (through MCP `create_workspace` or `tempest workspace create --agent`) opens only the requested agent's tab instead of also opening the default tab beside it. Focusing a launched agent in a workspace that has not been opened yet also switches to it as requested.
-
-### Changed
-
-### Removed
 
 ## [0.27.1] - 2026-12-01
 

@@ -98,6 +98,7 @@ impl AppView {
         };
         let (path, tree) = self.current_tree()?;
         let path = path.to_owned();
+        let browser_urls = tree.browser_urls();
         let agents: Vec<&PaneTab> = tree
             .all_panes()
             .into_iter()
@@ -130,6 +131,7 @@ impl AppView {
                 .and_then(|session| session.pr_state(&path))
                 .map(|pr| pr.pr_url.clone()),
             pr: self.pr_details.get(&path).and_then(|(_, detail)| detail.clone()),
+            browser_urls,
         };
         if let Some(tab_id) = tab.map(|tab| tab.id.clone()) {
             self.session_panel_tabs.insert(path, tab_id);
@@ -169,6 +171,7 @@ impl AppView {
                         }
                         SessionPanelEvent::OpenOrUpdatePr => this.open_or_update_pr(window, cx),
                         SessionPanelEvent::ViewPr => this.view_pr_in_browser(window, cx),
+                        SessionPanelEvent::ReviewPr => this.open_review_pr(window, cx),
                         SessionPanelEvent::LinkPr => {
                             let Some(workspace) = this.selected.clone() else {
                                 return;

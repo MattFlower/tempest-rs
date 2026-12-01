@@ -146,6 +146,23 @@ impl PaneNode {
         }
     }
 
+    /// The web pages open in browser tabs: each address once, with its
+    /// tab's label. Local previews (`file://`) are left out.
+    pub fn browser_urls(&self) -> Vec<(String, String)> {
+        let mut found: Vec<(String, String)> = Vec::new();
+        for tab in self.all_panes().into_iter().flat_map(|pane| &pane.tabs) {
+            let Some(url) = tab.browser_url.as_deref().filter(|_| tab.kind == PaneTabKind::Browser)
+            else {
+                continue;
+            };
+            let web = url.starts_with("http://") || url.starts_with("https://");
+            if web && !found.iter().any(|(seen, _)| seen == url) {
+                found.push((url.to_owned(), tab.label.clone()));
+            }
+        }
+        found
+    }
+
     pub fn find_pane(&self, pane_id: &str) -> Option<&Pane> {
         self.all_panes().into_iter().find(|pane| pane.id == pane_id)
     }
@@ -647,6 +664,34 @@ mod tests {
 
     fn pane_order(node: &PaneNode) -> Vec<&str> {
         node.all_panes().into_iter().map(|pane| pane.tabs[0].label.as_str()).collect()
+    }
+
+    #[test]
+    fn only_web_pages_are_listed_as_open_in_browser_tabs() {
+        let browser = |label: &str, url: &str| {
+            let mut tab = PaneTab::new(PaneTabKind::Browser, label);
+            tab.browser_url = Some(url.to_owned());
+            tab
+        };
+        let mut left = pane(&["Claude"]);
+        // A tab that is not a browser's, whatever address it carries.
+        left.tabs[0].browser_url = Some("https://not.a.browser".to_owned());
+        let mut right = pane(&["Shell"]);
+        right.tabs.extend([
+            browser("Docs", "https://bun.sh/docs"),
+            browser("Preview", "file:///tmp/x.html"),
+            browser("Docs again", "https://bun.sh/docs"),
+            browser("Local", "http://localhost:3000"),
+            PaneTab::new(PaneTabKind::Browser, "Empty"),
+        ]);
+        let tree = PaneNode::split(vec![PaneNode::Leaf(left), PaneNode::Leaf(right)], None);
+        assert_eq!(
+            tree.browser_urls(),
+            [
+                ("https://bun.sh/docs".to_owned(), "Docs".to_owned()),
+                ("http://localhost:3000".to_owned(), "Local".to_owned()),
+            ]
+        );
     }
 
     fn leaf_state(tabs: Value) -> PaneNodeState {

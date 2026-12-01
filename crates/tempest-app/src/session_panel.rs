@@ -34,6 +34,8 @@ pub enum SessionPanelEvent {
     ViewPr,
     /// Ask for the address of a pull request that is the workspace's.
     LinkPr,
+    /// Ask which pull request to check out into a workspace of its own.
+    ReviewPr,
 }
 
 /// The agent tab the panel is about.
@@ -46,6 +48,8 @@ pub struct Target {
     pub pr_url: Option<String>,
     /// What GitHub says about the pull request of the workspace's branch.
     pub pr: Option<tempest_core::pr::detail::PrDetail>,
+    /// The web pages open in the workspace's browser tabs: address and label.
+    pub browser_urls: Vec<(String, String)>,
 }
 
 pub struct SessionPanel {
@@ -242,8 +246,10 @@ impl SessionPanel {
     }
 
     fn row(id: String) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let name = id.clone();
         div()
             .id(SharedString::from(id))
+            .debug_selector(move || name)
             .mx_1()
             .px_2()
             .h(px(24.))
@@ -440,30 +446,7 @@ impl SessionPanel {
         // Pull requests: the one opened from this workspace, and those the
         // session opened itself.
         let workspace_pr = self.target.as_ref().and_then(|target| target.pr_url.clone());
-        let action = |id: &'static str, label: &'static str, event: fn() -> SessionPanelEvent| {
-            crate::vcs_view::button(id, label)
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
-        };
-        body = body.child(
-            Self::section("Pull Requests", None)
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(div().flex_1())
-                .child(action(
-                    "panel-open-pr",
-                    if workspace_pr.is_some()
-                        || self.target.as_ref().is_some_and(|t| t.pr.is_some())
-                    {
-                        "Update PR"
-                    } else {
-                        "Open PR…"
-                    },
-                    || SessionPanelEvent::OpenOrUpdatePr,
-                ))
-                .child(action("panel-link-pr", "Link…", || SessionPanelEvent::LinkPr))
-                .child(action("panel-view-pr", "View", || SessionPanelEvent::ViewPr)),
-        );
+        body = body.child(Self::section("Pull Requests", None));
         let detail = self.target.as_ref().and_then(|target| target.pr.clone());
         if let Some(detail) = &detail {
             use tempest_core::pr::detail::PrState;
@@ -530,8 +513,12 @@ impl SessionPanel {
                     .child(div().flex_1().truncate().text_color(theme::subtext()).child(rest)),
             );
         }
+        // The address of the workspace's own, to say which of the
+        // session's it is.
+        let linked = detail.as_ref().map(|detail| &detail.url).or(workspace_pr.as_ref());
         for pull_request in &insights.pull_requests {
             let url = pull_request.url.clone();
+            let is_linked = linked == Some(&pull_request.url);
             body = body.child(
                 Self::row(format!("pr-{}", pull_request.url))
                     .cursor_pointer()
@@ -550,21 +537,65 @@ impl SessionPanel {
                             .truncate()
                             .text_color(theme::subtext())
                             .child(pull_request.repo.clone()),
-                    ),
+                    )
+                    .when(is_linked, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .child("linked"),
+                        )
+                    }),
             );
         }
+        // What can be done about them, under the list, on as many lines
+        // as the panel's width needs.
+        let action = |id: &'static str, label: &'static str, event: fn() -> SessionPanelEvent| {
+            crate::vcs_view::button(id, label)
+                .debug_selector(move || id.to_owned())
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
+        };
+        let has_pr = workspace_pr.is_some() || self.target.as_ref().is_some_and(|t| t.pr.is_some());
+        body = body.child(
+            div()
+                .px_3()
+                .pt_1p5()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .child(action(
+                    "panel-open-pr",
+                    if has_pr { "Update PR" } else { "Open PR…" },
+                    || SessionPanelEvent::OpenOrUpdatePr,
+                ))
+                .child(action("panel-view-pr", "View", || SessionPanelEvent::ViewPr))
+                .child(action("panel-link-pr", "Link…", || SessionPanelEvent::LinkPr))
+                .child(action("panel-review-pr", "Review…", || SessionPanelEvent::ReviewPr)),
+        );
 
-        // Sources
-        if !insights.sources.is_empty() {
-            body = body.child(self.folding_section("Sources", insights.sources.len(), cx));
+        // Sources: what the session searched for and fetched, and the
+        // pages open in the workspace's browser tabs.
+        let browser_urls =
+            self.target.as_ref().map(|target| target.browser_urls.clone()).unwrap_or_default();
+        let source_count = insights.sources.len() + browser_urls.len();
+        if source_count > 0 {
+            body = body.child(self.folding_section("Sources", source_count, cx));
         }
         let sources = insights.sources.iter().enumerate().filter(|_| !folded("Sources"));
         for (index, source) in sources {
             let mut row = Self::row(format!("source-{index}"));
             row = match source.kind {
-                SourceKind::Search => row
-                    .child(div().flex_none().text_color(theme::overlay()).child("search"))
-                    .child(div().flex_1().truncate().child(source.target.clone())),
+                SourceKind::Search => {
+                    // The same search, in a browser tab.
+                    let url = tempest_core::url_utils::search_url(&source.target);
+                    row.cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(SessionPanelEvent::OpenUrl(url.clone()))
+                        }))
+                        .child(div().flex_none().text_color(theme::overlay()).child("search"))
+                        .child(div().flex_1().truncate().child(source.target.clone()))
+                }
                 SourceKind::Fetch => {
                     let (host, rest) = url_label(&source.target);
                     let url = source.target.clone();
@@ -590,6 +621,37 @@ impl SessionPanel {
             body = body.child(row.child(
                 div().flex_none().text_size(px(11.)).text_color(theme::overlay()).child(detail),
             ));
+        }
+        if !browser_urls.is_empty() && !folded("Sources") {
+            body = body.child(
+                div()
+                    .px_3()
+                    .pt_2()
+                    .pb_0p5()
+                    .text_size(px(10.))
+                    .text_color(theme::overlay())
+                    .child("OPEN IN BROWSER PANES"),
+            );
+        }
+        let open_pages = browser_urls.into_iter().enumerate().filter(|_| !folded("Sources"));
+        for (index, (url, _)) in open_pages {
+            let (host, rest) = url_label(&url);
+            body = body.child(
+                Self::row(format!("browser-source-{index}"))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(SessionPanelEvent::OpenUrl(url.clone()))
+                    }))
+                    .child(div().flex_none().max_w(px(140.)).truncate().child(host))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child(rest),
+                    ),
+            );
         }
         body.into_any_element()
     }
@@ -689,5 +751,81 @@ mod tests {
         assert_eq!(relative_time(Some("2026-01-02T02:04:05Z"), now), "1h");
         assert_eq!(relative_time(Some("soon"), now), "");
         assert_eq!(relative_time(None, now), "");
+    }
+
+    #[gpui_kit::test]
+    fn searches_and_open_browser_pages_are_among_the_sources(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Modifiers;
+        use tempest_history::insights::{PullRequest, Source};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::new(
+            dir.path().join("claude"),
+            dir.path().join("codex"),
+            dir.path().join("brain"),
+        );
+        let history: History = Arc::default();
+        let (panel, cx) = cx
+            .add_window_view(|_, cx| SessionPanel::new(history, Arc::new(Mutex::new(service)), cx));
+        let linked = "https://github.com/o/r/pull/12".to_owned();
+        let target = Target {
+            request: Request {
+                workspace_path: dir.path().to_string_lossy().into_owned(),
+                agent_kind: None,
+                session_id: None,
+            },
+            label: "ws".into(),
+            pr_url: Some(linked.clone()),
+            pr: None,
+            browser_urls: vec![("https://bun.sh/docs".into(), "Docs".into())],
+        };
+        panel.update(cx, |panel, cx| panel.set_target(Some(target), cx));
+        cx.run_until_parked();
+        // What a session would have looked up and opened.
+        panel.update(cx, |panel, cx| {
+            let insights = panel.insights.as_mut().expect("the workspace was read");
+            insights.sources = vec![Source {
+                target: "gpui list & scroll".into(),
+                kind: SourceKind::Search,
+                count: 1,
+                last_at: None,
+            }];
+            insights.pull_requests =
+                vec![PullRequest { url: linked.clone(), repo: "o/r".into(), number: 12 }];
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (seen, reviews) = (opened.clone(), std::rc::Rc::new(std::cell::Cell::new(0)));
+        let asked = reviews.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event: &SessionPanelEvent, _| match event {
+                SessionPanelEvent::OpenUrl(url) => seen.borrow_mut().push(url.clone()),
+                SessionPanelEvent::ReviewPr => asked.set(asked.get() + 1),
+                _ => {}
+            })
+            .detach();
+        });
+        // A search is run again in a browser; a page that is open is gone to.
+        for name in ["source-0", "browser-source-0", "panel-review-pr"] {
+            let at = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is drawn")).center();
+            cx.simulate_click(at, Modifiers::default());
+        }
+        assert_eq!(
+            *opened.borrow(),
+            ["https://www.google.com/search?q=gpui%20list%20%26%20scroll", "https://bun.sh/docs"]
+        );
+        assert_eq!(reviews.get(), 1);
+
+        // Folded away, neither kind of source is drawn; the count stays.
+        panel.update(cx, |panel, cx| {
+            panel.folded.insert("Sources");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("source-0").is_none());
+        assert!(cx.debug_bounds("browser-source-0").is_none());
     }
 }

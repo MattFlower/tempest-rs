@@ -152,6 +152,18 @@ pub struct Detail {
     pub local: Option<Local>,
 }
 
+/// What was typed to review a pull request: its number in the
+/// repository at hand (`142` or `#142`), which leaves the repository
+/// unsaid, or one named in full.
+pub fn parse_review_target(text: &str) -> Option<(Option<String>, u64)> {
+    let text = text.trim();
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return digits.parse().ok().filter(|number| *number > 0).map(|number| (None, number));
+    }
+    parse_pr_reference(text).map(|(owner, repo, number)| (Some(format!("{owner}/{repo}")), number))
+}
+
 /// A pull request named by its address or as `owner/repo#12`.
 pub fn parse_pr_reference(text: &str) -> Option<(String, String, u64)> {
     let text = text.trim();
@@ -895,6 +907,20 @@ mod tests {
         assert_eq!(normalize_reviewer("org/team.name").as_deref(), Some("org/team.name"));
         for bad in ["", "-flag", "a b", "org/", "org/-x", "a/b/c", "user_name"] {
             assert_eq!(normalize_reviewer(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pull_request_to_review_is_a_number_or_named_in_full() {
+        assert_eq!(parse_review_target(" 142 "), Some((None, 142)));
+        assert_eq!(parse_review_target("#142"), Some((None, 142)));
+        assert_eq!(parse_review_target("o/r#12"), Some((Some("o/r".to_owned()), 12)));
+        assert_eq!(
+            parse_review_target("https://github.com/o/r/pull/12/files"),
+            Some((Some("o/r".to_owned()), 12))
+        );
+        for bad in ["", "0", "#", "12a", "-3", "o/r", "99999999999999999999999"] {
+            assert_eq!(parse_review_target(bad), None, "{bad}");
         }
     }
 

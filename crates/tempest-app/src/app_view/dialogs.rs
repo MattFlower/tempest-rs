@@ -58,6 +58,12 @@ pub(super) enum Dialog {
         workspace: String,
         url: Entity<InputState>,
     },
+    /// The number of a pull request of this repository (or one named in
+    /// full), to check out into a workspace for review.
+    ReviewPr {
+        repo_id: String,
+        number: Entity<InputState>,
+    },
     /// The first run: where workspaces go, and which tools were found.
     Onboarding {
         root: Entity<InputState>,
@@ -122,6 +128,7 @@ impl AppView {
             Dialog::NewEntry { name, .. } => Some(name.clone()),
             Dialog::Onboarding { root, .. } => Some(root.clone()),
             Dialog::LinkPr { url, .. } => Some(url.clone()),
+            Dialog::ReviewPr { number, .. } => Some(number.clone()),
             Dialog::Clone { url, path, .. } => {
                 self.submit_on_enter(path, window, cx);
                 Some(url.clone())
@@ -445,6 +452,16 @@ impl AppView {
                 let workspace = workspace.clone();
                 self.close_dialog(window, cx);
                 self.link_pr(&workspace, url, window, cx);
+            }
+            Dialog::ReviewPr { repo_id, number } => {
+                let text = number.read(cx).value().to_string();
+                let Some((slug, number)) = tempest_core::pr::review::parse_review_target(&text)
+                else {
+                    return self.fail_dialog("Give a pull request's number, or its address", cx);
+                };
+                let repo_id = repo_id.clone();
+                self.close_dialog(window, cx);
+                self.check_out_pr(repo_id, slug, number, window, cx);
             }
             Dialog::Onboarding { root, programs } => {
                 let root = root.read(cx).value().trim().to_owned();
@@ -930,6 +947,22 @@ impl AppView {
                     .child(field(url))
                     .into_any_element();
                 ("Link a Pull Request".into(), body, "Link")
+            }
+            Dialog::ReviewPr { number, .. } => {
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("Pull request number"))
+                    .child(field(number))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child("It is fetched and checked out into a workspace of its own."),
+                    )
+                    .into_any_element();
+                ("Review a Pull Request".into(), body, "Check Out")
             }
             Dialog::Onboarding { root, programs } => {
                 let mut body = div()

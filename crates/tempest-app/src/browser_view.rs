@@ -177,7 +177,11 @@ impl BrowserView {
                     }
                     let text = String::from_utf8_lossy(&std::fs::read(&file).ok()?).into_owned();
                     let title = file.file_name()?.to_string_lossy().into_owned();
-                    let html = tempest_core::markdown::build_markdown_html(&text, &title);
+                    let html = tempest_core::markdown::build_markdown_html_in(
+                        &text,
+                        &title,
+                        file.parent(),
+                    );
                     std::fs::write(&preview, html).ok()?;
                     Some((stamp, preview))
                 })

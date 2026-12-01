@@ -38,6 +38,42 @@ pub fn render_markdown(markdown: &str) -> String {
     comrak::markdown_to_html(markdown, &options)
 }
 
+/// Rendered markdown with each picture named by a relative path given
+/// its place under `directory`. An address, an absolute path and a
+/// picture carried in the document itself are left alone.
+fn with_local_images(html: &str, directory: &std::path::Path) -> String {
+    const OPENING: &str = "<img src=\"";
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find(OPENING) {
+        let (before, after) = rest.split_at(at + OPENING.len());
+        out.push_str(before);
+        let end = after.find('"').unwrap_or(after.len());
+        let source = &after[..end];
+        let relative = !source.is_empty()
+            && !source.starts_with(['/', '#'])
+            && !source.split(['/', '?', '#']).next().is_some_and(|first| first.contains(':'));
+        if relative {
+            // The source is HTML-escaped and may be percent-encoded; the
+            // path wanted is neither.
+            let plain = source.replace("&amp;", "&");
+            let (path, suffix) = match plain.find(['?', '#']) {
+                Some(cut) => plain.split_at(cut),
+                None => (plain.as_str(), ""),
+            };
+            let path = crate::url_utils::percent_decode(path);
+            let file = directory.join(path);
+            out.push_str(&escape_html(&crate::url_utils::file_url(&file.to_string_lossy())));
+            out.push_str(&escape_html(suffix));
+        } else {
+            out.push_str(source);
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The script that turns `mermaid` code blocks into diagrams.
 const RUN_MERMAID_BLOCKS: &str = r#"(function() {
   mermaid.initialize({
@@ -57,7 +93,21 @@ const RUN_MERMAID_BLOCKS: &str = r#"(function() {
 /// A whole page for a markdown document. mermaid.js is included only
 /// when the document has a diagram in it.
 pub fn build_markdown_html(markdown: &str, title: &str) -> String {
-    let body = render_markdown(markdown);
+    build_markdown_html_in(markdown, title, None)
+}
+
+/// The same for a document that is a file in `directory`: a picture it
+/// names by a relative path is looked for from there, as the document's
+/// author meant, not from wherever the page is kept.
+pub fn build_markdown_html_in(
+    markdown: &str,
+    title: &str,
+    directory: Option<&std::path::Path>,
+) -> String {
+    let mut body = render_markdown(markdown);
+    if let Some(directory) = directory {
+        body = with_local_images(&body, directory);
+    }
     let scripts = if body.contains("class=\"language-mermaid\"") {
         format!("<script>{MERMAID}</script>\n<script>\n{RUN_MERMAID_BLOCKS}\n</script>\n")
     } else {
@@ -117,6 +167,25 @@ pub fn build_mermaid_html(diagram: &str, title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_documents_own_pictures_are_found_beside_it() {
+        let dir = std::path::Path::new("/docs/my notes");
+        let page = build_markdown_html_in(
+            "![a](img/one.png) ![b](https://example.com/b.png) ![c](/abs/c.png) ![d](two%20words.png?v=1)",
+            "t",
+            Some(dir),
+        );
+        assert!(page.contains(r#"<img src="file:///docs/my%20notes/img/one.png""#), "{page}");
+        assert!(page.contains(r#"<img src="https://example.com/b.png""#));
+        assert!(page.contains(r#"<img src="/abs/c.png""#));
+        assert!(
+            page.contains(r#"<img src="file:///docs/my%20notes/two%20words.png?v=1""#),
+            "{page}"
+        );
+        // Without a directory nothing is touched.
+        assert!(build_markdown_html("![a](img/one.png)", "t").contains(r#"src="img/one.png""#));
+    }
 
     #[test]
     fn markdown_becomes_html_without_what_could_run() {

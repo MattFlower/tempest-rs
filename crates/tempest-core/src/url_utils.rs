@@ -65,6 +65,31 @@ pub fn file_url(path: &str) -> String {
     url
 }
 
+/// Text with its `%XX` escapes turned back into the bytes they stand
+/// for. A `%` that begins no escape is kept.
+pub fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = (bytes[at] == b'%')
+            .then(|| text.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Whether the browser pane will go to an address: web pages and local
 /// files only, never a script.
 pub fn is_navigable(url: &str) -> bool {

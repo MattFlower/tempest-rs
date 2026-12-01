@@ -2085,6 +2085,40 @@ impl AppView {
         }
     }
 
+    /// Move a dragged tab to a pane: before one of its tabs, or to its end.
+    fn move_tab(
+        &mut self,
+        dragged: &DraggedTab,
+        to_pane: &str,
+        before_tab: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if before_tab == Some(dragged.tab_id.as_str()) {
+            return;
+        }
+        let Some((path, tree)) = self.current_tree() else {
+            return;
+        };
+        let Some(target) = tree.find_pane(to_pane) else {
+            return;
+        };
+        // The place is counted among the tabs that will be there once the
+        // dragged one has been taken out.
+        let at = before_tab.and_then(|before| {
+            target
+                .tabs
+                .iter()
+                .filter(|tab| tab.id != dragged.tab_id)
+                .position(|tab| tab.id == before)
+        });
+        let path = path.to_owned();
+        let tree = tree.moving_tab(&dragged.tab_id, &dragged.pane_id, to_pane, at);
+        self.focused_panes.insert(path.clone(), to_pane.to_owned());
+        self.maximized_panes.remove(&path);
+        self.set_tree(tree, window, cx);
+    }
+
     fn split_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.split_pane_with(default_workspace_tab(Some(PaneTabKind::Shell)), window, cx);
     }
@@ -2596,14 +2630,21 @@ impl AppView {
         workspace_path: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let bar_pane = pane.id.clone();
         let mut tab_bar = div()
+            .id(SharedString::from(format!("tab-bar-{}", pane.id)))
             .h(px(28.))
             .flex_none()
             .flex()
             .items_center()
             .bg(theme::base())
             .border_b_1()
-            .border_color(theme::surface0());
+            .border_color(theme::surface0())
+            // A tab dropped on the bar itself goes to the end.
+            .drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::surface0()))
+            .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                this.move_tab(dragged, &bar_pane, None, window, cx);
+            }));
         for tab in &pane.tabs {
             let selected = Some(&tab.id) == pane.selected_tab_id.as_ref();
             let (pane_id, tab_id) = (pane.id.clone(), tab.id.clone());
@@ -2637,6 +2678,28 @@ impl AppView {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(&pane_id, &tab_id, window, cx)
+                    }))
+                    // Tabs are dragged to reorder them, or to another pane.
+                    .on_drag(
+                        DraggedTab {
+                            pane_id: pane.id.clone(),
+                            tab_id: tab.id.clone(),
+                            label: tab.label.clone(),
+                        },
+                        |dragged, _, _, cx| {
+                            let label = dragged.label.clone();
+                            cx.new(|_| crate::terminal_view::DraggedFileLabel(label))
+                        },
+                    )
+                    .drag_over::<DraggedTab>(|style, _, _, _| {
+                        style.border_l_2().border_color(theme::blue())
+                    })
+                    .on_drop(cx.listener({
+                        let (to_pane, before) = (pane.id.clone(), tab.id.clone());
+                        move |this, dragged: &DraggedTab, window, cx| {
+                            cx.stop_propagation();
+                            this.move_tab(dragged, &to_pane, Some(&before), window, cx);
+                        }
                     }))
                     .children(self.tab_activity(tab).map(|activity| {
                         div()
@@ -2785,6 +2848,14 @@ impl AppView {
             .child(tab_bar)
             .child(div().flex_1().overflow_hidden().pl_2().pt_1().child(content))
     }
+}
+
+/// A tab being dragged to another place.
+#[derive(Clone)]
+struct DraggedTab {
+    pane_id: String,
+    tab_id: String,
+    label: String,
 }
 
 /// An edge that can be dragged to resize what it bounds.
@@ -2971,5 +3042,89 @@ impl Render for AppView {
                     .child(notice)
             }))
             .children(self.render_dialog(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::app_on_repo;
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn a_tab_is_moved_within_its_pane_and_to_another(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        // Shell and History in one pane; Shortcuts in another. (Not Code
+        // Review, which would ask GitHub.)
+        view.update_in(cx, |app, window, cx| {
+            app.open_tab_of_kind(PaneTabKind::HistoryViewer, false, false, window, cx);
+        });
+        let first = view.read_with(cx, |app, _| app.current_pane().unwrap().id.clone());
+        view.update_in(cx, |app, window, cx| {
+            app.open_tab_of_kind(PaneTabKind::KeymapHelp, false, true, window, cx)
+        });
+        let second = view.read_with(cx, |app, _| app.current_pane().unwrap().id.clone());
+        let layout = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, _| {
+                let (_, tree) = app.current_tree().unwrap();
+                tree.all_panes()
+                    .iter()
+                    .map(|pane| pane.tabs.iter().map(|tab| tab.kind).collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let tab = |kind: PaneTabKind, cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, _| {
+                let (_, tree) = app.current_tree().unwrap();
+                let pane = tree
+                    .all_panes()
+                    .into_iter()
+                    .find(|pane| pane.tabs.iter().any(|tab| tab.kind == kind))
+                    .unwrap();
+                let tab = pane.tabs.iter().find(|tab| tab.kind == kind).unwrap();
+                DraggedTab {
+                    pane_id: pane.id.clone(),
+                    tab_id: tab.id.clone(),
+                    label: tab.label.clone(),
+                }
+            })
+        };
+        use PaneTabKind::{HistoryViewer, KeymapHelp, Shell};
+
+        // History before Shell, in the same pane.
+        let (dragged, before) = (tab(HistoryViewer, cx), tab(Shell, cx).tab_id);
+        view.update_in(cx, |app, window, cx| {
+            app.move_tab(&dragged, &first, Some(&before), window, cx)
+        });
+        assert_eq!(layout(cx), [vec![HistoryViewer, Shell], vec![KeymapHelp]]);
+        // To the end again: dropped on the bar.
+        let dragged = tab(HistoryViewer, cx);
+        view.update_in(cx, |app, window, cx| app.move_tab(&dragged, &first, None, window, cx));
+        assert_eq!(layout(cx), [vec![Shell, HistoryViewer], vec![KeymapHelp]]);
+        // Dropped on itself, nothing moves.
+        let dragged = tab(HistoryViewer, cx);
+        let itself = dragged.tab_id.clone();
+        view.update_in(cx, |app, window, cx| {
+            app.move_tab(&dragged, &first, Some(&itself), window, cx)
+        });
+        assert_eq!(layout(cx), [vec![Shell, HistoryViewer], vec![KeymapHelp]]);
+
+        // History to the other pane, before Shortcuts; it comes to the front there.
+        let (dragged, before) = (tab(HistoryViewer, cx), tab(KeymapHelp, cx).tab_id);
+        view.update_in(cx, |app, window, cx| {
+            app.move_tab(&dragged, &second, Some(&before), window, cx)
+        });
+        assert_eq!(layout(cx), [vec![Shell], vec![HistoryViewer, KeymapHelp]]);
+        view.read_with(cx, |app, _| {
+            let pane = app.current_pane().unwrap();
+            assert_eq!(pane.id, second);
+            assert_eq!(pane.selected_tab().unwrap().kind, HistoryViewer);
+        });
+        // The last tab out of a pane takes the pane with it.
+        for kind in [HistoryViewer, KeymapHelp] {
+            let dragged = tab(kind, cx);
+            view.update_in(cx, |app, window, cx| app.move_tab(&dragged, &first, None, window, cx));
+        }
+        assert_eq!(layout(cx), [vec![Shell, HistoryViewer, KeymapHelp]]);
     }
 }

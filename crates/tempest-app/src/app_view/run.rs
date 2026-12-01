@@ -71,6 +71,7 @@ impl AppView {
             loading: true,
             files: Arc::default(),
             scripts: Some(Arc::default()),
+            recent: false,
         };
         self.palette = None;
         self.open_palette(Some(list), window, cx);

@@ -72,6 +72,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "view-pr-in-browser",
     "palette.files",
     "run-script",
+    "palette.recent-files",
     "open-settings",
     "run-pane.toggle",
     "find-in-files",
@@ -1304,6 +1305,7 @@ impl AppView {
             }
             "palette.files" => self.open_file_palette(None, window, cx),
             "run-script" => self.open_script_palette(window, cx),
+            "palette.recent-files" => self.open_recent_palette(window, cx),
             "open-settings" => {
                 let draft = Box::new(self.config.clone());
                 self.open_dialog(dialogs::Dialog::Settings { draft }, window, cx)
@@ -1409,6 +1411,41 @@ impl AppView {
         cx.notify();
     }
 
+    /// "Open Recent File": the workspace's files opened lately, newest
+    /// first, without those still open in a tab.
+    fn open_recent_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.selected.clone() else {
+            return;
+        };
+        let open: HashSet<&str> = self
+            .current_tree()
+            .into_iter()
+            .flat_map(|(_, tree)| tree.all_panes())
+            .flat_map(|pane| &pane.tabs)
+            .flat_map(|tab| [tab.editor_file_path.as_deref(), tab.markdown_file_path.as_deref()])
+            .flatten()
+            .collect();
+        let files: Vec<String> = self
+            .session
+            .as_ref()
+            .map(|session| session.recent_files(&root))
+            .unwrap_or_default()
+            .iter()
+            .filter(|file| !open.contains(file.as_str()))
+            .cloned()
+            .collect();
+        let list = crate::palette::FileList {
+            root,
+            editor: None,
+            loading: false,
+            files: Arc::new(files),
+            scripts: None,
+            recent: true,
+        };
+        self.palette = None;
+        self.open_palette(Some(list), window, cx);
+    }
+
     /// "Go to File": the palette, choosing among the workspace's files.
     fn open_file_palette(
         &mut self,
@@ -1427,6 +1464,7 @@ impl AppView {
             loading: known.is_none(),
             files: known.unwrap_or_default(),
             scripts: None,
+            recent: false,
         };
         self.palette = None;
         self.open_palette(Some(list), window, cx);
@@ -1441,6 +1479,7 @@ impl AppView {
                 if let Some(list) = this.palette.as_mut().and_then(|palette| palette.files.as_mut())
                     && list.root == root
                     && list.scripts.is_none()
+                    && !list.recent
                 {
                     list.files = files;
                     list.loading = false;
@@ -1496,7 +1535,11 @@ impl AppView {
             }
             match chosen {
                 Some(file) => {
-                    let path = format!("{}/{file}", list.root.trim_end_matches('/'));
+                    let path = if list.recent {
+                        file
+                    } else {
+                        format!("{}/{file}", list.root.trim_end_matches('/'))
+                    };
                     self.open_file(&path, None, list.editor, window, cx);
                 }
                 None => self.focus_current_tab(window, cx),
@@ -1575,6 +1618,11 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Remembered for "Open Recent File".
+        if let (Some(workspace), Some(session)) = (self.selected.clone(), &mut self.session) {
+            session.record_recent_file(&workspace, path);
+            self.schedule_save(cx);
+        }
         // Markdown and images open in their viewers, unless an editor or a
         // line was asked for.
         if editor.is_none()

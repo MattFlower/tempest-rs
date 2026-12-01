@@ -21,6 +21,8 @@ pub struct FileList {
     pub files: Arc<Vec<String>>,
     /// The workspace is still being read.
     pub loading: bool,
+    /// The list is of files opened lately, newest first, as full paths.
+    pub recent: bool,
     /// Set when the list is of scripts to run, not files: one for each
     /// entry of `files`, which then holds what is shown for it.
     pub scripts: Option<Arc<Vec<ScriptChoice>>>,
@@ -59,6 +61,7 @@ impl Palette {
         use tempest_core::pane::EditorType;
         let placeholder = match files.as_ref().map(|list| list.editor) {
             _ if files.as_ref().is_some_and(|list| list.scripts.is_some()) => "Run a script…",
+            _ if files.as_ref().is_some_and(|list| list.recent) => "Open a recent file…",
             Some(Some(EditorType::Neovim)) => "Open with Neovim…",
             Some(Some(EditorType::BuiltIn)) => "Open with the built-in editor…",
             Some(None) => "Go to file…",
@@ -83,6 +86,14 @@ impl Palette {
             .iter()
             .filter_map(|file| Some((fuzzy_match(query, file)?.score, file)))
             .collect();
+        // Recent files stay newest first: that order is their point.
+        if list.recent {
+            return scored
+                .into_iter()
+                .take(MAX_FILE_MATCHES)
+                .map(|(_, file)| file.clone())
+                .collect();
+        }
         // Among equals, the shorter path is the likelier target.
         scored.sort_by_key(|(score, file)| (std::cmp::Reverse(*score), file.len()));
         scored.into_iter().take(MAX_FILE_MATCHES).map(|(_, file)| file.clone()).collect()
@@ -98,6 +109,8 @@ impl Palette {
                 "Reading the workspace…"
             } else if scripts {
                 "No matching scripts"
+            } else if self.files.as_ref().is_some_and(|list| list.recent) {
+                "No recent files"
             } else {
                 "No matching files"
             }));
@@ -108,6 +121,12 @@ impl Palette {
             let (folder, name) = match split {
                 Some((folder, name)) => (folder.to_owned(), name.to_owned()),
                 None => (String::new(), file.clone()),
+            };
+            // A recent file's folder is shown from the workspace down.
+            let root = self.files.as_ref().map(|list| list.root.as_str()).unwrap_or_default();
+            let folder = match folder.strip_prefix(root) {
+                Some(inside) if !root.is_empty() => inside.trim_start_matches('/').to_owned(),
+                _ => folder,
             };
             list = list.child(
                 div()

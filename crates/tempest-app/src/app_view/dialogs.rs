@@ -1645,6 +1645,36 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_file_is_opened_in_a_pane_to_the_side(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        std::fs::write(scratch.repo.join("beside.txt"), "text\n").unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("open-with-monaco", window, cx));
+        eventually(cx, "the files are listed", |cx| {
+            view.read_with(cx, |app, _| {
+                app.palette
+                    .as_ref()
+                    .and_then(|palette| palette.files.as_ref())
+                    .is_some_and(|list| !list.loading)
+            })
+        });
+        cx.simulate_input("beside");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_none());
+            let (_, tree) = app.current_tree().unwrap();
+            let panes = tree.all_panes();
+            assert_eq!(panes.len(), 2);
+            // The first pane is as it was; the file is in the new one, in front.
+            assert_eq!(panes[0].tabs.len(), 1);
+            let tab = panes[1].selected_tab().unwrap();
+            assert!(tab.editor_file_path.as_deref().is_some_and(|p| p.ends_with("/beside.txt")));
+            assert_eq!(app.current_pane().unwrap().id, panes[1].id);
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_repositorys_settings_decide_which_scripts_are_offered(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         std::fs::write(scratch.repo.join("package.json"), r#"{"scripts":{"dev":"echo dev"}}"#)

@@ -1720,6 +1720,17 @@ impl AppView {
             "down" => palette.move_selection(1, count),
             "up" => palette.move_selection(-1, count),
             "enter" => self.run_palette_selection(window, cx),
+            // A file can be opened in a pane of its own, to the left or
+            // the right, as in tempest2.
+            side @ ("left" | "right")
+                if palette.files.as_ref().is_some_and(|list| list.scripts.is_none()) =>
+            {
+                if count == 0 {
+                    return true;
+                }
+                self.open_pane_beside(side == "left", window, cx);
+                self.run_palette_selection(window, cx);
+            }
             _ => return false,
         }
         cx.notify();
@@ -2202,6 +2213,27 @@ impl AppView {
         let path = path.to_owned();
         let new_pane = Pane::new(Some(tab));
         let tree = tree.adding_pane(&new_pane, &anchor);
+        self.focused_panes.insert(path.clone(), new_pane.id.clone());
+        self.maximized_panes.remove(&path);
+        self.set_tree(tree, window, cx);
+    }
+
+    /// Make an empty pane beside the one in front and go to it, for what
+    /// is opened next.
+    fn open_pane_beside(&mut self, before: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, tree)) = self.current_tree() else {
+            return;
+        };
+        let Some(anchor) = self.current_pane().map(|pane| pane.id.clone()) else {
+            return;
+        };
+        let path = path.to_owned();
+        let new_pane = Pane::new(None);
+        let tree = if before {
+            tree.adding_pane_before(&new_pane, &anchor)
+        } else {
+            tree.adding_pane(&new_pane, &anchor)
+        };
         self.focused_panes.insert(path.clone(), new_pane.id.clone());
         self.maximized_panes.remove(&path);
         self.set_tree(tree, window, cx);

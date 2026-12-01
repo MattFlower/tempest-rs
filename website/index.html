@@ -481,6 +481,7 @@
     /* --- Install --- */
     .install { padding: 40px 24px 100px; max-width: 760px; margin: 0 auto; text-align: center; }
     .install-box { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 28px; text-align: left; margin-top: 32px; }
+    .install-box pre + p + pre { margin-top: 20px; }
     .install-box pre { font-family: 'JetBrains Mono', 'SF Mono', monospace; font-size: 14px; color: var(--text-primary); background: var(--bg-primary); border: 1px solid var(--border); border-radius: 8px; padding: 16px 18px; overflow-x: auto; line-height: 1.7; }
     .install-box p { color: var(--text-secondary); font-size: 14px; margin-top: 14px; }
     .install-box p code { font-family: 'JetBrains Mono', monospace; font-size: 13px; color: var(--text-primary); }
@@ -717,9 +718,11 @@
     <h2 class="section-title">Get Tempest</h2>
     <p class="section-sub" style="margin: 0 auto;">For macOS 13 or later on Apple silicon. Signed and notarised.</p>
     <div class="install-box">
+      <pre>curl -fsSL https://gotempest.net/install.sh | sh</pre>
+      <p>The <a href="/install.sh">install script</a> downloads the latest release, checks its SHA-256, its signature and its notarisation, and puts Tempest in <code>/Applications</code> (or <code>~/Applications</code> if that isn't writable; it never uses sudo). It links the <code>tempest</code> command into <code>~/.local/bin</code>. Run it again to update. Tempest then keeps itself up to date: it shows a new release in the status bar and installs it when you agree.</p>
       <pre>brew tap MattFlower/recipes
 brew install --cask tempest</pre>
-      <p>Or download <code>Tempest.dmg</code> from the <a href="https://github.com/MattFlower/tempest-rs/releases/latest">latest release</a>.</p>
+      <p>Or with Homebrew, which keeps it up to date with <code>brew upgrade --cask tempest</code>. Or download <code>Tempest.dmg</code> from the <a href="https://github.com/MattFlower/tempest-rs/releases/latest">latest release</a>.</p>
       <p>Tempest keeps terminals in <a href="https://herdr.dev">herdr-core</a>. If it isn't installed, Tempest offers to install it the first time it opens. Coming from an earlier Tempest? Your repositories, workspaces, settings and shortcuts carry over.</p>
     </div>
   </section>

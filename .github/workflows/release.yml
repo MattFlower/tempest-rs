@@ -100,6 +100,11 @@ jobs:
           cp "$DMG_PATH" Tempest.dmg
           ditto -c -k --keepParent "$APP" Tempest.zip
 
+      - name: Checksums
+        # The install script and the app's updater check Tempest.zip
+        # against this before they use it.
+        run: shasum -a 256 Tempest.dmg Tempest.zip > SHA256SUMS && cat SHA256SUMS
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -107,6 +112,7 @@ jobs:
           path: |
             Tempest.dmg
             Tempest.zip
+            SHA256SUMS
 
       - name: Extract changelog for release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -129,7 +135,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" Tempest.dmg Tempest.zip \
+          gh release create "$GITHUB_REF_NAME" Tempest.dmg Tempest.zip SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --notes-file release_notes.md

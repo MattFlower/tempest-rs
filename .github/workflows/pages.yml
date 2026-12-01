@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'website/**'
+      - 'packaging/install.sh'
   workflow_dispatch:
 
 permissions:
@@ -25,8 +26,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/configure-pages@v6
+      # The install script is kept with the rest of the packaging and
+      # served as https://gotempest.net/install.sh.
+      - name: Add the install script
+        run: |
+          rm -rf _site
+          cp -R website _site
+          cp packaging/install.sh _site/install.sh
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: 'website'
+          path: '_site'
       - id: deployment
         uses: actions/deploy-pages@v5

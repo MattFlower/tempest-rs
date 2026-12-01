@@ -120,6 +120,8 @@ pub struct TerminalView {
     last_reported_cell: Option<(u16, u16)>,
     /// The mouse is over a web address.
     over_link: bool,
+    /// The cells of that address: a row, and the columns it runs between.
+    link_under_pointer: Option<Vec<(u16, u16, u16)>>,
     /// Where the right-click menu is open, if it is.
     menu: Option<Point<Pixels>>,
     scroll_remainder: f32,
@@ -185,6 +187,7 @@ impl TerminalView {
             reported_button: None,
             last_reported_cell: None,
             over_link: false,
+            link_under_pointer: None,
             menu: None,
             scroll_remainder: 0.,
             composing: Rc::default(),
@@ -500,12 +503,15 @@ impl TerminalView {
         if self.last_reported_cell != Some((cell.row, cell.col)) {
             self.last_reported_cell = Some((cell.row, cell.col));
             // The pointer shows that an address can be clicked.
-            let over_link = self
+            // And the address is underlined, where it is.
+            let link = self
                 .terminal
-                .link_at(cell)
-                .is_some_and(|url| url.starts_with("http://") || url.starts_with("https://"));
-            if over_link != self.over_link {
-                self.over_link = over_link;
+                .link_span_at(cell)
+                .filter(|link| link.url.starts_with("http://") || link.url.starts_with("https://"))
+                .map(|link| link.cells);
+            if link != self.link_under_pointer {
+                self.over_link = link.is_some();
+                self.link_under_pointer = link;
                 cx.notify();
             }
             self.report(MouseKind::Move(self.reported_button), event.position, event.modifiers);
@@ -586,6 +592,7 @@ impl Render for TerminalView {
         let stats = self.stats.clone();
         let composing = self.composing.clone();
         let cursor_bounds = self.cursor_bounds.clone();
+        let underlined = self.link_under_pointer.clone().unwrap_or_default();
         let focus = self.focus.clone();
         let this = cx.entity();
 
@@ -703,6 +710,17 @@ impl Render for TerminalView {
                         window,
                         cx,
                     );
+                }
+                // The address under the pointer, underlined along its length.
+                for (row, from, to) in &underlined {
+                    let start = cell_origin(*row, *from);
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(start.x, start.y + line_height - px(2.)),
+                            size(cell_width * (to - from) as f32, px(1.)),
+                        ),
+                        color(palette::DEFAULT_FG).opacity(0.8),
+                    ));
                 }
 
                 // Text being composed sits at the cursor, underlined, over

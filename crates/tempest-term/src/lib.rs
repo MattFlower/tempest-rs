@@ -302,6 +302,11 @@ impl Backend for LocalPty {
 
 /// The `http` or `https` address that includes the character at `index`.
 pub fn url_at(text: &[char], index: usize) -> Option<String> {
+    url_span_at(text, index).map(|(_, address)| address)
+}
+
+/// The same, with which of the characters are the address's.
+pub fn url_span_at(text: &[char], index: usize) -> Option<(std::ops::Range<usize>, String)> {
     let ends_address = |c: char| c.is_whitespace() || c == '\0' || "<>\"'`".contains(c);
     if index >= text.len() || ends_address(text[index]) {
         return None;
@@ -333,8 +338,9 @@ pub fn url_at(text: &[char], index: usize) -> Option<String> {
     }
     let clicked_byte: usize = text[start..index].iter().map(|c| c.len_utf8()).sum();
     let has_host = address.split_once("://").is_some_and(|(_, rest)| !rest.is_empty());
+    let first = start + word[..at].chars().count();
     (has_host && clicked_byte >= at && clicked_byte < at + address.len())
-        .then(|| address.to_owned())
+        .then(|| (first..first + address.chars().count(), address.to_owned()))
 }
 
 /// Feeds a program's output into its terminal's emulator. Cheap to clone.
@@ -633,11 +639,45 @@ impl Terminal {
     /// The web address at a cell: the hyperlink a program attached to it
     /// (OSC 8), or an address printed there, across wrapped lines.
     pub fn link_at(&self, cell: Cell) -> Option<String> {
+        self.link_span_at(cell).map(|link| link.url)
+    }
+
+    /// The same, with where on the screen the address is, for showing
+    /// that it can be clicked.
+    pub fn link_span_at(&self, cell: Cell) -> Option<LinkSpan> {
         let term = self.term.lock();
         let point = Self::grid_point(&term, cell);
         let grid = term.grid();
+        let offset = grid.display_offset() as i32;
+        let rows = term.screen_lines() as i32;
+        // Cells of the grid as stretches of the screen's rows.
+        let on_screen = |points: &[Point]| {
+            let mut cells: Vec<(u16, u16, u16)> = Vec::new();
+            for point in points {
+                let row = point.line.0 + offset;
+                if row < 0 || row >= rows {
+                    continue;
+                }
+                let (row, column) = (row as u16, point.column.0 as u16);
+                match cells.last_mut() {
+                    Some((last_row, _, end)) if *last_row == row && *end == column => *end += 1,
+                    _ => cells.push((row, column, column + 1)),
+                }
+            }
+            cells
+        };
         if let Some(link) = grid[point].hyperlink() {
-            return Some(link.uri().to_owned());
+            // The cells of this row that carry the same link.
+            let same = |column: usize| {
+                grid[Point::new(point.line, Column(column))]
+                    .hyperlink()
+                    .is_some_and(|other| other.uri() == link.uri())
+            };
+            let points: Vec<Point> = (0..term.columns())
+                .filter(|column| same(*column))
+                .map(|column| Point::new(point.line, Column(column)))
+                .collect();
+            return Some(LinkSpan { url: link.uri().to_owned(), cells: on_screen(&points) });
         }
         // The whole of the line as the program printed it.
         let last = Column(term.columns().saturating_sub(1));
@@ -650,6 +690,8 @@ impl Terminal {
             final_line += 1;
         }
         let mut text = Vec::new();
+        // Where each character of the text is on the grid.
+        let mut places = Vec::new();
         let mut clicked = None;
         let mut line = first;
         while line <= final_line {
@@ -672,10 +714,12 @@ impl Terminal {
                     clicked = Some(text.len());
                 }
                 text.push(shown.c);
+                places.push(here);
             }
             line += 1;
         }
-        url_at(&text, clicked?)
+        let (span, url) = url_span_at(&text, clicked?)?;
+        Some(LinkSpan { url, cells: on_screen(&places[span]) })
     }
 
     /// Find the next place some text appears, or the one before; select
@@ -1016,6 +1060,15 @@ pub struct Cursor {
     pub shape: CursorKind,
 }
 
+/// A web address on the screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkSpan {
+    pub url: String,
+    /// Where it is: a row, and the columns from the first up to, not
+    /// including, the second. More than one where it wraps.
+    pub cells: Vec<(u16, u16, u16)>,
+}
+
 /// How text is looked for in a terminal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SearchOptions {
@@ -1199,6 +1252,9 @@ mod tests {
         let address = Some("https://example.com/abcdefghij".to_owned());
         assert_eq!(terminal.link_at(cell(0, 5)), address);
         assert_eq!(terminal.link_at(cell(1, 3)), address);
+        // Where it is: the rest of the first row, and the start of the next.
+        let span = terminal.link_span_at(cell(1, 3)).unwrap();
+        assert_eq!(span.cells, [(0, 3, 20), (1, 0, 13)]);
         assert_eq!(terminal.link_at(cell(0, 0)), None);
         assert_eq!(terminal.link_at(cell(3, 0)), None);
     }

@@ -1142,7 +1142,8 @@ mod tests {
     #[test]
     fn a_program_can_put_text_on_the_clipboard() {
         // OSC 52: "hello" in base64.
-        let script = r"printf '\033]52;c;aGVsbG8=\007'";
+        // (It stays a moment, so that what it wrote is read before it is gone.)
+        let script = r"printf '\033]52;c;aGVsbG8=\007'; sleep 0.5";
         let options = SpawnOptions {
             command: vec!["/bin/sh".into(), "-c".into(), script.into()],
             ..Default::default()

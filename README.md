@@ -24,6 +24,8 @@ What is there:
   changes and how its agents are doing.
 - **Terminals** that outlive the app (hosted by `herdr-core`), with search,
   clickable links, and files dropped in as paths.
+- **SSH hosts**: terminals and agents on another machine reached with ssh,
+  in folders that sit in the sidebar beside the local workspaces.
 - **Agents**: Claude, Codex, Pi and Antigravity, resumed where they left off,
   with activity dots, an Attention list, notifications, and the `tempest`
   command line and MCP tools they use to show pages and talk to each other.

@@ -17,7 +17,7 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 - `crates/tempest-term`: PTY, terminal emulator, paint-ready snapshots. No UI dependency.
 - `crates/tempest-app`: the GPUI application. `examples/` holds the Phase 0 spikes.
 - `docs/phase0-spikes.md`: benchmark results and the technology decisions they led to.
-- `AI_DOCS/`: how the parts that are easy to get wrong work. `terminals-and-agents.md` (herdr-core, sessions, labels, status, the path from output to paint) and `testing-and-smoke-runs.md` (the test harness, and the rules for running the app for a screenshot).
+- `AI_DOCS/`: how the parts that are easy to get wrong work. `terminals-and-agents.md` (herdr-core, sessions, labels, status, the path from output to paint), `ssh-hosts.md` (other machines: herdr-core's machines, host folders as workspaces, what is and is not offered there, how to test without a real host) and `testing-and-smoke-runs.md` (the test harness, and the rules for running the app for a screenshot).
 
 ## Rules
 
@@ -46,6 +46,9 @@ cargo fmt --all && cargo clippy --workspace --all-targets
 # TEMPEST_RUN_COMMANDS=history with TEMPEST_HISTORY_SELECT=1 opens the first session (and TEMPEST_HISTORY_OPEN_CALLS=1 its first tool calls in full)
 # TEMPEST_TERMINAL_FIND=text opens the search bar of the terminal in front and looks for it
 # TEMPEST_RUN_COMMANDS=run-script with TEMPEST_RUN_SCRIPT=name runs that script in the Run pane
+# TEMPEST_EDITOR_SHOW=references|rename|symbols|signature with TEMPEST_OPEN_FILE=path:line does that in the editor once its language server is ready ("@7" puts the cursor at that column first, "+4" waits four more seconds)
+# TEMPEST_BROWSER_SCRIPT=script runs it in the open browser pages after 3 s; TEMPEST_BROWSER_KEYS="cmd-= cmd-f" presses those keys in the page in front
+# TEMPEST_DOWNLOADS_DIR=dir saves browser downloads there instead of ~/Downloads (always set it in a smoke run)
 # TEMPEST_RUN_COMMANDS=vcs-view with TEMPEST_VCS_SELECT=path, TEMPEST_VCS_SPLIT=1 or TEMPEST_VCS_SCOPE=commit|trunk sets up the Git view
 ```
 

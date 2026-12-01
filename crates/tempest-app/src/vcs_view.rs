@@ -33,6 +33,8 @@ const TOAST_TIME: Duration = Duration::from_secs(4);
 pub enum GitViewEvent {
     /// Open this file (an absolute path) in the editor.
     OpenFile(String),
+    /// The lists were dragged to this width, to be remembered.
+    ListWidth(f32),
 }
 
 /// A branch operation that needs a branch chosen first.
@@ -291,6 +293,11 @@ impl GitView {
             });
         })
         .detach();
+    }
+
+    /// Take up a width for the lists remembered from before.
+    pub fn set_list_width(&mut self, width: f32) {
+        self.left_width = width.clamp(200., 900.);
     }
 
     /// Read everything the current scope shows again.
@@ -1311,6 +1318,7 @@ impl Render for GitView {
                 gpui_kit::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.width_drag.take().is_some() {
+                        cx.emit(GitViewEvent::ListWidth(this.left_width));
                         cx.notify();
                     }
                 }),

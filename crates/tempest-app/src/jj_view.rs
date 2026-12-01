@@ -28,6 +28,8 @@ const TOAST_TIME: Duration = Duration::from_secs(4);
 pub enum JjViewEvent {
     /// Open this file (an absolute path) in the editor.
     OpenFile(String),
+    /// The lists were dragged to this width, to be remembered.
+    ListWidth(f32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,6 +193,11 @@ impl JjView {
 
     fn selected_revision(&self) -> Option<&Revision> {
         self.selected.as_deref().and_then(|id| self.revision(id))
+    }
+
+    /// Take up a width for the lists remembered from before.
+    pub fn set_list_width(&mut self, width: f32) {
+        self.left_width = width.clamp(200., 900.);
     }
 
     /// Read the log again, and everything that hangs off it.
@@ -1226,6 +1233,7 @@ impl Render for JjView {
                 gpui_kit::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.width_drag.take().is_some() {
+                        cx.emit(JjViewEvent::ListWidth(this.left_width));
                         cx.notify();
                     }
                 }),

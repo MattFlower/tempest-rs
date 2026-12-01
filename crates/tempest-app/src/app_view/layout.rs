@@ -16,6 +16,8 @@ impl AppView {
             session_panel_visible: self.session_panel_visible,
             run_panes: self.run_pane_layouts(),
             open_directories: self.open_directories(),
+            git_list_width: self.git_list_width,
+            jj_list_width: self.jj_list_width,
         }
     }
 
@@ -30,6 +32,8 @@ impl AppView {
         self.session_panel_visible = layout.session_panel_visible;
         self.restore_run_panes(&layout.run_panes);
         self.remembered_directories = layout.open_directories;
+        self.git_list_width = layout.git_list_width.filter(|width| width.is_finite());
+        self.jj_list_width = layout.jj_list_width.filter(|width| width.is_finite());
         self.saved_layout = self.layout();
     }
 

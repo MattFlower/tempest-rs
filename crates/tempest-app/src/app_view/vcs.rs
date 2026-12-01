@@ -65,11 +65,22 @@ impl AppView {
                 Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
                 None => {
                     let tool = Tool::new("git", self.config.git_path.clone(), resolver);
-                    let view =
-                        cx.new(|cx| GitView::new(workspace, tool, Some(history), window, cx));
+                    let width = self.git_list_width;
+                    let view = cx.new(|cx| {
+                        let mut view = GitView::new(workspace, tool, Some(history), window, cx);
+                        if let Some(width) = width {
+                            view.set_list_width(width);
+                        }
+                        view
+                    });
                     cx.subscribe_in(&view, window, |this, _, event: &GitViewEvent, window, cx| {
-                        let GitViewEvent::OpenFile(file) = event;
-                        this.open_from_vcs(file, window, cx);
+                        match event {
+                            GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
+                            GitViewEvent::ListWidth(width) => {
+                                this.git_list_width = Some(*width);
+                                this.save_layout(cx);
+                            }
+                        }
                     })
                     .detach();
                     self.git_views.insert(path.to_owned(), view);
@@ -79,10 +90,22 @@ impl AppView {
                 Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
                 None => {
                     let tool = Tool::new("jj", self.config.jj_path.clone(), resolver);
-                    let view = cx.new(|cx| JjView::new(workspace, tool, Some(history), window, cx));
+                    let width = self.jj_list_width;
+                    let view = cx.new(|cx| {
+                        let mut view = JjView::new(workspace, tool, Some(history), window, cx);
+                        if let Some(width) = width {
+                            view.set_list_width(width);
+                        }
+                        view
+                    });
                     cx.subscribe_in(&view, window, |this, _, event: &JjViewEvent, window, cx| {
-                        let JjViewEvent::OpenFile(file) = event;
-                        this.open_from_vcs(file, window, cx);
+                        match event {
+                            JjViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
+                            JjViewEvent::ListWidth(width) => {
+                                this.jj_list_width = Some(*width);
+                                this.save_layout(cx);
+                            }
+                        }
                     })
                     .detach();
                     self.jj_views.insert(path.to_owned(), view);

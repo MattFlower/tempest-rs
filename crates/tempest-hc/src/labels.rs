@@ -26,6 +26,11 @@ pub const FOCUS: &str = "tempest.focus";
 pub const SESSION: &str = "tempest.session";
 /// The agent's transcript or session file, reported by its hooks.
 pub const TRANSCRIPT: &str = "tempest.transcript";
+/// A status the hook helper could not report through the terminal (no
+/// `/dev/tty`, as under some sandboxes): the state, or `state:kind`.
+pub const STATUS: &str = "tempest.status";
+/// When that status was left, in milliseconds since the epoch.
+pub const STATUS_AT: &str = "tempest.status-at";
 /// The turn the user last looked at.
 pub const SEEN: &str = "tempest.seen";
 /// A page the terminal's agent wants shown: a counter, a colon, and the

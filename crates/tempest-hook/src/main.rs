@@ -72,8 +72,12 @@ fn run() -> Option<()> {
                 Some(kind) => format!("{}:{kind}", report.state),
                 None => report.state.to_owned(),
             };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis());
             set_labels(vec![
                 ("tempest.status", status),
+                ("tempest.status-at", now.to_string()),
                 ("tempest.status-event", event_type.clone()),
             ]);
         }

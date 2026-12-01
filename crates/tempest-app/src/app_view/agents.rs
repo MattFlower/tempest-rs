@@ -94,6 +94,9 @@ pub(super) struct Hosted {
     pub kind: String,
     /// The reported status word, if the program reports one.
     pub state: Option<String>,
+    /// When the hook helper last left a status in the labels, having no
+    /// terminal to report it through.
+    pub labelled_at: u64,
     /// Counts the turns the agent has finished.
     pub turn: u64,
     /// The turn count when the user last looked.
@@ -111,7 +114,8 @@ impl Hosted {
             workspace: label(LABEL_WORKSPACE).unwrap_or_default(),
             session: label(session_label(&kind)),
             kind,
-            state: terminal.status.as_ref().map(|status| status.state.clone()),
+            state: terminal.reported_state().map(str::to_owned),
+            labelled_at: terminal.labelled_state().map_or(0, |(at, _)| at),
             turn: terminal.turn,
             seen_turn: label(LABEL_SEEN).and_then(|seen| seen.parse().ok()).unwrap_or(0),
         };
@@ -193,6 +197,12 @@ impl AppView {
                 let Some(hosted) = self.hosted.get_mut(&id) else {
                     return;
                 };
+                // A status the hook helper could only leave in the labels.
+                let labelled = tempest_hc::labelled_state(|key| event.data["labels"][key].as_str());
+                if let Some((at, state)) = labelled.filter(|(at, _)| *at > hosted.labelled_at) {
+                    hosted.labelled_at = at;
+                    hosted.state = Some(state.to_owned());
+                }
                 let session =
                     event.data["labels"][session_label(&hosted.kind)].as_str().map(str::to_owned);
                 hosted.session = session.clone().or(hosted.session.take());
@@ -511,9 +521,7 @@ impl AppView {
             let agents = hosted
                 .values()
                 .filter(|terminal| is_agent(terminal))
-                .filter(|terminal| {
-                    terminal.status.as_ref().is_some_and(|status| status.state == "working")
-                })
+                .filter(|terminal| terminal.reported_state() == Some("working"))
                 .count();
             let commands = hosted
                 .values()

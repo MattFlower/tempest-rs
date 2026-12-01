@@ -119,6 +119,31 @@ impl HcTerminal {
     pub fn is_live(&self) -> bool {
         self.state == "live"
     }
+
+    /// What the program was last said to be doing: idle, working, done,
+    /// blocked or error. Usually the core's own status; the hook helper's
+    /// label instead, where it could not reach the terminal and its word
+    /// is the later one.
+    pub fn reported_state(&self) -> Option<&str> {
+        let own = self.status.as_ref().map(|status| status.state.as_str());
+        match self.labelled_state() {
+            Some((at, state)) if own.is_none() || at > self.status_ms.unwrap_or(0) => Some(state),
+            _ => own,
+        }
+    }
+
+    /// The status the hook helper left in the labels, and when.
+    pub fn labelled_state(&self) -> Option<(u64, &str)> {
+        labelled_state(|key| self.labels.get(key).map(String::as_str))
+    }
+}
+
+/// The hook helper's status among some labels, and when it was left.
+pub fn labelled_state<'a>(label: impl Fn(&str) -> Option<&'a str>) -> Option<(u64, &'a str)> {
+    let status = label(labels::STATUS)?;
+    let state = status.split_once(':').map_or(status, |(state, _)| state);
+    let at = label(labels::STATUS_AT).and_then(|at| at.parse().ok()).unwrap_or(0);
+    (!state.is_empty()).then_some((at, state))
 }
 
 /// What to start.
@@ -690,5 +715,23 @@ mod tests {
         assert_eq!(one, session_for(None, text("/tmp/one/"), None));
         assert_ne!(one, session_for(None, text("/tmp/two"), text("/Users/me")));
         assert!(one.starts_with("tempest3-") && one.len() == 17, "{one}");
+    }
+
+    #[test]
+    fn the_later_of_the_two_statuses_is_the_one_reported() {
+        let mut terminal: HcTerminal = serde_json::from_value(json!({
+            "id": "t", "address": "a", "state": "live",
+        }))
+        .unwrap();
+        assert_eq!(terminal.reported_state(), None);
+        terminal.labels.insert(labels::STATUS.into(), "blocked:permission".into());
+        terminal.labels.insert(labels::STATUS_AT.into(), "2000".into());
+        assert_eq!(terminal.reported_state(), Some("blocked"));
+        terminal.status = serde_json::from_value(json!({ "state": "working" })).ok();
+        assert!(terminal.status.is_some());
+        terminal.status_ms = Some(1000);
+        assert_eq!(terminal.reported_state(), Some("blocked"));
+        terminal.status_ms = Some(3000);
+        assert_eq!(terminal.reported_state(), Some("working"));
     }
 }

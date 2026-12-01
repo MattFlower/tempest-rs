@@ -116,7 +116,7 @@ impl Agent {
         if !self.terminal.is_live() {
             return ActivityLabel::Unknown;
         }
-        match self.terminal.status.as_ref().map(|status| status.state.as_str()) {
+        match self.terminal.reported_state() {
             Some("working") => ActivityLabel::Working,
             Some("blocked") => ActivityLabel::NeedsInput,
             Some(_) => ActivityLabel::Idle,

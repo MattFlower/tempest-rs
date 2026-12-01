@@ -40,6 +40,9 @@ pub(super) enum Dialog {
         /// What the script asks for when it is run: `NAME` or
         /// `NAME=What to call it`, with commas between.
         script_parameters: Entity<InputState>,
+        /// The scripts the repository's build files declare, by where
+        /// they are from: found once the dialog is open.
+        declared: Vec<(&'static str, String)>,
     },
     /// The address of an existing pull request, to make it the workspace's.
     LinkPr {
@@ -312,6 +315,7 @@ impl AppView {
                 script_name,
                 script_command,
                 script_parameters,
+                ..
             } => {
                 let mut settings = (**draft).clone();
                 settings.prepare_script = prepare.read(cx).value().to_string();
@@ -641,6 +645,7 @@ impl AppView {
                 script_name,
                 script_command,
                 script_parameters,
+                declared,
             } => {
                 let area = |input: &Entity<TextareaState>| {
                     div()
@@ -685,7 +690,7 @@ impl AppView {
                     .child(area(prepare))
                     .child(label("Archive workspace script"))
                     .child(area(archive))
-                    .child(label("Scripts offered by Run Script"))
+                    .child(label("Scripts offered by Run Script (click one to hide it)"))
                     .child(toggle(
                         "repo-package-scripts",
                         "package.json scripts",
@@ -693,6 +698,7 @@ impl AppView {
                         cx,
                         |settings, on| settings.disable_package_scripts = Some(!on),
                     ))
+                    .children(declared_scripts("package.json", declared, draft, cx))
                     .child(toggle(
                         "repo-maven-scripts",
                         "Maven goals",
@@ -700,13 +706,15 @@ impl AppView {
                         cx,
                         |settings, on| settings.disable_maven_scripts = Some(!on),
                     ))
+                    .children(declared_scripts("Maven", declared, draft, cx))
                     .child(toggle(
                         "repo-gradle-scripts",
                         "Gradle tasks",
                         shown(draft.disable_gradle_scripts),
                         cx,
                         |settings, on| settings.disable_gradle_scripts = Some(!on),
-                    ));
+                    ))
+                    .children(declared_scripts("Gradle", declared, draft, cx));
                 for (index, script) in draft.custom_scripts.iter().flatten().enumerate() {
                     body = body.child(
                         div()
@@ -1036,6 +1044,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let draft = Box::new(self.repo_settings.get(&repo.path).cloned().unwrap_or_default());
+        let repo_path = repo.path.clone();
         let area = |text: &str, hint: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             let text = text.to_owned();
             cx.new(|cx| {
@@ -1061,10 +1070,42 @@ impl AppView {
                 script_name,
                 script_command,
                 script_parameters,
+                declared: Vec::new(),
             },
             window,
             cx,
         );
+        // What the build files declare, so that single scripts can be
+        // hidden. Reading them is not for the main thread.
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    use tempest_core::scripts;
+                    let dir = std::path::Path::new(&repo_path);
+                    let named = |source: &'static str, found: Vec<scripts::Script>| {
+                        found.into_iter().map(move |script| (source, script.name))
+                    };
+                    let all: Vec<(&'static str, String)> =
+                        named("package.json", scripts::package_scripts(dir))
+                            .chain(named("Maven", scripts::maven_scripts(dir)))
+                            .chain(named("Gradle", scripts::gradle_scripts(dir)))
+                            .collect();
+                    (repo_path, all)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(DialogState {
+                    dialog: Dialog::RepoSettings { repo, declared, .. }, ..
+                }) = &mut this.dialog
+                    && repo.path == found.0
+                {
+                    *declared = found.1;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Ask version control again which workspaces a repository has.
@@ -1231,6 +1272,71 @@ impl AppView {
                 .into_any_element(),
         )
     }
+}
+
+/// Where a repository's settings keep the names of scripts not to offer.
+fn hidden_scripts<'a>(settings: &'a mut RepoSettings, source: &str) -> &'a mut Option<Vec<String>> {
+    match source {
+        "Maven" => &mut settings.hidden_maven_scripts,
+        "Gradle" => &mut settings.hidden_gradle_scripts,
+        _ => &mut settings.hidden_package_scripts,
+    }
+}
+
+/// The scripts of one kind that the build files declare, each to click:
+/// a hidden one is struck through and is not offered by Run.
+fn declared_scripts(
+    source: &'static str,
+    declared: &[(&'static str, String)],
+    draft: &RepoSettings,
+    cx: &mut Context<AppView>,
+) -> Option<AnyElement> {
+    let names: Vec<&String> =
+        declared.iter().filter(|(from, _)| *from == source).map(|(_, name)| name).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let mut draft_copy = draft.clone();
+    let hidden = hidden_scripts(&mut draft_copy, source).clone().unwrap_or_default();
+    let mut row = div().pl_6().flex().flex_wrap().gap_1();
+    for name in names {
+        let is_hidden = hidden.contains(name);
+        let clicked = name.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("repo-script-{source}-{name}")))
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_size(px(11.))
+                .border_1()
+                .border_color(theme::surface1())
+                .when(is_hidden, |chip| chip.line_through().text_color(theme::overlay()))
+                .hover(|style| style.bg(theme::surface1()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(DialogState {
+                        dialog: Dialog::RepoSettings { draft, .. }, ..
+                    }) = &mut this.dialog
+                    {
+                        let list = hidden_scripts(draft, source);
+                        let names = list.get_or_insert_with(Vec::new);
+                        match names.iter().position(|hidden| *hidden == clicked) {
+                            Some(index) => {
+                                names.remove(index);
+                            }
+                            None => names.push(clicked.clone()),
+                        }
+                        if names.is_empty() {
+                            *list = None;
+                        }
+                        cx.notify();
+                    }
+                }))
+                .child(name.clone()),
+        );
+    }
+    Some(row.into_any_element())
 }
 
 /// What a script asks for, as typed: `NAME` or `NAME=What to call it`,

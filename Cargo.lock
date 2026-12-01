@@ -7391,6 +7391,8 @@ dependencies = [
  "gpui-kit",
  "lsp-types",
  "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "parking_lot 0.13.0",
  "serde_json",
  "tempest-core",

@@ -69,6 +69,12 @@ fn menus() -> Vec<Menu> {
     std::iter::once(app).chain(rest.into_iter().filter(|menu| !menu.items.is_empty())).collect()
 }
 
+/// A development aid's delay in seconds, if it is one: a negative or
+/// endless number would panic in `Duration`.
+fn smoke_delay(seconds: &str) -> Option<Duration> {
+    Duration::try_from_secs_f64(seconds.trim().parse().ok()?).ok()
+}
+
 fn main() {
     let mut bench_mode = None;
     let mut background = 0;
@@ -141,24 +147,28 @@ fn main() {
         });
         // A click on one of Tempest's banners (only those posted through the
         // notification centre, from a bundle) brings Tempest and the tab it
-        // is about forward. Registering here installs the centre's delegate
-        // and nothing more: permission is asked for with the first banner.
+        // is about forward. GPUI calls this between updates, not inside one,
+        // so it can update the window at once; deferred, the work would wait
+        // for some later, unrelated update.
         let clicked_view = view.clone();
         let smoke_view = view.clone();
         cx.on_system_notification_response(move |response, cx| {
             let terminal_id =
                 tempest_core::attention::notification_terminal(&response.tag).map(str::to_owned);
-            let view = clicked_view.clone();
-            cx.defer(move |cx| {
-                cx.activate(true);
-                let _ = window.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    if let Some(terminal_id) = terminal_id {
-                        view.update(cx, |view, cx| view.focus_terminal(terminal_id, cx));
-                    }
-                });
+            cx.activate(true);
+            let _ = window.update(cx, |_, window, cx| {
+                window.activate_window();
+                if let Some(terminal_id) = terminal_id {
+                    clicked_view.update(cx, |view, cx| view.focus_terminal(terminal_id, cx));
+                }
             });
         });
+        // Asked once per install, before any banner: one posted while the
+        // question is open is never shown.
+        native::request_notification_permission();
+        // Reopened: the banner that said sessions were left running when
+        // Tempest last quit has done its job.
+        native::withdraw_notification(native::SESSIONS_KEPT_NOTIFICATION, cx);
         cx.on_action(move |command: &RunCommand, cx| {
             let (id, view) = (command.0, view.clone());
             cx.defer(move |cx| {
@@ -183,22 +193,21 @@ fn main() {
         // Development aid: TEMPEST_SMOKE_NOTIFY=seconds posts a notification
         // about a terminal tab that long after startup, to click.
         if let Some(delay) =
-            std::env::var("TEMPEST_SMOKE_NOTIFY").ok().and_then(|s| s.parse::<f64>().ok())
+            std::env::var("TEMPEST_SMOKE_NOTIFY").ok().and_then(|s| smoke_delay(&s))
         {
             let view = smoke_view.clone();
             cx.spawn(async move |cx| {
-                cx.background_executor().timer(Duration::from_secs_f64(delay)).await;
+                cx.background_executor().timer(delay).await;
                 view.update(cx, |view, cx| view.post_smoke_notification(cx));
             })
             .detach();
         }
         // Development aid: TEMPEST_SMOKE_CLOSE=seconds presses the window's
         // close button that long after startup, to see what closing it does.
-        if let Some(delay) =
-            std::env::var("TEMPEST_SMOKE_CLOSE").ok().and_then(|s| s.parse::<f64>().ok())
+        if let Some(delay) = std::env::var("TEMPEST_SMOKE_CLOSE").ok().and_then(|s| smoke_delay(&s))
         {
             cx.spawn(async move |cx| {
-                cx.background_executor().timer(Duration::from_secs_f64(delay)).await;
+                cx.background_executor().timer(delay).await;
                 // On the main thread, between updates: AppKit asks the
                 // window whether to close, and that updates the app.
                 native::press_close_buttons();
@@ -206,4 +215,18 @@ fn main() {
             .detach();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoke_delays_are_seconds_that_a_duration_can_hold() {
+        assert_eq!(smoke_delay("1.5"), Some(Duration::from_millis(1500)));
+        assert_eq!(smoke_delay(" 0 "), Some(Duration::ZERO));
+        for bad in ["-1", "inf", "NaN", "1e300", "soon", ""] {
+            assert_eq!(smoke_delay(bad), None, "{bad}");
+        }
+    }
 }

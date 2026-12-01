@@ -419,15 +419,49 @@ impl AppView {
         cx.notify();
     }
 
-    /// Development aid: post a notification about the last terminal tab of
-    /// every workspace's, as a program in it would (TEMPEST_SMOKE_NOTIFY).
+    /// Bring forward the tab `focus_request` names. Its workspace may not
+    /// have been opened this run (a notification can be about any terminal
+    /// herdr-core holds), and at launch, when the click on a banner is what
+    /// started Tempest, nothing is loaded yet: the request waits for that.
+    pub(super) fn answer_focus_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal_id) = self.focus_request.take() else {
+            return;
+        };
+        if self.manager.is_none() {
+            self.focus_request = Some(terminal_id);
+            return;
+        }
+        let mut found = self.locate_terminal(&terminal_id);
+        let workspace = self.hosted.get(&terminal_id).map(|hosted| hosted.workspace.clone());
+        if found.is_none()
+            && let Some(path) = &workspace
+        {
+            self.ensure_workspace_tree(path, cx);
+            found = self.locate_terminal(&terminal_id);
+        }
+        match (found, workspace) {
+            (Some((path, pane_id, tab_id)), _) => {
+                self.select_workspace(&path, window, cx);
+                self.select_tab(&pane_id, &tab_id, window, cx);
+            }
+            // The workspace is there, but no tab shows this terminal.
+            (None, Some(path)) if self.trees.contains_key(&path) => {
+                self.select_workspace(&path, window, cx)
+            }
+            (None, _) => {}
+        }
+    }
+
+    /// Development aid: post a notification about the selected
+    /// workspace's last terminal tab, as a program in it would
+    /// (TEMPEST_SMOKE_NOTIFY).
     pub fn post_smoke_notification(&mut self, cx: &mut Context<Self>) {
-        let terminal_id = self
-            .trees
-            .values()
-            .flat_map(|tree| tree.all_panes())
-            .flat_map(|pane| pane.tabs.iter().filter_map(|tab| tab.terminal_id.clone()))
-            .last();
+        let terminal_id = self.current_tree().and_then(|(_, tree)| {
+            tree.all_panes()
+                .into_iter()
+                .flat_map(|pane| pane.tabs.iter().filter_map(|tab| tab.terminal_id.clone()))
+                .last()
+        });
         let Some(terminal_id) = terminal_id else {
             eprintln!("tempest: TEMPEST_SMOKE_NOTIFY found no terminal to notify about");
             return;
@@ -633,12 +667,13 @@ impl AppView {
                     }
                 };
             }
+            let keep_notice = choice == SessionsOnQuit::Keep && !hosted.is_empty();
             let _ = this.update(cx, |this, cx| {
                 this.sessions_on_quit = choice;
-                if choice == SessionsOnQuit::Keep && !hosted.is_empty() {
+                if keep_notice {
                     let count = hosted.len();
                     native::post_notification(
-                        "tempest-sessions-kept",
+                        native::SESSIONS_KEPT_NOTIFICATION,
                         "Tempest",
                         &format!(
                             "{count} {} still running in the background. Reopen Tempest to pick up where you left off, or run `tempest sessions stop --all`.",
@@ -648,7 +683,9 @@ impl AppView {
                     );
                 }
             });
-            native::notifications_posted(cx, Duration::from_secs(1)).await;
+            if keep_notice {
+                native::notifications_posted(cx, Duration::from_secs(1)).await;
+            }
             let _ = this.update(cx, |_, cx| cx.quit());
         })
         .detach();
@@ -1112,6 +1149,43 @@ mod tests {
             assert_eq!(panes[0].tabs[0].kind, PaneTabKind::Antigravity);
             assert_eq!(panes[0].tabs[0].label, "Worker");
             assert_eq!(panes[0].selected_tab_id.as_deref(), Some(panes[0].tabs[0].id.as_str()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_clicked_notification_opens_a_workspace_not_yet_open(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let sibling = scratch.repo.parent().unwrap().join("clicked-ws");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling = sibling.to_string_lossy().into_owned();
+
+        // Running in herdr-core since before Tempest opened; its workspace
+        // has not been opened in this run.
+        let terminal =
+            launched_terminal("t4", "agent-claude-4", &sibling, "claude", "Claude", false, 400);
+        view.update(cx, |app, cx| {
+            app.apply_hosted_snapshot(vec![terminal.clone()], cx);
+            app.running.insert("agent-claude-4".to_owned(), terminal);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.selected.as_deref(), Some(scratch.workspace.as_str()));
+            assert!(!app.trees.contains_key(&sibling));
+        });
+
+        let id = tempest_core::attention::notification_terminal("tempest-attention-agent-claude-4")
+            .unwrap()
+            .to_owned();
+        view.update(cx, |app, cx| app.focus_terminal(id, cx));
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.selected.as_deref(), Some(sibling.as_str()));
+            let (_, pane_id, tab_id) = app.locate_terminal("agent-claude-4").expect("its tab");
+            let tree = app.trees.get(&sibling).unwrap();
+            let pane = tree.all_panes().into_iter().find(|pane| pane.id == pane_id).unwrap();
+            assert_eq!(pane.selected_tab_id.as_deref(), Some(tab_id.as_str()));
+            assert!(app.focus_request.is_none());
         });
     }
 

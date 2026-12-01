@@ -4,8 +4,10 @@
 //! Notifications go to the notification centre (UNUserNotificationCenter,
 //! through GPUI) when the app runs from its bundle: the banners are
 //! Tempest's, can be withdrawn, and bring their tab forward when clicked
-//! (see `main.rs`). GPUI asks for permission the first time one is posted;
-//! if it is refused, nothing is shown. An unbundled run (`cargo run`,
+//! (see `main.rs`). Permission is asked for at startup, as tempest2 did:
+//! a banner posted while the question is still open is never shown, so
+//! asking with the first one would lose it. If it is refused, nothing is
+//! shown. An unbundled run (`cargo run`,
 //! `target/release/tempest-app`) has no bundle identifier, and the centre
 //! aborts such a process, so those fall back to `osascript`, whose banners
 //! macOS credits to Script Editor: clicking one opens Script Editor.
@@ -148,6 +150,56 @@ fn route() -> Route {
     static ROUTE: std::sync::OnceLock<Route> = std::sync::OnceLock::new();
     *ROUTE.get_or_init(|| route_for(cfg!(target_os = "macos"), bundle_identifier().as_deref()))
 }
+
+/// The banner, posted on quitting, that says sessions were left running.
+/// Withdrawn when Tempest opens again.
+pub const SESSIONS_KEPT_NOTIFICATION: &str = "tempest-sessions-kept";
+
+/// Ask macOS, once per install, whether Tempest may show notifications,
+/// so that the answer is in by the time the first one is posted. From a
+/// bundle only; off the main thread, as the centre may wait on its service.
+#[cfg(target_os = "macos")]
+pub fn request_notification_permission() {
+    use block2::RcBlock;
+    use objc2::runtime::Bool;
+    use objc2_foundation::NSError;
+    use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+
+    if route() != Route::Centre {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("notification-permission".into()).spawn(|| {
+        objc2::rc::autoreleasepool(|_| {
+            let completion = RcBlock::new(|granted: Bool, error: *mut NSError| {
+                // SAFETY: when not null, `error` is a valid NSError for the
+                // length of the call.
+                if let Some(error) = unsafe { error.as_ref() } {
+                    eprintln!(
+                        "tempest: notifications are not available: {}",
+                        error.localizedDescription()
+                    );
+                } else if !granted.as_bool() {
+                    eprintln!(
+                        "tempest: notifications are turned off for Tempest in System Settings"
+                    );
+                }
+            });
+            UNUserNotificationCenter::currentNotificationCenter()
+                .requestAuthorizationWithOptions_completionHandler(
+                    UNAuthorizationOptions::Alert
+                        | UNAuthorizationOptions::Sound
+                        | UNAuthorizationOptions::Badge,
+                    &completion,
+                );
+        });
+    });
+    if let Err(error) = spawned {
+        eprintln!("tempest: could not ask for notification permission: {error}");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_notification_permission() {}
 
 /// Show a notification banner. `identifier` names it: a newer one with
 /// the same identifier replaces it, [`withdraw_notification`] takes it

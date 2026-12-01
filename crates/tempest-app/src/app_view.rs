@@ -3657,12 +3657,7 @@ fn new_workspace_tree(default: Option<PaneTabKind>) -> PaneNode {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(terminal_id) = self.focus_request.take()
-            && let Some((path, pane_id, tab_id)) = self.locate_terminal(&terminal_id)
-        {
-            self.select_workspace(&path, window, cx);
-            self.select_tab(&pane_id, &tab_id, window, cx);
-        }
+        self.answer_focus_request(window, cx);
         self.sync_editors(window, cx);
         self.sync_browsers(window, cx);
         self.sync_history(window, cx);

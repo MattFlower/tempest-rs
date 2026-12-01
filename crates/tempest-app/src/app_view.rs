@@ -1543,6 +1543,15 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Markdown and images open in their viewers, unless an editor or a
+        // line was asked for.
+        if editor.is_none()
+            && line.is_none()
+            && (tempest_core::files::is_markdown_file(path)
+                || tempest_core::files::is_image_file(path))
+        {
+            return self.open_in_viewer(path, window, cx);
+        }
         let builtin = match editor {
             Some(kind) => kind == EditorType::BuiltIn,
             None => self.builtin_editor_is_default(),
@@ -2322,10 +2331,17 @@ impl AppView {
                 None => div().into_any_element(),
             },
             Some(tab) if tab.kind == PaneTabKind::KeymapHelp => self.render_keymap_help(),
-            Some(tab) if tab.kind == PaneTabKind::Browser => match self.browsers.get(&tab.id) {
-                Some(view) => view.clone().into_any_element(),
-                None => div().into_any_element(),
-            },
+            Some(tab)
+                if matches!(
+                    tab.kind,
+                    PaneTabKind::Browser | PaneTabKind::MarkdownViewer | PaneTabKind::ImageViewer
+                ) =>
+            {
+                match self.browsers.get(&tab.id) {
+                    Some(view) => view.clone().into_any_element(),
+                    None => div().into_any_element(),
+                }
+            }
             Some(tab) if tab.kind == PaneTabKind::PrDashboard => match &self.code_review {
                 Some(view) => view.clone().into_any_element(),
                 None => div().into_any_element(),

@@ -51,6 +51,20 @@ pub fn resolve_omnibox_input(raw: &str) -> String {
     search_url(input)
 }
 
+/// The address of a local file. Characters an address cannot hold as
+/// they are (a space, a `#`, anything not ASCII) are percent-encoded.
+pub fn file_url(path: &str) -> String {
+    let mut url = String::from("file://");
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~!$&'()*+,;=:@".contains(&byte) {
+            url.push(byte as char);
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
 /// Whether the browser pane will go to an address: web pages and local
 /// files only, never a script.
 pub fn is_navigable(url: &str) -> bool {
@@ -102,6 +116,8 @@ mod tests {
             assert!(!is_navigable(url), "{url}");
         }
         assert_eq!(host_of("https://user@docs.rs:443/regex"), Some("docs.rs"));
+        assert_eq!(file_url("/tmp/a b/c#1 é.md"), "file:///tmp/a%20b/c%231%20%C3%A9.md");
+        assert_eq!(file_url("/plain/path.html"), "file:///plain/path.html");
         assert_eq!(host_of("file:///tmp/a.html"), None);
         assert_eq!(host_of("nothing"), None);
     }

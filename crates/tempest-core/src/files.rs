@@ -62,6 +62,36 @@ pub fn list_files(root: &Path) -> Vec<String> {
     files
 }
 
+/// The extension of a path, lower case.
+fn extension(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').map(|(_, extension)| extension.to_lowercase()).unwrap_or_default()
+}
+
+/// Whether a file is shown rendered, in the markdown viewer.
+pub fn is_markdown_file(path: &str) -> bool {
+    matches!(extension(path).as_str(), "md" | "markdown")
+}
+
+/// Whether a file is shown in the image viewer.
+pub fn is_image_file(path: &str) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "ico"
+            | "heic"
+            | "heif"
+            | "avif"
+    )
+}
+
 /// The language of a file, going by its name. The names are Tempest 2's
 /// (Monaco's), which the LSP and formatter settings are keyed by.
 pub fn infer_language(path: &str) -> &'static str {
@@ -158,6 +188,14 @@ pub fn is_text(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewers_are_chosen_by_extension() {
+        assert!(is_markdown_file("/a/README.md") && is_markdown_file("notes.MARKDOWN"));
+        assert!(!is_markdown_file("/a/md") && !is_markdown_file("/a.md/file.txt"));
+        assert!(is_image_file("/a/logo.PNG") && is_image_file("photo.heic"));
+        assert!(!is_image_file("/a/logo.svgz") && !is_image_file("png"));
+    }
 
     #[test]
     fn files_are_listed_relative_and_in_order_without_ignored_directories() {

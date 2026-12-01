@@ -201,7 +201,11 @@ impl AppView {
                     .as_str()
                     .and_then(|value| value.split_once(':'))
                     .map(|(_, file)| {
-                        (hosted.workspace.clone(), id.clone(), format!("file://{file}"))
+                        (
+                            hosted.workspace.clone(),
+                            id.clone(),
+                            tempest_core::url_utils::file_url(file),
+                        )
                     });
                 if let Some(session) = session {
                     self.remember_session(&id, &session, cx);

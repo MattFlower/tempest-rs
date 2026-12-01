@@ -360,7 +360,7 @@ impl SessionPanel {
             // A published page opens where it is; the others open their rendered file.
             let address = match (&artifact.url, &artifact.file_path) {
                 (Some(url), _) => Some(url.clone()),
-                (None, Some(file)) => Some(format!("file://{file}")),
+                (None, Some(file)) => Some(tempest_core::url_utils::file_url(file)),
                 (None, None) => None,
             };
             let mut row = Self::row(format!("artifact-{index}"))

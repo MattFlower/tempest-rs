@@ -5,6 +5,7 @@
 //! is not in front keeps its page and its state) and draws GPUI popups
 //! above it. macOS only for now.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -23,6 +24,8 @@ pub enum BrowserViewEvent {
     Changed,
     /// Show this address in the default browser.
     OpenExternally(String),
+    /// Open the file a viewer shows in the editor.
+    EditFile(String),
 }
 
 /// What the page last said about itself.
@@ -41,6 +44,20 @@ pub struct BrowserView {
     state: PageState,
     /// An address that was refused, to say so.
     refused: Option<String>,
+    /// Set when this is a viewer of a file rather than a browser.
+    viewer: Option<Viewer>,
+}
+
+/// A file shown as a page: markdown rendered, or an image as it is.
+struct Viewer {
+    file: PathBuf,
+    markdown: bool,
+    /// Where the rendered markdown is kept.
+    preview: PathBuf,
+    /// The file's modification time and size when it was last shown.
+    stamp: Option<(u64, u64)>,
+    /// A look at the file is under way.
+    checking: bool,
 }
 
 impl EventEmitter<BrowserViewEvent> for BrowserView {}
@@ -68,11 +85,91 @@ impl BrowserView {
         })
         .detach();
         let page = native::Page::new(window, cx);
-        let mut view = Self { page, address, state: PageState::default(), refused: None };
+        let mut view =
+            Self { page, address, state: PageState::default(), refused: None, viewer: None };
         if !url.is_empty() {
             view.navigate(url, window, cx);
         }
         view
+    }
+
+    /// A viewer of a markdown file (rendered) or an image, which follows
+    /// the file as it changes. Rendered markdown is kept in `previews`.
+    pub fn viewer(
+        file: PathBuf,
+        markdown: bool,
+        previews: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new("", window, cx);
+        let name = tempest_core::workspace::stable_id(&file.to_string_lossy());
+        let preview = previews.join(format!("{name}.html"));
+        view.viewer = Some(Viewer { file, markdown, preview, stamp: None, checking: false });
+        view.check_viewer(window, cx);
+        view
+    }
+
+    /// Look at the viewer's file, off the main thread, and show it again
+    /// if it has changed.
+    fn check_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(viewer) = self.viewer.as_mut().filter(|viewer| !viewer.checking) else {
+            return;
+        };
+        viewer.checking = true;
+        let (file, markdown, preview, known) =
+            (viewer.file.clone(), viewer.markdown, viewer.preview.clone(), viewer.stamp);
+        cx.spawn_in(window, async move |this, cx| {
+            let shown = cx
+                .background_executor()
+                .spawn(async move {
+                    let metadata = std::fs::metadata(&file).ok()?;
+                    let modified =
+                        metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+                    let stamp = (modified.as_millis() as u64, metadata.len());
+                    if known == Some(stamp) {
+                        return None;
+                    }
+                    std::fs::create_dir_all(preview.parent()?).ok()?;
+                    if !markdown {
+                        // A page around the image: on the app's background,
+                        // centred, and no larger than the pane. The stamp
+                        // in the address makes a changed image load afresh.
+                        let address = tempest_core::url_utils::file_url(&file.to_string_lossy());
+                        let html = format!(
+                            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>\
+                             html,body{{margin:0;height:100%;background:#2e2e2e}}\
+                             body{{display:flex;align-items:center;justify-content:center}}\
+                             img{{max-width:100%;max-height:100%;object-fit:contain}}\
+                             </style></head><body><img src=\"{address}?{}\"></body></html>",
+                            stamp.0
+                        );
+                        std::fs::write(&preview, html).ok()?;
+                        return Some((stamp, preview));
+                    }
+                    let text = String::from_utf8_lossy(&std::fs::read(&file).ok()?).into_owned();
+                    let title = file.file_name()?.to_string_lossy().into_owned();
+                    let html = tempest_core::markdown::build_markdown_html(&text, &title);
+                    std::fs::write(&preview, html).ok()?;
+                    Some((stamp, preview))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(viewer) = &mut this.viewer else {
+                    return;
+                };
+                viewer.checking = false;
+                if let Some((stamp, page)) = shown {
+                    viewer.stamp = Some(stamp);
+                    this.navigate(
+                        &tempest_core::url_utils::file_url(&page.to_string_lossy()),
+                        window,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     /// Where the page is.
@@ -111,6 +208,7 @@ impl BrowserView {
     }
 
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.check_viewer(window, cx);
         let Some(page) = &self.page else {
             return;
         };
@@ -182,6 +280,33 @@ impl Render for BrowserView {
                     }
                 },
             )));
+        // A viewer has the file's name where a browser has its toolbar.
+        let toolbar = match &self.viewer {
+            None => toolbar,
+            Some(viewer) => {
+                let path = viewer.file.to_string_lossy().into_owned();
+                let name = viewer.file.file_name().map(|name| name.to_string_lossy().into_owned());
+                div()
+                    .h(px(30.))
+                    .flex_none()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(theme::surface0())
+                    .text_size(px(12.))
+                    .child(div().flex_none().child(name.unwrap_or_default()))
+                    .child(
+                        div().flex_1().truncate().text_color(theme::overlay()).child(path.clone()),
+                    )
+                    .when(viewer.markdown, |bar| {
+                        bar.child(button("viewer-edit", "Edit").on_click(cx.listener(
+                            move |_, _, _, cx| cx.emit(BrowserViewEvent::EditFile(path.clone())),
+                        )))
+                    })
+            }
+        };
         let note = |text: String| {
             div()
                 .size_full()

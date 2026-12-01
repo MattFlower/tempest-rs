@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Window};
 use tempest_core::config::PathResolver;
-use tempest_core::pane::{PaneNode, PaneTab};
+use tempest_core::pane::{EditorType, PaneNode, PaneTab};
 use tempest_core::pr;
 use tempest_core::types::PaneTabKind;
 
@@ -75,7 +75,7 @@ impl AppView {
             .values()
             .flat_map(PaneNode::all_panes)
             .flat_map(|pane| pane.tabs.iter())
-            .filter(|tab| tab.kind == PaneTabKind::Browser)
+            .filter(|tab| is_page_tab(tab.kind))
             .map(|tab| tab.id.clone())
             .collect();
         self.browsers.retain(|tab_id, _| open.contains(tab_id));
@@ -84,29 +84,55 @@ impl AppView {
                 .all_panes()
                 .into_iter()
                 .filter_map(|pane| pane.selected_tab())
-                .filter(|tab| {
-                    tab.kind == PaneTabKind::Browser && !self.browsers.contains_key(&tab.id)
-                })
+                .filter(|tab| is_page_tab(tab.kind) && !self.browsers.contains_key(&tab.id))
                 .cloned()
                 .collect(),
             None => Vec::new(),
         };
         for tab in in_front {
-            let url = tab.browser_url.clone().unwrap_or_default();
-            let view = cx.new(|cx| BrowserView::new(&url, window, cx));
-            let tab_id = tab.id.clone();
-            cx.subscribe_in(&view, window, move |this, view, event: &BrowserViewEvent, _, cx| {
-                match event {
-                    BrowserViewEvent::Changed => {
-                        let (url, label) = {
-                            let view = view.read(cx);
-                            (view.url().to_owned(), view.label())
-                        };
-                        this.browser_moved(&tab_id, url, label, cx);
-                    }
-                    BrowserViewEvent::OpenExternally(url) => cx.open_url(url),
+            let previews = self.paths.markdown_previews_dir();
+            let view = match (tab.kind, &tab.markdown_file_path, &tab.image_file_path) {
+                (PaneTabKind::MarkdownViewer, Some(file), _) => {
+                    let file = PathBuf::from(file);
+                    cx.new(|cx| BrowserView::viewer(file, true, &previews, window, cx))
                 }
-            })
+                (PaneTabKind::ImageViewer, _, Some(file)) => {
+                    let file = PathBuf::from(file);
+                    cx.new(|cx| BrowserView::viewer(file, false, &previews, window, cx))
+                }
+                _ => {
+                    let url = tab.browser_url.clone().unwrap_or_default();
+                    cx.new(|cx| BrowserView::new(&url, window, cx))
+                }
+            };
+            let is_browser = tab.kind == PaneTabKind::Browser;
+            let tab_id = tab.id.clone();
+            cx.subscribe_in(
+                &view,
+                window,
+                move |this, view, event: &BrowserViewEvent, window, cx| {
+                    match event {
+                        // A viewer's tab is named after its file, not its page.
+                        BrowserViewEvent::Changed if is_browser => {
+                            let (url, label) = {
+                                let view = view.read(cx);
+                                (view.url().to_owned(), view.label())
+                            };
+                            this.browser_moved(&tab_id, url, label, cx);
+                        }
+                        BrowserViewEvent::Changed => {}
+                        BrowserViewEvent::OpenExternally(url) => cx.open_url(url),
+                        BrowserViewEvent::EditFile(file) => {
+                            let kind = if this.builtin_editor_is_default() {
+                                EditorType::BuiltIn
+                            } else {
+                                EditorType::Neovim
+                            };
+                            this.open_file(&file.clone(), None, Some(kind), window, cx);
+                        }
+                    }
+                },
+            )
             .detach();
             self.browsers.insert(tab.id, view);
         }
@@ -195,4 +221,47 @@ impl AppView {
         }
         cx.notify();
     }
+
+    /// Show a markdown file or an image in its viewer, in the tab that
+    /// already has it or in a new one.
+    pub(super) fn open_in_viewer(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, tree)) = self.current_tree() else {
+            return;
+        };
+        let shows = |tab: &PaneTab| {
+            tab.markdown_file_path.as_deref() == Some(path)
+                || tab.image_file_path.as_deref() == Some(path)
+        };
+        let existing = tree.all_panes().into_iter().find_map(|pane| {
+            let tab = pane.tabs.iter().find(|tab| is_page_tab(tab.kind) && shows(tab))?;
+            Some((pane.id.clone(), tab.id.clone()))
+        });
+        if let Some((pane_id, tab_id)) = existing {
+            return self.select_tab(&pane_id, &tab_id, window, cx);
+        }
+        let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
+            return;
+        };
+        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+        let tab = if tempest_core::files::is_markdown_file(path) {
+            let mut tab = PaneTab::new(PaneTabKind::MarkdownViewer, name);
+            tab.markdown_file_path = Some(path.to_owned());
+            tab
+        } else {
+            let mut tab = PaneTab::new(PaneTabKind::ImageViewer, name);
+            tab.image_file_path = Some(path.to_owned());
+            tab
+        };
+        self.add_tab(&pane_id, tab, window, cx);
+    }
+}
+
+/// The kinds of tab whose content is a page.
+fn is_page_tab(kind: PaneTabKind) -> bool {
+    matches!(kind, PaneTabKind::Browser | PaneTabKind::MarkdownViewer | PaneTabKind::ImageViewer)
 }

@@ -3211,6 +3211,26 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     #[gpui_kit::test]
+    fn the_sides_of_a_pane_still_belong_to_what_it_shows(cx: &mut TestAppContext) {
+        // The places a dragged tab can be dropped lie over the pane's
+        // left and right quarters; a click there must still reach the
+        // terminal underneath.
+        let (_scratch, view, cx) = app_on_repo(cx);
+        cx.run_until_parked();
+        let terminal = view.read_with(cx, |app, _| app.terminals.values().next().cloned());
+        let Some(terminal) = terminal else {
+            panic!("the shell tab has no terminal");
+        };
+        let size = cx.update(|window, _| window.viewport_size());
+        // Well inside the pane's left quarter, below the tab bar.
+        let place = gpui_kit::point(size.width * 0.3, size.height * 0.5);
+        cx.simulate_mouse_down(place, MouseButton::Right, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_up(place, MouseButton::Right, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| assert!(terminal.menu_is_open()));
+    }
+
+    #[gpui_kit::test]
     fn a_tab_is_moved_within_its_pane_and_to_another(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
         // Shell and History in one pane; Shortcuts in another. (Not Code

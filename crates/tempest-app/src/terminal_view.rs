@@ -213,6 +213,11 @@ impl TerminalView {
     }
 
     /// Open the search bar, or go back to it.
+    #[cfg(test)]
+    pub(crate) fn menu_is_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
     /// The right-click menu: copy, paste, find.
     fn render_menu(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
         let position = self.menu?;

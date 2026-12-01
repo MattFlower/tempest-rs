@@ -303,6 +303,9 @@ pub struct AppView {
     reconnecting: bool,
     /// What the core says about each of Tempest's terminals, by terminal id.
     hosted: HashMap<String, agents::Hosted>,
+    /// How browser picks reach agents, when not through herdr-core (a
+    /// test's stand-in).
+    pick_post: Option<Arc<dyn browser::AgentPost>>,
     /// The core's address for each, to match its events to them.
     hosted_addresses: HashMap<String, String>,
     config: AppConfig,
@@ -536,6 +539,7 @@ impl AppView {
             sessions_on_quit: SessionsOnQuit::Keep,
             reconnecting: false,
             hosted: HashMap::new(),
+            pick_post: None,
             hosted_addresses: HashMap::new(),
             config: AppConfig::default(),
             paths,

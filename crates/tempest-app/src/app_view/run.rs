@@ -185,6 +185,12 @@ impl AppView {
         true
     }
 
+    /// A workspace has gone: its scripts end with it.
+    pub(super) fn forget_run_pane(&mut self, workspace: &str) {
+        self.run_panes.remove(workspace);
+        self.scripts.remove(workspace);
+    }
+
     pub(super) fn run_pane_visible(&self, workspace: &str) -> bool {
         self.run_panes.get(workspace).is_some_and(|pane| pane.visible)
     }
@@ -373,6 +379,11 @@ impl AppView {
         let Some(launch) = self.run_tab(workspace, tab_id).map(|tab| tab.launch.clone()) else {
             return;
         };
+        // The old run is asked to end before the new one starts, so that
+        // a port or a lock it holds has the best chance of being free.
+        if let Some(tab) = self.run_tab(workspace, tab_id) {
+            tab.view.read(cx).terminal().kill();
+        }
         let view = self.spawn_run_terminal(workspace, tab_id, &launch, cx);
         let tab = self
             .run_panes
@@ -552,20 +563,47 @@ impl AppView {
         let state_file = self.paths.ccusage_state_file();
         cx.spawn(async move |this, cx| {
             let service = Arc::new(parking_lot::Mutex::new(None::<usage::Service>));
+            let show = |this: &gpui_kit::WeakEntity<Self>, shown, cx: &mut gpui_kit::AsyncApp| {
+                this.update(cx, |this, cx| {
+                    if this.usage.as_ref() != Some(&shown) {
+                        this.usage = Some(shown);
+                        cx.notify();
+                    }
+                })
+            };
             loop {
-                let service = service.clone();
-                let state_file = state_file.clone();
-                let shown = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let today = usage::today_string()?;
-                        let mut slot = service.lock();
-                        let service = slot.get_or_insert_with(|| usage::Service::load(&state_file));
-                        let now = tempest_core::time::now_ms();
-                        if service.is_due(&today, now) {
-                            let resolver = tempest_core::config::PathResolver::default();
-                            let merged = match usage::ccusage_command(&resolver) {
-                                Some(command) => usage::fetch(
+                // What is known is shown first: a fetch can take a minute.
+                let known = {
+                    let (service, state_file) = (service.clone(), state_file.clone());
+                    cx.background_executor()
+                        .spawn(async move {
+                            let today = usage::today_string()?;
+                            let mut slot = service.lock();
+                            let service =
+                                slot.get_or_insert_with(|| usage::Service::load(&state_file));
+                            let due = service.is_due(&today, tempest_core::time::now_ms());
+                            Some((
+                                today.clone(),
+                                due,
+                                service.current(&today),
+                                service.previous(&today),
+                            ))
+                        })
+                        .await
+                };
+                if let Some((today, due, shown, previous)) = known {
+                    if show(&this, shown, cx).is_err() {
+                        break;
+                    }
+                    if due {
+                        let service = service.clone();
+                        let fetched = cx
+                            .background_executor()
+                            .spawn(async move {
+                                // The lock is not held while ccusage runs.
+                                let resolver = tempest_core::config::PathResolver::default();
+                                let command = usage::ccusage_command(&resolver)?;
+                                let merged = usage::fetch(
                                     &|arguments| {
                                         usage::run_for_output(
                                             &command,
@@ -574,23 +612,20 @@ impl AppView {
                                         )
                                     },
                                     &today,
-                                    service.previous(&today).as_ref(),
-                                ),
-                                None => return Some(service.current(&today)),
-                            };
-                            service.store(&today, merged, tempest_core::time::now_ms());
+                                    previous.as_ref(),
+                                );
+                                let mut slot = service.lock();
+                                let service = slot.as_mut()?;
+                                service.store(&today, merged, tempest_core::time::now_ms());
+                                Some(service.current(&today))
+                            })
+                            .await;
+                        if let Some(shown) = fetched
+                            && show(&this, shown, cx).is_err()
+                        {
+                            break;
                         }
-                        Some(service.current(&today))
-                    })
-                    .await;
-                let alive = this.update(cx, |this, cx| {
-                    if shown.is_some() && this.usage != shown {
-                        this.usage = shown;
-                        cx.notify();
                     }
-                });
-                if alive.is_err() {
-                    break;
                 }
                 cx.background_executor().timer(std::time::Duration::from_secs(60)).await;
             }

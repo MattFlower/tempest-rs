@@ -243,6 +243,19 @@ struct LocalPty {
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// The program's process id, which is also its process group's.
+    pid: Option<u32>,
+    /// Set once the program has been seen to end.
+    ended: Arc<AtomicBool>,
+}
+
+/// How long a program is given to end when asked, before it is made to.
+const KILL_GRACE: Duration = Duration::from_millis(1500);
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn signal_process(pid: i32, signal: i32) -> i32;
 }
 
 impl Backend for LocalPty {
@@ -258,7 +271,26 @@ impl Backend for LocalPty {
     }
 
     fn release(&self) {
+        // Ask first (a hangup, as when a terminal window closes)...
         let _ = self.killer.lock().kill();
+        // ...and if the program ignores that, end it and what it started.
+        // It leads its own session, so its group has its process id.
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            let ended = self.ended.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(KILL_GRACE);
+                if !ended.load(Ordering::Acquire) {
+                    // SAFETY: signalling a process group. The id is only
+                    // used while the program has not been seen to end, so
+                    // it cannot have passed to another process.
+                    unsafe {
+                        const SIGKILL: i32 = 9;
+                        signal_process(-(pid as i32), SIGKILL);
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -426,11 +458,14 @@ impl Terminal {
         let mut child = pair.slave.spawn_command(command).map_err(to_io)?;
         drop(pair.slave);
         let pid = child.process_id();
+        let ended = Arc::new(AtomicBool::new(false));
         let mut reader = pair.master.try_clone_reader().map_err(to_io)?;
         let backend = LocalPty {
             writer: Mutex::new(pair.master.take_writer().map_err(to_io)?),
             killer: Mutex::new(child.clone_killer()),
             master: Mutex::new(pair.master),
+            pid,
+            ended: ended.clone(),
         };
 
         let (mut terminal, feeder, receiver) =
@@ -455,6 +490,7 @@ impl Terminal {
         }
         std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
             let code = child.wait().ok().map(|status| status.exit_code());
+            ended.store(true, Ordering::Release);
             feeder.exited(code);
         })?;
         Ok((terminal, receiver))
@@ -615,6 +651,11 @@ impl Terminal {
                 let here = Point::new(line, Column(column));
                 let shown = &grid[here];
                 // The second half of a wide character has nothing of its own.
+                // Nor does the gap left at a line's end when a wide character
+                // would not fit and went to the next line.
+                if shown.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
                 if shown.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     if here == point {
                         clicked = Some(text.len().saturating_sub(1));
@@ -643,7 +684,9 @@ impl Terminal {
         // The text itself, not a pattern.
         let mut pattern = String::from("(?i)");
         for c in text.chars() {
-            if !c.is_alphanumeric() && c != ' ' && c != '_' {
+            // Only ASCII punctuation means anything in a pattern; a backslash
+            // before any other symbol would itself be a mistake.
+            if c.is_ascii_punctuation() && c != '_' {
                 pattern.push('\\');
             }
             pattern.push(c);
@@ -997,6 +1040,10 @@ mod tests {
         assert_eq!(terminal.selection_text().as_deref(), Some("(a.b)"));
         assert!(!terminal.search("a.c|two", true));
         assert!(!terminal.search("", true));
+        // A symbol outside ASCII is looked for as itself.
+        terminal.print("\r\nsnow ☃ man");
+        assert!(terminal.search("☃", true));
+        assert_eq!(terminal.selection_text().as_deref(), Some("☃"));
     }
 
     #[test]
@@ -1268,6 +1315,28 @@ mod tests {
     unsafe extern "C" {
         #[link_name = "kill"]
         fn libc_kill(pid: i32, signal: i32) -> i32;
+    }
+
+    #[test]
+    fn a_program_that_ignores_a_hangup_is_ended_anyway() {
+        let options = SpawnOptions {
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "trap '' HUP; echo ready; sleep 60".into(),
+            ],
+            ..Default::default()
+        };
+        let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        wait_for(&terminal, "ready");
+        let pid = terminal.pid().unwrap() as i32;
+        terminal.kill();
+        let deadline = Instant::now() + KILL_GRACE + Duration::from_secs(5);
+        // Signal 0 only asks whether the process is there.
+        while unsafe { libc_kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "the program outlived being ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

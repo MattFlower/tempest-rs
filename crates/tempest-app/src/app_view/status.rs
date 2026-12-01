@@ -25,6 +25,47 @@ const HEIGHT: f32 = 34.;
 /// How long the pointer rests on a figure before its card opens.
 const CARD_DELAY: Duration = Duration::from_millis(150);
 
+/// How long a provider may take to answer, in all: longer when the user
+/// asked, since they may be answering a Keychain dialog.
+const PROBE_DEADLINE: Duration = Duration::from_secs(45);
+const MANUAL_PROBE_DEADLINE: Duration = Duration::from_secs(75);
+
+/// Ask one provider, giving up at the deadline. Blocks: call it off the
+/// main thread. `None` is "no answer in time".
+fn probe_with_deadline(
+    provider: ProviderId,
+    config: &tempest_core::config::AppConfig,
+    manual: bool,
+) -> Option<subscription::Outcome> {
+    let config = config.clone();
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // What the user keeps in the Keychain for an agent goes to its
+        // probe, as it goes to the agent itself.
+        let secrets = |names: &Option<Vec<String>>| -> BTreeMap<String, String> {
+            let keychain = MacKeychain::new(tempest_core::agents::AGENT_ENV_SERVICE);
+            names
+                .iter()
+                .flatten()
+                .filter_map(|name| Some((name.clone(), keychain.get(name).ok()??)))
+                .collect()
+        };
+        let outcome = match provider {
+            ProviderId::Claude => subscription::fetch_claude_subscription(manual),
+            ProviderId::Codex => subscription::fetch_codex_subscription(
+                config.codex_path.as_deref(),
+                &secrets(&config.codex_env_var_names),
+            ),
+            ProviderId::Antigravity => subscription::fetch_antigravity_subscription(
+                config.antigravity_path.as_deref(),
+                &secrets(&config.antigravity_env_var_names),
+            ),
+        };
+        let _ = answer.send(outcome);
+    });
+    answered.recv_timeout(if manual { MANUAL_PROBE_DEADLINE } else { PROBE_DEADLINE }).ok()
+}
+
 /// The colour that says how full a quota is.
 fn level_colour(used_percent: u32) -> Hsla {
     match subscription::usage_level(used_percent) {
@@ -61,79 +102,49 @@ impl AppView {
                     .await
             };
             let (due, shown) = begun;
-            let alive = this.update(cx, |this, cx| {
-                this.subscriptions = Some(shown);
-                cx.notify();
-            });
-            if alive.is_err() || due.is_empty() {
+            let alive = this.update(cx, |this, cx| this.show_subscriptions(shown, cx));
+            if alive.is_err() {
                 return;
             }
-            let shown = cx
-                .background_executor()
-                .spawn(async move {
-                    // What the user keeps in the Keychain for an agent goes
-                    // to its probe, as it goes to the agent itself.
-                    let keychain = MacKeychain::new(tempest_core::agents::AGENT_ENV_SERVICE);
-                    let secrets = |names: &Option<Vec<String>>| -> BTreeMap<String, String> {
-                        names
-                            .iter()
-                            .flatten()
-                            .filter_map(|name| Some((name.clone(), keychain.get(name).ok()??)))
-                            .collect()
-                    };
-                    // Each provider on its own thread: one slow answer does
-                    // not hold up the others.
-                    let outcomes: Vec<(ProviderId, Option<subscription::Outcome>)> =
-                        std::thread::scope(|scope| {
-                            let probes: Vec<_> = due
-                                .iter()
-                                .map(|provider| {
-                                    let (config, secrets) = (&config, &secrets);
-                                    let probe = scope.spawn(move || match provider {
-                                        ProviderId::Claude => {
-                                            subscription::fetch_claude_subscription(force)
-                                        }
-                                        ProviderId::Codex => {
-                                            subscription::fetch_codex_subscription(
-                                                config.codex_path.as_deref(),
-                                                &secrets(&config.codex_env_var_names),
-                                            )
-                                        }
-                                        ProviderId::Antigravity => {
-                                            subscription::fetch_antigravity_subscription(
-                                                config.antigravity_path.as_deref(),
-                                                &secrets(&config.antigravity_env_var_names),
-                                            )
-                                        }
-                                    });
-                                    (*provider, probe)
-                                })
-                                .collect();
-                            probes
-                                .into_iter()
-                                .map(|(provider, probe)| (provider, probe.join().ok()))
-                                .collect()
-                        });
-                    let now = tempest_core::time::now_ms();
-                    let mut slot = service.lock();
-                    let service = slot.as_mut()?;
-                    for (provider, outcome) in outcomes {
-                        match outcome {
-                            Some(outcome) => service.finish(provider, outcome, now),
-                            None => service.fail(provider, "Subscription refresh failed", now),
-                        }
+            // Each provider is asked and answered for on its own: one
+            // that is slow, or stuck, holds up nobody else.
+            for provider in due {
+                let (service, config, this) = (service.clone(), config.clone(), this.clone());
+                cx.spawn(async move |cx| {
+                    let shown = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let outcome = probe_with_deadline(provider, &config, force);
+                            let now = tempest_core::time::now_ms();
+                            let mut slot = service.lock();
+                            let service = slot.as_mut()?;
+                            match outcome {
+                                Some(outcome) => service.finish(provider, outcome, now),
+                                None => service.fail(
+                                    provider,
+                                    &format!("{} quota check timed out", provider.display_name()),
+                                    now,
+                                ),
+                            }
+                            Some(service.response(now))
+                        })
+                        .await;
+                    if let Some(shown) = shown {
+                        let _ = this.update(cx, |this, cx| this.show_subscriptions(shown, cx));
                     }
-                    Some(service.response(now))
                 })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(shown) = shown {
-                    this.subscriptions = Some(shown);
-                    cx.notify();
-                }
-            });
+                .detach();
+            }
         })
         .detach();
+    }
+
+    /// Show what the service now knows, unless the figures have been
+    /// turned off since it was asked.
+    fn show_subscriptions(&mut self, shown: subscription::Response, cx: &mut Context<Self>) {
+        self.subscriptions =
+            (self.config.subscription_quotas_disabled != Some(true)).then_some(shown);
+        cx.notify();
     }
 
     /// Keep the subscription figures current: look once a minute; the

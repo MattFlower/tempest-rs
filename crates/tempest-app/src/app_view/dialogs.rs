@@ -521,6 +521,7 @@ impl AppView {
     /// Drop everything held for a workspace, ending its terminals.
     fn forget_workspace(&mut self, path: &str) {
         self.trees.remove(path);
+        self.forget_run_pane(path);
         self.focused_panes.remove(path);
         self.maximized_panes.remove(path);
         self.sidebar_info.remove(path);
@@ -1067,6 +1068,9 @@ impl AppView {
                     Ok(repos) => {
                         // Its workspace is no longer the one in front.
                         let gone = this.workspaces.remove(&repo.id).unwrap_or_default();
+                        for workspace in &gone {
+                            this.forget_run_pane(&workspace.path);
+                        }
                         if gone
                             .iter()
                             .any(|workspace| Some(&workspace.path) == this.selected.as_ref())

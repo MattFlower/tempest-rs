@@ -13,6 +13,7 @@ pub mod files;
 pub mod find_in_files;
 pub mod formatters;
 pub mod fuzzy;
+pub mod hosts;
 pub mod keystroke;
 pub mod layout;
 pub mod line_changes;

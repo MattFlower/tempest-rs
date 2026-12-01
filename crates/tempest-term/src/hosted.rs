@@ -37,6 +37,9 @@ pub struct OpenSpec {
     pub kind: String,
     /// Anything else to record on the terminal when it is started.
     pub labels: BTreeMap<String, String>,
+    /// The machine to run it on, when not this one; `cwd` and `env` are
+    /// then that machine's.
+    pub machine: Option<String>,
 }
 
 #[derive(Default)]
@@ -94,6 +97,18 @@ impl AttachSink for Sink {
             // The connection dropped; the program may well still be running.
             None => self.0.feed(b"\r\n\x1b[33m[Lost the connection to herdr-core.]\x1b[0m\r\n"),
         }
+    }
+}
+
+/// What a terminal says while the machine it belongs to is out of reach.
+pub fn waiting_line(machine: &tempest_hc::Machine) -> String {
+    match (machine.state.as_str(), machine.why.as_deref()) {
+        ("needs_login", _) => {
+            format!("{} needs a password or a code. Log in from Settings, SSH Hosts.", machine.name)
+        }
+        ("connecting", _) => format!("Connecting to {}…", machine.name),
+        (_, Some(why)) => format!("Waiting for {}: {why}", machine.name),
+        _ => format!("Waiting for {}…", machine.name),
     }
 }
 
@@ -187,6 +202,13 @@ impl SessionHost {
         backend: &HcBackend,
         feeder: &Feeder,
     ) -> Result<(), HcError> {
+        if let Some(machine) = &spec.machine {
+            // Until the machine answers, nothing is known about what runs
+            // there: starting the program now could start it twice.
+            if !self.await_machine(machine, backend, feeder)? {
+                return Ok(());
+            }
+        }
         let existing = self.find(&spec.terminal_id)?;
         let terminal = match existing {
             Some(terminal) => terminal,
@@ -203,6 +225,7 @@ impl SessionHost {
                     labels,
                     cols: size.cols,
                     rows: size.rows,
+                    on: spec.machine.clone(),
                 })?
             }
         };
@@ -233,6 +256,45 @@ impl SessionHost {
         }
         link.attachment = Some(attachment);
         Ok(())
+    }
+
+    /// Wait until herdr-core has a line to another machine, saying why
+    /// in the terminal while it has none. False if the tab went away
+    /// first.
+    fn await_machine(
+        &self,
+        machine: &str,
+        backend: &HcBackend,
+        feeder: &Feeder,
+    ) -> Result<bool, HcError> {
+        let mut said: Option<String> = None;
+        loop {
+            let machines = self.client.machines()?;
+            let Some(found) = machines.into_iter().find(|known| known.name == machine) else {
+                return Err(HcError::Refused {
+                    kind: "machine_unknown".into(),
+                    message: format!(
+                        "{machine} is not one of the hosts any more. Add it again in Settings, SSH Hosts."
+                    ),
+                });
+            };
+            if found.is_connected() {
+                if said.is_some() {
+                    // Take the waiting line away again.
+                    feeder.feed(b"\r\x1b[2K");
+                }
+                return Ok(true);
+            }
+            let saying = waiting_line(&found);
+            if said.as_deref() != Some(saying.as_str()) {
+                feeder.feed(format!("\r\x1b[2K\x1b[33m{saying}\x1b[0m").as_bytes());
+                said = Some(saying);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            if backend.0.lock().released {
+                return Ok(false);
+            }
+        }
     }
 
     /// End a tab's program, if it is still running.
@@ -338,7 +400,124 @@ mod tests {
             workspace: "/ws/a".into(),
             kind: "shell".into(),
             labels: BTreeMap::new(),
+            machine: None,
         }
+    }
+
+    /// A second core, reached through a script as another machine is
+    /// through ssh. While `down` exists the script fails, as ssh does
+    /// when the machine cannot be reached.
+    struct Far {
+        state: tempfile::TempDir,
+        session: String,
+    }
+
+    impl Far {
+        fn new(name: &str) -> Far {
+            let state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
+            let far = Far { state, session: format!("tt-far-{name}-{}", std::process::id()) };
+            let dir = far.state.path().display();
+            std::fs::write(
+                far.state.path().join("link.sh"),
+                format!(
+                    "[ -e {dir}/down ] && exit 1\necho $$ > {dir}/link.pid\nunset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\n\
+                     XDG_STATE_HOME={dir} exec sh -c \"$1\"\n"
+                ),
+            )
+            .unwrap();
+            far
+        }
+
+        fn via(&self) -> String {
+            format!("sh {}", self.state.path().join("link.sh").display())
+        }
+
+        /// Reachable again; or out of reach, the line it had cut.
+        fn reachable(&self, reachable: bool) {
+            let flag = self.state.path().join("down");
+            if reachable {
+                let _ = std::fs::remove_file(flag);
+                return;
+            }
+            std::fs::write(flag, "").unwrap();
+            if let Ok(noted) = std::fs::read_to_string(self.state.path().join("link.pid")) {
+                let pid = noted.trim();
+                let _ = std::process::Command::new("pkill").args(["-P", pid]).status();
+                let _ = std::process::Command::new("kill").arg(pid).status();
+            }
+        }
+    }
+
+    impl Drop for Far {
+        fn drop(&mut self) {
+            let session = &self.session;
+            let socket =
+                self.state.path().join("herdr-core").join(session).join(format!("{session}.sock"));
+            if let Ok(client) = HcClient::connect_socket(&socket) {
+                let _ = client.stop_server();
+            }
+        }
+    }
+
+    #[test]
+    fn a_terminal_on_a_machine_out_of_reach_waits_and_starts_once() {
+        let Some(scratch) = Scratch::start("far") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let host = &scratch.host;
+        let far = Far::new("wait");
+        host.client().add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+        let connected = |host: &SessionHost| {
+            host.client().machines().unwrap().first().is_some_and(tempest_hc::Machine::is_connected)
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !connected(host) {
+            assert!(Instant::now() < deadline, "the machine never connected");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let mut remote = spec(ID, "echo started-there; sleep 30");
+        remote.machine = Some("box".into());
+        let (terminal, _events) = host.open(remote.clone(), TermSize::new(100, 30));
+        wait_for(&terminal, "started-there");
+        let there = host.hosted().unwrap();
+        assert!(there[ID].address.starts_with("box/"), "{}", there[ID].address);
+        drop(terminal);
+
+        // The line goes. A view of the same tab says it is waiting, and
+        // does not take the terminal's absence from the list to mean that
+        // its program must be started again.
+        far.reachable(false);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while connected(host) {
+            assert!(Instant::now() < deadline, "the machine never went out of reach");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut second = remote;
+        second.command = vec!["/bin/sh".into(), "-c".into(), "echo STARTED-TWICE; sleep 30".into()];
+        let (waiting, _events) = host.open(second, TermSize::new(100, 30));
+        wait_for(&waiting, "Waiting");
+
+        far.reachable(true);
+        let _ = host.client().connect_machine("box");
+        wait_for(&waiting, "started-there");
+        let snapshot = waiting.snapshot();
+        assert!(!snapshot.runs.iter().any(|run| run.text.contains("STARTED-TWICE")));
+        assert!(!snapshot.runs.iter().any(|run| run.text.contains("Waiting")));
+        assert_eq!(host.hosted().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_machine_no_longer_known_is_an_error_not_a_wait() {
+        let Some(scratch) = Scratch::start("gone") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let mut remote = spec(ID, "echo never; sleep 30");
+        remote.machine = Some("nowhere".into());
+        let (terminal, _events) = scratch.host.open(remote, TermSize::new(100, 30));
+        wait_for(&terminal, "hosts");
     }
 
     fn wait_for(terminal: &Terminal, needle: &str) {

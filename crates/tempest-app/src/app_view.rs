@@ -1257,6 +1257,7 @@ impl AppView {
                     workspace: workspace_path.to_owned(),
                     kind: kind.to_owned(),
                     labels,
+                    machine: None,
                 };
                 host.open(spec, size)
             }

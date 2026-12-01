@@ -112,6 +112,7 @@ fn shell(script: &str, with: &[(&str, &str)]) -> RunParams {
         labels: labels(with),
         cols: 100,
         rows: 30,
+        on: None,
     }
 }
 
@@ -287,4 +288,197 @@ fn a_dropped_connection_fails_calls_and_closes_streams() {
     }
     assert_eq!(other.get(&terminal.address), Err(HcError::Disconnected));
     assert!(heard.try_iter().any(|notice| notice == HcNotice::Resync));
+}
+
+/// A second core in a scratch directory of its own, reached through a
+/// command as another machine would be through ssh.
+struct Far {
+    state: tempfile::TempDir,
+    session: String,
+}
+
+impl Far {
+    fn new(name: &str) -> Far {
+        let state = tempfile::Builder::new().prefix("hf").tempdir_in("/tmp").unwrap();
+        Far { state, session: format!("t3-far-{name}-{}", std::process::id()) }
+    }
+
+    /// The command that stands in for ssh: a script that runs the line it
+    /// is given with the far core's state directory, and notes its own
+    /// process so that a test can cut the line.
+    fn via(&self) -> String {
+        let script = self.state.path().join("link.sh");
+        let noted = self.state.path().join("link.pid");
+        std::fs::write(
+            &script,
+            format!(
+                "[ -e {0}.down ] && exit 1\necho $$ > {0}\nunset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={1} exec sh -c \"$1\"\n",
+                noted.display(),
+                self.state.path().display(),
+            ),
+        )
+        .unwrap();
+        format!("sh {}", script.display())
+    }
+
+    /// Whether the machine can be reached at all from now on.
+    fn reachable(&self, reachable: bool) {
+        let flag = self.state.path().join("link.pid.down");
+        if reachable {
+            let _ = std::fs::remove_file(flag);
+        } else {
+            std::fs::write(flag, "").unwrap();
+        }
+    }
+
+    /// Cut the line, as a network that went away would.
+    fn cut(&self) {
+        let noted = std::fs::read_to_string(self.state.path().join("link.pid")).unwrap();
+        let pid = noted.trim();
+        let _ = std::process::Command::new("pkill").args(["-P", pid]).status();
+        let _ = std::process::Command::new("kill").arg(pid).status();
+    }
+
+    fn client(&self) -> Option<HcClient> {
+        let socket = self
+            .state
+            .path()
+            .join("herdr-core")
+            .join(&self.session)
+            .join(format!("{}.sock", self.session));
+        HcClient::connect_socket(&socket).ok()
+    }
+}
+
+impl Drop for Far {
+    fn drop(&mut self) {
+        if let Some(client) = self.client() {
+            let _ = client.stop_server();
+        }
+    }
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_program_runs_on_another_machine_and_is_seen_from_here() {
+    let Some(scratch) = Scratch::start("far") else {
+        return;
+    };
+    let client = &scratch.client;
+    assert!(client.machines().unwrap().is_empty());
+    let far = Far::new("run");
+    let added = client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+    assert_eq!((added.name.as_str(), added.via), ("box", true));
+    wait_for("the machine connects", || {
+        client
+            .machines()
+            .unwrap()
+            .iter()
+            .any(|machine| machine.name == "box" && machine.is_connected())
+    });
+
+    // Without a terminal: what it wrote, and how it ended.
+    let ran = client
+        .exec(Some("box"), "echo out; echo err >&2; exit 3", Some("/tmp"), Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(
+        (ran.code, ran.text().as_str(), ran.stderr.as_slice()),
+        (Some(3), "out", &b"err\n"[..])
+    );
+    assert!(!ran.succeeded());
+
+    // Changes there arrive here, to a subscription by label.
+    let (events, heard) = mpsc::channel();
+    client
+        .subscribe(&labels(&[("tempest", "1")]), move |notice| {
+            let _ = events.send(notice);
+        })
+        .unwrap();
+    let mut params =
+        shell("echo far-away; read line; echo \"got $line\"; sleep 30", &[("tempest", "1")]);
+    params.on = Some("box".into());
+    let terminal = client.run(params).unwrap();
+    assert_eq!(terminal.address.split_once('/').map(|(machine, _)| machine), Some("box"));
+    match heard.recv_timeout(Duration::from_secs(10)).unwrap() {
+        HcNotice::Event(event) => {
+            assert_eq!(event.kind, "created");
+            assert_eq!(event.terminal.as_deref(), Some(terminal.address.as_str()));
+        }
+        HcNotice::Resync => panic!("expected the terminal's creation"),
+    }
+
+    // It is among this core's terminals, by label.
+    let listed = client.list(&labels(&[("tempest", "1")])).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].address, terminal.address);
+
+    let (sink, stream, closed) = collector();
+    let attachment = client.attach(&terminal.address, 100, 30, 100, sink).unwrap();
+    read_until(&stream, "far-away");
+    attachment.write(b"hello\n");
+    read_until(&stream, "got hello");
+
+    // The far core itself has it, as its own.
+    let there = far.client().unwrap();
+    assert_eq!(there.list(&labels(&[("tempest", "1")])).unwrap().len(), 1);
+
+    // Forgetting the machine ends the stream and the listing here, and
+    // leaves the program running there.
+    client.remove_machine("box").unwrap();
+    assert_eq!(closed.recv_timeout(Duration::from_secs(10)).unwrap(), Value::Null);
+    assert!(client.machines().unwrap().is_empty());
+    assert!(client.list(&labels(&[("tempest", "1")])).unwrap().is_empty());
+    assert_eq!(there.list(&labels(&[("tempest", "1")])).unwrap().len(), 1);
+}
+
+#[test]
+fn a_machine_that_cannot_be_reached_keeps_its_terminals_for_later() {
+    let Some(scratch) = Scratch::start("loss") else {
+        return;
+    };
+    let client = &scratch.client;
+    let far = Far::new("loss");
+    client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+    let state = || client.machines().unwrap().first().map(|machine| machine.state.clone());
+    wait_for("the machine connects", || state().as_deref() == Some("connected"));
+    let ours = labels(&[("tempest", "1")]);
+    let mut params =
+        shell("echo far-away; read line; echo \"got $line\"; sleep 60", &[("tempest", "1")]);
+    params.on = Some("box".into());
+    let terminal = client.run(params).unwrap();
+    let (sink, stream, closed) = collector();
+    let attachment = client.attach(&terminal.address, 100, 30, 100, sink).unwrap();
+    read_until(&stream, "far-away");
+
+    far.reachable(false);
+    far.cut();
+    wait_for("the machine is seen to be out of reach", || {
+        state().as_deref() == Some("unreachable")
+    });
+    let machine = client.machines().unwrap().remove(0);
+    assert!(machine.why.is_some_and(|why| why.contains("cannot reach")));
+    // Its terminals are not listed meanwhile, and nothing can be started
+    // there: neither means that the program has ended.
+    assert!(client.list(&ours).unwrap().is_empty());
+    let mut another = shell("true", &[]);
+    another.on = Some("box".into());
+    assert_eq!(client.run(another).unwrap_err().kind(), Some("unavailable"));
+    let refused = client.exec(Some("box"), "true", None, Duration::from_secs(5)).unwrap_err();
+    assert_eq!(refused.kind(), Some("unavailable"));
+    // The stream is not ended either: it waits.
+    assert!(closed.try_recv().is_err());
+
+    far.reachable(true);
+    assert!(client.connect_machine("box").unwrap().is_connected());
+    wait_for("the terminal is listed again", || client.list(&ours).unwrap().len() == 1);
+    // The same stream carries on.
+    attachment.write(b"hello\n");
+    read_until(&stream, "got hello");
 }

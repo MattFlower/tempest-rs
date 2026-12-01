@@ -7446,6 +7446,7 @@ dependencies = [
 name = "tempest-hc"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
  "libc",
  "parking_lot 0.13.0",
  "serde",

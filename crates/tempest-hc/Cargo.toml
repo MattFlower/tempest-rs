@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.22.1"
 libc = "0.2.191"
 parking_lot = "0.13.0"
 serde = { version = "1.0.229", features = ["derive"] }

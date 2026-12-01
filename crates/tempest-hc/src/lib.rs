@@ -28,6 +28,8 @@ use wire::{CLOSE, CREDIT, DATA, FOCUS, RESIZE};
 
 /// How long a call waits for its reply.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Dialling another machine is a login over the network.
+const MACHINE_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq)]
 pub enum HcError {
@@ -157,6 +159,62 @@ pub struct RunParams {
     pub labels: BTreeMap<String, String>,
     pub cols: u16,
     pub rows: u16,
+    /// Another machine to run it on (see [`HcClient::machines`]); its
+    /// address is then `machine/t7`. `cwd` and `env` are that machine's.
+    pub on: Option<String>,
+}
+
+/// Another machine this core reaches, over ssh or a command, and its
+/// line now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Machine {
+    /// What this core calls it: `rohan` in `rohan/t7`.
+    pub name: String,
+    /// How it is reached: an ssh target, or (`via`) a command.
+    pub target: String,
+    /// What that machine calls itself.
+    #[serde(default)]
+    pub host: String,
+    /// Its hc version when last seen.
+    #[serde(default)]
+    pub version: String,
+    /// connecting, connected, needs_login or unreachable.
+    #[serde(default)]
+    pub state: String,
+    /// Why it is not connected, when the core knows.
+    #[serde(default)]
+    pub why: Option<String>,
+    #[serde(default)]
+    pub via: bool,
+    #[serde(default)]
+    pub temporary: bool,
+}
+
+impl Machine {
+    pub fn is_connected(&self) -> bool {
+        self.state == "connected"
+    }
+}
+
+/// What a program run without a terminal left.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExecOutput {
+    /// Its exit code; none when a signal ended it or it ran out of time.
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+impl ExecOutput {
+    pub fn succeeded(&self) -> bool {
+        self.code == Some(0) && !self.timed_out
+    }
+
+    /// What it printed, as text, without the line end.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).trim_end().to_owned()
+    }
 }
 
 /// Receives an attached terminal's stream. Called on the reader thread, so
@@ -588,6 +646,9 @@ impl HcClient {
         if params.cols > 0 && params.rows > 0 {
             request["size"] = json!({ "cols": params.cols, "rows": params.rows });
         }
+        if let Some(machine) = params.on {
+            request["on"] = Value::from(machine);
+        }
         Self::terminal(self.call("terminal.run", request)?)
     }
 
@@ -684,6 +745,95 @@ impl HcClient {
         let terminals =
             result.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
         Ok(terminals.into_iter().filter_map(|terminal| Self::terminal(terminal).ok()).collect())
+    }
+
+    fn machine(value: Value) -> Result<Machine, HcError> {
+        serde_json::from_value(value).map_err(|error| HcError::Refused {
+            kind: "unreadable".into(),
+            message: format!("herdr-core sent a machine this version cannot read: {error}"),
+        })
+    }
+
+    /// The other machines this core has been given, and whether each is
+    /// connected. One that is not is listed, not waited for.
+    pub fn machines(&self) -> Result<Vec<Machine>, HcError> {
+        let result = self.call("machine.list", json!({}))?;
+        let machines =
+            result.get("machines").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(machines.into_iter().filter_map(|machine| Self::machine(machine).ok()).collect())
+    }
+
+    /// Add a machine reached with ssh (`vps`, `me@10.0.0.7:2222`, a Host
+    /// of `~/.ssh/config`): the core dials it and checks that hc answers
+    /// there. Refused with kind `hc_missing` or `incompatible` when it has
+    /// no hc, or one too old; `unreachable` when ssh could not get there.
+    /// Slow: it is a login to another machine.
+    pub fn add_machine(&self, target: &str, name: Option<&str>) -> Result<Machine, HcError> {
+        let mut request = json!({ "target": target });
+        if let Some(name) = name {
+            request["name"] = Value::from(name);
+        }
+        Self::machine(self.call_within("machine.add", request, MACHINE_TIMEOUT)?)
+    }
+
+    /// Add a machine reached with a command instead of ssh: it is given a
+    /// shell line to run there as its last argument, as ssh is.
+    pub fn add_machine_via(
+        &self,
+        command: &str,
+        name: &str,
+        session: Option<&str>,
+    ) -> Result<Machine, HcError> {
+        let mut request = json!({ "via": command, "name": name });
+        if let Some(session) = session {
+            request["session"] = Value::from(session);
+        }
+        Self::machine(self.call_within("machine.add", request, MACHINE_TIMEOUT)?)
+    }
+
+    /// Dial a machine now rather than at the core's next try.
+    pub fn connect_machine(&self, name: &str) -> Result<Machine, HcError> {
+        Self::machine(self.call_within(
+            "machine.connect",
+            json!({ "machine": name }),
+            MACHINE_TIMEOUT,
+        )?)
+    }
+
+    /// Forget a machine. Its terminals keep running there.
+    pub fn remove_machine(&self, name: &str) -> Result<(), HcError> {
+        self.call("machine.rm", json!({ "machine": name })).map(drop)
+    }
+
+    /// Run a shell line without a terminal, here or on a machine, and
+    /// return what it wrote. A failing program is a result, not an error.
+    pub fn exec(
+        &self,
+        on: Option<&str>,
+        line: &str,
+        cwd: Option<&str>,
+        timeout: Duration,
+    ) -> Result<ExecOutput, HcError> {
+        use base64::Engine;
+        let mut request = json!({ "line": line, "timeout": timeout.as_secs_f64() });
+        if let Some(machine) = on {
+            request["on"] = Value::from(machine);
+        }
+        if let Some(cwd) = cwd {
+            request["cwd"] = Value::from(cwd);
+        }
+        let result = self.call_within("machine.exec", request, timeout + CALL_TIMEOUT)?;
+        let decode = |field: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(result[field].as_str().unwrap_or_default())
+                .unwrap_or_default()
+        };
+        Ok(ExecOutput {
+            code: result["code"].as_i64().map(|code| code as i32),
+            stdout: decode("stdout"),
+            stderr: decode("stderr"),
+            timed_out: result["timed_out"].as_bool().unwrap_or(false),
+        })
     }
 
     /// Stop the core and everything it hosts. For tests and scratch sessions.

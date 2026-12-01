@@ -626,6 +626,7 @@ impl Control {
                 labels: terminal_labels,
                 cols: COLS,
                 rows: ROWS,
+                on: None,
             })
             .map_err(|error| ControlError::new(500, "pty_create_failed", error.to_string()))?;
 

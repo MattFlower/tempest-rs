@@ -157,6 +157,43 @@ pub fn claude_project_dir_name(workspace_path: &str) -> String {
     workspace_path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
+/// The plan a Claude session is working to, if it has written one:
+/// `~/.claude/plans/<slug>.md`, where the slug is in the session's
+/// transcript.
+pub fn claude_plan_path(session_id: &str, workspace_path: &str) -> Option<PathBuf> {
+    claude_plan_path_in(&home_dir().join(".claude"), session_id, workspace_path)
+}
+
+pub fn claude_plan_path_in(
+    claude_dir: &Path,
+    session_id: &str,
+    workspace_path: &str,
+) -> Option<PathBuf> {
+    use std::io::BufRead as _;
+    // The id names one file, and nothing outside the projects directory.
+    if session_id.is_empty() || session_id.contains(['/', '\\']) || session_id.starts_with('.') {
+        return None;
+    }
+    let transcript = claude_dir
+        .join("projects")
+        .join(claude_project_dir_name(workspace_path))
+        .join(format!("{session_id}.jsonl"));
+    // The slug is not on every line; it is near the top when it is there.
+    // No more than the first hundred lines, or half a megabyte, are read.
+    let file = std::fs::File::open(transcript).ok()?;
+    let reader = std::io::BufReader::new(std::io::Read::take(file, 512 * 1024));
+    let slug = reader.lines().take(100).map_while(Result::ok).find_map(|line| {
+        let record: serde_json::Value = serde_json::from_str(&line).ok()?;
+        record["slug"].as_str().filter(|slug| !slug.is_empty()).map(str::to_owned)
+    })?;
+    // A slug is a name, not a path.
+    if slug.contains(['/', '\\']) || slug.starts_with('.') {
+        return None;
+    }
+    let plan = claude_dir.join("plans").join(format!("{slug}.md"));
+    plan.is_file().then_some(plan)
+}
+
 /// Whether Claude still has a session, so `--resume` will not fail.
 pub fn claude_session_exists(session_id: &str, workspace_path: &str) -> bool {
     claude_session_exists_in(&home_dir().join(".claude/projects"), session_id, workspace_path)
@@ -813,6 +850,32 @@ impl<'a> AgentLauncher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sessions_plan_is_found_by_the_slug_in_its_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path();
+        let project = claude.join("projects").join(claude_project_dir_name("/ws/app"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(claude.join("plans")).unwrap();
+        std::fs::write(
+            project.join("s1.jsonl"),
+            "{\"type\":\"user\"}\nnot json\n{\"type\":\"assistant\",\"slug\":\"quiet-river\"}\n",
+        )
+        .unwrap();
+        let found = |session: &str| claude_plan_path_in(claude, session, "/ws/app");
+        // The slug is known, but no plan has been written yet.
+        assert_eq!(found("s1"), None);
+        std::fs::write(claude.join("plans/quiet-river.md"), "# Plan").unwrap();
+        assert_eq!(found("s1"), Some(claude.join("plans/quiet-river.md")));
+        // Another session, another workspace, an id that is a path: nothing.
+        assert_eq!(found("s2"), None);
+        assert_eq!(claude_plan_path_in(claude, "s1", "/ws/other"), None);
+        assert_eq!(found("../s1"), None);
+        // A slug that points elsewhere is not followed.
+        std::fs::write(project.join("s3.jsonl"), "{\"slug\":\"../../secret\"}\n").unwrap();
+        assert_eq!(found("s3"), None);
+    }
     use crate::secrets::SecretError;
 
     struct Fixture {

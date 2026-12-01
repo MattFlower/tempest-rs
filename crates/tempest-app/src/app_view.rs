@@ -108,6 +108,12 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "sidebar.files",
     "toggle-sidebar",
     "add-repo",
+    "clone-repo",
+    "dashboard-view",
+    "terminal-view",
+    "open-plan",
+    "open-user-claude-settings",
+    "open-workspace-claude-settings",
 ];
 
 fn is_available(command_id: &str) -> bool {
@@ -1606,6 +1612,27 @@ impl AppView {
                 cx.notify();
             }
             "add-repo" => self.add_repo(cx),
+            "clone-repo" => self.open_clone_repo(window, cx),
+            // Code Review is a tab here, not a mode of the window: the
+            // key that toggled the mode brings the tab to the front.
+            "dashboard-view" => self.show_single_tab(PaneTabKind::PrDashboard, window, cx),
+            // Back from the Git or jj view to the workspace's tabs.
+            "terminal-view" => {
+                if self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) {
+                    self.toggle_vcs_view(window, cx);
+                }
+            }
+            "open-plan" => self.open_current_plan(window, cx),
+            "open-user-claude-settings" => {
+                let file = tempest_core::config::home_dir().join(".claude/settings.json");
+                self.open_claude_settings(file, window, cx);
+            }
+            "open-workspace-claude-settings" => {
+                if let Some(workspace) = self.selected.clone() {
+                    let file = PathBuf::from(workspace).join(".claude/settings.json");
+                    self.open_claude_settings(file, window, cx);
+                }
+            }
             // Commands whose features are not ported yet.
             _ => {}
         }
@@ -2295,6 +2322,88 @@ impl AppView {
         }
         self.focus_current_tab(window, cx);
         cx.notify();
+    }
+
+    /// Show the plan the Claude session in front is working to, if it has
+    /// written one. The transcript is read off the main thread.
+    fn open_current_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(workspace), Some(tab)) =
+            (self.selected.clone(), self.current_pane().and_then(|pane| pane.selected_tab()))
+        else {
+            return;
+        };
+        let (PaneTabKind::Claude, Some(session)) = (tab.kind, tab.session_id.clone()) else {
+            self.notice = Some("Open Current Plan is for a Claude tab with a session.".to_owned());
+            return cx.notify();
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let plan = cx
+                .background_executor()
+                .spawn(async move { tempest_core::agents::claude_plan_path(&session, &workspace) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match plan {
+                Some(plan) => this.open_in_viewer(&plan.to_string_lossy(), window, cx),
+                None => {
+                    this.notice = Some("This session has not written a plan.".to_owned());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Open one of Claude's settings files in the editor. One that is not
+    /// there yet is made, empty, once the user has agreed.
+    fn open_claude_settings(&mut self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path = file.to_string_lossy().into_owned();
+        cx.spawn_in(window, async move |this, cx| {
+            let looked = file.clone();
+            let exists = cx.background_executor().spawn(async move { looked.is_file() }).await;
+            if !exists {
+                let answer = cx.update(|window, cx| {
+                    window.prompt(
+                        gpui_kit::PromptLevel::Info,
+                        "Create the settings file?",
+                        Some(&format!("{path} does not exist yet.")),
+                        &["Create", "Cancel"],
+                        cx,
+                    )
+                });
+                let Ok(answer) = answer else {
+                    return;
+                };
+                if answer.await != Ok(0) {
+                    return;
+                }
+                let made = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if let Some(folder) = file.parent() {
+                            std::fs::create_dir_all(folder)?;
+                        }
+                        // Not over a file made in the meantime.
+                        match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
+                            Ok(mut made) => std::io::Write::write_all(&mut made, b"{}\n"),
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                Ok(())
+                            }
+                            Err(error) => Err(error),
+                        }
+                    })
+                    .await;
+                if let Err(error) = made {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice = Some(format!("Could not create {path}: {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.open_file(&path, None, None, window, cx);
+            });
+        })
+        .detach();
     }
 
     fn add_repo(&mut self, cx: &mut Context<Self>) {

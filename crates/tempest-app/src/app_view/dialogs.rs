@@ -44,6 +44,15 @@ pub(super) enum Dialog {
         /// they are from: found once the dialog is open.
         declared: Vec<(&'static str, String)>,
     },
+    /// A repository to clone: where from, where to, and with which tool.
+    Clone {
+        url: Entity<InputState>,
+        /// Empty means `~/tempest/repos/<its name>`.
+        path: Entity<InputState>,
+        with_jj: bool,
+        /// With jj: keep a `.git` beside `.jj`, for tools that want one.
+        colocate: bool,
+    },
     /// The address of an existing pull request, to make it the workspace's.
     LinkPr {
         workspace: String,
@@ -113,6 +122,10 @@ impl AppView {
             Dialog::NewEntry { name, .. } => Some(name.clone()),
             Dialog::Onboarding { root, .. } => Some(root.clone()),
             Dialog::LinkPr { url, .. } => Some(url.clone()),
+            Dialog::Clone { url, path, .. } => {
+                self.submit_on_enter(path, window, cx);
+                Some(url.clone())
+            }
             Dialog::RepoSettings { script_name, script_command, script_parameters, .. } => {
                 self.submit_on_enter(script_name, window, cx);
                 self.submit_on_enter(script_command, window, cx);
@@ -360,6 +373,49 @@ impl AppView {
                             this.close_dialog(window, cx)
                         }
                         Err(error) => this.fail_dialog(error.to_string(), cx),
+                    });
+                })
+                .detach();
+            }
+            Dialog::Clone { url, path, with_jj, colocate } => {
+                let url = url.read(cx).value().trim().to_owned();
+                if url.is_empty() {
+                    return self.fail_dialog("Give the repository's address", cx);
+                }
+                let typed = path.read(cx).value().trim().to_owned();
+                let local = if typed.is_empty() {
+                    format!("~/tempest/repos/{}", tempest_core::url_utils::repo_name_from_url(&url))
+                } else {
+                    typed
+                };
+                let vcs = if *with_jj { VcsType::Jj } else { VcsType::Git };
+                let colocate = *colocate;
+                state.busy = true;
+                state.error = None;
+                cx.spawn_in(window, async move |this, cx| {
+                    let cloned = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let mut manager = manager.lock();
+                            let repo = manager.clone_repo(vcs, &url, &local, colocate)?;
+                            let workspaces = manager.workspaces(&repo.id);
+                            Ok::<_, tempest_core::vcs::VcsError>((repo, workspaces))
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| match cloned {
+                        Ok((repo, workspaces)) => {
+                            if !this.repos.iter().any(|existing| existing.id == repo.id) {
+                                this.repos.push(repo.clone());
+                            }
+                            let first = workspaces.first().map(|workspace| workspace.path.clone());
+                            this.workspaces.insert(repo.id, workspaces);
+                            this.close_dialog(window, cx);
+                            if let Some(path) = first {
+                                this.select_workspace(&path, window, cx);
+                            }
+                            cx.notify();
+                        }
+                        Err(error) => this.fail_dialog(error.0, cx),
                     });
                 })
                 .detach();
@@ -787,6 +843,57 @@ impl AppView {
                     .into_any_element();
                 (format!("Settings for {}", repo.name).into(), body, "Save")
             }
+            Dialog::Clone { url, path, with_jj, colocate } => {
+                let toggle = |id: &'static str,
+                              text: &'static str,
+                              on: bool,
+                              cx: &mut Context<Self>,
+                              flip: fn(&mut Dialog)| {
+                    div()
+                        .id(id)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(state) = &mut this.dialog {
+                                flip(&mut state.dialog);
+                                cx.notify();
+                            }
+                        }))
+                        .child(crate::vcs_view::check_box(on))
+                        .child(text)
+                };
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("Address"))
+                    .child(field(url))
+                    .child(label("Where to put it (empty: ~/tempest/repos/<its name>)"))
+                    .child(field(path))
+                    .child(toggle("clone-with-jj", "Clone with Jujutsu", *with_jj, cx, |dialog| {
+                        if let Dialog::Clone { with_jj, .. } = dialog {
+                            *with_jj = !*with_jj;
+                        }
+                    }))
+                    .when(*with_jj, |body| {
+                        body.child(toggle(
+                            "clone-colocate",
+                            "Keep a .git beside it (colocate)",
+                            *colocate,
+                            cx,
+                            |dialog| {
+                                if let Dialog::Clone { colocate, .. } = dialog {
+                                    *colocate = !*colocate;
+                                }
+                            },
+                        ))
+                    })
+                    .into_any_element();
+                ("Add Remote Repository".into(), body, "Clone")
+            }
             Dialog::LinkPr { url, .. } => {
                 let body = div()
                     .flex()
@@ -1106,6 +1213,15 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    /// Ask for a repository to clone.
+    pub(super) fn open_clone_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("https://github.com/owner/repository.git")
+        });
+        let path = cx.new(|cx| InputState::new(window, cx).placeholder("~/tempest/repos/…"));
+        self.open_dialog(Dialog::Clone { url, path, with_jj: false, colocate: false }, window, cx);
     }
 
     /// Ask version control again which workspaces a repository has.
@@ -1642,6 +1758,65 @@ mod tests {
             let tab = app.current_pane().and_then(|pane| pane.selected_tab()).unwrap();
             assert_eq!(tab.kind, PaneTabKind::KeymapHelp);
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_repository_is_cloned_and_gone_to(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let target = scratch.repo.parent().unwrap().join("clones/copy");
+        view.update_in(cx, |app, window, cx| app.run_command("clone-repo", window, cx));
+        // Without an address nothing is tried.
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        view.read_with(cx, |app, _| assert!(app.dialog.as_ref().unwrap().error.is_some()));
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::Clone { url, path, .. }, .. }) = &app.dialog
+            else {
+                panic!("the dialog is not open");
+            };
+            let (from, to) = (scratch.repo.to_string_lossy(), target.to_string_lossy());
+            url.clone().update(cx, |input, cx| input.set_value(from.into_owned(), window, cx));
+            path.clone().update(cx, |input, cx| input.set_value(to.into_owned(), window, cx));
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "the clone is among the repositories", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none() && app.repos.len() == 2)
+        });
+        assert!(target.join(".git").exists());
+        // Its own workspace is the one in front.
+        let real = target.canonicalize().unwrap();
+        view.read_with(cx, |app, _| {
+            let selected = std::path::PathBuf::from(app.selected.clone().unwrap());
+            assert_eq!(selected.canonicalize().unwrap(), real);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_missing_claude_settings_file_is_made_when_agreed_to(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let file = std::path::PathBuf::from(&scratch.workspace).join(".claude/settings.json");
+        let ask = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update_in(cx, |app, window, cx| {
+                app.run_command("open-workspace-claude-settings", window, cx)
+            });
+            eventually(cx, "the question is asked", |cx| cx.has_pending_prompt());
+        };
+        // Declined, nothing is made.
+        ask(cx);
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(!file.exists());
+        // Agreed to, it is made and opened.
+        ask(cx);
+        cx.simulate_prompt_answer("Create");
+        let path = file.to_string_lossy().into_owned();
+        eventually(cx, "the file is open", |cx| {
+            view.read_with(cx, |app, _| {
+                app.current_pane()
+                    .and_then(|pane| pane.selected_tab())
+                    .is_some_and(|tab| tab.editor_file_path.as_deref() == Some(path.as_str()))
+            })
+        });
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}\n");
     }
 
     #[gpui_kit::test]

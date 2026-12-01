@@ -65,6 +65,15 @@ pub fn file_url(path: &str) -> String {
     url
 }
 
+/// What a repository cloned from an address is called: the last part of
+/// the address, without `.git`. As tempest2 names it.
+pub fn repo_name_from_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let name = trimmed.rsplit(['/', ':']).next().unwrap_or_default();
+    if name.is_empty() { "repo".to_owned() } else { name.to_owned() }
+}
+
 /// Text with its `%XX` escapes turned back into the bytes they stand
 /// for. A `%` that begins no escape is kept.
 pub fn percent_decode(text: &str) -> String {
@@ -108,6 +117,15 @@ pub fn host_of(url: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clone_is_named_after_the_end_of_its_address() {
+        assert_eq!(repo_name_from_url("https://github.com/owner/app.git"), "app");
+        assert_eq!(repo_name_from_url("git@github.com:owner/app.git"), "app");
+        assert_eq!(repo_name_from_url("https://example.com/owner/app/"), "app");
+        assert_eq!(repo_name_from_url("host:app"), "app");
+        assert_eq!(repo_name_from_url(""), "repo");
+    }
 
     #[test]
     fn typed_text_becomes_an_address_or_a_search() {

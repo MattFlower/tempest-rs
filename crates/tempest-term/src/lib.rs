@@ -710,8 +710,41 @@ impl Terminal {
         };
         let (direction, side) =
             if forward { (Direction::Right, Side::Left) } else { (Direction::Left, Side::Right) };
-        let Some(found) = term.search_next(&mut regex, origin, direction, side, None) else {
-            return false;
+        // A word on its own is one with no letter, digit or underscore on
+        // either side of it. The search engine has no way to say so, so
+        // matches that are part of something longer are stepped over.
+        let is_word = |point: Point| {
+            let c = term.grid()[point].c;
+            c.is_alphanumeric() || c == '_'
+        };
+        let last_column = Column(term.columns().saturating_sub(1));
+        let stands_alone = |found: &std::ops::RangeInclusive<Point>| {
+            let (start, end) = (*found.start(), *found.end());
+            let before =
+                start.column.0 > 0 && is_word(Point::new(start.line, Column(start.column.0 - 1)));
+            let after =
+                end.column < last_column && is_word(Point::new(end.line, Column(end.column.0 + 1)));
+            !before && !after
+        };
+        let mut origin = origin;
+        let mut first: Option<Point> = None;
+        let found = loop {
+            let Some(found) = term.search_next(&mut regex, origin, direction, side, None) else {
+                return false;
+            };
+            if !options.whole_word || stands_alone(&found) {
+                break found;
+            }
+            // Round the whole terminal and back where we began: none.
+            if first == Some(*found.start()) {
+                return false;
+            }
+            first.get_or_insert(*found.start());
+            origin = if forward {
+                found.end().add(&*term, Boundary::None, 1)
+            } else {
+                found.start().sub(&*term, Boundary::None, 1)
+            };
         };
         let mut selection = Selection::new(SelectionType::Simple, *found.start(), Side::Left);
         selection.update(*found.end(), Side::Right);
@@ -1009,8 +1042,10 @@ fn search_pattern(text: &str, options: SearchOptions) -> String {
             body.push(c);
         }
     }
-    let case = if options.case_sensitive { "" } else { "(?i)" };
-    if options.whole_word { format!("{case}\\b(?:{body})\\b") } else { format!("{case}{body}") }
+    // Said either way: left unsaid, the engine ignores case for a search
+    // that is all in lower case.
+    let case = if options.case_sensitive { "(?-i)" } else { "(?i)" };
+    format!("{case}{body}")
 }
 
 /// How a cursor is drawn.
@@ -1067,11 +1102,47 @@ mod tests {
         let plain = SearchOptions::default();
         assert_eq!(search_pattern("a.b", plain), "(?i)a\\.b");
         let exact = SearchOptions { case_sensitive: true, ..plain };
-        assert_eq!(search_pattern("a.b", exact), "a\\.b");
-        let word = SearchOptions { whole_word: true, ..plain };
-        assert_eq!(search_pattern("cat", word), "(?i)\\b(?:cat)\\b");
+        assert_eq!(search_pattern("a.b", exact), "(?-i)a\\.b");
         let pattern = SearchOptions { regex: true, ..plain };
         assert_eq!(search_pattern("a.b|c", pattern), "(?i)a.b|c");
+    }
+
+    #[test]
+    fn a_search_keeps_to_case_and_to_whole_words_when_asked() {
+        let (terminal, _events) = Terminal::spawn(
+            SpawnOptions {
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'Cat concat cat_x\\nthe cat sat\\nend'; sleep 2".into(),
+                ],
+                ..Default::default()
+            },
+            TermSize::new(40, 6),
+        )
+        .unwrap();
+        wait_for(&terminal, "end");
+        let plain = SearchOptions::default();
+        // In lower case and case-sensitive: `Cat` is not it.
+        let exact = SearchOptions { case_sensitive: true, ..plain };
+        assert!(terminal.search_with("cat", true, exact));
+        assert_eq!(terminal.selection_text().as_deref(), Some("cat"));
+        // As a whole word, neither `concat` nor `cat_x`: `Cat`, then the
+        // one in the second line, and round again.
+        terminal.clear_selection();
+        let word = SearchOptions { whole_word: true, ..plain };
+        assert!(terminal.search_with("cat", true, word));
+        assert_eq!(terminal.selection_text().as_deref(), Some("Cat"));
+        assert!(terminal.search_with("cat", true, word));
+        assert_eq!(terminal.selection_text().as_deref(), Some("cat"));
+        assert!(terminal.search_with("cat", true, word));
+        assert_eq!(terminal.selection_text().as_deref(), Some("Cat"));
+        // Nothing that stands alone: no match, and no endless looking.
+        assert!(!terminal.search_with("conca", true, word));
+        // A pattern, when asked for as one.
+        let pattern = SearchOptions { regex: true, ..plain };
+        assert!(terminal.search_with("s[ae]t", true, pattern));
+        assert_eq!(terminal.selection_text().as_deref(), Some("sat"));
     }
 
     #[test]

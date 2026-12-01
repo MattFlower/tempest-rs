@@ -396,6 +396,19 @@ impl AppView {
                     let cloned = cx
                         .background_executor()
                         .spawn(async move {
+                            // A folder that is already there (one chosen with
+                            // Browse, say) is where the clone goes into,
+                            // under the repository's own name.
+                            let name = tempest_core::url_utils::repo_name_from_url(&url);
+                            let expanded = match local.strip_prefix("~/") {
+                                Some(rest) => tempest_core::config::home_dir().join(rest),
+                                None => std::path::PathBuf::from(&local),
+                            };
+                            let local = if expanded.is_dir() {
+                                format!("{}/{name}", local.trim_end_matches('/'))
+                            } else {
+                                local
+                            };
                             let mut manager = manager.lock();
                             let repo = manager.clone_repo(vcs, &url, &local, colocate)?;
                             let workspaces = manager.workspaces(&repo.id);
@@ -872,7 +885,21 @@ impl AppView {
                     .child(label("Address"))
                     .child(field(url))
                     .child(label("Where to put it (empty: ~/tempest/repos/<its name>)"))
-                    .child(field(path))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(field(path)))
+                            .child(crate::vcs_view::button("clone-browse", "Browse…").on_click(
+                                cx.listener({
+                                    let path = path.clone();
+                                    move |this, _, window, cx| {
+                                        this.browse_for_folder(path.clone(), window, cx)
+                                    }
+                                }),
+                            )),
+                    )
                     .child(toggle("clone-with-jj", "Clone with Jujutsu", *with_jj, cx, |dialog| {
                         if let Dialog::Clone { with_jj, .. } = dialog {
                             *with_jj = !*with_jj;
@@ -916,7 +943,23 @@ impl AppView {
                             .child("Parallel coding agents, each in their own workspace."),
                     )
                     .child(label("Workspace Root"))
-                    .child(field(root))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(field(root)))
+                            .child(
+                                crate::vcs_view::button("onboarding-browse", "Browse…").on_click(
+                                    cx.listener({
+                                        let root = root.clone();
+                                        move |this, _, window, cx| {
+                                            this.browse_for_folder(root.clone(), window, cx)
+                                        }
+                                    }),
+                                ),
+                            ),
+                    )
                     .child(label("Tools"));
                 for (name, found, optional) in programs {
                     let (mark, colour, note) = match (found, optional) {
@@ -1210,6 +1253,34 @@ impl AppView {
                     *declared = found.1;
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Let the user pick a folder in the system's own panel, and put its
+    /// path in an input.
+    fn browse_for_folder(
+        &mut self,
+        input: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = input.update_in(cx, |input, window, cx| {
+                input.set_value(path.to_string_lossy().into_owned(), window, cx);
             });
         })
         .detach();

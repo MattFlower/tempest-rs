@@ -99,6 +99,9 @@ pub enum TerminalEvent {
         state: osc::ProgressState,
         value: u8,
     },
+    /// The program put text on the clipboard (OSC 52). Reading the
+    /// clipboard that way is not allowed.
+    Clipboard(String),
 }
 
 struct Shared {
@@ -137,6 +140,9 @@ impl EventListener for Listener {
             }
             Event::ResetTitle => {
                 let _ = self.0.events.unbounded_send(TerminalEvent::Title(String::new()));
+            }
+            Event::ClipboardStore(_, text) => {
+                let _ = self.0.events.unbounded_send(TerminalEvent::Clipboard(text));
             }
             Event::Bell => {
                 let _ = self.0.events.unbounded_send(TerminalEvent::Bell);
@@ -1131,6 +1137,23 @@ mod tests {
         // Nothing snapshots while the output streams, so one wake-up covers it all.
         assert_eq!(events.iter().filter(|e| **e == TerminalEvent::Wakeup).count(), 1);
         assert!(terminal.bytes_read() >= 40_000);
+    }
+
+    #[test]
+    fn a_program_can_put_text_on_the_clipboard() {
+        // OSC 52: "hello" in base64.
+        let script = r"printf '\033]52;c;aGVsbG8=\007'";
+        let options = SpawnOptions {
+            command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            ..Default::default()
+        };
+        let (_terminal, events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        let events: Vec<_> = futures::executor::block_on(
+            events
+                .take_while(|e| futures::future::ready(!matches!(e, TerminalEvent::Exit(_))))
+                .collect(),
+        );
+        assert!(events.contains(&TerminalEvent::Clipboard("hello".into())), "{events:?}");
     }
 
     fn numbered_lines(extra: &str) -> SpawnOptions {

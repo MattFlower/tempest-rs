@@ -117,6 +117,8 @@ pub struct TerminalView {
     /// The button held down in a drag the program is being told about.
     reported_button: Option<Button>,
     last_reported_cell: Option<(u16, u16)>,
+    /// The mouse is over a web address.
+    over_link: bool,
     scroll_remainder: f32,
     /// Text an input method is composing, not yet sent to the program.
     composing: Rc<RefCell<String>>,
@@ -148,6 +150,10 @@ impl TerminalView {
                             ));
                         }
                         TerminalEvent::Cwd(path) => cx.emit(TerminalViewEvent::Cwd(path)),
+                        // As when copying in an editor over ssh.
+                        TerminalEvent::Clipboard(text) => {
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text))
+                        }
                         TerminalEvent::Notification { title, body } => {
                             cx.emit(TerminalViewEvent::Notification { title, body })
                         }
@@ -173,6 +179,7 @@ impl TerminalView {
             selecting: false,
             reported_button: None,
             last_reported_cell: None,
+            over_link: false,
             scroll_remainder: 0.,
             composing: Rc::default(),
             cursor_bounds: Rc::default(),
@@ -406,6 +413,15 @@ impl TerminalView {
         let cell = self.cell_at(event.position);
         if self.last_reported_cell != Some((cell.row, cell.col)) {
             self.last_reported_cell = Some((cell.row, cell.col));
+            // The pointer shows that an address can be clicked.
+            let over_link = self
+                .terminal
+                .link_at(cell)
+                .is_some_and(|url| url.starts_with("http://") || url.starts_with("https://"));
+            if over_link != self.over_link {
+                self.over_link = over_link;
+                cx.notify();
+            }
             self.report(MouseKind::Move(self.reported_button), event.position, event.modifiers);
         }
     }
@@ -627,6 +643,7 @@ impl Render for TerminalView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
+            .when(self.over_link, |view| view.cursor_pointer())
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))

@@ -546,6 +546,30 @@ impl Render for BrowserView {
                     .child(
                         div().flex_1().truncate().text_color(theme::overlay()).child(path.clone()),
                     )
+                    // Larger and smaller, for a document or a picture.
+                    .child(
+                        tool("viewer-zoom-out", IconName::Minus, "Zoom Out")
+                            .on_click(cx.listener(|this, _, _, cx| this.step_zoom(-1, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(36.))
+                            .text_center()
+                            .text_color(theme::overlay())
+                            .child(format!("{}%", (self.zoom * 100.).round() as i64)),
+                    )
+                    .child(
+                        tool("viewer-zoom-in", IconName::Plus, "Zoom In")
+                            .on_click(cx.listener(|this, _, _, cx| this.step_zoom(1, cx))),
+                    )
+                    .when(viewer.markdown, |bar| {
+                        bar.child(
+                            tool("viewer-find", IconName::Search, "Find in Document").on_click(
+                                cx.listener(|this, _, window, cx| this.open_find(window, cx)),
+                            ),
+                        )
+                    })
                     .when(viewer.markdown, |bar| {
                         bar.child(button("viewer-edit", "Edit").on_click(cx.listener(
                             move |_, _, _, cx| cx.emit(BrowserViewEvent::EditFile(path.clone())),
@@ -581,7 +605,7 @@ impl Render for BrowserView {
             .flex_col()
             .bg(theme::base())
             .child(toolbar)
-            .children(find_bar.filter(|_| self.viewer.is_none()))
+            .children(find_bar)
             .child(div().flex_1().overflow_hidden().child(body))
     }
 }

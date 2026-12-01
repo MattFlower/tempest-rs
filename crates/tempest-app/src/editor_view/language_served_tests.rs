@@ -1,0 +1,360 @@
+//! The editor against the stand-in language server of `tempest-lsp`'s
+//! tests: references, symbols, signature help and rename, by their keys.
+//! Skipped when `python3` is not installed.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use tempest_lsp::registry::Registry;
+
+use super::super::{Content, EditorView, EditorViewEvent};
+use crate::lsp::LspContext;
+
+/// A scratch folder and a registry whose server is the stand-in.
+struct Served {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    registry: Registry,
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.registry.stop_all_and_wait();
+    }
+}
+
+fn served() -> Option<Served> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let registry = crate::lsp::testing::fake_registry(&root)?;
+    let files = root.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    Some(Served { _dir: dir, root: files, registry })
+}
+
+fn eventually(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+impl Served {
+    fn file(&self, name: &str, contents: &str) -> PathBuf {
+        let path = self.root.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn on_disk(&self, name: &str) -> String {
+        std::fs::read_to_string(self.root.join(name)).unwrap()
+    }
+
+    fn lsp(&self) -> Option<LspContext> {
+        Some(LspContext {
+            registry: self.registry.clone(),
+            workspace_path: self.root.to_string_lossy().into_owned(),
+        })
+    }
+
+    /// The window's editor, on a file with a server, loaded and ready.
+    fn window<'a>(
+        &self,
+        cx: &'a mut TestAppContext,
+        name: &str,
+        contents: &str,
+    ) -> (Entity<EditorView>, &'a mut VisualTestContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let (path, lsp) = (self.file(name, contents), self.lsp());
+        let (view, cx) =
+            cx.add_window_view(|window, cx| EditorView::new(path, None, lsp, None, window, cx));
+        ready(&view, true, cx);
+        view.update_in(cx, |view, window, cx| view.focus(window, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    /// Another editor in the same window, not drawn: a tab behind.
+    fn behind(
+        &self,
+        cx: &mut VisualTestContext,
+        path: &Path,
+        with_server: bool,
+    ) -> Entity<EditorView> {
+        let lsp = self.lsp().filter(|_| with_server);
+        let path = path.to_path_buf();
+        let view =
+            cx.update(|window, cx| cx.new(|cx| EditorView::new(path, None, lsp, None, window, cx)));
+        ready(&view, with_server, cx);
+        view
+    }
+}
+
+/// Wait for the file to be loaded and, if it has one, its server to be ready.
+fn ready(view: &Entity<EditorView>, with_server: bool, cx: &mut VisualTestContext) {
+    eventually(cx, "the file is loaded", |cx| {
+        view.read_with(cx, |view, _| matches!(view.content, Content::Ready(_)))
+    });
+    if with_server {
+        eventually(cx, "the server is ready", |cx| {
+            view.read_with(cx, |view, _| {
+                view.sync.as_ref().is_some_and(|sync| sync.capabilities().is_some())
+            })
+        });
+    }
+}
+
+fn text_of(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
+    view.read_with(cx, |view, cx| match &view.content {
+        Content::Ready(state) => state.read(cx).value().to_string(),
+        _ => String::new(),
+    })
+}
+
+/// Put the cursor at a byte of the text.
+fn cursor_to(view: &Entity<EditorView>, at: usize, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| {
+        if let Content::Ready(state) = &view.content {
+            state.update(cx, |state, cx| state.set_selected_range(at..at, cx));
+        }
+    });
+}
+
+fn cursor_line(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> u32 {
+    view.read_with(cx, |view, cx| match &view.content {
+        Content::Ready(state) => state.read(cx).cursor_position().line,
+        _ => u32::MAX,
+    })
+}
+
+fn labels(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |view, cx| view.picker_labels(cx))
+}
+
+#[gpui_kit::test]
+fn references_are_listed_and_lead_to_their_places(cx: &mut TestAppContext) {
+    let Some(served) = served() else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let (view, cx) = served.window(cx, "a.txt", "alpha - beta\nbeta gamma\n");
+    let other = served.file("b.txt", "see beta\n");
+    let _behind = served.behind(cx, &other, true);
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &EditorViewEvent, _| {
+            if let EditorViewEvent::OpenFile { path, line } = event {
+                seen.borrow_mut().push((path.clone(), *line));
+            }
+        })
+        .detach()
+    });
+
+    // On a space between names there is nothing to find, and it says so.
+    cursor_to(&view, 6, cx);
+    cx.simulate_keystrokes("shift-f12");
+    eventually(cx, "it says there are none", |cx| {
+        view.read_with(cx, |view, _| view.said.as_deref() == Some("No references found."))
+    });
+
+    // On `beta`: every use, this file's first, each with its line.
+    cursor_to(&view, 9, cx);
+    cx.simulate_keystrokes("shift-f12");
+    eventually(cx, "the references are listed", |cx| !labels(&view, cx).is_empty());
+    assert_eq!(labels(&view, cx), ["a.txt:1", "a.txt:2", "b.txt:1"]);
+    let details: Vec<String> = view.read_with(cx, |view, _| {
+        view.picker.as_ref().unwrap().rows.iter().map(|row| row.detail.clone()).collect()
+    });
+    assert_eq!(details, ["alpha - beta", "beta gamma", "see beta"]);
+
+    // The second is in this file: the cursor goes to its line.
+    cx.simulate_keystrokes("down enter");
+    assert!(view.read_with(cx, |view, _| view.picker.is_none()));
+    assert_eq!(cursor_line(&view, cx), 1);
+    assert!(opened.borrow().is_empty());
+
+    // Typing narrows the list; the one in the other file opens that file.
+    cx.simulate_keystrokes("shift-f12");
+    eventually(cx, "the references are listed again", |cx| !labels(&view, cx).is_empty());
+    cx.simulate_input("b.t");
+    assert_eq!(labels(&view, cx), ["b.txt:1"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(*opened.borrow(), [(other.to_string_lossy().into_owned(), 1)]);
+
+    // Escape puts the list away and changes nothing.
+    cx.simulate_keystrokes("shift-f12");
+    eventually(cx, "the references are listed a third time", |cx| !labels(&view, cx).is_empty());
+    cx.simulate_keystrokes("escape");
+    assert!(view.read_with(cx, |view, _| view.picker.is_none()));
+    assert_eq!(opened.borrow().len(), 1);
+}
+
+#[gpui_kit::test]
+fn the_symbols_of_a_file_are_listed_to_jump_to(cx: &mut TestAppContext) {
+    let Some(served) = served() else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let (view, cx) = served.window(cx, "a.txt", "def one\n  def inner\ntext\ndef two\n");
+    cx.simulate_keystrokes("cmd-shift-o");
+    eventually(cx, "the symbols are listed", |cx| !labels(&view, cx).is_empty());
+    assert_eq!(labels(&view, cx), ["one", "inner", "two"]);
+    let inner = view.read_with(cx, |view, _| view.picker.as_ref().unwrap().rows[1].clone());
+    assert_eq!((inner.depth, inner.detail.as_str()), (1, "method"));
+    cx.simulate_input("tw");
+    assert_eq!(labels(&view, cx), ["two"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(cursor_line(&view, cx), 3);
+    // And the keyboard is back in the text.
+    cx.simulate_input("!");
+    assert!(text_of(&view, cx).contains("def !two"));
+}
+
+#[gpui_kit::test]
+fn the_signature_follows_the_arguments_as_they_are_typed(cx: &mut TestAppContext) {
+    let Some(served) = served() else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let (view, cx) = served.window(cx, "a.txt", "\n");
+    let shown = |view: &Entity<EditorView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.shown_signature())
+    };
+    cx.simulate_input("plain");
+    cx.run_until_parked();
+    assert_eq!(shown(&view, cx), None, "nothing is asked until a call is opened");
+
+    let on = |parameter: &str| Some(("call(first, second)".to_owned(), Some(parameter.to_owned())));
+    cx.simulate_input("(");
+    eventually(cx, "the first argument is marked", |cx| shown(&view, cx) == on("first"));
+    cx.simulate_input("1");
+    eventually(cx, "it stays while the argument is typed", |cx| shown(&view, cx) == on("first"));
+    cx.simulate_input(",");
+    eventually(cx, "the second argument is marked", |cx| shown(&view, cx) == on("second"));
+    // Escape puts it away, and it stays away until the next argument.
+    cx.simulate_keystrokes("escape");
+    assert_eq!(shown(&view, cx), None);
+    cx.simulate_input("2");
+    cx.run_until_parked();
+    assert_eq!(shown(&view, cx), None);
+    // Asked for by hand, it is back; and gone once the call is closed.
+    cx.simulate_keystrokes("ctrl-shift-space");
+    eventually(cx, "it is shown when asked for", |cx| shown(&view, cx) == on("second"));
+    cursor_to(&view, 0, cx);
+    cx.simulate_keystrokes("right");
+    eventually(cx, "it goes when the cursor leaves the call", |cx| shown(&view, cx).is_none());
+}
+
+#[gpui_kit::test]
+fn a_rename_reaches_open_editors_and_files_on_disk(cx: &mut TestAppContext) {
+    let Some(served) = served() else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let (view, cx) = served.window(cx, "a.txt", "old - one\nuse old\n");
+    let open = served.file("b.txt", "old two\n");
+    let closed = served.file("c.txt", "old three\n");
+    served.file("d.md", "old, but not this server's\n");
+    let behind = served.behind(cx, &open, true);
+    let said = |view: &Entity<EditorView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| (view.said.clone(), view.notice.clone()))
+    };
+    let asking = |view: &Entity<EditorView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |view, _| view.rename.as_ref().map(|rename| rename.old.clone()))
+    };
+
+    // Where there is no name the server refuses, and nothing is asked.
+    cursor_to(&view, 4, cx);
+    cx.simulate_keystrokes("f2");
+    eventually(cx, "it says it cannot", |cx| {
+        said(&view, cx).0.as_deref() == Some("This cannot be renamed.")
+    });
+    assert_eq!(asking(&view, cx), None);
+
+    // On the name: asked with the name as it is; Escape leaves all as it was.
+    cursor_to(&view, 1, cx);
+    cx.simulate_keystrokes("f2");
+    eventually(cx, "the new name is asked for", |cx| asking(&view, cx).is_some());
+    assert_eq!(asking(&view, cx).as_deref(), Some("old"));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(asking(&view, cx), None);
+    assert_eq!(text_of(&view, cx), "old - one\nuse old\n");
+
+    // A rename the server would do by moving a file is refused whole.
+    cx.simulate_keystrokes("f2");
+    eventually(cx, "the new name is asked for again", |cx| asking(&view, cx).is_some());
+    cx.simulate_input("moved");
+    cx.simulate_keystrokes("enter");
+    eventually(cx, "it says why not", |cx| said(&view, cx).1.is_some());
+    assert_eq!(
+        said(&view, cx).1.as_deref(),
+        Some("Not renamed: it would create, rename or delete files.")
+    );
+    assert_eq!(text_of(&view, cx), "old - one\nuse old\n");
+
+    // The real thing: this editor, the one behind, and the file no one has open.
+    cx.simulate_keystrokes("f2");
+    eventually(cx, "the new name is asked for a third time", |cx| asking(&view, cx).is_some());
+    cx.simulate_input("fresh");
+    cx.simulate_keystrokes("enter");
+    eventually(cx, "it is renamed", |cx| said(&view, cx).0.is_some());
+    assert_eq!(
+        said(&view, cx),
+        (
+            Some("Renamed old to fresh: 4 places in 3 files, 1 of them changed on disk.".into()),
+            None
+        )
+    );
+    assert_eq!(text_of(&view, cx), "fresh - one\nuse fresh\n");
+    assert_eq!(text_of(&behind, cx), "fresh two\n");
+    assert_eq!(served.on_disk("c.txt"), "fresh three\n");
+    // Open files are changed in their editors and left unsaved; a file of
+    // another kind is not the server's to change.
+    assert!(view.read_with(cx, |view, _| view.is_dirty()));
+    assert!(behind.read_with(cx, |view, _| view.is_dirty()));
+    assert_eq!(served.on_disk("a.txt"), "old - one\nuse old\n");
+    assert_eq!(served.on_disk("b.txt"), "old two\n");
+    assert_eq!(served.on_disk("d.md"), "old, but not this server's\n");
+
+    // In this editor it is one step, which can be undone.
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text_of(&view, cx), "old - one\nuse old\n");
+    cx.simulate_keystrokes("cmd-shift-z");
+    assert_eq!(text_of(&view, cx), "fresh - one\nuse fresh\n");
+
+    // A file open with unsaved changes its server has not seen (it has
+    // none): the server would be renaming what is on disk. Nothing is done.
+    let unseen = served.behind(cx, &closed, false);
+    unseen.update_in(cx, |view, window, cx| {
+        view.apply_server_text("fresh three, typed over\n", window, cx)
+    });
+    cx.run_until_parked();
+    assert!(unseen.read_with(cx, |view, _| view.is_dirty()));
+    cursor_to(&view, 1, cx);
+    cx.simulate_keystrokes("f2");
+    eventually(cx, "the new name is asked for a fourth time", |cx| asking(&view, cx).is_some());
+    cx.simulate_input("last");
+    cx.simulate_keystrokes("enter");
+    eventually(cx, "it says why not again", |cx| said(&view, cx).1.is_some());
+    assert_eq!(
+        said(&view, cx).1.as_deref(),
+        Some("Not renamed: c.txt has unsaved changes the language server has not seen.")
+    );
+    assert_eq!(text_of(&view, cx), "fresh - one\nuse fresh\n");
+    assert_eq!(text_of(&behind, cx), "fresh two\n");
+    assert_eq!(served.on_disk("c.txt"), "fresh three\n");
+}

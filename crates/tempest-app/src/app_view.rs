@@ -626,6 +626,15 @@ impl AppView {
             self.offer_onboarding(window, cx);
             self.offer_to_stop_previous_sessions(window, cx);
             self.watch_machines(cx);
+            // Said where it is seen, not only in a log: without it a quit
+            // ends what the user may expect to find running.
+            let wanted = !std::env::var("TEMPEST_NO_DAEMON").is_ok_and(|value| value == "1");
+            if wanted && self.host.is_none() {
+                self.notice = Some(
+                    "herdr-core (hc) was not found or did not start. Terminals and agents will end when Tempest quits, and SSH hosts are not available, until it is installed."
+                        .to_owned(),
+                );
+            }
         }
         // Which apps a workspace can be opened in; looked up once, off this thread.
         cx.spawn(async move |this, cx| {

@@ -3001,6 +3001,14 @@ impl AppView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(&pane_id, &tab_id, window, cx)
                     }))
+                    // The middle button closes a tab, as in a browser.
+                    .on_mouse_down(MouseButton::Middle, {
+                        let (pane_id, tab_id) = (pane.id.clone(), tab.id.clone());
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(&pane_id, &tab_id, window, cx)
+                        })
+                    })
                     // Tabs are dragged to reorder them, or to another pane.
                     .on_drag(
                         DraggedTab {

@@ -5,6 +5,7 @@
 
 pub mod documents;
 pub mod edits;
+pub mod features;
 pub mod install;
 pub mod jsonrpc;
 pub mod recipes;

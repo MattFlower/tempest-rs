@@ -1,0 +1,482 @@
+//! Reading what a server answers to the requests behind Find References,
+//! Rename, signature help and the symbol list.
+//!
+//! Servers answer the same question in several shapes; each is read here
+//! into one. Columns stay as the server counts them, in UTF-16 units:
+//! [`crate::edits::position_offset`] turns one into a place in a text.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use serde_json::Value;
+
+/// Whether a server's capabilities say it does something: the capability
+/// is `true` or an object of options.
+pub fn advertises(capabilities: &Value, name: &str) -> bool {
+    match &capabilities[name] {
+        Value::Bool(flag) => *flag,
+        Value::Object(_) => true,
+        _ => false,
+    }
+}
+
+/// The characters after which a server wants to be asked for signature
+/// help, as its capabilities list them.
+pub fn signature_triggers(capabilities: &Value) -> Vec<char> {
+    let options = &capabilities["signatureHelpProvider"];
+    ["triggerCharacters", "retriggerCharacters"]
+        .iter()
+        .flat_map(|name| options[name].as_array().into_iter().flatten())
+        .filter_map(|item| item.as_str()?.chars().next())
+        .collect()
+}
+
+/// A line and a column, as the protocol counts them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position {
+    pub line: u64,
+    pub character: u64,
+}
+
+fn position(value: &Value) -> Option<Position> {
+    Some(Position { line: value["line"].as_u64()?, character: value["character"].as_u64()? })
+}
+
+fn range(value: &Value) -> Option<(Position, Position)> {
+    Some((position(&value["start"])?, position(&value["end"])?))
+}
+
+/// Somewhere in a document.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Place {
+    pub uri: String,
+    pub start: Position,
+    pub end: Position,
+}
+
+/// The places in an answer to `textDocument/references` (or any request
+/// answered with locations): one location, several, or links. In the
+/// order of their documents and then down each, none twice.
+pub fn places(answer: &Value) -> Vec<Place> {
+    let items = match answer {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => vec![answer],
+        _ => Vec::new(),
+    };
+    let mut found: Vec<Place> = items
+        .into_iter()
+        .filter_map(|item| {
+            let (uri, range_value) = match item.get("targetUri") {
+                Some(uri) => (uri, item.get("targetSelectionRange").or(item.get("targetRange"))?),
+                None => (item.get("uri")?, item.get("range")?),
+            };
+            let (start, end) = range(range_value)?;
+            Some(Place { uri: uri.as_str()?.to_owned(), start, end })
+        })
+        .collect();
+    // Documents keep the order the server gave them in.
+    let mut order: Vec<&str> = Vec::new();
+    for place in &found {
+        if !order.contains(&place.uri.as_str()) {
+            order.push(&place.uri);
+        }
+    }
+    let rank: BTreeMap<String, usize> =
+        order.into_iter().enumerate().map(|(index, uri)| (uri.to_owned(), index)).collect();
+    found.sort_by_key(|place| (rank[&place.uri], place.start, place.end));
+    found.dedup();
+    found
+}
+
+/// One of a document's symbols, in a list that reads from the top of the
+/// file down.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    pub detail: Option<String>,
+    /// The protocol's `SymbolKind` number.
+    pub kind: u64,
+    /// How many symbols it is inside of.
+    pub depth: usize,
+    /// Where its name is.
+    pub at: Position,
+}
+
+/// The symbols in an answer to `textDocument/documentSymbol`: a tree of
+/// them, laid out flat with each symbol's children after it, or the older
+/// flat list, whose containers are named and not nested.
+pub fn symbols(answer: &Value) -> Vec<Symbol> {
+    fn walk(items: &[Value], depth: usize, found: &mut Vec<Symbol>) {
+        let mut items: Vec<(&Value, Position)> = items
+            .iter()
+            .filter_map(|item| {
+                // The tree's shape first, then the flat list's.
+                let at = item
+                    .get("selectionRange")
+                    .or(item.get("range"))
+                    .or(item.get("location").and_then(|location| location.get("range")))?;
+                Some((item, position(&at["start"])?))
+            })
+            .collect();
+        items.sort_by_key(|(_, at)| *at);
+        for (item, at) in items {
+            let Some(name) = item["name"].as_str() else {
+                continue;
+            };
+            let detail = item["detail"]
+                .as_str()
+                .or(item["containerName"].as_str())
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            found.push(Symbol {
+                name: name.to_owned(),
+                detail,
+                kind: item["kind"].as_u64().unwrap_or(0),
+                depth,
+                at,
+            });
+            if let Some(children) = item["children"].as_array() {
+                walk(children, depth + 1, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    if let Some(items) = answer.as_array() {
+        walk(items, 0, &mut found);
+    }
+    found
+}
+
+/// What a `SymbolKind` number is called.
+pub fn symbol_kind_name(kind: u64) -> &'static str {
+    const NAMES: [&str; 26] = [
+        "file",
+        "module",
+        "namespace",
+        "package",
+        "class",
+        "method",
+        "property",
+        "field",
+        "constructor",
+        "enum",
+        "interface",
+        "function",
+        "variable",
+        "constant",
+        "string",
+        "number",
+        "boolean",
+        "array",
+        "object",
+        "key",
+        "null",
+        "enum member",
+        "struct",
+        "event",
+        "operator",
+        "type parameter",
+    ];
+    kind.checked_sub(1).and_then(|index| NAMES.get(index as usize)).copied().unwrap_or("symbol")
+}
+
+/// The signature to show while a call's arguments are typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signature {
+    pub label: String,
+    /// The bytes of the label that are the argument being typed.
+    pub parameter: Option<Range<usize>>,
+    /// What the server says of that argument, or else of the function.
+    pub documentation: Option<String>,
+    /// Which of the overloads this is, from 0, and how many there are.
+    pub index: usize,
+    pub count: usize,
+}
+
+/// Documentation is plain text or `{ kind, value }`.
+fn documentation(value: &Value) -> Option<String> {
+    let text = value.as_str().or(value["value"].as_str())?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// The byte range of a UTF-16 range of a text, if it is one.
+fn utf16_range(text: &str, start: u64, end: u64) -> Option<Range<usize>> {
+    let byte = |units: u64| {
+        let mut seen = 0;
+        for (at, c) in text.char_indices() {
+            if seen >= units {
+                return Some(at);
+            }
+            seen += c.len_utf16() as u64;
+        }
+        (seen >= units).then_some(text.len())
+    };
+    let (start, end) = (byte(start)?, byte(end)?);
+    (start <= end).then_some(start..end)
+}
+
+/// The active signature in an answer to `textDocument/signatureHelp`, with
+/// the argument the cursor is in picked out. `None` when there is nothing
+/// to show.
+pub fn signature(answer: &Value) -> Option<Signature> {
+    let signatures = answer["signatures"].as_array().filter(|list| !list.is_empty())?;
+    let index = answer["activeSignature"]
+        .as_u64()
+        .map_or(0, |index| index as usize)
+        .min(signatures.len() - 1);
+    let chosen = &signatures[index];
+    let label = chosen["label"].as_str()?.to_owned();
+    // The signature's own word on which argument goes over the answer's.
+    let active = chosen["activeParameter"].as_u64().or(answer["activeParameter"].as_u64());
+    let parameter = chosen["parameters"]
+        .as_array()
+        .and_then(|parameters| parameters.get(active.unwrap_or(0) as usize));
+    let place = parameter.and_then(|parameter| match &parameter["label"] {
+        // The argument's own text, to be found in the label: after the
+        // name of the function, where there is a bracket to go by.
+        Value::String(text) if !text.is_empty() => {
+            let from = label.find('(').unwrap_or(0);
+            let at = label[from..].find(text.as_str()).map(|at| at + from)?;
+            Some(at..at + text.len())
+        }
+        Value::Array(ends) => utf16_range(&label, ends.first()?.as_u64()?, ends.get(1)?.as_u64()?),
+        _ => None,
+    });
+    let said = parameter
+        .and_then(|parameter| documentation(&parameter["documentation"]))
+        .or_else(|| documentation(&chosen["documentation"]));
+    Some(Signature { label, parameter: place, documentation: said, index, count: signatures.len() })
+}
+
+/// What an answer to `textDocument/prepareRename` says may be renamed: the
+/// range of the name, and what to offer as the new one if the server
+/// says. `None` when the server leaves it to the editor to pick the word
+/// under the cursor.
+pub fn rename_target(answer: &Value) -> Option<((Position, Position), Option<String>)> {
+    if let Some(found) = range(answer) {
+        return Some((found, None));
+    }
+    let found = range(&answer["range"])?;
+    Some((found, answer["placeholder"].as_str().map(str::to_owned)))
+}
+
+/// The edits a workspace edit makes to one document: a list of the
+/// protocol's `TextEdit`, for [`crate::edits::apply_text_edits`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentEdits {
+    pub uri: String,
+    pub edits: Value,
+}
+
+/// A workspace edit (the answer to `textDocument/rename`) as edits for
+/// each document it changes, in the order it names them. Refused, with
+/// the reason, when it would do more than change text: make, rename or
+/// delete a file.
+pub fn workspace_edit(edit: &Value) -> Result<Vec<DocumentEdits>, String> {
+    let mut found: Vec<DocumentEdits> = Vec::new();
+    let mut add = |uri: &str, edits: &[Value]| {
+        if edits.is_empty() {
+            return;
+        }
+        let at = match found.iter().position(|document| document.uri == uri) {
+            Some(at) => at,
+            None => {
+                found.push(DocumentEdits { uri: uri.to_owned(), edits: Value::Array(Vec::new()) });
+                found.len() - 1
+            }
+        };
+        if let Value::Array(list) = &mut found[at].edits {
+            list.extend(edits.iter().cloned());
+        }
+    };
+    // Where both are given, `documentChanges` is the one to go by.
+    if let Some(changes) = edit["documentChanges"].as_array() {
+        for change in changes {
+            if change.get("kind").is_some() {
+                return Err("it would create, rename or delete files".to_owned());
+            }
+            let uri = change["textDocument"]["uri"].as_str().ok_or("it names no document")?;
+            add(uri, change["edits"].as_array().ok_or("it has no edits")?);
+        }
+    } else if let Some(changes) = edit["changes"].as_object() {
+        for (uri, edits) in changes {
+            add(uri, edits.as_array().ok_or("it has no edits")?);
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn span(line: u64, from: u64, to: u64) -> Value {
+        json!({
+            "start": { "line": line, "character": from },
+            "end": { "line": line, "character": to },
+        })
+    }
+
+    #[test]
+    fn capabilities_are_flags_or_options() {
+        let capabilities = json!({
+            "referencesProvider": true,
+            "renameProvider": { "prepareProvider": true },
+            "documentSymbolProvider": false,
+            "signatureHelpProvider": { "triggerCharacters": ["(", ","], "retriggerCharacters": [")"] },
+        });
+        assert!(advertises(&capabilities, "referencesProvider"));
+        assert!(advertises(&capabilities, "renameProvider"));
+        assert!(!advertises(&capabilities, "documentSymbolProvider"));
+        assert!(!advertises(&capabilities, "inlayHintProvider"));
+        assert_eq!(signature_triggers(&capabilities), ['(', ',', ')']);
+        assert!(signature_triggers(&json!({ "signatureHelpProvider": true })).is_empty());
+    }
+
+    #[test]
+    fn references_come_as_locations_or_links_and_are_put_in_order() {
+        assert!(places(&Value::Null).is_empty());
+        let answer = json!([
+            { "uri": "file:///b.rs", "range": span(4, 1, 3) },
+            { "uri": "file:///a.rs", "range": span(9, 0, 2) },
+            { "uri": "file:///b.rs", "range": span(1, 5, 7) },
+            { "uri": "file:///a.rs", "range": span(9, 0, 2) },
+            { "targetUri": "file:///c.rs", "targetRange": span(0, 0, 9), "targetSelectionRange": span(0, 3, 6) },
+            { "nonsense": true },
+        ]);
+        let found: Vec<(String, u64, u64)> = places(&answer)
+            .into_iter()
+            .map(|place| (place.uri, place.start.line, place.start.character))
+            .collect();
+        let expected = [("file:///b.rs", 1, 5), ("file:///b.rs", 4, 1), ("file:///a.rs", 9, 0)];
+        assert_eq!(found[..3], expected.map(|(uri, line, column)| (uri.to_owned(), line, column)));
+        assert_eq!(found[3], ("file:///c.rs".to_owned(), 0, 3), "a link's name, not its whole");
+        assert_eq!(found.len(), 4, "the one given twice is listed once");
+        // One location alone.
+        assert_eq!(places(&json!({ "uri": "file:///a.rs", "range": span(2, 0, 1) })).len(), 1);
+    }
+
+    #[test]
+    fn a_tree_of_symbols_is_laid_out_flat() {
+        let answer = json!([
+            { "name": "later", "kind": 12, "range": span(20, 0, 9), "selectionRange": span(20, 3, 8) },
+            { "name": "Shape", "kind": 5, "detail": "class", "range": span(1, 0, 9),
+              "selectionRange": span(1, 6, 11), "children": [
+                { "name": "area", "kind": 6, "range": span(3, 2, 9), "selectionRange": span(3, 4, 8) },
+                { "name": "new", "kind": 9, "range": span(2, 2, 9), "selectionRange": span(2, 4, 7) },
+            ]},
+        ]);
+        let found: Vec<(String, usize, u64)> = symbols(&answer)
+            .into_iter()
+            .map(|symbol| (symbol.name, symbol.depth, symbol.at.line))
+            .collect();
+        let expected = [("Shape", 0, 1), ("new", 1, 2), ("area", 1, 3), ("later", 0, 20)];
+        assert_eq!(found, expected.map(|(name, depth, line)| (name.to_owned(), depth, line)));
+        assert_eq!(symbols(&answer)[0].detail.as_deref(), Some("class"));
+        // The older, flat shape: a place and the name of what it is in.
+        let flat = json!([
+            { "name": "run", "kind": 12, "containerName": "App",
+              "location": { "uri": "file:///a.rs", "range": span(7, 3, 6) } },
+        ]);
+        let run = &symbols(&flat)[0];
+        assert_eq!((run.at.line, run.at.character, run.detail.as_deref()), (7, 3, Some("App")));
+        assert!(symbols(&Value::Null).is_empty());
+        assert_eq!(symbol_kind_name(5), "class");
+        assert_eq!(symbol_kind_name(26), "type parameter");
+        assert_eq!(symbol_kind_name(0), "symbol");
+        assert_eq!(symbol_kind_name(99), "symbol");
+    }
+
+    #[test]
+    fn the_argument_being_typed_is_picked_out_of_the_signature() {
+        assert_eq!(signature(&Value::Null), None);
+        assert_eq!(signature(&json!({ "signatures": [] })), None);
+        // Labels of arguments as text; the answer says which is active.
+        let answer = json!({
+            "signatures": [
+                { "label": "other()" },
+                { "label": "a(a: number, b: string): void", "documentation": "Does a.",
+                  "parameters": [{ "label": "a: number" }, { "label": "b: string", "documentation": { "kind": "markdown", "value": "The **b**." } }] },
+            ],
+            "activeSignature": 1,
+            "activeParameter": 0,
+        });
+        let first = signature(&answer).unwrap();
+        // Not the `a` that is the function's name.
+        assert_eq!(&first.label[first.parameter.clone().unwrap()], "a: number");
+        assert_eq!(first.documentation.as_deref(), Some("Does a."));
+        assert_eq!((first.index, first.count), (1, 2));
+        let mut second = answer.clone();
+        second["activeParameter"] = json!(1);
+        let second = signature(&second).unwrap();
+        assert_eq!(&second.label[second.parameter.clone().unwrap()], "b: string");
+        assert_eq!(second.documentation.as_deref(), Some("The **b**."));
+        // Labels as UTF-16 offsets; the signature's own active argument wins.
+        let offsets = json!({
+            "signatures": [{ "label": "f(😀: T, x: U)", "activeParameter": 1,
+              "parameters": [{ "label": [2, 7] }, { "label": [9, 13] }] }],
+            "activeParameter": 0,
+        });
+        let found = signature(&offsets).unwrap();
+        assert_eq!(&found.label[found.parameter.unwrap()], "x: U");
+        // Past the last argument, or offsets that make no sense: no mark.
+        let past = json!({ "signatures": [{ "label": "f(a)", "parameters": [{ "label": "a" }] }], "activeParameter": 3 });
+        assert_eq!(signature(&past).unwrap().parameter, None);
+        let wrong =
+            json!({ "signatures": [{ "label": "f(a)", "parameters": [{ "label": [3, 99] }] }] });
+        assert_eq!(signature(&wrong).unwrap().parameter, None);
+        // An active signature that is not there is the last one.
+        let beyond = json!({ "signatures": [{ "label": "f()" }], "activeSignature": 4 });
+        assert_eq!(signature(&beyond).unwrap().label, "f()");
+    }
+
+    #[test]
+    fn what_may_be_renamed_is_a_range_with_or_without_a_name() {
+        let at = |line, character| Position { line, character };
+        assert_eq!(rename_target(&span(2, 4, 9)), Some(((at(2, 4), at(2, 9)), None)));
+        assert_eq!(
+            rename_target(&json!({ "range": span(2, 4, 9), "placeholder": "name" })),
+            Some(((at(2, 4), at(2, 9)), Some("name".to_owned())))
+        );
+        assert_eq!(rename_target(&json!({ "defaultBehavior": true })), None);
+        assert_eq!(rename_target(&Value::Null), None);
+    }
+
+    #[test]
+    fn a_workspace_edit_is_read_document_by_document() {
+        let edit = |line, text: &str| json!({ "range": span(line, 0, 1), "newText": text });
+        let plain = json!({ "changes": {
+            "file:///a.rs": [edit(1, "x"), edit(2, "y")],
+            "file:///b.rs": [],
+        }});
+        let found = workspace_edit(&plain).unwrap();
+        assert_eq!(found.len(), 1, "a document with nothing to change is left out");
+        assert_eq!(found[0].uri, "file:///a.rs");
+        assert_eq!(found[0].edits.as_array().unwrap().len(), 2);
+        // `documentChanges` goes over `changes`; a document named twice is one.
+        let versioned = json!({
+            "changes": { "file:///ignored.rs": [edit(0, "z")] },
+            "documentChanges": [
+                { "textDocument": { "uri": "file:///a.rs", "version": 3 }, "edits": [edit(1, "x")] },
+                { "textDocument": { "uri": "file:///b.rs", "version": null }, "edits": [edit(5, "y")] },
+                { "textDocument": { "uri": "file:///a.rs", "version": 3 }, "edits": [edit(7, "w")] },
+            ],
+        });
+        let found = workspace_edit(&versioned).unwrap();
+        let uris: Vec<&str> = found.iter().map(|document| document.uri.as_str()).collect();
+        assert_eq!(uris, ["file:///a.rs", "file:///b.rs"]);
+        assert_eq!(found[0].edits.as_array().unwrap().len(), 2);
+        // Anything done to a file as a whole is refused, edits and all.
+        let renames = json!({ "documentChanges": [
+            { "textDocument": { "uri": "file:///a.rs", "version": 1 }, "edits": [edit(1, "x")] },
+            { "kind": "rename", "oldUri": "file:///a.rs", "newUri": "file:///b.rs" },
+        ]});
+        assert_eq!(
+            workspace_edit(&renames).unwrap_err(),
+            "it would create, rename or delete files"
+        );
+        assert!(workspace_edit(&json!({ "changes": { "file:///a.rs": 3 } })).is_err());
+        assert!(workspace_edit(&Value::Null).unwrap().is_empty());
+    }
+}

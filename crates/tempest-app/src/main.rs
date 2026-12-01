@@ -23,6 +23,7 @@ mod session_panel;
 mod terminal_view;
 mod theme;
 mod vcs_view;
+mod workspace_edit;
 
 use gpui_kit::{
     Action, App, AppContext, Bounds, KeyBinding, Menu, MenuItem, WindowBounds, WindowOptions,

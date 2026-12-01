@@ -28,6 +28,8 @@ use serde_json::Value;
 use crate::lsp::{DocumentSync, LspContext, LspFormat, Provider, uri_path};
 use crate::theme;
 
+mod language;
+
 /// Files larger than this are not opened: the editor holds the whole text.
 const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -89,8 +91,27 @@ pub struct EditorView {
     marks_scheduled: bool,
     /// Vim keys, when the settings ask for them.
     vim: Option<vim::Vim>,
+    /// Where the file really is, links followed: what it is known by
+    /// when a change to several files looks for the editors open on them.
+    canonical: Option<PathBuf>,
+    /// A list over the text to pick from: references, or symbols.
+    picker: Option<language::Picker>,
+    /// The new name being asked for.
+    rename: Option<language::RenameAsk>,
+    /// The signature of the call whose arguments are being typed.
+    signature: Option<tempest_lsp::features::Signature>,
+    /// Counts the requests for one, so that a late answer is not shown.
+    signature_asked: u64,
+    /// Where the cursor was, and how long the text, when it was last asked for.
+    signature_at: (usize, usize),
+    /// The characters after which the server is asked for one; `None`
+    /// until the server has said.
+    signature_triggers: Option<Vec<char>>,
+    /// Something to tell the user that is not a failure, until the next change.
+    said: Option<String>,
     focus: FocusHandle,
     _changes: Option<Subscription>,
+    _moves: Option<Subscription>,
 }
 
 impl EventEmitter<EditorViewEvent> for EditorView {}
@@ -137,7 +158,7 @@ enum SaveError {
 /// Write a file's new contents where the file really is: through a link
 /// to what it points at, and with the permissions it had (a script stays
 /// one that can be run).
-fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -181,7 +202,7 @@ fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-fn read(path: &PathBuf) -> Result<String, String> {
+pub(crate) fn read(path: &PathBuf) -> Result<String, String> {
     use std::io::Read as _;
     // A pipe or a device would never finish being read.
     let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
@@ -220,12 +241,15 @@ impl EditorView {
         let file = path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let reading = file.clone();
-            let (text, written) = cx
+            let (text, written, canonical) = cx
                 .background_executor()
-                .spawn(async move { (read(&reading), modified(&reading)) })
+                .spawn(async move {
+                    (read(&reading), modified(&reading), std::fs::canonicalize(&reading).ok())
+                })
                 .await;
             let opened = this.update_in(cx, |this, window, cx| {
                 this.disk = written;
+                this.canonical = canonical;
                 this.loaded(text, line, window, cx)
             });
             if opened.is_err() {
@@ -267,8 +291,17 @@ impl EditorView {
             gutter: GutterDecorationCollection::default(),
             ruler: OverviewRulerDecorationCollection::default(),
             marks_scheduled: false,
+            canonical: None,
+            picker: None,
+            rename: None,
+            signature: None,
+            signature_asked: 0,
+            signature_at: (0, 0),
+            signature_triggers: None,
+            said: None,
             focus: cx.focus_handle(),
             _changes: None,
+            _moves: None,
         }
     }
 
@@ -307,10 +340,15 @@ impl EditorView {
                 .default_value(text)
         });
         self._changes = Some(cx.subscribe(&state, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Blur) {
+                this.hide_signature(cx);
+            }
             if !matches!(event, InputEvent::Change) {
                 return;
             }
+            this.said = None;
             this.schedule_sync(cx);
+            this.signature_after_change(cx);
             this.schedule_marks(cx);
             if !this.dirty {
                 this.dirty = true;
@@ -318,6 +356,8 @@ impl EditorView {
                 cx.notify();
             }
         }));
+        // The cursor moving says nothing of itself, but the editor is redrawn.
+        self._moves = Some(cx.observe(&state, |this, _, cx| this.signature_after_move(cx)));
         if let Some(sync) = &self.sync {
             let provider = Rc::new(Provider(sync.clone()));
             let own_uri = sync.uri.clone();
@@ -358,6 +398,8 @@ impl EditorView {
             state.create_overview_ruler_decorations_collection(Vec::new(), cx)
         });
         self.content = Content::Ready(state);
+        language::register(cx.weak_entity(), cx);
+        self.show_for_smoke_run(window, cx);
         self.refresh_baseline(cx);
         cx.notify();
     }
@@ -619,6 +661,16 @@ impl EditorView {
         .detach();
     }
 
+    /// Put the cursor at the start of a line (from 1), and the keyboard
+    /// in the text.
+    pub fn go_to_line(&mut self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Content::Ready(state), Some(row)) = (&self.content, line.checked_sub(1)) {
+            state.update(cx, |state, cx| {
+                state.set_cursor_position(Position::new(row, 0), window, cx)
+            });
+        }
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -856,6 +908,36 @@ impl EditorView {
         .detach();
     }
 
+    /// Put in the editor a text a language server's change has made of
+    /// its own: a step that can be undone, and leaves the file unsaved.
+    fn apply_server_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Content::Ready(state) = &self.content else {
+            return;
+        };
+        // Offsets Vim remembers mean nothing in the new text.
+        if let Some(vim) = &mut self.vim {
+            vim.interrupt();
+        }
+        state.update(cx, |state, cx| {
+            if state.value().as_ref() == text {
+                return;
+            }
+            let cursor = state.cursor_position();
+            let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
+            state.replace_all(text.to_owned(), window, cx);
+            if focused {
+                state.set_cursor_position(cursor, window, cx);
+            } else {
+                // Restoring the cursor that way would take the keyboard.
+                let at = state.text().position_to_offset(&cursor);
+                state.set_selected_range(at..at, cx);
+            }
+            // Replacing the text says nothing of it; say it, so that the
+            // file is marked unsaved and the server is told.
+            cx.emit(InputEvent::Change);
+        });
+    }
+
     /// The file's name, for messages about it.
     pub fn file_name(&self) -> String {
         self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
@@ -864,6 +946,10 @@ impl EditorView {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        if self.language_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if keystroke.key == "s" && modifiers.platform && !modifiers.shift && !modifiers.alt {
             self.save(window, cx).detach();
             cx.stop_propagation();
@@ -974,8 +1060,12 @@ impl Render for EditorView {
                 Editor::new(state).h_full().appearance(false).into_any_element()
             }
         };
+        let picker = self.render_picker(cx);
+        let rename = self.render_rename(cx);
+        let signature = self.render_signature(cx);
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .track_focus(&self.focus)
@@ -1035,6 +1125,15 @@ impl Render for EditorView {
                     .child(div().text_color(color).child(word))
                     .child(div().text_color(theme::overlay()).child(vim.pending_keys()))
             }))
+            .children(self.said.clone().map(|said| {
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(12.))
+                    .text_color(theme::subtext())
+                    .bg(theme::surface0())
+                    .child(said)
+            }))
             .children(self.notice.clone().map(|error| {
                 div()
                     .px_3()
@@ -1044,6 +1143,9 @@ impl Render for EditorView {
                     .bg(theme::surface0())
                     .child(error)
             }))
+            .children(picker)
+            .children(rename)
+            .children(signature)
     }
 }
 

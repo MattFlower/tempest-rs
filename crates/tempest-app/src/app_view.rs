@@ -17,6 +17,8 @@ mod files;
 mod find;
 mod history;
 mod hosts;
+#[cfg(test)]
+mod language_tests;
 mod layout;
 mod pr;
 mod run;
@@ -2089,6 +2091,10 @@ impl AppView {
         });
         if let Some((pane_id, tab_id)) = existing {
             self.select_tab(&pane_id, &tab_id, window, cx);
+            // Already open: its editor goes to the line asked for.
+            if let (Some(line), Some(editor)) = (line, self.editors.get(&tab_id)) {
+                editor.update(cx, |editor, cx| editor.go_to_line(line, window, cx));
+            }
             return;
         }
         let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {

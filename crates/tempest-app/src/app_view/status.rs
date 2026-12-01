@@ -373,10 +373,29 @@ fn server_status(status: tempest_lsp::server::Status) -> (&'static str, gpui_kit
     }
 }
 
+/// How many of a server's last log lines its card shows.
+const LOG_LINES: usize = 10;
+
+/// The end of a server's log, as the card shows it: the last lines that
+/// say anything, each cut to a length that fits.
+fn log_tail(lines: &[String]) -> Vec<String> {
+    let said: Vec<&String> = lines.iter().filter(|line| !line.trim().is_empty()).collect();
+    said[said.len().saturating_sub(LOG_LINES)..]
+        .iter()
+        .map(|line| {
+            let line = line.trim_end();
+            match line.char_indices().nth(160) {
+                Some((cut, _)) => format!("{}…", &line[..cut]),
+                None => line.to_owned(),
+            }
+        })
+        .collect()
+}
+
 impl AppView {
     /// The language servers of the current workspace: how many, a dot for
-    /// the worst of their states, and each by name on hover. Nothing when
-    /// none has been asked for.
+    /// the worst of their states, and each by name on hover, with the end
+    /// of what it has logged. Nothing when none has been asked for.
     fn render_lsp_pill(&self) -> Option<AnyElement> {
         use tempest_lsp::server::Status;
         let workspace = self.selected.as_ref()?;
@@ -404,6 +423,7 @@ impl AppView {
             .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
             .child(div().size(px(6.)).rounded_full().bg(server_status(worst).1))
             .child(format!("LSP {}", servers.len()));
+        let registry = self.lsp.clone();
         Some(
             HoverCard::new("status-lsp-card")
                 .anchor(Anchor::BottomRight)
@@ -435,6 +455,26 @@ impl AppView {
                                     .text_color(theme::red())
                                     .child(error.clone()),
                             );
+                        }
+                        // What the server has logged lately, read when the
+                        // card is drawn.
+                        let log = registry
+                            .as_ref()
+                            .map(|registry| log_tail(&registry.log(&server.id)))
+                            .unwrap_or_default();
+                        if !log.is_empty() {
+                            let mut lines = marked(div(), "status-lsp-log")
+                                .pl_4()
+                                .max_w(px(520.))
+                                .flex()
+                                .flex_col()
+                                .font_family("Menlo")
+                                .text_size(px(10.))
+                                .text_color(theme::overlay());
+                            for line in log {
+                                lines = lines.child(div().truncate().child(line));
+                            }
+                            body = body.child(lines);
                         }
                     }
                     card(
@@ -851,5 +891,55 @@ mod tests {
         assert!(card.bottom() <= pill.top(), "{card:?} is not above {pill:?}");
         let width = cx.update(|window, _| window.viewport_size().width);
         assert!(card.left() >= px(0.) && card.right() <= width, "{card:?} leaves the window");
+    }
+
+    #[test]
+    fn the_end_of_a_log_is_what_is_shown() {
+        let lines: Vec<String> = (1..=14).map(|number| format!("line {number}  ")).collect();
+        let tail = log_tail(&lines);
+        assert_eq!(tail.len(), LOG_LINES);
+        assert_eq!((tail[0].as_str(), tail[LOG_LINES - 1].as_str()), ("line 5", "line 14"));
+        // Empty lines are not counted, and a long one is cut where a character ends.
+        let long = "é".repeat(200);
+        let tail = log_tail(&["first".to_owned(), "  ".to_owned(), long]);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[1].chars().count(), 161);
+        assert!(log_tail(&[]).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn the_language_servers_card_shows_what_a_server_logged(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let Some(registry) = crate::lsp::testing::fake_registry(&scratch.config) else {
+            eprintln!("skipped: python3 is not installed");
+            return;
+        };
+        view.update(cx, |app, _| app.lsp = Some(registry.clone()));
+        let file = format!("{}/notes.txt", scratch.workspace);
+        view.update_in(cx, |app, window, cx| app.open_file(&file, None, None, window, cx));
+        // The stand-in logs a line once it is up.
+        super::super::test_support::eventually(cx, "the server has logged", |_| {
+            registry.states().iter().any(|state| !registry.log(&state.id).is_empty())
+                && registry.ready_process(&scratch.workspace, "plaintext").is_some()
+        });
+        view.update(cx, |app, cx| {
+            for state in registry.states() {
+                app.lsp_states.insert(state.id.clone(), state);
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let pill = cx.debug_bounds("status-lsp").expect("the pill is drawn");
+        cx.simulate_mouse_move(pill.center(), None, Default::default());
+        cx.executor().advance_clock(CARD_DELAY + Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        });
+        let log = cx.debug_bounds("status-lsp-log").expect("the log is in the card");
+        assert!(log.size.height > px(0.) && log.bottom() <= pill.top());
+        registry.stop_all_and_wait();
     }
 }

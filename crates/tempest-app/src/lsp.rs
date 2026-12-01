@@ -216,6 +216,55 @@ impl DocumentSync {
 }
 
 impl DocumentSync {
+    /// What the file's server said it can do; `None` until it is ready.
+    pub fn capabilities(&self) -> Option<Value> {
+        self.registry.ready_process(&self.workspace_path, &self.language_id)?.capabilities()
+    }
+
+    /// Which server the file is told to: two files with the same one are
+    /// both known to it as they are in their editors.
+    pub fn server_id(&self) -> Option<String> {
+        self.registry.state(&self.workspace_path, &self.language_id).map(|state| state.id)
+    }
+
+    /// The workspace the file's server works in.
+    pub fn workspace_path(&self) -> &str {
+        &self.workspace_path
+    }
+
+    /// Ask the server about a place in the text (a byte of it), on a
+    /// background thread. `extra` is added to the request's parameters.
+    pub fn ask_at(
+        &self,
+        method: &'static str,
+        text: &str,
+        offset: usize,
+        extra: Value,
+        cx: &mut App,
+    ) -> Task<Result<Value>> {
+        // The answer must be about the text as it is now.
+        self.flush(text);
+        let mut params = json!({
+            "textDocument": { "uri": self.uri },
+            "position": position_at(text, offset),
+        });
+        if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+            params.extend(extra.clone());
+        }
+        self.ask(method, params, cx)
+    }
+
+    /// Ask the server about the document as a whole.
+    pub fn ask_document(
+        &self,
+        method: &'static str,
+        text: &str,
+        cx: &mut App,
+    ) -> Task<Result<Value>> {
+        self.flush(text);
+        self.ask(method, json!({ "textDocument": { "uri": self.uri } }), cx)
+    }
+
     /// Ask the server something that is not about one position, on a
     /// background thread. Nothing comes back where there is no server.
     fn ask(&self, method: &'static str, params: Value, cx: &mut App) -> Task<Result<Value>> {
@@ -641,6 +690,53 @@ impl CompletionProvider for Provider {
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
         // After a word character, or one of the usual member separators.
         new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
+    }
+}
+
+/// A registry whose only server is the stand-in of `tempest-lsp`'s tests,
+/// serving plain text, so that a `.txt` file has a language server.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+
+    use serde_json::Value;
+    use tempest_lsp::install::Installer;
+    use tempest_lsp::recipes::{Installer as Spec, Recipe};
+    use tempest_lsp::registry::{Registry, RegistryEvents, ServerState};
+
+    static RECIPES: [Recipe; 1] = [Recipe {
+        name: "fake-ls",
+        language_ids: &["plaintext"],
+        installer: Spec::System { binary: "fake-ls" },
+        args: &[],
+    }];
+
+    struct Unheard;
+
+    impl RegistryEvents for Unheard {
+        fn state(&self, _: ServerState) {}
+        fn diagnostics(&self, _: String, _: Value) {}
+    }
+
+    /// `None` when `python3`, which the stand-in is written in, is not
+    /// installed. `scratch` is a folder to keep its launcher in. Stop its
+    /// servers when done: `Registry::stop_all_and_wait`.
+    pub(crate) fn fake_registry(scratch: &Path) -> Option<Registry> {
+        let python = std::process::Command::new("python3").arg("--version").output().ok()?;
+        if !python.status.success() {
+            return None;
+        }
+        let bin = scratch.join("fake-ls-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../tempest-lsp/tests/fake_server.py");
+        let launcher = bin.join("fake-ls");
+        std::fs::write(&launcher, format!("#!/bin/sh\nexec python3 '{script}' \"$@\"\n")).unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let search_path =
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let installer = Installer::new(scratch.join("fake-ls-install"), search_path.clone());
+        Some(Registry::new(&RECIPES, installer, search_path, Box::new(Unheard)))
     }
 }
 

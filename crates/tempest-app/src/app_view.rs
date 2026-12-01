@@ -177,8 +177,10 @@ fn seed_from_installed_tempest(paths: &Paths) {
     }
 }
 
-fn load(paths: Paths) -> Loaded {
-    seed_from_installed_tempest(&paths);
+fn load(paths: Paths, live: bool) -> Loaded {
+    if live {
+        seed_from_installed_tempest(&paths);
+    }
     let mut session = SessionStateStore::new(&paths);
     session.load();
     let manager =
@@ -190,7 +192,7 @@ fn load(paths: Paths) -> Loaded {
     let scrollback = scrollback_store.read_many(ids.iter().map(String::as_str));
     scrollback_store.gc(&ids.into_iter().collect());
 
-    let host = connect_session_host();
+    let host = if live { connect_session_host() } else { None };
     // What is still running from last time, by the terminal id its tab uses.
     let running = host.as_ref().and_then(|host| host.hosted().ok()).unwrap_or_default();
     // Programs that ended and whose tabs are gone leave nothing worth keeping.
@@ -336,6 +338,8 @@ pub struct AppView {
     run_pane_drag: Option<Pixels>,
     /// What agents about to be started are to be told first, by terminal.
     first_prompts: HashMap<String, String>,
+    /// Whether this is the app proper rather than one under test.
+    live: bool,
     /// Today's token usage, once it is known.
     usage: Option<tempest_core::usage::UsageResponse>,
     /// The agent tab the panel was last about, by workspace.
@@ -357,16 +361,28 @@ pub struct AppView {
 
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_paths(Paths::from_env(), true, window, cx)
+    }
+
+    /// The app on a given data directory. When not `live` it keeps to
+    /// itself, for tests: no session daemon, no copy of an installed
+    /// Tempest's settings, no usage lookups and no first-run dialog.
+    pub(crate) fn with_paths(
+        paths: Paths,
+        live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         // Coming to the front, or leaving it, changes what the user has seen.
         cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
-        let paths = Paths::from_env();
         let load_paths = paths.clone();
         let history = crate::ai_context_view::open_history(&paths);
 
         let load_task = cx.spawn_in(window, async move |this, cx| {
-            let loaded = cx.background_executor().spawn(async move { load(load_paths) }).await;
+            let loaded =
+                cx.background_executor().spawn(async move { load(load_paths, live) }).await;
             let _ = this.update_in(cx, |this, window, cx| this.finish_loading(loaded, window, cx));
         });
 
@@ -439,6 +455,7 @@ impl AppView {
             run_panes: HashMap::new(),
             run_counter: 0,
             run_pane_drag: None,
+            live,
             usage: None,
             first_prompts: HashMap::new(),
             session_panel_tabs: HashMap::new(),
@@ -462,8 +479,10 @@ impl AppView {
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
         self.start_lsp(cx);
-        self.watch_usage(cx);
-        self.offer_onboarding(window, cx);
+        if self.live {
+            self.watch_usage(cx);
+            self.offer_onboarding(window, cx);
+        }
         // Which apps a workspace can be opened in; looked up once, off this thread.
         cx.spawn(async move |this, cx| {
             let apps = cx

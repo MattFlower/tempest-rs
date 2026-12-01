@@ -563,3 +563,124 @@ impl AppView {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, VisualTestContext};
+    use std::time::{Duration, Instant};
+    use tempest_core::config::{PathResolver, Paths};
+    use tempest_core::workspace::WorkspaceManager;
+
+    /// Wait for something that background work brings about.
+    fn eventually(
+        cx: &mut VisualTestContext,
+        what: &str,
+        mut done: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn output(view: &Entity<AppView>, workspace: &str, cx: &mut VisualTestContext) -> String {
+        view.read_with(cx, |app, cx| {
+            let pane = &app.run_panes[workspace];
+            let tab = pane.tabs.iter().find(|tab| Some(&tab.id) == pane.active.as_ref()).unwrap();
+            let snapshot = tab.view.read(cx).terminal().snapshot();
+            snapshot.runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>().join(" ")
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_script_runs_in_the_run_pane_and_can_be_run_again(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (config, repo) = (dir.path().join("config"), dir.path().join("repo"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(git.success());
+        std::fs::write(
+            config.join("config.json"),
+            r#"{"workspaceRoot":"/tmp","defaultPaneKind":"history-viewer"}"#,
+        )
+        .unwrap();
+        let paths = Paths::new(&config);
+        let workspace = {
+            let mut manager =
+                WorkspaceManager::load(paths.clone(), PathResolver::default(), &|_| false);
+            let added = manager.add_repo(&repo.to_string_lossy()).unwrap();
+            manager.workspaces(&added.id)[0].path.clone()
+        };
+
+        let (view, cx) =
+            cx.add_window_view(|window, cx| AppView::with_paths(paths, false, window, cx));
+        eventually(cx, "the repository is listed", |cx| {
+            view.read_with(cx, |app, _| !app.repos.is_empty())
+        });
+        view.update_in(cx, |app, window, cx| app.select_workspace(&workspace, window, cx));
+
+        // A script with a parameter asks for it first.
+        let choice = ScriptChoice {
+            source: "Custom",
+            name: "greet".to_owned(),
+            script: Some("echo \"hello $WHO from $WORKSPACE_NAME\"; sleep 30".to_owned()),
+            script_path: None,
+            parameters: vec![tempest_core::config::ScriptParameter {
+                name: "WHO".to_owned(),
+                display_name: "Who".to_owned(),
+            }],
+        };
+        view.update_in(cx, |app, window, cx| app.run_script(workspace.clone(), choice, window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("tester");
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the script prints", |cx| {
+            view.read_with(cx, |app, _| app.run_pane_visible(&workspace))
+                && output(&view, &workspace, cx).contains("hello tester from default")
+        });
+        let tab = view.read_with(cx, |app, cx| {
+            let tab = &app.run_panes[&workspace].tabs[0];
+            assert_eq!(tab.label, "greet");
+            assert_eq!(tab.view.read(cx).exit_code(), None);
+            tab.id.clone()
+        });
+
+        // Stop ends it and leaves what it printed.
+        view.update_in(cx, |app, _, cx| app.stop_run_tab(&workspace, &tab, cx));
+        eventually(cx, "the script has ended", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.run_panes[&workspace].tabs[0].view.read(cx).exit_code().is_some()
+            })
+        });
+        assert!(output(&view, &workspace, cx).contains("hello tester"));
+
+        // Restart runs it again, in the same tab, with the same parameter.
+        view.update_in(cx, |app, _, cx| app.restart_run_tab(&workspace, &tab, cx));
+        eventually(cx, "the script prints again", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.run_panes[&workspace].tabs[0].view.read(cx).exit_code().is_none()
+            }) && output(&view, &workspace, cx).contains("hello tester from default")
+        });
+        view.read_with(cx, |app, _| assert_eq!(app.run_panes[&workspace].tabs.len(), 1));
+
+        // Closing the tab leaves the pane open and empty.
+        view.update_in(cx, |app, _, cx| app.close_run_tab(&workspace, &tab, cx));
+        view.read_with(cx, |app, _| {
+            let pane = &app.run_panes[&workspace];
+            assert!(pane.tabs.is_empty() && pane.active.is_none() && pane.visible);
+        });
+    }
+}

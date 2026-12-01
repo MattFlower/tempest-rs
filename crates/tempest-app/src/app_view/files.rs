@@ -314,6 +314,10 @@ impl AppView {
     }
 
     fn delete_entry(&mut self, entry: DirEntry, window: &mut Window, cx: &mut Context<Self>) {
+        // Never the workspace itself, whatever asked.
+        if self.selected.as_deref() == Some(entry.full_path.as_str()) {
+            return;
+        }
         let what = if entry.is_directory { "folder and everything in it" } else { "file" };
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
@@ -439,6 +443,8 @@ impl AppView {
                                 position: event.position,
                                 entry: menu_entry.clone(),
                             });
+                            // Not also the menu of the tree around it.
+                            cx.stop_propagation();
                             cx.notify();
                         }),
                     )
@@ -678,6 +684,28 @@ impl AppView {
                     .id("file-tree")
                     .track_focus(&self.tree_focus)
                     .on_key_down(cx.listener(Self::tree_key))
+                    // On the empty part, the menu is the workspace's own
+                    // directory's: a new file or folder at the top.
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Right,
+                        cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                            let Some(root) = this.selected.clone() else {
+                                return;
+                            };
+                            let name = root.rsplit('/').next().unwrap_or_default().to_owned();
+                            this.file_menu = Some(FileMenu {
+                                position: event.position,
+                                entry: DirEntry {
+                                    name,
+                                    full_path: root,
+                                    is_directory: true,
+                                    is_symlink: false,
+                                    is_ignored: false,
+                                },
+                            });
+                            cx.notify();
+                        }),
+                    )
                     .flex_1()
                     .overflow_y_scroll()
                     .px_1()
@@ -705,6 +733,7 @@ impl AppView {
         };
         let (reveal, copy, delete) = (menu.entry.clone(), menu.entry.clone(), menu.entry.clone());
         let revert = menu.entry.clone();
+        let is_workspace = self.selected.as_deref() == Some(menu.entry.full_path.as_str());
         // Only a file version control sees a change in can be reverted.
         let changed =
             self.file_trees.values().any(|tree| tree.badges.contains_key(&menu.entry.full_path));
@@ -759,13 +788,17 @@ impl AppView {
                     },
                 )))
             })
-            .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
-            .child(item("file-delete", "Move to Trash…", true).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.file_menu = None;
-                    this.delete_entry(delete.clone(), window, cx);
-                },
-            )));
+            // The workspace's own directory is not to be thrown away from here.
+            .when(!is_workspace, |list| {
+                list.child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1())).child(
+                    item("file-delete", "Move to Trash…", true).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.file_menu = None;
+                            this.delete_entry(delete.clone(), window, cx);
+                        },
+                    )),
+                )
+            });
         Some(
             deferred(anchored().position(menu.position).child(list))
                 .with_priority(2)

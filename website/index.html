@@ -1,0 +1,790 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tempest — A native macOS workspace for coding with agents</title>
+  <meta name="description" content="Tempest is a native macOS workspace for developers who work alongside Claude, Codex, Pi and Antigravity: terminals that outlive the app, an editor with language servers, Git and Jujutsu, a browser, and agents on other machines over ssh.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg-primary: #0a0a0f;
+      --bg-secondary: #12121a;
+      --bg-card: #16161f;
+      --border: #1e1e2e;
+      --text-primary: #e4e4ef;
+      --text-secondary: #8888a0;
+      --accent: #6e8efb;
+      --accent-dim: #4a5a8a;
+      --accent-glow: rgba(110, 142, 251, 0.15);
+      --green: #4ade80;
+      --amber: #fbbf24;
+    }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, .mono {
+      font-family: 'JetBrains Mono', 'SF Mono', 'Fira Code', monospace;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* --- Nav --- */
+    nav {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 50;
+      background: rgba(10, 10, 15, 0.85);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav-inner {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 0 24px;
+      height: 56px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .nav-logo {
+      font-weight: 700;
+      font-size: 18px;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+    }
+
+    .nav-links { display: flex; gap: 28px; align-items: center; }
+    .nav-links a {
+      font-size: 14px;
+      color: var(--text-secondary);
+      font-weight: 500;
+      transition: color 0.15s;
+    }
+    .nav-links a:hover { color: var(--text-primary); text-decoration: none; }
+
+    .nav-cta {
+      background: var(--accent);
+      color: #fff !important;
+      padding: 6px 16px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      transition: opacity 0.15s;
+    }
+    .nav-cta:hover { opacity: 0.85; text-decoration: none !important; }
+
+    /* --- Hero --- */
+    .hero {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 120px 24px 80px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .hero::before {
+      content: '';
+      position: absolute;
+      top: -40%;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 800px;
+      height: 800px;
+      background: radial-gradient(circle, var(--accent-glow) 0%, transparent 70%);
+      pointer-events: none;
+    }
+
+    .hero-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 20px;
+      border: 1px solid var(--border);
+      background: var(--bg-secondary);
+      font-size: 13px;
+      color: var(--text-secondary);
+      margin-bottom: 32px;
+    }
+
+    .hero-badge .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--amber);
+    }
+
+    h1 {
+      font-size: clamp(40px, 6vw, 72px);
+      font-weight: 700;
+      line-height: 1.08;
+      letter-spacing: -0.035em;
+      max-width: 720px;
+      margin-bottom: 20px;
+    }
+
+    .hero-sub {
+      font-size: 18px;
+      color: var(--text-secondary);
+      max-width: 540px;
+      margin-bottom: 40px;
+      line-height: 1.65;
+    }
+
+    .hero-actions {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      padding: 12px 28px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 15px;
+      border: none;
+      cursor: pointer;
+      transition: opacity 0.15s;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn-primary:hover { opacity: 0.85; text-decoration: none; }
+
+    .btn-secondary {
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      padding: 12px 28px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 15px;
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: border-color 0.15s;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn-secondary:hover { border-color: var(--accent-dim); text-decoration: none; }
+
+    /* --- Screenshot placeholder --- */
+    .screenshot-wrapper {
+      margin: 60px auto 0;
+      max-width: 900px;
+      padding: 0 24px;
+      position: relative;
+    }
+
+    .screenshot {
+      width: 100%;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .screenshot img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-radius: 12px;
+    }
+
+    .screenshot::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(135deg, rgba(110, 142, 251, 0.04) 0%, transparent 60%);
+    }
+
+    /* --- Features --- */
+    .features {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 100px 24px;
+    }
+
+    .section-label {
+      font-size: 13px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+      margin-bottom: 12px;
+    }
+
+    .section-title {
+      font-size: clamp(28px, 4vw, 40px);
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      margin-bottom: 16px;
+    }
+
+    .section-sub {
+      font-size: 16px;
+      color: var(--text-secondary);
+      max-width: 560px;
+      margin-bottom: 56px;
+    }
+
+    .feature-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 20px;
+    }
+
+    .feature-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 28px;
+      transition: border-color 0.2s;
+    }
+    .feature-card:hover { border-color: var(--accent-dim); }
+
+    .feature-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: var(--accent-glow);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 16px;
+      font-size: 18px;
+    }
+
+    .feature-card h3 {
+      font-size: 16px;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+
+    .feature-card p {
+      font-size: 14px;
+      color: var(--text-secondary);
+      line-height: 1.6;
+    }
+
+    /* --- Tour --- */
+    .tour {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 0 24px 100px;
+    }
+
+    .tour-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 28px;
+    }
+
+    .tour-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      transition: border-color 0.2s;
+    }
+    .tour-card:hover { border-color: var(--accent-dim); }
+
+    .tour-card img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-bottom: 1px solid var(--border);
+      cursor: zoom-in;
+    }
+
+    /* --- Lightbox --- */
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 5, 10, 0.92);
+      backdrop-filter: blur(8px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 32px;
+      cursor: zoom-out;
+      opacity: 0;
+      transition: opacity 0.15s ease-out;
+    }
+    .lightbox.open {
+      display: flex;
+      opacity: 1;
+    }
+    .lightbox img {
+      max-width: 100%;
+      max-height: 100%;
+      width: auto;
+      height: auto;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
+    }
+    .lightbox-close {
+      position: absolute;
+      top: 20px;
+      right: 24px;
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      background: rgba(20, 20, 30, 0.8);
+      border: 1px solid var(--border);
+      color: var(--text-primary);
+      font-size: 20px;
+      line-height: 1;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+    }
+    .lightbox-close:hover { border-color: var(--accent-dim); }
+
+    .tour-caption {
+      padding: 18px 22px 22px;
+    }
+
+    .tour-caption h3 {
+      font-size: 16px;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+
+    .tour-caption p {
+      font-size: 14px;
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+
+    /* --- Tech --- */
+    .tech {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 0 24px 100px;
+    }
+
+    .tech-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 16px;
+    }
+
+    .tech-item {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+      text-align: center;
+    }
+
+    .tech-item .mono {
+      font-size: 14px;
+      font-weight: 500;
+      margin-bottom: 4px;
+    }
+
+    .tech-item p {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    /* --- CTA --- */
+    .cta {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 0 24px 120px;
+      text-align: center;
+    }
+
+    .cta-box {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 64px 32px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .cta-box::before {
+      content: '';
+      position: absolute;
+      top: -50%;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 600px;
+      height: 600px;
+      background: radial-gradient(circle, var(--accent-glow) 0%, transparent 70%);
+      pointer-events: none;
+    }
+
+    .cta-box h2 {
+      font-size: clamp(24px, 3.5vw, 36px);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 12px;
+      position: relative;
+    }
+
+    .cta-box p {
+      font-size: 16px;
+      color: var(--text-secondary);
+      margin-bottom: 32px;
+      position: relative;
+    }
+
+    .cta-box .btn-primary { position: relative; }
+
+    /* --- Footer --- */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 32px 24px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    footer a { color: var(--text-secondary); }
+    footer a:hover { color: var(--text-primary); }
+
+    /* --- Mobile --- */
+
+    /* --- Install --- */
+    .install { padding: 40px 24px 100px; max-width: 760px; margin: 0 auto; text-align: center; }
+    .install-box { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 28px; text-align: left; margin-top: 32px; }
+    .install-box pre { font-family: 'JetBrains Mono', 'SF Mono', monospace; font-size: 14px; color: var(--text-primary); background: var(--bg-primary); border: 1px solid var(--border); border-radius: 8px; padding: 16px 18px; overflow-x: auto; line-height: 1.7; }
+    .install-box p { color: var(--text-secondary); font-size: 14px; margin-top: 14px; }
+    .install-box p code { font-family: 'JetBrains Mono', monospace; font-size: 13px; color: var(--text-primary); }
+    .install-box a { color: var(--accent); }
+
+    @media (max-width: 640px) {
+      .nav-links a:not(.nav-cta) { display: none; }
+      .hero { padding-top: 100px; }
+      .feature-grid { grid-template-columns: 1fr; }
+      .tour-grid { grid-template-columns: 1fr; }
+      .tech-grid { grid-template-columns: 1fr 1fr; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Nav -->
+  <nav>
+    <div class="nav-inner">
+      <div class="nav-logo">Tempest</div>
+      <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#tour">Tour</a>
+        <a href="#install">Install</a>
+        <a href="docs/">Docs</a>
+        <a href="https://github.com/MattFlower/tempest-rs" class="nav-cta">GitHub</a>
+      </div>
+    </div>
+  </nav>
+
+  <!-- Hero -->
+  <section class="hero">
+    <div class="hero-badge">
+      <span class="dot"></span>
+      Tempest 0.27: rewritten in Rust
+    </div>
+    <h1>Code with agents.<br>Without the tab sprawl.</h1>
+    <p class="hero-sub">
+      Tempest is a native macOS workspace for developers working alongside AI coding
+      agents. Claude, Codex, Pi and Antigravity run as tabs next to your terminals, an editor
+      with language servers, a browser, and Git and Jujutsu &mdash; in one fast window,
+      on your machine or on any machine you can ssh to.
+    </p>
+    <div class="hero-actions">
+      <a href="#install" class="btn-primary">Install Tempest</a>
+      <a href="https://github.com/MattFlower/tempest-rs" class="btn-secondary">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+        View on GitHub
+      </a>
+    </div>
+
+    <div class="screenshot-wrapper">
+      <div class="screenshot">
+        <img src="static/hero-workspace.webp" alt="Tempest with three workspaces in the sidebar, a Rust file open in the built-in editor with rust-analyzer ready, and a terminal beside it showing a passing test run.">
+      </div>
+    </div>
+  </section>
+
+  <!-- Features -->
+  <section class="features" id="features">
+    <p class="section-label">Features</p>
+    <h2 class="section-title">Everything in one window</h2>
+    <p class="section-sub">
+      Your agents, terminals, editor, browser and version control in a single native
+      workspace, with the plumbing between them already done.
+    </p>
+    <div class="feature-grid">
+      <div class="feature-card">
+        <div class="feature-icon">&#9881;</div>
+        <h3>Four coding agents, one window</h3>
+        <p>Claude Code, Codex, Pi and Antigravity run as tabs beside your shell. Each one resumes its conversation when you come back, and a dot on every workspace says whether its agent is working, waiting for you, or done.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">&#9000;</div>
+        <h3>Terminals that outlive the app</h3>
+        <p>Terminals are kept by herdr-core, so quitting Tempest, or a crash, doesn't end them. The terminal is painted straight to Metal: no web view between a keystroke and the screen.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">&#127760;</div>
+        <h3>SSH hosts</h3>
+        <p>Add a machine you reach with ssh, then a folder on it. Its shells and agents show up in the sidebar beside your local workspaces, keep running when the connection drops, and pick up where they were when it comes back.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">&#9998;</div>
+        <h3>An editor with language servers</h3>
+        <p>A built-in editor with Vim keys, or Neovim in a tab. Language servers for over a dozen languages install themselves: hover, completion, go to definition, find references, rename, signature help, symbols and code actions.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">&#10562;</div>
+        <h3>Git and Jujutsu</h3>
+        <p>Stage, commit, push, merge and rebase from one view, in Git or jj, with syntax-coloured diffs. AI Context shows which agent session touched each file.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">&#10003;</div>
+        <h3>Code Review</h3>
+        <p>Pull requests waiting on you, your team, or from you, in one list. Read the summary and the changes, check one out into its own workspace, or open it in the browser.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">&#9707;</div>
+        <h3>A workspace per task</h3>
+        <p>Each task gets its own git worktree or jj workspace, with its own tabs, terminals and agents. Prepare and archive scripts run when a workspace comes and goes.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">&#9741;</div>
+        <h3>Browser and viewers</h3>
+        <p>WebKit browser tabs with bookmarks and find in page, a markdown viewer that draws Mermaid diagrams, and an image viewer. Agents can open pages, markdown and diagrams in a pane through Tempest's MCP tools.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">&#128269;</div>
+        <h3>Find anything</h3>
+        <p>&#8984;P for files, &#8984;&#8679;P for commands, &#8984;&#8679;F to search every file in the workspace. Every shortcut can be changed, chords included.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">&#9654;</div>
+        <h3>Scripts and the Run pane</h3>
+        <p>Scripts from your repository's settings, package.json, Maven and Gradle, each in its own tab in the Run pane, still running when you switch workspaces.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">&#8986;</div>
+        <h3>History</h3>
+        <p>Search past Claude, Codex, Pi and Antigravity sessions, read them with their tool calls, and resume any of them in a new tab.</p>
+      </div>
+      <div class="feature-card">
+        <div class="feature-icon">&#36;</div>
+        <h3>Usage at a glance</h3>
+        <p>Today's tokens and cost, and how much of each subscription plan you've used, in the status bar.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tour -->
+  <section class="tour" id="tour">
+    <p class="section-label">Tour</p>
+    <h2 class="section-title">A look around</h2>
+    <p class="section-sub">
+      Click a picture to see it full size.
+    </p>
+    <div class="tour-grid">
+      <div class="tour-card">
+        <img src="static/vcs-diff.webp" alt="Git view with working changes and a syntax-coloured diff of a Rust file, in a workspace on its own branch.">
+        <div class="tour-caption">
+          <h3>Git &amp; Jujutsu</h3>
+          <p>Working changes, everything since trunk, or a single commit. Pull, push, merge and rebase from the toolbar.</p>
+        </div>
+      </div>
+      <div class="tour-card">
+        <img src="static/lsp-references.webp" alt="Find References open in the built-in editor over a Rust file, with rust-analyzer ready in the footer.">
+        <div class="tour-caption">
+          <h3>Language servers</h3>
+          <p>rust-analyzer, gopls, pyright, clangd and the rest install on first use. Find References, Rename and Go to Symbol are a key away.</p>
+        </div>
+      </div>
+      <div class="tour-card">
+        <img src="static/markdown-mermaid.webp" alt="Markdown viewer showing a document with a Mermaid sequence diagram and a table, beside a shell.">
+        <div class="tour-caption">
+          <h3>Markdown &amp; Mermaid</h3>
+          <p>Documents render with their diagrams and tables, and switch to the editor with one click.</p>
+        </div>
+      </div>
+      <div class="tour-card">
+        <img src="static/find-in-files.webp" alt="Find in Files showing matches for a word across the repository.">
+        <div class="tour-caption">
+          <h3>Find in Files</h3>
+          <p>&#8984;&#8679;F searches the whole workspace as you type. Enter opens the file at the match.</p>
+        </div>
+      </div>
+      <div class="tour-card">
+        <img src="static/terminal-browser-split.webp" alt="A shell on the left and a browser tab showing Rust documentation on the right.">
+        <div class="tour-caption">
+          <h3>Terminal &times; browser</h3>
+          <p>Documentation and previews sit beside the shell. &#8984;-click a link in a terminal to open it there.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tech -->
+  <section class="tech" id="tech">
+    <p class="section-label">Under the hood</p>
+    <h2 class="section-title">Native, all the way down</h2>
+    <p class="section-sub">
+      Tempest 0.27 replaces the Bun and web-view app that came before it: one Rust
+      process on GPUI, the UI framework behind the Zed editor. The main thread only paints;
+      terminal output goes from a reader thread to the emulator and reaches the screen in a
+      single repaint, and a terminal you can't see costs nothing to draw.
+    </p>
+    <div class="tech-grid">
+      <div class="tech-item">
+        <p class="mono">Rust</p>
+        <p>Every line of it</p>
+      </div>
+      <div class="tech-item">
+        <p class="mono">GPUI</p>
+        <p>GPU-accelerated UI</p>
+      </div>
+      <div class="tech-item">
+        <p class="mono">Metal</p>
+        <p>Terminal and editor painting</p>
+      </div>
+      <div class="tech-item">
+        <p class="mono">herdr-core</p>
+        <p>Terminals that outlive the app</p>
+      </div>
+      <div class="tech-item">
+        <p class="mono">alacritty_terminal</p>
+        <p>Terminal emulation</p>
+      </div>
+      <div class="tech-item">
+        <p class="mono">tree-sitter</p>
+        <p>Syntax colouring</p>
+      </div>
+      <div class="tech-item">
+        <p class="mono">LSP</p>
+        <p>Managed language servers</p>
+      </div>
+      <div class="tech-item">
+        <p class="mono">WKWebView</p>
+        <p>Browser tabs</p>
+      </div>
+      <div class="tech-item">
+        <p class="mono">ripgrep</p>
+        <p>Find in Files</p>
+      </div>
+      <div class="tech-item">
+        <p class="mono">MCP</p>
+        <p>Tools for your agents</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Install -->
+  <section class="install" id="install">
+    <p class="section-label">Install</p>
+    <h2 class="section-title">Get Tempest</h2>
+    <p class="section-sub" style="margin: 0 auto;">For macOS 13 or later on Apple silicon. Signed and notarised.</p>
+    <div class="install-box">
+      <pre>brew tap MattFlower/recipes
+brew install --cask tempest</pre>
+      <p>Or download <code>Tempest.dmg</code> from the <a href="https://github.com/MattFlower/tempest-rs/releases/latest">latest release</a>.</p>
+      <p>Tempest keeps terminals in <a href="https://herdr.dev">herdr-core</a>. If it isn't installed, Tempest offers to install it the first time it opens. Coming from an earlier Tempest? Your repositories, workspaces, settings and shortcuts carry over.</p>
+    </div>
+  </section>
+
+  <!-- CTA -->
+  <section class="cta">
+    <div class="cta-box">
+      <h2>Tempest is open source</h2>
+      <p>Read the code, file an issue, or star the repository to follow along.</p>
+      <a href="https://github.com/MattFlower/tempest-rs" class="btn-primary">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+        View on GitHub
+      </a>
+    </div>
+  </section>
+
+  <!-- Footer -->
+  <footer>
+    <p>&copy; 2026 Tempest. Built with <a href="https://www.gpui.rs/">GPUI</a>.</p>
+  </footer>
+
+  <!-- Lightbox -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-hidden="true">
+    <button class="lightbox-close" type="button" aria-label="Close">&times;</button>
+    <img alt="">
+  </div>
+
+  <script>
+    (function () {
+      var lightbox = document.getElementById('lightbox');
+      var lightboxImg = lightbox.querySelector('img');
+      var closeBtn = lightbox.querySelector('.lightbox-close');
+
+      function open(src, alt) {
+        lightboxImg.src = src;
+        lightboxImg.alt = alt || '';
+        lightbox.classList.add('open');
+        lightbox.setAttribute('aria-hidden', 'false');
+        document.body.style.overflow = 'hidden';
+      }
+
+      function close() {
+        lightbox.classList.remove('open');
+        lightbox.setAttribute('aria-hidden', 'true');
+        document.body.style.overflow = '';
+        // Defer src clear so the fade-out doesn't flicker.
+        setTimeout(function () {
+          if (!lightbox.classList.contains('open')) lightboxImg.src = '';
+        }, 200);
+      }
+
+      document.querySelectorAll('.tour-card img').forEach(function (img) {
+        img.addEventListener('click', function () {
+          open(img.currentSrc || img.src, img.alt);
+        });
+      });
+
+      // Close on any click inside the lightbox — backdrop, image, or close button.
+      lightbox.addEventListener('click', close);
+
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && lightbox.classList.contains('open')) close();
+      });
+    })();
+  </script>
+
+</body>
+</html>

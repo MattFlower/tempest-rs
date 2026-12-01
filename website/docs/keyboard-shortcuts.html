@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Keyboard Shortcuts — Tempest</title>
+  <meta name="description" content="Complete keyboard shortcut reference for Tempest — the macOS developer workspace.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg-primary: #0a0a0f;
+      --bg-secondary: #12121a;
+      --bg-card: #16161f;
+      --border: #1e1e2e;
+      --text-primary: #e4e4ef;
+      --text-secondary: #8888a0;
+      --accent: #6e8efb;
+      --accent-dim: #4a5a8a;
+      --accent-glow: rgba(110, 142, 251, 0.15);
+    }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, .mono {
+      font-family: 'JetBrains Mono', 'SF Mono', 'Fira Code', monospace;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* --- Nav --- */
+    nav {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 50;
+      background: rgba(10, 10, 15, 0.85);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav-inner {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 0 24px;
+      height: 56px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .nav-logo {
+      font-weight: 700;
+      font-size: 18px;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+    }
+    .nav-logo a { color: inherit; }
+    .nav-logo a:hover { text-decoration: none; }
+
+    .nav-links { display: flex; gap: 28px; align-items: center; }
+    .nav-links a {
+      font-size: 14px;
+      color: var(--text-secondary);
+      font-weight: 500;
+      transition: color 0.15s;
+    }
+    .nav-links a:hover { color: var(--text-primary); text-decoration: none; }
+    .nav-links a.active { color: var(--text-primary); }
+
+    .nav-cta {
+      background: var(--accent);
+      color: #fff !important;
+      padding: 6px 16px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      transition: opacity 0.15s;
+    }
+    .nav-cta:hover { opacity: 0.85; text-decoration: none !important; }
+
+    /* --- Page layout --- */
+    .page {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 100px 24px 80px;
+    }
+
+    .page-header {
+      margin-bottom: 48px;
+    }
+
+    .breadcrumb {
+      font-size: 13px;
+      color: var(--text-secondary);
+      margin-bottom: 16px;
+    }
+    .breadcrumb a { color: var(--text-secondary); }
+    .breadcrumb a:hover { color: var(--text-primary); }
+
+    .page-header h1 {
+      font-size: clamp(28px, 4vw, 40px);
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      margin-bottom: 12px;
+    }
+
+    .page-header p {
+      font-size: 16px;
+      color: var(--text-secondary);
+      max-width: 560px;
+    }
+
+    /* --- Shortcut sections --- */
+    .shortcut-section {
+      margin-bottom: 48px;
+    }
+
+    .shortcut-section h2 {
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      margin-bottom: 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .shortcut-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+
+    .shortcut-table tr {
+      border-bottom: 1px solid var(--border);
+    }
+
+    .shortcut-table tr:last-child {
+      border-bottom: none;
+    }
+
+    .shortcut-table td {
+      padding: 10px 0;
+      font-size: 14px;
+      vertical-align: top;
+    }
+
+    .shortcut-table td:first-child {
+      width: 220px;
+      padding-right: 24px;
+      white-space: nowrap;
+    }
+
+    .shortcut-table td:last-child {
+      color: var(--text-secondary);
+    }
+
+    kbd {
+      display: inline-block;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-family: 'JetBrains Mono', 'SF Mono', 'Fira Code', monospace;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1.6;
+      color: var(--text-primary);
+      box-shadow: 0 1px 0 var(--border);
+    }
+
+    kbd + kbd {
+      margin-left: 2px;
+    }
+
+    .key-separator {
+      color: var(--text-secondary);
+      margin: 0 4px;
+      font-size: 12px;
+    }
+
+    /* --- Footer --- */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 32px 24px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    footer a { color: var(--text-secondary); }
+    footer a:hover { color: var(--text-primary); }
+
+    @media (max-width: 640px) {
+      .nav-links a:not(.nav-cta) { display: none; }
+      .shortcut-table td:first-child { width: auto; }
+      .shortcut-table td { display: block; padding: 4px 0; }
+      .shortcut-table td:first-child { padding-bottom: 2px; }
+      .shortcut-table td:last-child { padding-bottom: 12px; }
+      .shortcut-table tr { display: block; padding: 8px 0; }
+    }
+  </style>
+</head>
+<body>
+
+  <nav>
+    <div class="nav-inner">
+      <div class="nav-logo"><a href="../">Tempest</a></div>
+      <div class="nav-links">
+        <a href="../#features">Features</a>
+        <a href="../#install">Install</a>
+        <a href="./" class="active">Docs</a>
+        <a href="https://github.com/MattFlower/tempest-rs" class="nav-cta">GitHub</a>
+      </div>
+    </div>
+  </nav>
+
+  <main class="page">
+    <div class="page-header">
+      <p class="breadcrumb"><a href="./">Docs</a> / Keyboard Shortcuts</p>
+      <h1>Keyboard Shortcuts</h1>
+      <p>The shortcuts Tempest starts with. Any command can be given a shortcut, or a different one, in Settings &rarr; Keyboard, chords such as <kbd>&#8984;</kbd><kbd>K</kbd> <kbd>&#8984;</kbd><kbd>S</kbd> included; the command palette shows each command's current one. Codex, Pi, Antigravity, the Run pane and the Attention list have no shortcut until you give them one.</p>
+    </div>
+
+    <!-- Command Palette -->
+    <section class="shortcut-section">
+      <h2>Command Palette</h2>
+      <table class="shortcut-table">
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>&#8679;</kbd><kbd>P</kbd></td>
+          <td>Show the command palette</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>P</kbd></td>
+          <td>Go to file</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>E</kbd></td>
+          <td>Open a recent file</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>&#8679;</kbd><kbd>F</kbd></td>
+          <td>Find in files</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8593;</kbd> <span class="key-separator">/</span> <kbd>&#8595;</kbd></td>
+          <td>Move through the list</td>
+        </tr>
+        <tr>
+          <td><kbd>Enter</kbd></td>
+          <td>Run the command or open the file</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8592;</kbd> <span class="key-separator">/</span> <kbd>&#8594;</kbd></td>
+          <td>Open the file, or the tab a command makes, in a new pane to that side</td>
+        </tr>
+        <tr>
+          <td><kbd>Esc</kbd></td>
+          <td>Close the palette</td>
+        </tr>
+      </table>
+    </section>
+
+    <!-- Tabs -->
+    <section class="shortcut-section">
+      <h2>Tabs</h2>
+      <table class="shortcut-table">
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>T</kbd></td>
+          <td>New Claude tab</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>Enter</kbd></td>
+          <td>New shell tab</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>&#8679;</kbd><kbd>B</kbd></td>
+          <td>New browser tab</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>&#8679;</kbd><kbd>H</kbd></td>
+          <td>Chat history</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>W</kbd></td>
+          <td>Close the tab</td>
+        </tr>
+      </table>
+    </section>
+
+    <!-- Panes -->
+    <section class="shortcut-section">
+      <h2>Panes</h2>
+      <table class="shortcut-table">
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>D</kbd></td>
+          <td>Split the pane</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>]</kbd></td>
+          <td>Focus the next pane</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>[</kbd></td>
+          <td>Focus the previous pane</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>&#8997;</kbd><kbd>&#8594;</kbd></td>
+          <td>Focus the pane to the right</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>&#8997;</kbd><kbd>&#8592;</kbd></td>
+          <td>Focus the pane to the left</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>&#8679;</kbd><kbd>Enter</kbd></td>
+          <td>Maximise or restore the pane</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>&#8679;</kbd><kbd>=</kbd></td>
+          <td>Make all panes the same size</td>
+        </tr>
+      </table>
+    </section>
+
+    <!-- Views -->
+    <section class="shortcut-section">
+      <h2>Views</h2>
+      <table class="shortcut-table">
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>1</kbd></td>
+          <td>Workspaces in the sidebar</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>2</kbd></td>
+          <td>Files in the sidebar</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>&#8997;</kbd><kbd>B</kbd></td>
+          <td>Show or hide the Session panel</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>&#8679;</kbd><kbd>A</kbd></td>
+          <td>Go to the next agent that needs you</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>4</kbd></td>
+          <td>Code Review</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>5</kbd></td>
+          <td>Git or jj view</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>R</kbd></td>
+          <td>Refresh the Git or jj view</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>,</kbd></td>
+          <td>Settings</td>
+        </tr>
+      </table>
+    </section>
+
+    <!-- Editor -->
+    <section class="shortcut-section">
+      <h2>Editor</h2>
+      <table class="shortcut-table">
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>S</kbd></td>
+          <td>Save</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>F</kbd></td>
+          <td>Find and replace</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8679;</kbd><kbd>F12</kbd></td>
+          <td>Find references</td>
+        </tr>
+        <tr>
+          <td><kbd>F2</kbd></td>
+          <td>Rename the symbol</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>&#8679;</kbd><kbd>O</kbd></td>
+          <td>Go to symbol in the file</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8963;</kbd><kbd>&#8679;</kbd><kbd>Space</kbd></td>
+          <td>Signature help</td>
+        </tr>
+      </table>
+    </section>
+
+    <!-- Terminal -->
+    <section class="shortcut-section">
+      <h2>Terminal</h2>
+      <table class="shortcut-table">
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>C</kbd></td>
+          <td>Copy the selection</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>V</kbd></td>
+          <td>Paste</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>F</kbd></td>
+          <td>Search the terminal</td>
+        </tr>
+        <tr>
+          <td><kbd>Enter</kbd> <span class="key-separator">/</span> <kbd>&#8679;</kbd><kbd>Enter</kbd></td>
+          <td>Next or previous match</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8679;</kbd><kbd>PageUp</kbd> <span class="key-separator">/</span> <kbd>&#8679;</kbd><kbd>PageDown</kbd></td>
+          <td>Scroll back</td>
+        </tr>
+        <tr>
+          <td><kbd>Esc</kbd></td>
+          <td>Close the search bar</td>
+        </tr>
+      </table>
+    </section>
+
+    <!-- Browser -->
+    <section class="shortcut-section">
+      <h2>Browser</h2>
+      <table class="shortcut-table">
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>L</kbd></td>
+          <td>Go to the address bar</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>R</kbd></td>
+          <td>Reload</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>F</kbd></td>
+          <td>Find in page</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>G</kbd> <span class="key-separator">/</span> <kbd>&#8984;</kbd><kbd>&#8679;</kbd><kbd>G</kbd></td>
+          <td>Next or previous match</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>=</kbd> <span class="key-separator">/</span> <kbd>&#8984;</kbd><kbd>-</kbd></td>
+          <td>Zoom in or out</td>
+        </tr>
+        <tr>
+          <td><kbd>&#8984;</kbd><kbd>0</kbd></td>
+          <td>Actual size</td>
+        </tr>
+      </table>
+    </section>
+
+  </main>
+
+  <footer>
+    <p>&copy; 2026 Tempest. Built with <a href="https://www.gpui.rs/">GPUI</a>.</p>
+  </footer>
+
+</body>
+</html>

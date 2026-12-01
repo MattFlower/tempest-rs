@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SSH Hosts — Tempest</title>
+  <meta name="description" content="Complete keyboard shortcut reference for Tempest — the macOS developer workspace.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg-primary: #0a0a0f;
+      --bg-secondary: #12121a;
+      --bg-card: #16161f;
+      --border: #1e1e2e;
+      --text-primary: #e4e4ef;
+      --text-secondary: #8888a0;
+      --accent: #6e8efb;
+      --accent-dim: #4a5a8a;
+      --accent-glow: rgba(110, 142, 251, 0.15);
+    }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, .mono {
+      font-family: 'JetBrains Mono', 'SF Mono', 'Fira Code', monospace;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* --- Nav --- */
+    nav {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 50;
+      background: rgba(10, 10, 15, 0.85);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav-inner {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 0 24px;
+      height: 56px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .nav-logo {
+      font-weight: 700;
+      font-size: 18px;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+    }
+    .nav-logo a { color: inherit; }
+    .nav-logo a:hover { text-decoration: none; }
+
+    .nav-links { display: flex; gap: 28px; align-items: center; }
+    .nav-links a {
+      font-size: 14px;
+      color: var(--text-secondary);
+      font-weight: 500;
+      transition: color 0.15s;
+    }
+    .nav-links a:hover { color: var(--text-primary); text-decoration: none; }
+    .nav-links a.active { color: var(--text-primary); }
+
+    .nav-cta {
+      background: var(--accent);
+      color: #fff !important;
+      padding: 6px 16px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      transition: opacity 0.15s;
+    }
+    .nav-cta:hover { opacity: 0.85; text-decoration: none !important; }
+
+    /* --- Page layout --- */
+    .page {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 100px 24px 80px;
+    }
+
+    .page-header {
+      margin-bottom: 48px;
+    }
+
+    .breadcrumb {
+      font-size: 13px;
+      color: var(--text-secondary);
+      margin-bottom: 16px;
+    }
+    .breadcrumb a { color: var(--text-secondary); }
+    .breadcrumb a:hover { color: var(--text-primary); }
+
+    .page-header h1 {
+      font-size: clamp(28px, 4vw, 40px);
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      margin-bottom: 12px;
+    }
+
+    .page-header p {
+      font-size: 16px;
+      color: var(--text-secondary);
+      max-width: 560px;
+    }
+
+    /* --- Shortcut sections --- */
+    .shortcut-section {
+      margin-bottom: 48px;
+    }
+
+    .shortcut-section h2 {
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      margin-bottom: 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .shortcut-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+
+    .shortcut-table tr {
+      border-bottom: 1px solid var(--border);
+    }
+
+    .shortcut-table tr:last-child {
+      border-bottom: none;
+    }
+
+    .shortcut-table td {
+      padding: 10px 0;
+      font-size: 14px;
+      vertical-align: top;
+    }
+
+    .shortcut-table td:first-child {
+      width: 220px;
+      padding-right: 24px;
+      white-space: nowrap;
+    }
+
+    .shortcut-table td:last-child {
+      color: var(--text-secondary);
+    }
+
+    kbd {
+      display: inline-block;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-family: 'JetBrains Mono', 'SF Mono', 'Fira Code', monospace;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1.6;
+      color: var(--text-primary);
+      box-shadow: 0 1px 0 var(--border);
+    }
+
+    kbd + kbd {
+      margin-left: 2px;
+    }
+
+    .key-separator {
+      color: var(--text-secondary);
+      margin: 0 4px;
+      font-size: 12px;
+    }
+
+    /* --- Footer --- */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 32px 24px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    footer a { color: var(--text-secondary); }
+    footer a:hover { color: var(--text-primary); }
+
+    @media (max-width: 640px) {
+      .nav-links a:not(.nav-cta) { display: none; }
+      .shortcut-table td:first-child { width: auto; }
+      .shortcut-table td { display: block; padding: 4px 0; }
+      .shortcut-table td:first-child { padding-bottom: 2px; }
+      .shortcut-table td:last-child { padding-bottom: 12px; }
+      .shortcut-table tr { display: block; padding: 8px 0; }
+    }
+  </style>
+  <style>
+    .guide h2 { font-size: 20px; margin: 40px 0 12px; }
+    .guide p, .guide li { color: var(--text-secondary); font-size: 15px; line-height: 1.7; }
+    .guide ul, .guide ol { padding-left: 22px; }
+    .guide li { margin: 6px 0; }
+    .guide strong { color: var(--text-primary); font-weight: 600; }
+    .guide code { font-family: 'JetBrains Mono', monospace; font-size: 13px; color: var(--text-primary); background: var(--bg-card); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; }
+  </style>
+</head>
+<body>
+
+  <nav>
+    <div class="nav-inner">
+      <div class="nav-logo"><a href="../">Tempest</a></div>
+      <div class="nav-links">
+        <a href="../#features">Features</a>
+        <a href="../#install">Install</a>
+        <a href="./" class="active">Docs</a>
+        <a href="https://github.com/MattFlower/tempest-rs" class="nav-cta">GitHub</a>
+      </div>
+    </div>
+  </nav>
+
+  <main class="page guide">
+    <div class="page-header">
+      <p class="breadcrumb"><a href="./">Docs</a> / SSH Hosts</p>
+      <h1>SSH Hosts</h1>
+      <p>Run terminals and agents on another machine &mdash; a build box, a cloud VM, a Linux workstation &mdash; from the same window as your local work.</p>
+    </div>
+
+    <h2>Adding a host</h2>
+    <ol>
+      <li>Open <strong>Settings &rarr; SSH Hosts</strong>, or choose <strong>Add SSH Host&hellip;</strong> from the sidebar's menu or the command palette.</li>
+      <li>Pick one of the hosts in your <code>~/.ssh/config</code>, or type a destination such as <code>me@build.example.com</code>. Keys, jump hosts and other options are left to ssh, so whatever works with <code>ssh</code> in a terminal works here.</li>
+      <li>Tempest keeps the host's terminals in <a href="https://herdr.dev">herdr-core</a> on that machine. If the host doesn't have it, Tempest offers to copy it there.</li>
+    </ol>
+
+    <h2>Folders on a host</h2>
+    <p>Add a folder on the host and it becomes a workspace in the sidebar's <strong>Hosts</strong> section. Its tabs are that machine's shell, or Claude, Codex, Pi or Antigravity, whichever are installed there.</p>
+
+    <h2>When the connection drops</h2>
+    <p>Everything you started on a host keeps running there: losing the connection, closing your laptop or quitting Tempest doesn't stop it. While a host is out of reach its tabs say so and wait, and when it's back they pick up where they were. Quitting never stops what runs on a host, whatever <strong>Keep terminals running when Tempest quits</strong> says.</p>
+
+    <h2>What this first version doesn't do</h2>
+    <ul>
+      <li>The file tree, editor, Git view, scripts and pull requests are for local workspaces only.</li>
+      <li>Agents on a host run without Tempest's hooks and MCP tools, so they show no activity dots.</li>
+    </ul>
+  </main>
+
+  <footer>
+    <p>&copy; 2026 Tempest. Built with <a href="https://www.gpui.rs/">GPUI</a>.</p>
+  </footer>
+
+</body>
+</html>

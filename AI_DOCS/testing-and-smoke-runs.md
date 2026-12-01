@@ -1,0 +1,79 @@
+# Testing the app, and running it for a look
+
+Two ways to see the app do something without a person at the keyboard, and
+when to use which. Read this before adding a feature to `tempest-app`.
+
+## The harness: for anything that needs a click or a key
+
+`crates/tempest-app/src/app_view/test_support.rs`:
+
+```rust
+let (scratch, view, cx) = app_on_repo(cx);   // a real AppView on a scratch git repository
+view.update_in(cx, |app, window, cx| app.run_command("sidebar.files", window, cx));
+eventually(cx, "the tree is listed", |cx| view.read_with(cx, |app, _| /* … */));
+```
+
+- `app_on_repo` makes a temporary directory with a config, a git repository
+  and its default workspace, and an `AppView` built with
+  `AppView::with_paths(paths, live = false, …)`.
+- `live = false` means: no herdr-core, no seeding from an installed Tempest,
+  no usage or subscription watchers, no onboarding, no layout saves. The
+  config sets `"defaultPaneKind": "shell"` (and the harness asserts it), so
+  **no agent is ever launched by a test**.
+- Background work really runs (git, file listing), so wait with
+  `eventually(cx, what, |cx| bool)` rather than `run_until_parked` alone.
+- Input: `cx.simulate_keystrokes("cmd-f")`, `cx.simulate_input("text")`,
+  `cx.simulate_click(point, modifiers)`, `simulate_mouse_down/move/up`,
+  `cx.simulate_prompt_answer("Abandon")`.
+- To find where something is, mark it: `marked(div(), "status-lsp")` in
+  `status.rs` gives it a debug selector under `cfg(test)`, read back with
+  `cx.debug_bounds("status-lsp")`.
+
+Keep tests off the network: a tab of kind `PrDashboard` asks GitHub. Use
+`HistoryViewer` or `KeymapHelp` when a test just needs a second tab.
+
+Logic that needs no window belongs in a plain `#[test]` beside it, or
+better, in a crate without GPUI (CLAUDE.md, rule 3).
+
+## Smoke runs: for how it looks
+
+A smoke run starts the release build on a scratch data directory and takes
+a picture of its window. The environment variables that script one are
+listed in CLAUDE.md under Commands; the pattern is:
+
+```sh
+TEMPEST_CONFIG_DIR=/path/to/scratch-config \
+TEMPEST_HC_SESSION=tempest3-smoke TEMPEST_NO_DAEMON=1 \
+TEMPEST_NO_ACTIVATE=1 TEMPEST_SMOKE_FRONT=1 \
+TEMPEST_RUN_COMMANDS=vcs-view TEMPEST_VCS_SELECT=notes.txt \
+./target/release/tempest-app
+```
+
+Rules for a smoke run (they exist because the user is usually working in
+another Tempest on the same machine):
+
+- **A scratch `TEMPEST_CONFIG_DIR`, always.** Never `~/.config/tempest` or
+  `~/.config/tempest3-dev`.
+- **`TEMPEST_NO_ACTIVATE=1`**, so the window does not take the keyboard.
+  A window macOS counts as hidden is not drawn; `TEMPEST_SMOKE_FRONT=1`
+  puts it in front without the keyboard for the picture.
+- **Kill only the process you started**, by its pid. No `pkill` by name.
+- With herdr-core (no `TEMPEST_NO_DAEMON`), use the `tempest3-smoke`
+  session, and end with `tempest sessions stop --all` under the same
+  environment. A terminal that was never in front was never started.
+- A restored session puts the last tab in front; start from a config
+  directory without `session-state.json` to see the shell.
+
+What a smoke run cannot do is click. If the thing to check needs a click,
+either write a harness test, or add a small development aid that puts the
+app in the state to be looked at (`TEMPEST_REVIEW_SPLIT`,
+`TEMPEST_HISTORY_SELECT`, the `debug.repo-settings` command are examples)
+and say so in CLAUDE.md.
+
+## Review agents
+
+Large changes have been reviewed by a second model (Codex through the
+`codex:codex-rescue` agent, and a Claude reviewer). A brief that works says:
+read-only, no cargo, `git --no-optional-locks`, the files or commit range,
+what kinds of defect to look for, and to report file, line, trigger and fix.
+What they found and what was left open is at the end of PORTING.md.

@@ -1,0 +1,119 @@
+# Terminals, agents and herdr-core
+
+How a terminal gets from a program's output to the screen, who owns it, and
+how the app, the `tempest` command line and the hook helper each learn what
+an agent is doing. Read this before changing `tempest-term`, `tempest-hc`,
+`tempest-control`, `tempest-hook` or `app_view/agents.rs`.
+
+## Who owns a terminal
+
+Terminals are hosted by **herdr-core** (`hc`), a separate daemon, so that
+they outlive the app. The app is one client of it among several:
+
+| Client | Crate | What it does |
+|---|---|---|
+| The app | `tempest-app` through `tempest-term::hosted` | Starts terminals for tabs, attaches to the ones on screen, follows events |
+| `tempest` (CLI and `tempest mcp`) | `tempest-cli` over `tempest-control` | Launches agents, sends to them, reads them, waits for them |
+| `tempest-hook` | `tempest-hook` | Run by an agent's hooks; reports its status and session id |
+
+There is no server inside the app and no socket of the app's own
+(PLAN.md, Phase 4). Everything the three need to share is in herdr-core:
+the terminal's screen and history, its status, and its **labels**.
+
+`TEMPEST_NO_DAEMON=1` runs without herdr-core: terminals are then local
+PTYs (`tempest-term`'s `LocalPty`) and end with the app.
+
+## Sessions
+
+A herdr-core *session* is one set of terminals with its own socket.
+`tempest_hc::session_name()` picks it:
+
+1. `TEMPEST_HC_SESSION`, if set.
+2. Otherwise, if `TEMPEST_CONFIG_DIR` names a directory other than the
+   usual `~/.config/tempest3-dev`: `tempest3-<hash of the real path>`. Two
+   data directories never share terminals, so `tempest sessions stop --all`
+   in one cannot end the other's.
+3. Otherwise `tempest3-dev`.
+
+Every terminal is started with `TEMPEST_CONFIG_DIR` and
+`TEMPEST_HC_SESSION` in its environment, so the `tempest` command line run
+inside it finds the same data and the same terminals.
+
+## Labels
+
+`crates/tempest-hc/src/labels.rs` is the list. They are what Tempest knows
+about a terminal beyond what the core tracks, and because the core keeps
+them they survive the app. The ones to know:
+
+- `tempest` = `1`: one of ours. `tempest.terminal`: the id a tab refers to it
+  by, which for an agent is also its agent id (`TEMPEST_AGENT_ID` inside it).
+- `tempest.workspace`, `tempest.kind`: where it belongs and what it is.
+- `tempest.session`, `tempest.transcript`: the agent's own session id and
+  transcript, set by the hook helper, used to resume and by the history.
+- `tempest.seen`: the turn the user last looked at (drives "finished, unseen").
+- `tempest.show`: a page an agent asked to be shown (a counter, a colon, a file).
+- `tempest.status`, `tempest.status-at`: see "Status" below.
+
+## From output to paint
+
+Rule 2 of CLAUDE.md, in detail:
+
+1. A **reader thread** (the PTY's, or herdr-core's attachment stream) feeds
+   bytes to the emulator (`alacritty_terminal`) behind a lock.
+2. It sets a flag and sends **one** `TerminalEvent::Wakeup` however much
+   arrived; the flag is cleared when a snapshot is taken.
+3. The view is notified; during **paint** it calls `Terminal::snapshot()`,
+   which copies out runs of text, backgrounds and the cursor.
+
+Nothing about output is computed on the main thread before paint. A hosted
+terminal that is not on screen has no emulator at all: its view is dropped
+and the core repaints it (with up to 5,000 lines of history) when it is
+shown again. `--bench-echo --background N` measures this.
+
+## Status
+
+An agent's hooks run `tempest-hook <event> <agent>`. It writes **OSC 7501**
+to `/dev/tty`; herdr-core reads that from the terminal's output and keeps
+the status (`idle`, `working`, `done`, `blocked`, `error`), raising events
+and counting a *turn* each time the status leaves `working`.
+
+Where `/dev/tty` cannot be opened (some sandboxes), the helper instead sets
+the labels `tempest.status` (`state` or `state:kind`) and
+`tempest.status-at` (milliseconds). Readers use
+`HcTerminal::reported_state()`, which takes whichever of the two is later.
+The app also counts a turn itself when a status that arrived this way
+leaves `working`, since the core never saw it.
+
+Readers: `app_view/agents.rs` (`Hosted`, the activity dots, the Attention
+list, notifications) and `tempest-control::service` (`agent list`,
+`agent wait`).
+
+## Launching an agent
+
+`tempest-core::agents::AgentLauncher` builds the command for Claude, Codex,
+Pi and Antigravity: resume flags, hook configuration, and Tempest's MCP
+server (`tempest mcp`, a child of the agent). Both the app and
+`tempest-control` use it, so an agent launched from the command line is the
+same as one launched from a tab; the app adopts a terminal it did not start
+when it sees it in herdr-core's events.
+
+Keys for Pi, Codex and Antigravity (Settings, Environment) are named in
+`config.json` and kept in the Keychain (service `AGENT_ENV_SERVICE`). They
+reach the agent in its environment, never on a command line, together with
+`TEMPEST_AGENT_ENV_NAMES` listing them. The `tempest` binary removes those
+names from its own environment before doing anything, so a prepare script
+or `git` it starts does not inherit them.
+
+## Things that bite
+
+- **Calls to herdr-core block.** Make them on a background executor. Writing
+  to an attached terminal does not wait.
+- **A dropped `HcClient` must close its socket**: the reader thread holds the
+  connection's state, so `HcClient` carries a separate handle whose drop
+  shuts the socket down.
+- **`hc server status` starts a server.** To be rid of a scratch session's
+  core, use `hc server stop` and do not ask for its status afterwards.
+- **Sending to an agent** goes through the core, which knows how to type
+  into a terminal without trampling a person's unsent draft. The inbox
+  (`tempest-control::inbox`) is a file per agent, locked across processes
+  for the read-modify-write.

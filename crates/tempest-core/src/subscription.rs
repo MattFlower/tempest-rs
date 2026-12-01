@@ -14,7 +14,7 @@
 //! tempest2 uses.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock, mpsc};
@@ -242,80 +242,7 @@ fn number_of(value: &Value, key: &str) -> Option<f64> {
     value.get(key).and_then(Value::as_f64)
 }
 
-/// What a command printed and how it ended.
-pub struct Ran {
-    pub stdout: String,
-    pub stderr: String,
-    /// `None` when it was killed.
-    pub exit_code: Option<i32>,
-    pub timed_out: bool,
-}
-
-/// Run a command to its end or to a time limit, whichever comes first.
-pub fn run_with_timeout(
-    command: &[String],
-    env: Option<&BTreeMap<String, String>>,
-    cwd: Option<&Path>,
-    stdin: Option<&str>,
-    timeout: Duration,
-) -> Option<Ran> {
-    let (program, arguments) = command.split_first()?;
-    let mut building = Command::new(program);
-    building
-        .args(arguments)
-        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(env) = env {
-        building.env_clear().envs(env);
-    }
-    if let Some(cwd) = cwd {
-        building.current_dir(cwd);
-    }
-    let mut child = building.spawn().ok()?;
-    if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        let _ = pipe.write_all(text.as_bytes());
-    }
-    // Read as it runs, so that a full pipe cannot stall it.
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(mut pipe) = pipe {
-                let mut bytes = Vec::new();
-                let _ = pipe.read_to_end(&mut bytes);
-                text = String::from_utf8_lossy(&bytes).into_owned();
-            }
-            text
-        })
-    };
-    let out = drain(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
-    let err = drain(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
-    let started = Instant::now();
-    let (exit_code, timed_out) = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break (status.code(), false),
-            Ok(None) if started.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(25))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break (None, true);
-            }
-        }
-    };
-    // Something the command started may outlive it and hold its output
-    // open; after a timeout nothing it printed is wanted anyway.
-    if timed_out {
-        return Some(Ran { stdout: String::new(), stderr: String::new(), exit_code, timed_out });
-    }
-    Some(Ran {
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
-        exit_code,
-        timed_out,
-    })
-}
+pub use crate::process::{Ran, run_with_timeout};
 
 /// Read `env -0` output, between the markers the probe prints around it
 /// so that anything a shell's start-up files print is left out.
@@ -797,9 +724,41 @@ pub fn parse_retry_after_ms(header: Option<&str>, now_ms: u64) -> Option<u64> {
     if let Ok(seconds) = trimmed.parse::<f64>() {
         return (seconds.is_finite() && seconds > 0.).then(|| (seconds * 1000.).ceil() as u64);
     }
-    // A date; only the ISO form is understood, not the older HTTP one.
-    let date = u64::try_from(crate::time::parse_iso8601(trimmed)?).ok()?;
+    // A date: as HTTP writes one, or ISO 8601.
+    let date = parse_http_date(trimmed)
+        .or_else(|| u64::try_from(crate::time::parse_iso8601(trimmed)?).ok())?;
     (date > now_ms).then(|| date - now_ms)
+}
+
+/// A date as HTTP headers write it, "Wed, 21 Oct 2015 07:28:00 GMT", in
+/// milliseconds since the epoch.
+pub fn parse_http_date(text: &str) -> Option<u64> {
+    let mut parts = text.split_whitespace();
+    let _weekday = parts.next()?.strip_suffix(',')?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(parts.clone().next().unwrap_or_default()))?
+        as i64
+        + 1;
+    parts.next()?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut clock = parts.next()?.split(':').map(|part| part.parse::<i64>().ok());
+    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
+    if parts.next() != Some("GMT") || !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    // Days since the epoch, counting years from March so that the leap
+    // day comes last.
+    let (y, m) = if month <= 2 { (year - 1, month + 9) } else { (year, month - 3) };
+    let era = y.div_euclid(400);
+    let year_of_era = y.rem_euclid(400);
+    let day_of_year = (153 * m + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    u64::try_from(((days * 24 + hour) * 60 + minute) * 60 + second)
+        .ok()
+        .map(|seconds| seconds * 1000)
 }
 
 /// An HTTP answer, as much of it as matters here.
@@ -820,6 +779,11 @@ pub enum HttpFailure {
 /// token goes to `curl` on its standard input, never on its command line,
 /// where other programs could read it.
 pub fn query_claude_usage(token: &str) -> Result<HttpAnswer, HttpFailure> {
+    // The token becomes a line of curl's configuration. One holding a
+    // line break or another control character could add lines of its own.
+    if token.chars().any(char::is_control) {
+        return Err(HttpFailure::Unreachable);
+    }
     let quoted = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
     let config = format!(
         "url = \"https://api.anthropic.com/api/oauth/usage\"\n\
@@ -829,8 +793,11 @@ pub fn query_claude_usage(token: &str) -> Result<HttpAnswer, HttpFailure> {
          user-agent = \"Tempest\"\n",
         quoted(token)
     );
+    // `--disable` first: a `.curlrc` of the user's (a trace, a proxy, a
+    // log) must have no say in a request that carries their token.
     let command = [
         "/usr/bin/curl",
+        "--disable",
         "--silent",
         "--include",
         "--max-time",
@@ -1286,6 +1253,20 @@ fn agy_window_order(window: &str) -> u8 {
     }
 }
 
+/// `text` without `suffix` at its end, whatever the case of either.
+fn strip_suffix_ignoring_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let mut rest = text.char_indices().rev();
+    let mut start = text.len();
+    for wanted in suffix.chars().rev() {
+        let (at, found) = rest.next()?;
+        if !found.to_lowercase().eq(wanted.to_lowercase()) {
+            return None;
+        }
+        start = at;
+    }
+    Some(&text[..start])
+}
+
 fn agy_window_label(bucket: &Value) -> String {
     let window = text_of(bucket, "window").unwrap_or_default();
     match window.to_lowercase().as_str() {
@@ -1298,16 +1279,14 @@ fn agy_window_label(bucket: &Value) -> String {
         return window.trim().to_owned();
     }
     if let Some(name) = text_of(bucket, "name").map(str::trim).filter(|name| !name.is_empty()) {
-        // "Fable limit remaining" is about Fable.
-        let lower = name.to_lowercase();
-        let short = match lower
-            .strip_suffix("remaining")
+        // "Fable limit remaining" is about Fable. The words are looked
+        // for from the end, a character at a time: lower case can be a
+        // different length, so offsets into it would not fit the name.
+        let short = strip_suffix_ignoring_case(name, "remaining")
             .map(str::trim_end)
-            .and_then(|rest| rest.strip_suffix("limit"))
-        {
-            Some(rest) => name[..rest.len()].trim(),
-            None => name,
-        };
+            .and_then(|rest| strip_suffix_ignoring_case(rest, "limit"))
+            .map(str::trim)
+            .unwrap_or(name);
         return if short.is_empty() { name.to_owned() } else { short.to_owned() };
     }
     text_of(bucket, "id").unwrap_or("Quota").to_owned()
@@ -2109,6 +2088,22 @@ mod tests {
         let later = crate::time::iso8601(NOW + 90_000);
         assert_eq!(parse_retry_after_ms(Some(&later), NOW), Some(90_000));
         assert_eq!(parse_retry_after_ms(Some(&crate::time::iso8601(NOW - 1)), NOW), None);
+        // As HTTP writes a date.
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1_445_412_480_000));
+        assert_eq!(parse_http_date("Tue, 29 Feb 2028 23:59:59 GMT"), Some(1_835_481_599_000));
+        assert_eq!(parse_http_date("Wed, 21 Oct 2015 07:28:00 PST"), None);
+        assert_eq!(parse_http_date("soon"), None);
+        let now = 1_445_412_480_000 - 30 * 60_000;
+        assert_eq!(
+            parse_retry_after_ms(Some("Wed, 21 Oct 2015 07:28:00 GMT"), now),
+            Some(30 * 60_000)
+        );
+        // A token that could write lines of its own into curl's configuration is not sent.
+        assert_eq!(
+            query_claude_usage("abc\nurl = \"https://elsewhere.test\"").err(),
+            Some(HttpFailure::Unreachable)
+        );
     }
 
     #[test]
@@ -2275,6 +2270,16 @@ done"#,
             let quota = parse_antigravity_usage_response(raw, NOW);
             (quota.status, quota.error.unwrap_or_default())
         };
+        // A name whose lower case is a different length is still cut where it should be.
+        let kelvin = r#"{"command":{"data":{"groups":[{"buckets":[
+            {"name":"\u212a LIMIT Remaining","remaining_fraction":1},
+            {"name":"limit remaining","remaining_fraction":1,"id":"bare"}]}]}}}"#;
+        let labels: Vec<String> = parse_antigravity_usage_response(kelvin, NOW)
+            .windows
+            .into_iter()
+            .map(|w| w.label)
+            .collect();
+        assert_eq!(labels, ["\u{212a}", "limit remaining"]);
         assert_eq!(said("  ").1, "Antigravity returned empty usage output");
         assert_eq!(said("nothing here").1, "Failed to parse Antigravity usage output");
         assert_eq!(

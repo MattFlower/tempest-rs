@@ -7,10 +7,9 @@
 //! the same file and shape as tempest2's.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -362,38 +361,16 @@ pub fn ccusage_command(resolver: &PathResolver) -> Option<Vec<String>> {
 
 /// Run a command for its output. `None` if it fails or takes too long.
 pub fn run_for_output(command: &[String], arguments: &[&str], search_path: &str) -> Option<String> {
-    let (program, first) = command.split_first()?;
-    let mut child = Command::new(program)
-        .args(first)
-        .args(arguments)
-        .env("PATH", search_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // Read as it runs, or a long report would fill the pipe and stall it.
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut output = String::new();
-        stdout.read_to_string(&mut output).ok().map(|_| output)
-    });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < RUN_TIMEOUT => {
-                std::thread::sleep(Duration::from_millis(50))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let output = reader.join().ok().flatten();
-    status.filter(|status| status.success()).and(output)
+    let full: Vec<String> = command
+        .iter()
+        .cloned()
+        .chain(arguments.iter().map(|argument| (*argument).to_owned()))
+        .collect();
+    // Its own environment, but for where programs are looked for.
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    env.insert("PATH".to_owned(), search_path.to_owned());
+    let ran = crate::process::run_with_timeout(&full, Some(&env), None, None, RUN_TIMEOUT)?;
+    (!ran.timed_out && ran.exit_code == Some(0)).then_some(ran.stdout)
 }
 
 /// Fetch usage since a date. One run after the other: two at once race

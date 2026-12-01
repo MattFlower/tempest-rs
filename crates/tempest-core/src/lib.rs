@@ -19,6 +19,7 @@ pub mod markdown;
 pub mod open_in;
 pub mod pane;
 pub mod pr;
+pub mod process;
 pub mod scripts;
 pub mod scrollback_store;
 pub mod secrets;

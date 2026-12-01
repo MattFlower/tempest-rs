@@ -80,6 +80,8 @@ pub struct DocumentSync {
     pub uri: String,
     language_id: String,
     version: Cell<i64>,
+    /// The text the code actions last offered were about.
+    actions_for: std::cell::RefCell<String>,
     /// The editor's text has changed since the server was last told.
     stale: Cell<bool>,
 }
@@ -130,6 +132,7 @@ impl DocumentSync {
             language_id: language_id.to_owned(),
             version: Cell::new(1),
             stale: Cell::new(false),
+            actions_for: Default::default(),
         }))
     }
 
@@ -267,17 +270,21 @@ pub fn offset_of(text: &str, position: lsp_types::Position) -> usize {
 /// text as it was, so they are made from the last to the first; one that
 /// overlaps another already made is left out.
 pub fn with_edits(text: &str, edits: &[lsp_types::TextEdit]) -> String {
-    let mut places: Vec<(usize, usize, &str)> = edits
+    let places: Vec<(usize, usize, &str)> = edits
         .iter()
         .map(|edit| {
             let (start, end) = (offset_of(text, edit.range.start), offset_of(text, edit.range.end));
             (start.min(end), start.max(end), edit.new_text.as_str())
         })
         .collect();
-    places.sort_by_key(|(start, end, _)| std::cmp::Reverse((*start, *end)));
+    // From the end of the text back; of several at one place, the later
+    // in the list first, so that they come out in the order given.
+    let mut order: Vec<usize> = (0..places.len()).collect();
+    order.sort_by_key(|index| std::cmp::Reverse((places[*index].0, places[*index].1, *index)));
     let mut result = text.to_owned();
     let mut limit = text.len();
-    for (start, end, new_text) in places {
+    for index in order {
+        let (start, end, new_text) = places[index];
         if end > limit {
             continue;
         }
@@ -313,6 +320,27 @@ fn edits_for(edit: &lsp_types::WorkspaceEdit, uri: &str) -> Vec<lsp_types::TextE
         }));
     }
     found
+}
+
+/// Whether a workspace edit changes this one document and nothing else:
+/// no other file, and no file made, renamed or deleted.
+fn only_this_document(edit: &lsp_types::WorkspaceEdit, uri: &str) -> bool {
+    let changes = edit.changes.iter().flatten().all(|(target, _)| target.as_str() == uri);
+    let documents = match &edit.document_changes {
+        None => true,
+        Some(lsp_types::DocumentChanges::Edits(edits)) => {
+            edits.iter().all(|edit| edit.text_document.uri.as_str() == uri)
+        }
+        Some(lsp_types::DocumentChanges::Operations(operations)) => {
+            operations.iter().all(|operation| match operation {
+                lsp_types::DocumentChangeOperation::Edit(edit) => {
+                    edit.text_document.uri.as_str() == uri
+                }
+                lsp_types::DocumentChangeOperation::Op(_) => false,
+            })
+        }
+    };
+    changes && documents
 }
 
 /// The code actions among a server's answer. A bare command (a name and
@@ -357,7 +385,18 @@ impl CodeActionProvider for Provider {
             "context": { "diagnostics": [], "triggerKind": 1 },
         });
         let answer = self.0.ask("textDocument/codeAction", params, cx);
-        cx.background_executor().spawn(async move { Ok(code_actions_in(answer.await?)) })
+        // Remembered: the actions are about this text and no later one.
+        *self.0.actions_for.borrow_mut() = text;
+        let own = self.0.uri.clone();
+        cx.background_executor().spawn(async move {
+            // One that would change another file as well is not offered:
+            // half of a change is worse than none.
+            let mut actions = code_actions_in(answer.await?);
+            actions.retain(|action| {
+                action.edit.as_ref().is_none_or(|edit| only_this_document(edit, &own))
+            });
+            Ok(actions)
+        })
     }
 
     fn perform_code_action(
@@ -374,6 +413,7 @@ impl CodeActionProvider for Provider {
             self.0.ask("codeAction/resolve", whole, cx)
         });
         let own = self.0.uri.clone();
+        let asked_about = self.0.actions_for.borrow().clone();
         window.spawn(cx, async move |cx| {
             let action = match resolved {
                 Some(answer) => serde_json::from_value(answer.await?).unwrap_or(action),
@@ -382,15 +422,26 @@ impl CodeActionProvider for Provider {
             let Some(edit) = action.edit else {
                 return Ok(());
             };
-            // Only this document: an edit to another file is not made.
+            // All of it is in this document, or none of it is done.
+            if !only_this_document(&edit, &own) {
+                return Ok(());
+            }
             let edits = edits_for(&edit, &own);
             state.update_in(cx, |state, window, cx| {
                 let text = state.text().to_string();
+                // The places it names are in the text it was asked about:
+                // typed in since, the text is another, and is left alone.
+                if text != asked_about {
+                    return;
+                }
                 let changed = with_edits(&text, &edits);
                 if changed != text {
                     let cursor = state.cursor_position();
                     state.set_value(changed, window, cx);
                     state.set_cursor_position(cursor, window, cx);
+                    // Setting the text says nothing of it; say it, so that
+                    // the file is marked unsaved and the server is told.
+                    cx.emit(gpui_kit::component::input::InputEvent::Change);
                 }
             })?;
             Ok(())
@@ -627,6 +678,9 @@ mod tests {
             new_text: new.to_owned(),
         };
         // Given in any order, made from the end, each where it was meant.
+        // Two put in at one place come out in the order given.
+        let together = [edit(at(1, 0), at(1, 0), "a"), edit(at(1, 0), at(1, 0), "b")];
+        assert_eq!(with_edits(text, &together), "let 😀 = 1;\nabsecond line\n");
         let edits = [edit(at(0, 9), at(0, 10), "2"), edit(at(1, 0), at(1, 6), "third")];
         assert_eq!(with_edits(text, &edits), "let 😀 = 2;\nthird line\n");
         // One that overlaps another is left out, not made on top of it.

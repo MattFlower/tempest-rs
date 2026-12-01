@@ -308,6 +308,9 @@ pub struct AppView {
     jj_views: HashMap<String, Entity<crate::jj_view::JjView>>,
     /// Every agent's past sessions, for AI Context and the history viewer.
     history: crate::ai_context_view::History,
+    /// Pages agents asked to have shown, waiting for the next paint: the
+    /// workspace, the terminal that asked, and the address.
+    pages_to_show: Vec<(String, String, String)>,
     /// Browser tabs' pages, by tab id.
     browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
     /// The Chat History view, shared by every history tab.
@@ -409,6 +412,7 @@ impl AppView {
             git_views: HashMap::new(),
             jj_views: HashMap::new(),
             history,
+            pages_to_show: Vec::new(),
             browsers: HashMap::new(),
             history_view: None,
             code_review: None,

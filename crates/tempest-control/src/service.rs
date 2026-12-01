@@ -426,6 +426,20 @@ impl Control {
             .collect())
     }
 
+    /// Ask the app to show a page beside the caller's terminal. False if
+    /// there is no terminal to ask through, so the caller can show it
+    /// some other way.
+    pub fn show_page(&self, file: &std::path::Path) -> bool {
+        let Some(terminal) = &self.caller.hc_terminal else {
+            return false;
+        };
+        // The app acts on a change of this label; the time makes showing
+        // the same page again a change.
+        let value = format!("{}:{}", crate::time::now_ms(), file.display());
+        let labels = BTreeMap::from([(labels::SHOW.to_owned(), value)]);
+        self.hc.label(terminal, &labels).is_ok()
+    }
+
     pub fn whoami(&mut self) -> Result<WhoamiResult, ControlError> {
         let (repos, workspaces) = self.repos_and_workspaces();
         let here = resolve::workspace_for_path(&workspaces, self.caller.context_path());

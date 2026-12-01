@@ -196,8 +196,18 @@ impl AppView {
                 let session =
                     event.data["labels"][session_label(&hosted.kind)].as_str().map(str::to_owned);
                 hosted.session = session.clone().or(hosted.session.take());
+                // A page its agent wants shown, named after a counter and a colon.
+                let page = event.data["labels"][labels::SHOW]
+                    .as_str()
+                    .and_then(|value| value.split_once(':'))
+                    .map(|(_, file)| {
+                        (hosted.workspace.clone(), id.clone(), format!("file://{file}"))
+                    });
                 if let Some(session) = session {
                     self.remember_session(&id, &session, cx);
+                }
+                if let Some(page) = page {
+                    self.pages_to_show.push(page);
                 }
             }
             _ => return,

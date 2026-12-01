@@ -28,3 +28,6 @@ pub const SESSION: &str = "tempest.session";
 pub const TRANSCRIPT: &str = "tempest.transcript";
 /// The turn the user last looked at.
 pub const SEEN: &str = "tempest.seen";
+/// A page the terminal's agent wants shown: a counter, a colon, and the
+/// file's path. The counter makes showing the same page again a change.
+pub const SHOW: &str = "tempest.show";

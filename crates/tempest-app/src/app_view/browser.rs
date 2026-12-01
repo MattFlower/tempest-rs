@@ -67,6 +67,9 @@ impl AppView {
     /// Make the page of each browser tab that is in front, and drop the
     /// pages of tabs that are gone.
     pub(super) fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (workspace, terminal, url) in std::mem::take(&mut self.pages_to_show) {
+            self.show_page(&workspace, &terminal, &url, window, cx);
+        }
         let open: HashSet<String> = self
             .trees
             .values()
@@ -136,6 +139,60 @@ impl AppView {
         });
         self.trees.insert(path.clone(), tree);
         self.save_tree(&path, cx);
+        cx.notify();
+    }
+
+    /// An agent asked for a page to be shown: reload the tab that has it,
+    /// or give it a tab. The tab goes in front only in a pane other than
+    /// the agent's own, so the agent's terminal is never covered.
+    fn show_page(
+        &mut self,
+        workspace: &str,
+        terminal: &str,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tree) = self.trees.get(workspace) else {
+            return;
+        };
+        let panes = tree.all_panes();
+        let existing = panes
+            .iter()
+            .flat_map(|pane| &pane.tabs)
+            .find(|tab| tab.kind == PaneTabKind::Browser && tab.browser_url.as_deref() == Some(url))
+            .map(|tab| tab.id.clone());
+        if let Some(tab_id) = existing {
+            // A tab whose page has not been made yet loads the new contents when it is.
+            if let Some(view) = self.browsers.get(&tab_id).cloned() {
+                view.update(cx, |view, cx| view.navigate(url, window, cx));
+            }
+            return;
+        }
+        let holds_agent = |pane: &&&tempest_core::pane::Pane| {
+            pane.tabs.iter().any(|tab| tab.terminal_id.as_deref() == Some(terminal))
+        };
+        let beside = panes.iter().find(|pane| !holds_agent(pane)).map(|pane| pane.id.clone());
+        let Some(pane_id) = beside.clone().or_else(|| panes.first().map(|pane| pane.id.clone()))
+        else {
+            return;
+        };
+        let mut tab = PaneTab::new(PaneTabKind::Browser, "Page");
+        tab.browser_url = Some(url.to_owned());
+        let in_front = beside.is_some();
+        let tree = tree.updating_pane(&pane_id, &|pane| {
+            let mut pane = pane.clone();
+            if in_front {
+                pane.selected_tab_id = Some(tab.id.clone());
+            }
+            pane.tabs.push(tab.clone());
+            pane
+        });
+        self.trees.insert(workspace.to_owned(), tree);
+        self.save_tree(workspace, cx);
+        if !in_front {
+            self.notice = Some("The agent's page is in a new “Page” tab.".to_owned());
+        }
         cx.notify();
     }
 }

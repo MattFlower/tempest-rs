@@ -278,9 +278,15 @@ fn is_uuid(id: &str) -> bool {
         })
 }
 
-/// Write a page to the data directory and open it in the user's browser.
-/// The viewer panes (Phase 7) replace this.
-fn show_webpage(pages: &Path, args: &Args, open: bool) -> Result<String, ControlError> {
+/// Write a page to the data directory and show it: `show` asks the app
+/// for a browser tab beside the agent and says whether it could. If it
+/// could not (the agent is not running under Tempest's session host), a
+/// new page opens in the user's browser.
+fn show_webpage(
+    pages: &Path,
+    args: &Args,
+    show: &mut dyn FnMut(&Path) -> Option<bool>,
+) -> Result<String, ControlError> {
     let html = args.text("html")?.ok_or_else(|| invalid("Argument 'html' is required".into()))?;
     // Only an id of our own making is reused, so it cannot name another file.
     let page_id = args
@@ -292,10 +298,16 @@ fn show_webpage(pages: &Path, args: &Args, open: bool) -> Result<String, Control
     std::fs::create_dir_all(pages)
         .and_then(|()| std::fs::write(&file, html))
         .map_err(|error| ControlError::new(500, "page_write_failed", error.to_string()))?;
-    if open && !existed {
-        let _ = std::process::Command::new("/usr/bin/open").arg(&file).status();
-    }
-    let verb = if existed { "updated (reload it in the browser)" } else { "displayed" };
+    // `None` from `show` means: show nothing at all (tests).
+    let verb = match (show(&file), existed) {
+        (Some(true), true) => "updated",
+        (Some(false), false) => {
+            let _ = std::process::Command::new("/usr/bin/open").arg(&file).status();
+            "displayed"
+        }
+        (_, true) => "updated (reload it in the browser)",
+        (_, false) => "displayed",
+    };
     Ok(format!(
         "Webpage {verb}. page_id: {page_id} — pass this back as page_id on a later call to update the same page instead of opening a new one."
     ))
@@ -310,7 +322,11 @@ fn call_tool(
     let args = Args(args);
     let done = |value: Value| Ok(value);
     match name {
-        "show_webpage" => done(Value::String(show_webpage(pages, &args, true)?)),
+        "show_webpage" => {
+            let mut show =
+                |file: &Path| Some(connect().is_ok_and(|control| control.show_page(file)));
+            done(Value::String(show_webpage(pages, &args, &mut show)?))
+        }
         "list_repos" => done(json!({ "repos": connect()?.repos() })),
         "list_workspaces" => {
             done(json!({ "workspaces": connect()?.workspaces(args.text("repo")?.as_deref())? }))
@@ -606,7 +622,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let page = |arguments: Value| {
             let arguments = arguments.as_object().unwrap().clone();
-            show_webpage(dir.path(), &Args(&arguments), false).unwrap()
+            show_webpage(dir.path(), &Args(&arguments), &mut |_| None).unwrap()
         };
         let first = page(json!({ "html": "<p>one</p>", "title": "T" }));
         let id = first.split("page_id: ").nth(1).unwrap().split(' ').next().unwrap().to_owned();

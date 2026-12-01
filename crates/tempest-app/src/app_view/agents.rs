@@ -201,6 +201,13 @@ impl AppView {
                 let labelled = tempest_hc::labelled_state(|key| event.data["labels"][key].as_str());
                 if let Some((at, state)) = labelled.filter(|(at, _)| *at > hosted.labelled_at) {
                     hosted.labelled_at = at;
+                    // The core counts a turn when its own status leaves
+                    // "working"; a status that came this way it never saw,
+                    // so the turn is counted here, to be shown as finished.
+                    let was_working = hosted.state.as_deref() == Some("working");
+                    if was_working && !matches!(state, "working" | "blocked") {
+                        hosted.turn += 1;
+                    }
                     hosted.state = Some(state.to_owned());
                 }
                 let session =

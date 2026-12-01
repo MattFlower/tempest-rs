@@ -119,7 +119,7 @@ Places where tempest3 does not do what tempest2 does. Everything else is meant t
 
 ## Review findings left open
 
-Five review passes (four by Codex, one by a Claude reviewer, 2026-11-30) went over the code; what they found
+Six review passes (five by Codex, one by a Claude reviewer, 2026-11-30 and 12-01) went over the code; what they found
 was fixed, except for these, which are real and still there:
 
 | Where | What | Why it waits |
@@ -132,4 +132,7 @@ was fixed, except for these, which are real and still there:
 | `palette.rs` (`file_matches`) | Go to File matches and sorts the whole list on the main thread at each key and paint | Capped at 5,000 files, where it is quick; wants a cache per query if the cap is raised |
 | `app_view/pr.rs` (`refresh_pr_detail`) | A pull request found for a branch is linked to the workspace even if the branch changed while GitHub was asked | A narrow window; needs the head read again before linking |
 | `vcs_view.rs`, `jj_view.rs` | Merge, rebase and push run on the click, without the question revert and abandon ask | As in tempest2; jj has undo and git the reflog |
+| `tempest-lsp` (`server.rs`) | A server that stops reading is told nothing more once 512 messages wait for it, but is not restarted | Its documents go stale until it is restarted by hand from the editor's strip |
+| `tempest-core::agents`, `workspace.rs` | A key taken out of the settings stays in the environment of agents already running; the command line drops it, a script the agent itself starts does not | The agent was given it; only restarting the agent takes it back |
+| `browser_view.rs` | A link that asks for a new window is kept in the pane by a script in the page, not by WebKit's own delegate | Needs an Objective-C delegate class; the script lets through only web pages |
 | `tempest-control` | `agent read --raw`: herdr-core returns plain text only | Needs herdr-core to return the escapes |

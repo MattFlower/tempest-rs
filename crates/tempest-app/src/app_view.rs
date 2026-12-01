@@ -291,6 +291,8 @@ pub struct AppView {
     /// and the number of the latest one on disk.
     session_snapshot: u64,
     session_written: Arc<parking_lot::Mutex<u64>>,
+    /// The snapshot whose write has been begun and not yet seen to finish.
+    session_unwritten: Option<(u64, PathBuf, Arc<Vec<u8>>)>,
     keybinding_overrides: Option<KeybindingOverrides>,
     keymap: Keymap,
     /// Bumped on every chord start, so a stale timeout does nothing.
@@ -475,6 +477,7 @@ impl AppView {
             save_scheduled: false,
             session_snapshot: 0,
             session_written: Default::default(),
+            session_unwritten: None,
             keybinding_overrides: None,
             keymap: Keymap::new(None),
             chord_generation: 0,
@@ -650,7 +653,14 @@ impl AppView {
             // Language servers are children of this process; do not leave them.
             let lsp = this.lsp.clone();
             let session = this.session.as_mut().and_then(SessionStateStore::take_pending_write);
-            let session = session.map(|(file, bytes)| this.session_write(file, bytes));
+            // Or, with nothing new, the snapshot whose write was begun and
+            // has not been seen to finish: quitting may cut that write off.
+            let session = match session {
+                Some((file, bytes)) => Some(this.session_write(file, bytes).1),
+                None => this.session_unwritten.clone().map(|(number, file, bytes)| {
+                    Self::numbered_write(number, this.session_written.clone(), file, bytes)
+                }),
+            };
             let scrollback = this.scrollback_job(cx);
             // With "keep", hosted terminals simply run on in herdr-core.
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
@@ -780,10 +790,18 @@ impl AppView {
                     })
                     .ok()
                     .flatten();
-                let Some(write) = pending else {
+                let Some((number, write)) = pending else {
                     return;
                 };
                 let written = cx.background_executor().spawn(async move { write() }).await;
+                if written.is_ok() {
+                    // Seen to finish: quitting need not write it again.
+                    let _ = this.update(cx, |this, _| {
+                        if this.session_unwritten.as_ref().is_some_and(|(n, _, _)| *n == number) {
+                            this.session_unwritten = None;
+                        }
+                    });
+                }
                 if written.is_err() {
                     // Left for the next change, or for quitting, to write.
                     let _ = this.update(cx, |this, _| {
@@ -800,16 +818,23 @@ impl AppView {
     }
 
     /// The writing of one snapshot of the session state, to be done off
-    /// the main thread. Snapshots are numbered as they are taken, and an
-    /// older one never lands on a newer: quitting writes on its own, while
-    /// a save from a moment before may still be on its way.
-    fn session_write(
-        &mut self,
-        file: PathBuf,
-        bytes: Vec<u8>,
-    ) -> Box<dyn FnOnce() -> std::io::Result<()> + Send> {
+    /// the main thread, with the snapshot's number. Snapshots are numbered
+    /// as they are taken, and an older one never lands on a newer:
+    /// quitting writes on its own, while a save from a moment before may
+    /// still be on its way.
+    fn session_write(&mut self, file: PathBuf, bytes: Vec<u8>) -> (u64, SessionWrite) {
         self.session_snapshot += 1;
-        let (number, written) = (self.session_snapshot, self.session_written.clone());
+        let (number, bytes) = (self.session_snapshot, Arc::new(bytes));
+        self.session_unwritten = Some((number, file.clone(), bytes.clone()));
+        (number, Self::numbered_write(number, self.session_written.clone(), file, bytes))
+    }
+
+    fn numbered_write(
+        number: u64,
+        written: Arc<parking_lot::Mutex<u64>>,
+        file: PathBuf,
+        bytes: Arc<Vec<u8>>,
+    ) -> SessionWrite {
         Box::new(move || {
             let mut written = written.lock();
             if *written > number {
@@ -3008,6 +3033,9 @@ impl AppView {
         self.set_tree(tree, window, cx);
     }
 }
+
+/// The writing of a snapshot of the session state.
+type SessionWrite = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
 
 /// A tab being dragged to another place.
 #[derive(Clone)]

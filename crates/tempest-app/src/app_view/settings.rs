@@ -647,25 +647,46 @@ impl AppView {
         }
         name_input.update(cx, |input, cx| input.set_value("", window, cx));
         value_input.update(cx, |input, cx| input.set_value("", window, cx));
+        // Named in the settings at once, so that nothing done meanwhile
+        // (taking the same name from another agent, say) can take the
+        // value for unused; taken out again if the Keychain will not keep it.
+        let already = agent.names(&self.config).iter().flatten().any(|known| *known == name);
+        let added = name.clone();
+        self.change_config(
+            |config| {
+                let names = agent.names_mut(config).get_or_insert_with(Vec::new);
+                if !names.contains(&added) {
+                    names.push(added);
+                }
+            },
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let stored = name.clone();
             let kept = in_keychain_order(move |keychain| keychain.set(&stored, &value))
                 .await
                 .unwrap_or(Err(tempest_core::secrets::SecretError::Unsupported));
-            let _ = this.update(cx, |this, cx| match kept {
-                Ok(()) => this.change_config(
-                    |config| {
-                        let names = agent.names_mut(config).get_or_insert_with(Vec::new);
-                        if !names.contains(&name) {
-                            names.push(name);
-                        }
-                    },
-                    cx,
-                ),
-                Err(error) => {
-                    this.notice = Some(format!("Could not keep {name} in the Keychain: {error}"));
-                    cx.notify();
+            let _ = this.update(cx, |this, cx| {
+                let Err(error) = kept else {
+                    return;
+                };
+                this.notice = Some(format!("Could not keep {name} in the Keychain: {error}"));
+                if !already {
+                    let failed = name.clone();
+                    this.change_config(
+                        |config| {
+                            let names = agent.names_mut(config);
+                            if let Some(list) = names {
+                                list.retain(|kept| *kept != failed);
+                                if list.is_empty() {
+                                    *names = None;
+                                }
+                            }
+                        },
+                        cx,
+                    );
                 }
+                cx.notify();
             });
         })
         .detach();

@@ -9,7 +9,12 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Pixels, Point, SharedString, Window, anchored, deferred, div, px,
 };
+use tempest_core::config::PathResolver;
 use tempest_core::file_tree::{self, DirEntry, TreeWatcher};
+use tempest_core::pr::Tools;
+use tempest_core::types::VcsType;
+use tempest_core::vcs::git_changes::{ChangeType, GitChanges};
+use tempest_core::vcs::jj_changes::JjChanges;
 
 use super::AppView;
 use crate::theme;
@@ -22,6 +27,12 @@ pub(super) struct FileTree {
     children: HashMap<String, Result<Vec<DirEntry>, String>>,
     /// Kept so the workspace goes on being watched; dropping it stops that.
     _watcher: Option<TreeWatcher>,
+    /// What version control says of each changed file, by full path:
+    /// M, A, D, R, or U for one it does not know.
+    badges: HashMap<String, char>,
+    /// The badges are being worked out; and whether to do so again after.
+    reading_badges: bool,
+    badges_stale: bool,
 }
 
 /// The menu shown by right-clicking a file or folder.
@@ -45,7 +56,14 @@ impl AppView {
             .ok();
             self.file_trees.insert(
                 root.clone(),
-                FileTree { expanded: HashSet::new(), children: HashMap::new(), _watcher: watcher },
+                FileTree {
+                    expanded: HashSet::new(),
+                    children: HashMap::new(),
+                    _watcher: watcher,
+                    badges: HashMap::new(),
+                    reading_badges: false,
+                    badges_stale: false,
+                },
             );
             let workspace = root.clone();
             cx.spawn(async move |this, cx| {
@@ -61,6 +79,8 @@ impl AppView {
                         if listed {
                             this.list_directory(&workspace, &dir, cx);
                         }
+                        // A change on disk is how an edit is noticed.
+                        this.read_file_badges(&workspace, cx);
                     });
                     if alive.is_err() {
                         return;
@@ -70,7 +90,127 @@ impl AppView {
             .detach();
             self.list_directory(&root, &root, cx);
         }
+        self.read_file_badges(&root, cx);
         cx.notify();
+    }
+
+    /// Ask version control which files have changed, to mark them in the
+    /// tree. One question at a time; changes meanwhile ask once more.
+    fn read_file_badges(&mut self, workspace: &str, cx: &mut Context<Self>) {
+        let vcs = self.workspace_vcs(workspace);
+        let Some(tree) = self.file_trees.get_mut(workspace) else {
+            return;
+        };
+        if tree.reading_badges {
+            tree.badges_stale = true;
+            return;
+        }
+        tree.reading_badges = true;
+        let tools = Tools::new(&self.config, &PathResolver::default());
+        let root = workspace.to_owned();
+        cx.spawn(async move |this, cx| {
+            let dir = PathBuf::from(&root);
+            let badges = cx
+                .background_executor()
+                .spawn(async move {
+                    let letter = |change: ChangeType| match change {
+                        ChangeType::Modified => 'M',
+                        ChangeType::Added => 'A',
+                        ChangeType::Deleted => 'D',
+                        ChangeType::Renamed | ChangeType::Copied => 'R',
+                        ChangeType::Untracked => 'U',
+                    };
+                    let changed: Vec<(String, ChangeType)> = match vcs {
+                        VcsType::Git => GitChanges::new(&tools.git, &dir)
+                            .status()
+                            .ok()?
+                            .files
+                            .into_iter()
+                            .map(|file| (file.path, file.change_type))
+                            .collect(),
+                        VcsType::Jj => JjChanges::new(&tools.jj, &dir)
+                            .changed_files("@")
+                            .ok()?
+                            .into_iter()
+                            .map(|file| (file.path, file.change_type))
+                            .collect(),
+                    };
+                    let base = dir.to_string_lossy();
+                    Some(
+                        changed
+                            .into_iter()
+                            .map(|(path, change)| (format!("{base}/{path}"), letter(change)))
+                            .collect::<HashMap<String, char>>(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(tree) = this.file_trees.get_mut(&root) else {
+                    return;
+                };
+                tree.reading_badges = false;
+                // Without an answer the tree simply has no badges.
+                if let Some(badges) = badges
+                    && tree.badges != badges
+                {
+                    tree.badges = badges;
+                    cx.notify();
+                }
+                if std::mem::take(&mut tree.badges_stale) {
+                    this.read_file_badges(&root, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Put a file back as it was last committed, once the user has agreed.
+    fn revert_entry(&mut self, entry: DirEntry, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.selected.clone() else {
+            return;
+        };
+        let Some(relative) = entry.full_path.strip_prefix(&format!("{root}/")).map(str::to_owned)
+        else {
+            return;
+        };
+        let vcs = self.workspace_vcs(&root);
+        let tools = Tools::new(&self.config, &PathResolver::default());
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            &format!("Revert “{}”?", entry.name),
+            Some("Its changes since the last commit will be lost."),
+            &["Revert", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let dir = PathBuf::from(&root);
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    match vcs {
+                        VcsType::Git => GitChanges::new(&tools.git, &dir)
+                            .revert(&[relative])
+                            .map_err(|error| error.to_string()),
+                        // The working copy is @; what it was is @-.
+                        VcsType::Jj => {
+                            JjChanges::new(&tools.jj, &dir).restore("@", "@-", &relative)
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(match outcome {
+                    Ok(()) => format!("Reverted {}", entry.name),
+                    Err(error) => format!("Could not revert {}: {error}", entry.name),
+                });
+                this.read_file_badges(&root, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Read a directory's children in the background and show them.
@@ -246,7 +386,20 @@ impl AppView {
                         }),
                     )
                     .child(div().w(px(10.)).flex_none().text_color(theme::overlay()).child(marker))
-                    .child(div().truncate().child(entry.name.clone()))
+                    .child(div().flex_1().truncate().child(entry.name.clone()))
+                    .children(tree.badges.get(&entry.full_path).map(|badge| {
+                        let colour = match badge {
+                            'A' | 'U' => theme::green(),
+                            'D' => theme::red(),
+                            'R' => theme::blue(),
+                            _ => theme::blue(),
+                        };
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .text_color(colour)
+                            .child(badge.to_string())
+                    }))
                     .into_any_element(),
             );
             if expanded {
@@ -334,6 +487,10 @@ impl AppView {
                 .child(label)
         };
         let (reveal, copy, delete) = (menu.entry.clone(), menu.entry.clone(), menu.entry.clone());
+        let revert = menu.entry.clone();
+        // Only a file version control sees a change in can be reverted.
+        let changed =
+            self.file_trees.values().any(|tree| tree.badges.contains_key(&menu.entry.full_path));
         let list = div()
             .min_w(px(180.))
             .py_1()
@@ -377,6 +534,14 @@ impl AppView {
                     cx.notify();
                 },
             )))
+            .when(changed, |list| {
+                list.child(item("file-revert", "Revert…", true).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.file_menu = None;
+                        this.revert_entry(revert.clone(), window, cx);
+                    },
+                )))
+            })
             .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
             .child(item("file-delete", "Move to Trash…", true).on_click(cx.listener(
                 move |this, _, window, cx| {

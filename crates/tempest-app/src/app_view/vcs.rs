@@ -14,7 +14,7 @@ use crate::vcs_view::{GitView, GitViewEvent};
 
 impl AppView {
     /// Which tool keeps a workspace's history.
-    fn workspace_vcs(&self, workspace_path: &str) -> VcsType {
+    pub(super) fn workspace_vcs(&self, workspace_path: &str) -> VcsType {
         self.workspaces
             .values()
             .flatten()

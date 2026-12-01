@@ -169,6 +169,20 @@ impl AppView {
                         }
                         SessionPanelEvent::OpenOrUpdatePr => this.open_or_update_pr(window, cx),
                         SessionPanelEvent::ViewPr => this.view_pr_in_browser(window, cx),
+                        SessionPanelEvent::LinkPr => {
+                            let Some(workspace) = this.selected.clone() else {
+                                return;
+                            };
+                            let url = cx.new(|cx| {
+                                gpui_kit::component::input::InputState::new(window, cx)
+                                    .placeholder("https://github.com/owner/repo/pull/12")
+                            });
+                            this.open_dialog(
+                                super::dialogs::Dialog::LinkPr { workspace, url },
+                                window,
+                                cx,
+                            );
+                        }
                     },
                 )
                 .detach();

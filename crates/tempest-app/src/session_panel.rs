@@ -32,6 +32,8 @@ pub enum SessionPanelEvent {
     OpenOrUpdatePr,
     /// Show the workspace's pull request in a browser.
     ViewPr,
+    /// Ask for the address of a pull request that is the workspace's.
+    LinkPr,
 }
 
 /// The agent tab the panel is about.
@@ -411,6 +413,7 @@ impl SessionPanel {
                     },
                     || SessionPanelEvent::OpenOrUpdatePr,
                 ))
+                .child(action("panel-link-pr", "Link…", || SessionPanelEvent::LinkPr))
                 .child(action("panel-view-pr", "View", || SessionPanelEvent::ViewPr)),
         );
         let detail = self.target.as_ref().and_then(|target| target.pr.clone());

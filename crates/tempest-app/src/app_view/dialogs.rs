@@ -28,6 +28,11 @@ pub(super) enum Dialog {
     Archive {
         workspace: Workspace,
     },
+    /// The address of an existing pull request, to make it the workspace's.
+    LinkPr {
+        workspace: String,
+        url: Entity<InputState>,
+    },
     /// The first run: where workspaces go, and which tools were found.
     Onboarding {
         root: Entity<InputState>,
@@ -95,6 +100,7 @@ impl AppView {
             Dialog::Rename { name, .. } => Some(name.clone()),
             Dialog::NewEntry { name, .. } => Some(name.clone()),
             Dialog::Onboarding { root, .. } => Some(root.clone()),
+            Dialog::LinkPr { url, .. } => Some(url.clone()),
             Dialog::ScriptParameters { values, .. } => {
                 for value in values.iter().skip(1) {
                     self.submit_on_enter(value, window, cx);
@@ -282,6 +288,19 @@ impl AppView {
                     });
                 })
                 .detach();
+            }
+            Dialog::LinkPr { workspace, url } => {
+                let url = url.read(cx).value().trim().to_owned();
+                // An address, or `owner/repo#12`; kept as the address.
+                let Some((owner, repo, number)) =
+                    tempest_core::pr::review::parse_pr_reference(&url)
+                else {
+                    return self.fail_dialog("That is not a pull request's address", cx);
+                };
+                let url = format!("https://github.com/{owner}/{repo}/pull/{number}");
+                let workspace = workspace.clone();
+                self.close_dialog(window, cx);
+                self.link_pr(&workspace, url, window, cx);
             }
             Dialog::Onboarding { root, programs } => {
                 let root = root.read(cx).value().trim().to_owned();
@@ -563,6 +582,16 @@ impl AppView {
                     ))
                     .into_any_element();
                 (format!("Archive {}?", workspace.name).into(), body, "Archive")
+            }
+            Dialog::LinkPr { url, .. } => {
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(label("Pull request address"))
+                    .child(field(url))
+                    .into_any_element();
+                ("Link a Pull Request".into(), body, "Link")
             }
             Dialog::Onboarding { root, programs } => {
                 let mut body = div()

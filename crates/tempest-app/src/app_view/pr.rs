@@ -35,6 +35,21 @@ impl AppView {
         Tools::new(&self.config, &PathResolver::default())
     }
 
+    /// Make an existing pull request the workspace's, and show it.
+    pub(super) fn link_pr(
+        &mut self,
+        workspace_path: &str,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pr = OpenPrState { bookmark_name: None, pr_url: url.clone() };
+        self.remember_pr(workspace_path, pr, cx);
+        // What was known was about another pull request, or none.
+        self.pr_details.remove(workspace_path);
+        self.open_in_browser_tab(&url, window, cx);
+    }
+
     fn remember_pr(&mut self, workspace_path: &str, pr: OpenPrState, cx: &mut Context<Self>) {
         if let Some(session) = &mut self.session {
             session.save_pr_state(workspace_path, Some(pr));

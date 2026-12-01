@@ -791,7 +791,9 @@ impl CodeReviewView {
             uniform_list(
                 SharedString::from(format!("review-diff-{}", shown.selected)),
                 rows.len(),
-                move |range, _, _| range.map(|index| unified_row(&rows[index])).collect::<Vec<_>>(),
+                move |range, _, _| {
+                    range.map(|index| unified_row(&rows[index], None)).collect::<Vec<_>>()
+                },
             )
             .size_full()
             .into_any_element()

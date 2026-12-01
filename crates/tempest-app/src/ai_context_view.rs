@@ -324,7 +324,9 @@ pub(crate) fn render<V: 'static>(
             shown = shown
                 .child(div().p_2().text_size(px(12.)).text_color(theme::overlay()).child(note));
         } else {
-            shown = shown.child(div().font_family("Menlo").children(rows.iter().map(unified_row)));
+            shown = shown.child(
+                div().font_family("Menlo").children(rows.iter().map(|row| unified_row(row, None))),
+            );
         }
         body = body.child(shown);
     }

@@ -5,6 +5,7 @@
 //! Every git command runs on a background executor; the view only shows
 //! what came back.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -49,6 +50,7 @@ pub(crate) struct ShownDiff {
     pub removed: usize,
     /// Neither side could be read as text, or both are empty.
     empty: bool,
+    colours: Rc<Colours>,
 }
 
 /// A diff laid out off the main thread, ready to be shown.
@@ -57,6 +59,74 @@ pub(crate) struct DiffParts {
     rows: Vec<Row>,
     pairs: Vec<(Option<Row>, Option<Row>)>,
     empty: bool,
+    colours: Colours,
+}
+
+/// The syntax colours of one line: stretches of its shown text.
+type LineColours = Vec<(Range<usize>, Hsla)>;
+
+/// The syntax colours of both sides of a diff, line by line.
+#[derive(Default)]
+pub(crate) struct Colours {
+    old: Vec<LineColours>,
+    new: Vec<LineColours>,
+}
+
+impl Colours {
+    /// The colours of a row's text: a removed line is the old side's.
+    fn of(&self, row: &Row) -> Option<&LineColours> {
+        let (side, line) = match row.kind {
+            RowKind::Removed => (&self.old, row.old_line?),
+            _ => (&self.new, row.new_line?),
+        };
+        side.get(line.checked_sub(1)?)
+    }
+}
+
+/// Files longer than this are shown without syntax colours.
+const MAX_COLOURED_BYTES: usize = 400_000;
+
+/// Colour a file's text by its syntax, line by line. The offsets are into
+/// each line as it is shown, with tabs widened.
+pub(crate) fn colour_lines(path: &str, text: &str) -> Vec<LineColours> {
+    use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
+    let language = crate::editor_view::highlighter_language(path);
+    if language == "text" || text.is_empty() || text.len() > MAX_COLOURED_BYTES {
+        return Vec::new();
+    }
+    let text = shown_text(text);
+    let rope = gpui_kit::component::Rope::from_str(&text);
+    let mut highlighter = SyntaxHighlighter::new(language);
+    highlighter.update(None, &rope, None);
+    let theme = HighlightTheme::default_dark();
+    let mut styles = highlighter
+        .styles(&(0..text.len()), &*theme)
+        .into_iter()
+        .filter_map(|(range, style)| Some((range, style.color?)))
+        .peekable();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for line in text.split('\n') {
+        let end = start + line.len();
+        let mut colours = LineColours::new();
+        while let Some((range, colour)) = styles.peek().cloned() {
+            if range.start >= end {
+                break;
+            }
+            let (from, to) = (range.start.max(start) - start, range.end.min(end) - start);
+            if from < to && line.is_char_boundary(from) && line.is_char_boundary(to) {
+                colours.push((from..to, colour));
+            }
+            // A stretch that runs past this line goes on colouring the next.
+            if range.end > end {
+                break;
+            }
+            styles.next();
+        }
+        lines.push(colours);
+        start = end + 1;
+    }
+    lines
 }
 
 /// Lay out the two sides of a file. This is the slow part; run it in the background.
@@ -64,7 +134,11 @@ pub(crate) fn lay_out(sides: FileDiff) -> DiffParts {
     let rows = diff::unified(&sides.original_content, &sides.modified_content, diff::CONTEXT);
     let pairs = diff::side_by_side(&rows);
     let empty = sides.original_content.is_empty() && sides.modified_content.is_empty();
-    DiffParts { path: sides.file_path, rows, pairs, empty }
+    let colours = Colours {
+        old: colour_lines(&sides.file_path, &sides.original_content),
+        new: colour_lines(&sides.file_path, &sides.modified_content),
+    };
+    DiffParts { path: sides.file_path, rows, pairs, empty, colours }
 }
 
 impl From<DiffParts> for ShownDiff {
@@ -77,6 +151,7 @@ impl From<DiffParts> for ShownDiff {
             added,
             removed,
             empty: parts.empty,
+            colours: Rc::new(parts.colours),
         }
     }
 }
@@ -959,16 +1034,16 @@ pub(crate) fn render_diff(shown: Option<&ShownDiff>, side_by_side: bool) -> AnyE
     let body: AnyElement = if shown.rows.is_empty() {
         message(if shown.empty { "Nothing to show for this file" } else { "No differences" })
     } else if side_by_side {
-        let pairs = shown.pairs.clone();
+        let (pairs, colours) = (shown.pairs.clone(), shown.colours.clone());
         uniform_list("diff-split", pairs.len(), move |range, _, _| {
-            range.map(|index| split_row(&pairs[index])).collect::<Vec<_>>()
+            range.map(|index| split_row(&pairs[index], &colours)).collect::<Vec<_>>()
         })
         .size_full()
         .into_any_element()
     } else {
-        let rows = shown.rows.clone();
+        let (rows, colours) = (shown.rows.clone(), shown.colours.clone());
         uniform_list("diff-unified", rows.len(), move |range, _, _| {
-            range.map(|index| unified_row(&rows[index])).collect::<Vec<_>>()
+            range.map(|index| unified_row(&rows[index], Some(&colours))).collect::<Vec<_>>()
         })
         .size_full()
         .into_any_element()
@@ -1001,7 +1076,20 @@ fn row_colors(kind: RowKind) -> (Option<Hsla>, &'static str) {
     }
 }
 
-pub(crate) fn unified_row(row: &Row) -> gpui_kit::Div {
+/// A row's text, in its syntax colours when they are known.
+fn row_text(row: &Row, colours: Option<&Colours>) -> gpui_kit::StyledText {
+    let text = shown_text(&row.text);
+    let runs: Vec<(Range<usize>, gpui_kit::HighlightStyle)> = colours
+        .and_then(|colours| colours.of(row))
+        .into_iter()
+        .flatten()
+        .filter(|(range, _)| range.end <= text.len() && text.is_char_boundary(range.end))
+        .map(|(range, colour)| (range.clone(), gpui_kit::HighlightStyle::color(*colour)))
+        .collect();
+    gpui_kit::StyledText::new(text).with_highlights(runs)
+}
+
+pub(crate) fn unified_row(row: &Row, colours: Option<&Colours>) -> gpui_kit::Div {
     let (background, mark) = row_colors(row.kind);
     let line = div().w_full().h(px(ROW_HEIGHT)).flex().items_center().text_size(px(12.));
     if row.kind == RowKind::Gap {
@@ -1014,10 +1102,10 @@ pub(crate) fn unified_row(row: &Row) -> gpui_kit::Div {
         .child(line_number(row.old_line))
         .child(line_number(row.new_line))
         .child(div().w(px(14.)).flex_none().text_color(theme::subtext()).child(mark))
-        .child(div().flex_1().whitespace_nowrap().overflow_hidden().child(shown_text(&row.text)))
+        .child(div().flex_1().whitespace_nowrap().overflow_hidden().child(row_text(row, colours)))
 }
 
-fn split_row(pair: &(Option<Row>, Option<Row>)) -> gpui_kit::Div {
+fn split_row(pair: &(Option<Row>, Option<Row>), colours: &Colours) -> gpui_kit::Div {
     let side = |row: &Option<Row>, old: bool| {
         let half = div().w_1_2().h_full().flex().items_center().overflow_hidden();
         let Some(row) = row else {
@@ -1032,7 +1120,11 @@ fn split_row(pair: &(Option<Row>, Option<Row>)) -> gpui_kit::Div {
         half.when_some(background, |half, background| half.bg(background))
             .child(line_number(if old { row.old_line } else { row.new_line }))
             .child(
-                div().flex_1().whitespace_nowrap().overflow_hidden().child(shown_text(&row.text)),
+                div()
+                    .flex_1()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(row_text(row, Some(colours))),
             )
     };
     div()
@@ -1212,5 +1304,19 @@ mod tests {
         assert_eq!(split_path("src/app/main.rs"), ("main.rs", "src/app"));
         assert_eq!(split_path("README.md"), ("README.md", ""));
         assert_eq!(shown_text("\tx"), "    x");
+    }
+
+    #[test]
+    fn lines_are_coloured_by_syntax() {
+        let lines = colour_lines("a.rs", "fn main() {\n\tlet x = \"é\";\n}\n");
+        assert_eq!(lines.len(), 4);
+        // `fn` is a keyword; offsets are into the line, tabs widened.
+        assert!(lines[0].iter().any(|(range, _)| *range == (0..2)));
+        assert!(lines[1].iter().all(|(range, _)| range.end <= "    let x = \"é\";".len()));
+        assert!(lines[1].iter().any(|(range, _)| range.start == 4));
+        assert!(lines[3].is_empty());
+        // Nothing to go on, nothing coloured.
+        assert!(colour_lines("LICENSE", "fn main() {}").is_empty());
+        assert!(colour_lines("a.rs", "").is_empty());
     }
 }

@@ -92,7 +92,7 @@ pub struct EditorView {
 impl EventEmitter<EditorViewEvent> for EditorView {}
 
 /// The name the highlighter knows a language by, from Tempest's name for it.
-fn highlighter_language(path: &str) -> &'static str {
+pub(crate) fn highlighter_language(path: &str) -> &'static str {
     if path.to_ascii_lowercase().ends_with(".tsx") {
         return "tsx";
     }

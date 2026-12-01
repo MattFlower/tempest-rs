@@ -337,9 +337,20 @@ impl AppView {
     }
 }
 
+/// Name an element so that a test can find where it was drawn.
+#[cfg(test)]
+fn marked(element: gpui_kit::Div, name: &'static str) -> gpui_kit::Div {
+    element.debug_selector(move || name.to_owned())
+}
+
+#[cfg(not(test))]
+fn marked(element: gpui_kit::Div, _: &'static str) -> gpui_kit::Div {
+    element
+}
+
 /// The frame every card has: a header over a body, above the bar.
 fn card(header: gpui_kit::Div, body: impl IntoElement) -> gpui_kit::Div {
-    div()
+    marked(div(), "status-card")
         .mb_2()
         .rounded_lg()
         .border_1()
@@ -402,7 +413,7 @@ fn usage_pill(
             .child(Icon::new(mark).with_size(px(10.)).text_color(theme::overlay()))
             .child(usage::format_tokens(tokens))
     };
-    let pill = div()
+    let pill = marked(div(), id)
         .flex()
         .items_center()
         .gap_3()
@@ -689,4 +700,53 @@ fn subscription_card(
         body = body.child(section);
     }
     card(header, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::app_on_repo;
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use tempest_core::usage::{UsageData, UsageResponse};
+
+    #[gpui_kit::test]
+    fn resting_the_pointer_on_a_figure_opens_its_card(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let tokens = UsageTokens {
+            input_tokens: 1_200.,
+            output_tokens: 300.,
+            cache_creation_tokens: 0.,
+            cache_read_tokens: 9_000.,
+            total_tokens: 10_500.,
+            total_cost: 1.5,
+        };
+        view.update(cx, |app, cx| {
+            app.usage = Some(UsageResponse {
+                data: UsageData {
+                    daily_totals: Some(tokens),
+                    agent_breakdowns: BTreeMap::from([("claude".to_owned(), tokens)]),
+                    project_breakdowns: BTreeMap::new(),
+                },
+                is_stale: false,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let pill = cx.debug_bounds("status-usage-today").expect("the pill is drawn");
+        assert!(cx.debug_bounds("status-card").is_none());
+
+        cx.simulate_mouse_move(pill.center(), None, Default::default());
+        cx.executor().advance_clock(CARD_DELAY + Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        });
+        let card = cx.debug_bounds("status-card").expect("the card opened");
+        // Above the bar, and not wider than the window.
+        assert!(card.bottom() <= pill.top(), "{card:?} is not above {pill:?}");
+        let width = cx.update(|window, _| window.viewport_size().width);
+        assert!(card.left() >= px(0.) && card.right() <= width, "{card:?} leaves the window");
+    }
 }

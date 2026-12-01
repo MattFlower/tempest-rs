@@ -86,6 +86,15 @@ pub struct CreatedWorkspace {
     pub prepare_error: Option<String>,
 }
 
+/// The result of archiving a workspace, and what went wrong afterwards if
+/// anything did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArchivedWorkspace {
+    /// Deleting the branch or bookmark failed. The workspace is archived all
+    /// the same.
+    pub branch_delete_error: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenamedWorkspace {
     pub repo_id: String,
@@ -525,12 +534,20 @@ impl WorkspaceManager {
     }
 
     /// Run the repository's archive script, then remove the workspace. A
-    /// failing script stops the archive.
-    pub fn archive_workspace(&mut self, workspace_id: &str) -> Result<(), VcsError> {
+    /// failing script stops the archive. When `delete_branch` is true and the
+    /// workspace is on a deletable branch or bookmark, delete it after the
+    /// workspace is gone; a failure there is reported on the result rather
+    /// than undoing the archive.
+    pub fn archive_workspace(
+        &mut self,
+        workspace_id: &str,
+        delete_branch: bool,
+    ) -> Result<ArchivedWorkspace, VcsError> {
         let (repo_index, index) =
             self.locate(workspace_id).ok_or_else(|| VcsError::new("Workspace not found"))?;
         let entry = &self.repos[repo_index];
         let workspace = entry.workspaces[index].clone();
+        let provider = entry.provider.clone();
         let path = Path::new(&workspace.path);
 
         let archive = self.repo_settings.get(&workspace.repo_path).archive_script;
@@ -540,10 +557,31 @@ impl WorkspaceManager {
                 return Err(VcsError::new(script_failure("Archive", &result)));
             }
         }
-        entry.provider.archive_workspace(&workspace.name, path)?;
+        // Read the branch before removing the worktree, since its directory
+        // will no longer exist afterwards.
+        let branch = if delete_branch && workspace.name != "default" {
+            provider.deletable_branch(path)
+        } else {
+            None
+        };
+        provider.archive_workspace(&workspace.name, path)?;
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&workspace.id));
         self.repos[repo_index].workspaces.remove(index);
-        Ok(())
+
+        let branch_delete_error = branch.and_then(|branch| {
+            provider.delete_branch(&branch).err().map(|error| {
+                let kind = match provider.vcs_type() {
+                    VcsType::Git => "branch",
+                    VcsType::Jj => "bookmark",
+                };
+                format!(
+                    "Archived {}, but could not delete {kind} “{branch}”: {}",
+                    workspace.name,
+                    error.0.trim()
+                )
+            })
+        });
+        Ok(ArchivedWorkspace { branch_delete_error })
     }
 
     /// Ask the VCS again which workspaces a repository has.
@@ -618,6 +656,16 @@ impl WorkspaceManager {
     pub fn branch_name(&self, workspace_path: &str) -> Option<String> {
         let (workspace, entry) = self.provider_for_workspace(workspace_path)?;
         entry.provider.bookmark_name(Path::new(&workspace.path)).ok()?
+    }
+
+    /// The branch (Git) or local bookmark (Jujutsu) that may be deleted when
+    /// archiving `workspace_path`, or `None` if there is none or it is protected.
+    pub fn deletable_branch(&self, workspace_path: &str) -> Option<String> {
+        let (workspace, entry) = self.provider_for_workspace(workspace_path)?;
+        if workspace.name == "default" {
+            return None;
+        }
+        entry.provider.deletable_branch(Path::new(&workspace.path))
     }
 
     /// The repository path and branch of a workspace that is on a branch.
@@ -857,11 +905,14 @@ mod tests {
         // A failing archive script stops the archive.
         let keep = Path::new(&renamed.new_path).join("keep-me");
         std::fs::write(&keep, "").unwrap();
-        let error = manager.archive_workspace(&renamed.workspace.id).unwrap_err();
+        let error = manager.archive_workspace(&renamed.workspace.id, false).unwrap_err();
         assert!(error.0.starts_with("Archive script failed (exit 1)"), "{error}");
         assert!(keep.exists());
         std::fs::remove_file(&keep).unwrap();
-        manager.archive_workspace(&renamed.workspace.id).unwrap();
+        assert_eq!(
+            manager.archive_workspace(&renamed.workspace.id, false).unwrap(),
+            ArchivedWorkspace { branch_delete_error: None }
+        );
         assert!(!Path::new(&renamed.new_path).exists());
         assert!(!previews.join(&renamed.workspace.id).exists());
         assert_eq!(names(&manager.workspaces(&repo.id)), ["default"]);
@@ -969,5 +1020,108 @@ mod tests {
             "an unpushed branch links to the repository"
         );
         assert_eq!(manager.repo_github_url("/nowhere").unwrap_err().0, "Workspace not found.");
+    }
+
+    fn git_branch_exists(repo: &Path, branch: &str) -> bool {
+        Command::new("git")
+            .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[test]
+    fn archiving_deletes_or_keeps_branch_as_requested_and_survives_delete_failure() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let repo_str = repo_path.to_str().unwrap();
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_str).unwrap();
+
+        // When delete_branch is true, even a branch with unmerged commits is deleted after removal.
+        let ws_delete = manager.create_workspace(&repo.id, "delete-me", None, false).unwrap();
+        sh(
+            Path::new(&ws_delete.workspace.path),
+            "echo work > work.txt && git add . && git commit -q -m unmerged",
+        );
+        assert_eq!(
+            manager.deletable_branch(&ws_delete.workspace.path).as_deref(),
+            Some("delete-me")
+        );
+        let archived = manager.archive_workspace(&ws_delete.workspace.id, true).unwrap();
+        assert_eq!(archived.branch_delete_error, None);
+        assert!(!Path::new(&ws_delete.workspace.path).exists());
+        assert!(!git_branch_exists(&repo_path, "delete-me"));
+
+        // When delete_branch is false, the worktree is removed and the branch is kept.
+        let ws_keep = manager.create_workspace(&repo.id, "keep-me", None, false).unwrap();
+        let archived = manager.archive_workspace(&ws_keep.workspace.id, false).unwrap();
+        assert_eq!(archived.branch_delete_error, None);
+        assert!(!Path::new(&ws_keep.workspace.path).exists());
+        assert!(git_branch_exists(&repo_path, "keep-me"));
+
+        // When branch deletion fails (here, another worktree also has the branch checked out),
+        // the archive still succeeds and reports the deletion error.
+        let ws_first =
+            manager.create_workspace(&repo.id, "shared-a", Some("shared"), false).unwrap();
+        let ws_second = manager.create_workspace(&repo.id, "shared-b", None, false).unwrap();
+        sh(Path::new(&ws_second.workspace.path), "git checkout -q --ignore-other-worktrees shared");
+        let archived = manager.archive_workspace(&ws_first.workspace.id, true).unwrap();
+        assert!(!Path::new(&ws_first.workspace.path).exists(), "worktree was removed");
+        assert!(
+            !manager.workspaces(&repo.id).iter().any(|ws| ws.id == ws_first.workspace.id),
+            "workspace was dropped from the manager"
+        );
+        assert!(git_branch_exists(&repo_path, "shared"), "branch stayed because delete failed");
+        let error = archived.branch_delete_error.expect("branch deletion failure is reported");
+        assert!(error.contains("shared"), "{error}");
+
+        // Clean up the second worktree and verify default branch protection.
+        let _ = manager.archive_workspace(&ws_second.workspace.id, false).unwrap();
+        sh(&repo_path, "git checkout -q -b other-main");
+        let ws_on_main = manager.create_workspace(&repo.id, "on-main", Some("main"), true).unwrap();
+        assert_eq!(manager.deletable_branch(&ws_on_main.workspace.path), None);
+        let archived = manager.archive_workspace(&ws_on_main.workspace.id, true).unwrap();
+        assert_eq!(archived.branch_delete_error, None);
+        assert!(!Path::new(&ws_on_main.workspace.path).exists());
+        assert!(git_branch_exists(&repo_path, "main"), "default branch is never deleted");
+    }
+
+    #[test]
+    fn archiving_jj_workspace_forgets_bookmark_when_requested() {
+        if !has("jj") {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        let repo_path = fixture.root.join("jj-app");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        sh(
+            &repo_path,
+            "jj --quiet git init . && echo one > file.txt && jj --quiet describe -m first && jj --quiet bookmark create main -r @ && jj --quiet new",
+        );
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+
+        // Workspace without a bookmark: nothing to delete, archiving succeeds.
+        let plain = manager.create_workspace(&repo.id, "plain", None, false).unwrap();
+        assert_eq!(manager.deletable_branch(&plain.workspace.path), None);
+        let archived = manager.archive_workspace(&plain.workspace.id, true).unwrap();
+        assert_eq!(archived.branch_delete_error, None);
+
+        // Workspace with a bookmark: forgotten when requested, kept when not.
+        let forget_ws = manager.create_workspace(&repo.id, "forget-me", None, false).unwrap();
+        sh(Path::new(&forget_ws.workspace.path), "jj --quiet bookmark create topic-a -r @");
+        assert_eq!(manager.deletable_branch(&forget_ws.workspace.path).as_deref(), Some("topic-a"));
+        let archived = manager.archive_workspace(&forget_ws.workspace.id, true).unwrap();
+        assert_eq!(archived.branch_delete_error, None);
+        assert!(!manager.branches(&repo.id).contains(&"topic-a".to_owned()));
+
+        let keep_ws = manager.create_workspace(&repo.id, "keep-me", None, false).unwrap();
+        sh(Path::new(&keep_ws.workspace.path), "jj --quiet bookmark create topic-b -r @");
+        let archived = manager.archive_workspace(&keep_ws.workspace.id, false).unwrap();
+        assert_eq!(archived.branch_delete_error, None);
+        assert!(manager.branches(&repo.id).contains(&"topic-b".to_owned()));
     }
 }

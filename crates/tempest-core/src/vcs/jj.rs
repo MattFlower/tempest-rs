@@ -42,6 +42,40 @@ impl JjProvider {
         };
         named == ours
     }
+
+    fn local_bookmarks_at(&self, revset: &str, cwd: &Path) -> Result<Vec<String>, VcsError> {
+        let output = self.jj.run(
+            &[
+                "log",
+                "-r",
+                revset,
+                "--no-graph",
+                "-T",
+                r#"local_bookmarks.map(|b| b.name()).join("\n") ++ "\n""#,
+            ],
+            cwd,
+        )?;
+        Ok(output
+            .lines()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn is_protected_bookmark(&self, bookmark: &str) -> bool {
+        if matches!(bookmark, "main" | "master" | "trunk") {
+            return true;
+        }
+        if self
+            .local_bookmarks_at("trunk()", &self.repo_path)
+            .is_ok_and(|names| names.iter().any(|name| name == bookmark))
+        {
+            return true;
+        }
+        self.local_bookmarks_at("@", &self.repo_path)
+            .is_ok_and(|names| names.iter().any(|name| name == bookmark))
+    }
 }
 
 impl VcsProvider for JjProvider {
@@ -123,6 +157,22 @@ impl VcsProvider for JjProvider {
             self.jj.run(&["log", "-r", "@", "--no-graph", "-T", "bookmarks"], workspace_path)?;
         // Several bookmarks are separated by spaces; take the first.
         Ok(output.split_whitespace().next().map(str::to_owned))
+    }
+
+    fn deletable_branch(&self, workspace_path: &Path) -> Option<String> {
+        if workspace_path == self.repo_path {
+            return None;
+        }
+        let bookmark = self.local_bookmarks_at("@", workspace_path).ok()?.into_iter().next()?;
+        (!self.is_protected_bookmark(&bookmark)).then_some(bookmark)
+    }
+
+    fn delete_branch(&self, branch: &str) -> Result<(), VcsError> {
+        if self.is_protected_bookmark(branch) {
+            return Err(VcsError::new(format!("Cannot delete protected bookmark '{branch}'")));
+        }
+        let target = format!("exact:{branch}");
+        self.jj.run(&["bookmark", "forget", "--", &target], &self.repo_path).map(drop)
     }
 
     fn diff_stats(&self, workspace_path: &Path) -> Result<DiffStats, VcsError> {
@@ -239,8 +289,11 @@ mod tests {
         assert_eq!(summary, [("default", repo.as_path()), ("feature", feature.as_path())]);
 
         assert_eq!(jj.bookmark_name(&feature).unwrap(), None);
+        assert_eq!(jj.deletable_branch(&feature), None);
         sh(&feature, "echo two >> file.txt && jj --quiet bookmark create topic -r @");
         assert_eq!(jj.bookmark_name(&feature).unwrap().as_deref(), Some("topic"));
+        assert_eq!(jj.deletable_branch(&feature).as_deref(), Some("topic"));
+        assert!(jj.delete_branch("main").is_err());
         assert!(!jj.is_branch_pushed("topic"));
 
         let renamed = workspaces.join("renamed");
@@ -253,5 +306,7 @@ mod tests {
         jj.archive_workspace("renamed", &renamed).unwrap();
         assert!(!renamed.exists());
         assert_eq!(jj.list_workspaces(&workspaces).unwrap().len(), 1);
+        jj.delete_branch("topic").unwrap();
+        assert_eq!(jj.list_branches().unwrap(), ["main"]);
     }
 }

@@ -34,6 +34,29 @@ impl GitProvider {
             Err(_) => "master",
         }
     }
+
+    /// The repository's default branch: `origin/HEAD` when configured,
+    /// otherwise `main` if it exists, otherwise `master`.
+    fn default_branch(&self) -> String {
+        if let Ok(reference) =
+            self.run(&["symbolic-ref", "refs/remotes/origin/HEAD"], &self.repo_path)
+            && let Some(branch) = reference.trim().strip_prefix("refs/remotes/origin/")
+            && !branch.is_empty()
+        {
+            return branch.to_owned();
+        }
+        self.base_branch(&self.repo_path).to_owned()
+    }
+
+    /// Whether `branch` must never be deleted when archiving a worktree:
+    /// the repository's default branch or the branch checked out in the main
+    /// checkout.
+    fn is_protected_branch(&self, branch: &str) -> bool {
+        if branch == self.default_branch() {
+            return true;
+        }
+        matches!(self.bookmark_name(&self.repo_path), Ok(Some(main_branch)) if main_branch == branch)
+    }
 }
 
 fn path_str(path: &Path) -> &str {
@@ -93,6 +116,21 @@ impl VcsProvider for GitProvider {
         let branch = output.trim();
         // A detached HEAD prints "HEAD".
         Ok((branch != "HEAD").then(|| branch.to_owned()))
+    }
+
+    fn deletable_branch(&self, workspace_path: &Path) -> Option<String> {
+        if workspace_path == self.repo_path {
+            return None;
+        }
+        let branch = self.bookmark_name(workspace_path).ok()??;
+        (!self.is_protected_branch(&branch)).then_some(branch)
+    }
+
+    fn delete_branch(&self, branch: &str) -> Result<(), VcsError> {
+        if self.is_protected_branch(branch) {
+            return Err(VcsError::new(format!("Cannot delete protected branch '{branch}'")));
+        }
+        self.run(&["branch", "-D", "--", branch], &self.repo_path).map(drop)
     }
 
     fn diff_stats(&self, workspace_path: &Path) -> Result<DiffStats, VcsError> {
@@ -274,5 +312,52 @@ mod tests {
         assert_eq!(git.list_branches().unwrap(), ["main", "remote-only"]);
         assert!(git.is_branch_pushed("remote-only"));
         assert!(!git.is_branch_pushed("nope"));
+    }
+
+    #[test]
+    fn deletable_and_protected_branches() {
+        let (_guard, root) = scratch();
+        let upstream = git_repo(&root, "upstream");
+        sh(&upstream, "git branch -m main develop");
+        sh(&root, "git clone -q upstream clone");
+        let repo = root.join("clone");
+        let git = GitProvider::new(&repo, tool("git"));
+        let workspaces = root.join("workspaces");
+        std::fs::create_dir_all(&workspaces).unwrap();
+
+        // Main worktree itself is never deletable.
+        assert_eq!(git.deletable_branch(&repo), None);
+
+        // Normal feature worktree: deletable, and `delete_branch` removes even unmerged commits.
+        let feature = workspaces.join("feature");
+        git.create_workspace("feature", &feature, None, false).unwrap();
+        sh(&feature, "echo unmerged > u.txt && git add . && git commit -q -m unmerged");
+        assert_eq!(git.deletable_branch(&feature).as_deref(), Some("feature"));
+        git.archive_workspace("feature", &feature).unwrap();
+        git.delete_branch("feature").unwrap();
+        assert!(!git.list_branches().unwrap().contains(&"feature".to_owned()));
+
+        // Detached HEAD has no branch to delete.
+        let detached = workspaces.join("detached");
+        git.create_workspace("detached", &detached, None, false).unwrap();
+        sh(&detached, "git checkout -q --detach");
+        assert_eq!(git.deletable_branch(&detached), None);
+
+        // A worktree checked out on the repository's default branch (`origin/HEAD` = `develop`)
+        // is protected even if the main checkout switched to another branch.
+        sh(&repo, "git checkout -q -b main-checkout-branch");
+        let on_default = workspaces.join("on-default");
+        git.create_workspace("on-default", &on_default, Some("develop"), true).unwrap();
+        assert_eq!(git.deletable_branch(&on_default), None);
+        assert!(git.delete_branch("develop").is_err());
+
+        // A branch checked out in the main checkout is also protected.
+        let same_as_main = workspaces.join("same-as-main");
+        sh(
+            &repo,
+            &format!("git worktree add -q --force {} main-checkout-branch", same_as_main.display()),
+        );
+        assert_eq!(git.deletable_branch(&same_as_main), None);
+        assert!(git.delete_branch("main-checkout-branch").is_err());
     }
 }

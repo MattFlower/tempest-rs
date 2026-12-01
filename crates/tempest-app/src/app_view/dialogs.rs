@@ -1,6 +1,8 @@
 //! Workspace dialogs (new, rename, archive) and the sidebar's context menu.
 
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{
     AnyElement, Context, Entity, IntoElement, MouseButton, Pixels, Point, SharedString, Window,
     anchored, deferred, div, prelude::*, px,
@@ -27,6 +29,12 @@ pub(super) enum Dialog {
     },
     Archive {
         workspace: Workspace,
+        vcs: VcsType,
+        /// The branch (Git) or local bookmark (Jujutsu) that may be deleted
+        /// with the workspace, filled in once the VCS answers.
+        branch: Option<String>,
+        /// Checked by default; only takes effect when `branch` is `Some`.
+        delete_branch: bool,
     },
     /// A repository's settings, edited in a copy until saved.
     RepoSettings {
@@ -271,7 +279,40 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_dialog(Dialog::Archive { workspace }, window, cx);
+        let vcs = self
+            .repos
+            .iter()
+            .find(|repo| repo.path == workspace.repo_path)
+            .map(|repo| repo.vcs_type)
+            .unwrap_or(VcsType::Git);
+        let workspace_id = workspace.id.clone();
+        let workspace_path = workspace.path.clone();
+        self.open_dialog(
+            Dialog::Archive { workspace, vcs, branch: None, delete_branch: true },
+            window,
+            cx,
+        );
+
+        let Some(manager) = self.manager.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let deletable = cx
+                .background_executor()
+                .spawn(async move { manager.lock().deletable_branch(&workspace_path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(DialogState {
+                    dialog: Dialog::Archive { workspace, branch, .. }, ..
+                }) = &mut this.dialog
+                    && workspace.id == workspace_id
+                {
+                    *branch = deletable;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn fail_dialog(&mut self, error: impl Into<String>, cx: &mut Context<Self>) {
@@ -611,8 +652,9 @@ impl AppView {
                 state.error = None;
                 self.create_pr(workspace, vcs, new, window, cx);
             }
-            Dialog::Archive { workspace } => {
+            Dialog::Archive { workspace, branch, delete_branch, .. } => {
                 let workspace = workspace.clone();
+                let delete_branch = *delete_branch && branch.is_some();
                 state.busy = true;
                 state.error = None;
                 // Its terminals go first, so nothing is running inside the
@@ -624,16 +666,17 @@ impl AppView {
                         cx.background_executor()
                             .spawn(async move {
                                 let mut manager = manager.lock();
-                                manager.archive_workspace(&workspace.id)?;
+                                let archived =
+                                    manager.archive_workspace(&workspace.id, delete_branch)?;
                                 let repo_id =
                                     tempest_core::workspace::stable_id(&workspace.repo_path);
                                 let workspaces = manager.workspaces(&repo_id);
-                                Ok::<_, VcsError>((repo_id, workspaces))
+                                Ok::<_, VcsError>((repo_id, workspaces, archived))
                             })
                             .await
                     };
                     let _ = this.update_in(cx, |this, window, cx| match archived {
-                        Ok((repo_id, workspaces)) => {
+                        Ok((repo_id, workspaces, archived)) => {
                             this.workspaces.insert(repo_id, workspaces);
                             this.dialog = None;
                             if this.selected.as_deref() == Some(workspace.path.as_str()) {
@@ -647,6 +690,9 @@ impl AppView {
                                 if let Some(next) = next {
                                     this.select_workspace(&next, window, cx);
                                 }
+                            }
+                            if let Some(error) = archived.branch_delete_error {
+                                this.notice = Some(error);
                             }
                             this.focus_current_tab(window, cx);
                             cx.notify();
@@ -770,14 +816,37 @@ impl AppView {
                     .into_any_element();
                 (format!("Rename {}", workspace.name).into(), body, "Rename")
             }
-            Dialog::Archive { workspace } => {
+            Dialog::Archive { workspace, vcs, branch, delete_branch } => {
                 let body = div()
-                    .text_size(px(13.))
-                    .text_color(theme::subtext())
-                    .child(format!(
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_size(px(13.)).text_color(theme::subtext()).child(format!(
                         "This removes the workspace and its directory, including uncommitted changes:\n{}",
                         workspace.path
-                    ))
+                    )))
+                    .children(branch.as_ref().map(|branch| {
+                        let text = match vcs {
+                            VcsType::Git => format!("Also delete the branch {branch}"),
+                            VcsType::Jj => format!("Also forget the bookmark {branch}"),
+                        };
+                        Checkbox::new("archive-delete-branch")
+                            .debug_selector(|| "archive-delete-branch".to_owned())
+                            .small()
+                            .checked(*delete_branch)
+                            .disabled(state.busy)
+                            .label(text)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(DialogState {
+                                    dialog: Dialog::Archive { delete_branch, .. },
+                                    ..
+                                }) = &mut this.dialog
+                                {
+                                    *delete_branch = *checked;
+                                    cx.notify();
+                                }
+                            }))
+                    }))
                     .into_any_element();
                 (format!("Archive {}?", workspace.name).into(), body, "Archive")
             }
@@ -2467,5 +2536,143 @@ mod tests {
         assert!(scratch.repo.join("notes.txt").exists());
         let listed = std::fs::read_to_string(scratch.config.join("repos.json")).unwrap();
         assert!(!listed.contains("repo"), "{listed}");
+    }
+
+    #[gpui_kit::test]
+    fn archive_dialog_deletes_or_keeps_branch_and_reports_delete_failure(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let parent = scratch.repo.parent().unwrap();
+        let branch_exists = |branch: &str| {
+            std::process::Command::new("git")
+                .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+                .current_dir(&scratch.repo)
+                .status()
+                .unwrap()
+                .success()
+        };
+
+        // Create worktrees in the scratch directory and refresh the app's list.
+        let delete_dir = parent.join("delete-me");
+        let keep_dir = parent.join("keep-me");
+        let detached_dir = parent.join("detached");
+        let shared_a_dir = parent.join("shared-a");
+        let shared_b_dir = parent.join("shared-b");
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "delete-me", &delete_dir.to_string_lossy()],
+        );
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "keep-me", &keep_dir.to_string_lossy()],
+        );
+        git(&scratch.repo, &["worktree", "add", "-q", "--detach", &detached_dir.to_string_lossy()]);
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "shared", &shared_a_dir.to_string_lossy()],
+        );
+        git(
+            &scratch.repo,
+            &["worktree", "add", "-q", "-b", "other", &shared_b_dir.to_string_lossy()],
+        );
+        git(&shared_b_dir, &["checkout", "-q", "--ignore-other-worktrees", "shared"]);
+
+        view.update_in(cx, |app, _, cx| app.refresh_repo_workspaces(repo.id.clone(), cx));
+        eventually(cx, "the worktrees are listed", |cx| {
+            view.read_with(cx, |app, _| app.workspaces[&repo.id].len() == 6)
+        });
+        let workspace_named = |name: &str, cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, _| {
+                app.workspaces[&repo.id].iter().find(|ws| ws.name == name).unwrap().clone()
+            })
+        };
+
+        // 1. Checked by default: archiving deletes the branch.
+        let ws_delete = workspace_named("delete-me", cx);
+        view.update_in(cx, |app, window, cx| app.open_archive_workspace(ws_delete, window, cx));
+        eventually(cx, "deletable branch is loaded", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        dialog: Dialog::Archive { branch: Some(b), delete_branch: true, .. },
+                        ..
+                    }) if b == "delete-me"
+                )
+            })
+        });
+        assert!(cx.debug_bounds("archive-delete-branch").is_some(), "checkbox is shown");
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "delete-me is archived", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        assert!(!delete_dir.exists());
+        assert!(!branch_exists("delete-me"));
+        view.read_with(cx, |app, _| assert_eq!(app.notice, None));
+
+        // 2. Unchecking the checkbox via click keeps the branch.
+        let ws_keep = workspace_named("keep-me", cx);
+        view.update_in(cx, |app, window, cx| app.open_archive_workspace(ws_keep, window, cx));
+        eventually(cx, "keep-me branch is loaded", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        dialog: Dialog::Archive { branch: Some(b), delete_branch: true, .. },
+                        ..
+                    }) if b == "keep-me"
+                )
+            })
+        });
+        let checkbox =
+            cx.debug_bounds("archive-delete-branch").expect("checkbox is drawn").center();
+        cx.simulate_click(checkbox, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(matches!(
+                &app.dialog,
+                Some(DialogState { dialog: Dialog::Archive { delete_branch: false, .. }, .. })
+            ));
+        });
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "keep-me is archived", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        assert!(!keep_dir.exists());
+        assert!(branch_exists("keep-me"));
+        view.read_with(cx, |app, _| assert_eq!(app.notice, None));
+
+        // 3. Detached HEAD has no branch to delete, so the checkbox is hidden.
+        let ws_detached = workspace_named("detached", cx);
+        view.update_in(cx, |app, window, cx| app.open_archive_workspace(ws_detached, window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("archive-delete-branch").is_none(), "checkbox is hidden");
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+
+        // 4. If deleting the branch fails, the archive still finishes and shows a notice.
+        let ws_shared = workspace_named("shared-a", cx);
+        view.update_in(cx, |app, window, cx| app.open_archive_workspace(ws_shared, window, cx));
+        eventually(cx, "shared branch is loaded", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        dialog: Dialog::Archive { branch: Some(b), delete_branch: true, .. },
+                        ..
+                    }) if b == "shared"
+                )
+            })
+        });
+        view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
+        eventually(cx, "shared-a is archived", |cx| {
+            view.read_with(cx, |app, _| app.dialog.is_none())
+        });
+        assert!(!shared_a_dir.exists());
+        assert!(branch_exists("shared"));
+        view.read_with(cx, |app, _| {
+            let notice = app.notice.as_deref().expect("branch delete error is shown");
+            assert!(notice.contains("shared"), "{notice}");
+            assert!(!app.workspaces[&repo.id].iter().any(|ws| ws.name == "shared-a"));
+        });
     }
 }

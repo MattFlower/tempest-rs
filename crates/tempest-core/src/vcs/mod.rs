@@ -121,6 +121,16 @@ pub trait VcsProvider: Send + Sync {
     /// The branch (Git) or first bookmark (Jujutsu) a workspace is on.
     fn bookmark_name(&self, workspace_path: &Path) -> Result<Option<String>, VcsError>;
 
+    /// The branch (Git) or local bookmark (Jujutsu) that may be deleted when
+    /// archiving this workspace, or `None` if there is none or it must be kept
+    /// (such as the repository's default branch or the branch checked out in
+    /// the main worktree).
+    fn deletable_branch(&self, workspace_path: &Path) -> Option<String>;
+
+    /// Delete a local branch (Git) or forget a local bookmark (Jujutsu) after
+    /// its workspace has been removed.
+    fn delete_branch(&self, branch: &str) -> Result<(), VcsError>;
+
     /// Changes relative to the trunk.
     fn diff_stats(&self, workspace_path: &Path) -> Result<DiffStats, VcsError>;
 

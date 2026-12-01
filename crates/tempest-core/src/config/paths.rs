@@ -2,10 +2,26 @@
 
 use std::path::{Path, PathBuf};
 
-/// Directory name under `~/.config` while tempest3 is developed alongside
-/// tempest2, so a development run cannot touch the real installation's
-/// config, sessions or daemons. Becomes `tempest` at cutover (Phase 10).
-pub const DEFAULT_DIR_NAME: &str = "tempest3-dev";
+/// The channel this build belongs to: `stable` when it was bundled for a
+/// release (`CHANNEL=stable scripts/bundle.sh` sets `TEMPEST_CHANNEL` for
+/// the compiler), `dev` otherwise. All the binaries of one build agree.
+pub const CHANNEL: &str = match option_env!("TEMPEST_CHANNEL") {
+    Some(channel) => channel,
+    None => "dev",
+};
+
+/// Whether this is a released build, which owns the user's real data.
+pub fn is_release() -> bool {
+    CHANNEL == "stable"
+}
+
+/// Directory name under `~/.config`. A released build uses `tempest`, the
+/// directory every Tempest before it used; a development build keeps to
+/// its own so that it cannot touch the real installation's config,
+/// sessions or daemons.
+pub fn default_dir_name() -> &'static str {
+    if is_release() { "tempest" } else { "tempest3-dev" }
+}
 
 /// Environment variable that moves the whole data directory.
 pub const CONFIG_DIR_ENV: &str = "TEMPEST_CONFIG_DIR";
@@ -37,7 +53,7 @@ impl Paths {
     pub fn from_env() -> Self {
         match std::env::var_os(CONFIG_DIR_ENV).filter(|dir| !dir.is_empty()) {
             Some(dir) => Self::new(dir),
-            None => Self::new(home_dir().join(".config").join(DEFAULT_DIR_NAME)),
+            None => Self::new(home_dir().join(".config").join(default_dir_name())),
         }
     }
 

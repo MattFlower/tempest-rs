@@ -1,13 +1,11 @@
-# Builds, signs, notarises and publishes Tempest 3 when a v* tag is pushed.
+# Builds, signs, notarises and publishes Tempest when a v* tag is pushed,
+# then points the Homebrew cask at the new disk image.
 #
-# Not yet run: it was written from tempest2's workflow and the steps of
-# scripts/bundle.sh that were tried locally (the ad hoc build and the disk
-# image). The signing and notarising steps need the same secrets tempest2's
-# workflow uses: APPLE_CERTIFICATE_P12, APPLE_CERTIFICATE_PASSWORD,
-# APPLE_DEVELOPER_ID, APPLE_ID, APPLE_APP_PASSWORD, APPLE_TEAM_ID.
-#
-# The Homebrew cask is not touched here: tempest2 still owns `tempest` in
-# the tap until the cutover (PLAN.md, Phase 10).
+# The steps were written from tempest2's workflow and from what
+# scripts/bundle.sh does locally. It needs the secrets tempest2's workflow
+# uses: APPLE_CERTIFICATE_P12, APPLE_CERTIFICATE_PASSWORD,
+# APPLE_DEVELOPER_ID, APPLE_ID, APPLE_APP_PASSWORD, APPLE_TEAM_ID, and
+# HOMEBREW_TAP_TOKEN for the tap.
 name: Release Build
 
 on:
@@ -47,6 +45,7 @@ jobs:
       - name: Build and sign
         env:
           SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID }}
+          CHANNEL: stable
           DMG: 1
         run: scripts/bundle.sh
 
@@ -56,7 +55,7 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          APP=target/bundle/Tempest3.app
+          APP=target/bundle/Tempest.app
           ditto -c -k --keepParent "$APP" "$APP.zip"
           xcrun notarytool submit "$APP.zip" \
             --apple-id "$APPLE_ID" \
@@ -73,13 +72,13 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          APP=target/bundle/Tempest3.app
-          DMG_PATH=target/bundle/Tempest3.dmg
+          APP=target/bundle/Tempest.app
+          DMG_PATH=target/bundle/Tempest.dmg
           STAGING=$(mktemp -d)
           cp -R "$APP" "$STAGING/"
           ln -s /Applications "$STAGING/Applications"
           rm -f "$DMG_PATH"
-          hdiutil create -quiet -volname "Tempest 3" -srcfolder "$STAGING" -format UDZO "$DMG_PATH"
+          hdiutil create -quiet -volname "Tempest" -srcfolder "$STAGING" -format UDZO "$DMG_PATH"
           codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
           xcrun notarytool submit "$DMG_PATH" \
             --apple-id "$APPLE_ID" \
@@ -87,16 +86,16 @@ jobs:
             --team-id "$APPLE_TEAM_ID" \
             --wait
           xcrun stapler staple "$DMG_PATH"
-          cp "$DMG_PATH" Tempest3.dmg
-          ditto -c -k --keepParent "$APP" Tempest3.zip
+          cp "$DMG_PATH" Tempest.dmg
+          ditto -c -k --keepParent "$APP" Tempest.zip
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Tempest3
+          name: Tempest
           path: |
-            Tempest3.dmg
-            Tempest3.zip
+            Tempest.dmg
+            Tempest.zip
 
       - name: Extract changelog for release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -119,7 +118,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" Tempest3.dmg Tempest3.zip \
+          gh release create "$GITHUB_REF_NAME" Tempest.dmg Tempest.zip \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --notes-file release_notes.md
+
+      - name: Update Homebrew tap
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          SHA256=$(shasum -a 256 Tempest.dmg | awk '{print $1}')
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${GITHUB_REPOSITORY_OWNER}/homebrew-recipes.git" homebrew-tap
+          sed -e "s|@VERSION@|${VERSION}|" -e "s|@SHA256@|${SHA256}|" -e "s|@REPOSITORY@|${GITHUB_REPOSITORY}|" \
+            packaging/homebrew/tempest.rb.template > homebrew-tap/Casks/tempest.rb
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Casks/tempest.rb
+          git commit -m "Update Tempest to ${VERSION}"
+          git push

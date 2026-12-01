@@ -33,7 +33,8 @@ A herdr-core *session* is one set of terminals with its own socket.
    usual `~/.config/tempest3-dev`: `tempest3-<hash of the real path>`. Two
    data directories never share terminals, so `tempest sessions stop --all`
    in one cannot end the other's.
-3. Otherwise `tempest3-dev`.
+3. Otherwise `tempest3-dev`, or `tempest` in a released build (`CHANNEL=stable
+   scripts/bundle.sh`, which also moves the data directory to `~/.config/tempest`).
 
 Every terminal is started with `TEMPEST_CONFIG_DIR` and
 `TEMPEST_HC_SESSION` in its environment, so the `tempest` command line run

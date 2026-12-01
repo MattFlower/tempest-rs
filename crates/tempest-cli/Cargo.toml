@@ -10,6 +10,6 @@ name = "tempest"
 path = "src/main.rs"
 
 [dependencies]
-tempest-control = { version = "0.0.1", path = "../tempest-control" }
-tempest-core = { version = "0.0.1", path = "../tempest-core" }
-tempest-hc = { version = "0.0.1", path = "../tempest-hc" }
+tempest-control = { path = "../tempest-control" }
+tempest-core = { path = "../tempest-core" }
+tempest-hc = { path = "../tempest-hc" }

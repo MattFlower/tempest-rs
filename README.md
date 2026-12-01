@@ -64,7 +64,8 @@ without `herdr-core`, in which case terminals end with the app.
 To make an app bundle:
 
 ```sh
-scripts/bundle.sh        # target/bundle/Tempest3.app, signed ad hoc
+scripts/bundle.sh        # target/bundle/Tempest Dev.app, signed ad hoc
+CHANNEL=stable scripts/bundle.sh   # target/bundle/Tempest.app: the released app (data in ~/.config/tempest)
 ```
 
 The bundle is named and identified apart from tempest2's, so both can be

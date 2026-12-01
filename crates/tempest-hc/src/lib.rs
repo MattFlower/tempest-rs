@@ -338,9 +338,16 @@ fn state_dir(session: &str) -> PathBuf {
     home.join("herdr-core").join(session)
 }
 
-/// The herdr-core session development builds keep their terminals in.
-/// Whether released builds share the default session is decided at cutover.
-pub const DEFAULT_SESSION: &str = "tempest3-dev";
+/// The herdr-core session a build keeps its terminals in when nothing
+/// says otherwise: `tempest` for a released build (`TEMPEST_CHANNEL=stable`
+/// at compile time, as `scripts/bundle.sh` sets it), and one of its own for
+/// a development build, so that the two never share terminals.
+pub fn default_session() -> &'static str {
+    match option_env!("TEMPEST_CHANNEL") {
+        Some("stable") => "tempest",
+        _ => "tempest3-dev",
+    }
+}
 
 /// The session to use: `TEMPEST_HC_SESSION` if set; else one of its own
 /// for a data directory that is not the usual one; else the default.
@@ -389,7 +396,7 @@ fn session_for(named: Option<String>, config_dir: Option<String>, home: Option<S
         return named;
     }
     let usual =
-        home.map(|home| format!("{}/.config/{DEFAULT_SESSION}", home.trim_end_matches('/')));
+        home.map(|home| format!("{}/.config/{}", home.trim_end_matches('/'), default_session()));
     match config_dir {
         Some(dir) if Some(dir.trim_end_matches('/')) != usual.as_deref() => {
             // FNV-1a: the name only has to be the same every time.
@@ -399,7 +406,7 @@ fn session_for(named: Option<String>, config_dir: Option<String>, home: Option<S
                 });
             format!("tempest3-{:08x}", hash as u32)
         }
-        _ => DEFAULT_SESSION.to_owned(),
+        _ => default_session().to_owned(),
     }
 }
 
@@ -741,9 +748,9 @@ mod tests {
     fn a_data_directory_of_its_own_has_terminals_of_its_own() {
         let text = |value: &str| Some(value.to_owned());
         assert_eq!(session_for(text("named"), text("/x"), text("/Users/me")), "named");
-        assert_eq!(session_for(None, None, text("/Users/me")), DEFAULT_SESSION);
-        let usual = "/Users/me/.config/tempest3-dev/";
-        assert_eq!(session_for(None, text(usual), text("/Users/me")), DEFAULT_SESSION);
+        assert_eq!(session_for(None, None, text("/Users/me")), default_session());
+        let usual = format!("/Users/me/.config/{}/", default_session());
+        assert_eq!(session_for(None, text(&usual), text("/Users/me")), default_session());
         let one = session_for(None, text("/tmp/one"), text("/Users/me"));
         assert_eq!(one, session_for(None, text("/tmp/one/"), None));
         assert_ne!(one, session_for(None, text("/tmp/two"), text("/Users/me")));

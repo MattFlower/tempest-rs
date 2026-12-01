@@ -1,12 +1,12 @@
 ---
 name: release
-description: Cut a release of Tempest 3. Reads CHANGELOG.md, suggests a version, updates the changelog and Cargo.toml, tags, pushes, and verifies the GitHub release. Use when the user says "cut a release", "make a release", "release", or "tag a release".
+description: Cut a release of Tempest. Reads CHANGELOG.md, suggests a version, updates the changelog and Cargo.toml, tags, pushes, and verifies the GitHub release. Use when the user says "cut a release", "make a release", "release", or "tag a release".
 allowed-tools: Bash, Read, Edit, AskUserQuestion
 ---
 
 # Release Skill
 
-Cut a new release of Tempest 3. Follow these steps exactly. Nothing is
+Cut a new release of Tempest. Follow these steps exactly. Nothing is
 pushed until the user has confirmed the version in Step 1.
 
 ## Step 1: Determine the version
@@ -79,4 +79,6 @@ git push origin vVERSION
 ## Notes
 
 - The workflow (`.github/workflows/release.yml`) signs with a Developer ID and notarises; it needs the `APPLE_*` secrets on the repository. Its first run has not happened yet: expect to fix something.
-- The Homebrew cask is not updated: tempest2 owns `tempest` in the tap until the cutover (`PLAN.md`, Phase 10).
+- The workflow builds the stable channel (`CHANNEL=stable scripts/bundle.sh`): `Tempest.app`, `com.tempest.app`, data in `~/.config/tempest`. Versions continue tempest2's (0.26.0 was its last), so the first release from this repository is 0.27.0.
+- Its last step writes the Homebrew cask (`packaging/homebrew/tempest.rb.template`) to `Casks/tempest.rb` in the owner's `homebrew-recipes` repository, which needs the `HOMEBREW_TAP_TOKEN` secret.
+- To try signing and notarising on this machine without publishing anything: `CHANNEL=stable SIGN_IDENTITY="Developer ID Application: …" NOTARIZE_PROFILE=<notarytool keychain profile> DMG=1 scripts/bundle.sh`.

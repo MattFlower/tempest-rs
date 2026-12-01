@@ -11,6 +11,7 @@
 mod agents;
 mod browser;
 mod chrome;
+mod cutover;
 mod dialogs;
 mod files;
 mod find;
@@ -180,6 +181,14 @@ struct Loaded {
 /// On first run of a development build, start from a copy of the installed
 /// Tempest's settings and repository list, never touching the originals.
 fn seed_from_installed_tempest(paths: &Paths) {
+    if tempest_core::config::is_release() {
+        // The installed Tempest is this one: its files are used where
+        // they are, and kept as they were found the first time.
+        if let Err(error) = tempest_core::previous_sessions::keep_copies(paths) {
+            eprintln!("tempest: could not keep copies of the earlier settings: {error}");
+        }
+        return;
+    }
     if paths.root().exists() || std::env::var_os(tempest_core::config::CONFIG_DIR_ENV).is_some() {
         return;
     }
@@ -592,6 +601,7 @@ impl AppView {
             self.watch_usage(cx);
             self.watch_subscriptions(cx);
             self.offer_onboarding(window, cx);
+            self.offer_to_stop_previous_sessions(window, cx);
         }
         // Which apps a workspace can be opened in; looked up once, off this thread.
         cx.spawn(async move |this, cx| {

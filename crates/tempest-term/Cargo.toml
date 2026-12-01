@@ -11,7 +11,7 @@ futures = "0.3.34"
 parking_lot = "0.13.0"
 portable-pty = "0.9"
 serde_json = "1.0.154"
-tempest-hc = { version = "0.0.1", path = "../tempest-hc" }
+tempest-hc = { path = "../tempest-hc" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

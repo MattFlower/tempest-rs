@@ -42,6 +42,13 @@ fn hook_binary() -> Option<PathBuf> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Which build this is and where it keeps things; nothing is contacted.
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("tempest {} ({})", env!("CARGO_PKG_VERSION"), tempest_core::config::CHANNEL);
+        println!("data: {}", Paths::from_env().root().display());
+        println!("session: {}", tempest_hc::session_name());
+        return;
+    }
     // Run by an agent, this inherits the keys Tempest gave that agent. They
     // are the agent's alone: what this starts (a prepare script, git, jj)
     // must not see them. An agent launched from here is given its own,

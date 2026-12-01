@@ -53,12 +53,25 @@ pub enum PreviousError {
 struct Connection {
     stream: UnixStream,
     next: u64,
+    /// How long one request may take in all, whatever else arrives.
+    within: Duration,
 }
+
+/// The channel released builds of the earlier Tempest kept their daemon
+/// under. A development build of it has its own (`dev`), which is not
+/// this app's to look into or stop.
+const CHANNEL: &str = "stable";
 
 impl Connection {
     /// Connect and say hello. `keep`: our going away again must not end
     /// what the daemon holds.
     fn open(info: &Path, within: Duration) -> Result<Connection, PreviousError> {
+        // A daemon writes a small ordinary file; anything else (a pipe
+        // would block the read) is not one.
+        let described = std::fs::metadata(info)?;
+        if !described.is_file() || described.len() > 64 * 1024 {
+            return Err(PreviousError::Malformed);
+        }
         let raw = std::fs::read(info)?;
         let described: Value =
             serde_json::from_slice(&raw).map_err(|_| PreviousError::Malformed)?;
@@ -67,7 +80,7 @@ impl Connection {
         let stream = UnixStream::connect(socket)?;
         stream.set_read_timeout(Some(within))?;
         stream.set_write_timeout(Some(within))?;
-        let mut connection = Connection { stream, next: 1 };
+        let mut connection = Connection { stream, next: 1, within };
         connection.request(json!({
             "op": "hello",
             "protocol": PROTOCOL,
@@ -90,8 +103,13 @@ impl Connection {
         frame.extend_from_slice(&body);
         self.stream.write_all(&frame)?;
         // Events and terminal output may come in between; the answer is
-        // the response carrying our number.
+        // the response carrying our number. A daemon that keeps sending
+        // other things is not waited on for ever.
+        let deadline = std::time::Instant::now() + self.within;
         loop {
+            if std::time::Instant::now() > deadline {
+                return Err(PreviousError::Io(std::io::ErrorKind::TimedOut.into()));
+            }
             let mut head = [0u8; 5];
             self.stream.read_exact(&mut head)?;
             let length = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -118,15 +136,14 @@ impl Connection {
 
 fn info_files(paths: &Paths) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let Ok(channels) = std::fs::read_dir(paths.root().join("daemon")) else { return found };
-    for channel in channels.flatten() {
-        let Ok(entries) = std::fs::read_dir(channel.path()) else { continue };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("ptyd-") && name.ends_with(".json") {
-                found.push(entry.path());
-            }
+    let Ok(entries) = std::fs::read_dir(paths.root().join("daemon").join(CHANNEL)) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("ptyd-") && name.ends_with(".json") {
+            found.push(entry.path());
         }
     }
     found.sort();
@@ -163,12 +180,34 @@ pub fn find(paths: &Paths, within: Duration) -> Vec<PreviousDaemon> {
         .collect()
 }
 
-/// End everything a daemon keeps and the daemon with it. Returns how many
-/// of its programs would not end.
+/// End the programs that were found, and only those: one started since
+/// (by an earlier Tempest still open) is not what the user was asked
+/// about. The daemon ends by itself once it keeps nothing. Returns how
+/// many of them would not end.
 pub fn stop(daemon: &PreviousDaemon, within: Duration) -> Result<u64, PreviousError> {
     let mut connection = Connection::open(&daemon.info, within)?;
-    let answer = connection.request(json!({ "op": "shutdown", "killAll": true }))?;
-    Ok(answer["remaining"].as_u64().unwrap_or(0))
+    for session in &daemon.sessions {
+        // One that has ended meanwhile is refused; that is as good.
+        match connection.request(json!({ "op": "kill", "id": session.id })) {
+            Ok(_) | Err(PreviousError::Refused(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // Ending takes a moment.
+    let asked: Vec<&str> = daemon.sessions.iter().map(|session| session.id.as_str()).collect();
+    let mut remaining = asked.len() as u64;
+    for _ in 0..20 {
+        let answer = connection.request(json!({ "op": "list" }))?;
+        remaining = sessions_of(&answer)
+            .iter()
+            .filter(|session| asked.contains(&session.id.as_str()))
+            .count() as u64;
+        if remaining == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(remaining)
 }
 
 /// Where the files the Tempest before this one wrote are kept as they were.
@@ -195,6 +234,15 @@ pub fn keep_copies(paths: &Paths) -> std::io::Result<()> {
     ] {
         if let Some(name) = file.file_name().filter(|_| file.is_file()) {
             std::fs::copy(&file, making.join(name))?;
+        }
+    }
+    // What each terminal last showed: this Tempest uses a record up when
+    // its tab is opened.
+    if let Ok(records) = std::fs::read_dir(paths.scrollback_dir()) {
+        let kept = making.join("scrollback");
+        std::fs::create_dir_all(&kept)?;
+        for record in records.flatten().filter(|record| record.path().is_file()) {
+            std::fs::copy(record.path(), kept.join(record.file_name()))?;
         }
     }
     std::fs::rename(&making, &copies)
@@ -225,7 +273,7 @@ mod tests {
 
     /// A daemon of the old kind, as far as the frozen core goes. Sends
     /// what it was asked down the channel.
-    fn daemon(dir: &Path, channel: &str, terminals: Value) -> mpsc::Receiver<Value> {
+    fn daemon(dir: &Path, channel: &str, mut terminals: Value) -> mpsc::Receiver<Value> {
         let home = dir.join("daemon").join(channel);
         std::fs::create_dir_all(&home).unwrap();
         let socket = home.join("ptyd-p1-abc.sock");
@@ -258,8 +306,14 @@ mod tests {
                             );
                             json!({ "t": "res", "rid": rid, "ok": true, "terminals": terminals })
                         }
-                        Some("shutdown") => {
-                            json!({ "t": "res", "rid": rid, "ok": true, "remaining": 0 })
+                        Some("kill") => {
+                            let id = request["id"].clone();
+                            let mut kept = terminals.as_array().cloned().unwrap_or_default();
+                            let before = kept.len();
+                            kept.retain(|terminal| terminal["id"] != id);
+                            let ok = kept.len() != before;
+                            terminals = Value::Array(kept);
+                            json!({ "t": "res", "rid": rid, "ok": ok, "error": "no such terminal" })
                         }
                         _ => json!({ "t": "res", "rid": rid, "ok": false, "error": "unknown" }),
                     };
@@ -285,10 +339,10 @@ mod tests {
                 { "id": "b", "pid": 8, "startedAt": "" },
             ]),
         );
-        // One that keeps nothing, and the remains of one that is gone.
-        let _idle = daemon(dir.path(), "dev", json!([]));
-        let gone = dir.path().join("daemon/canary");
-        std::fs::create_dir_all(&gone).unwrap();
+        // A development build's daemon is not looked into, whatever it
+        // keeps; nor are the remains of one that is gone.
+        let other = daemon(dir.path(), "dev", json!([{ "id": "theirs" }]));
+        let gone = dir.path().join("daemon/stable");
         std::fs::write(
             gone.join("ptyd-p1-old.json"),
             json!({ "pid": 1, "token": "t", "socketPath": gone.join("none.sock") }).to_string(),
@@ -312,13 +366,18 @@ mod tests {
         assert_eq!(hello["onDisconnect"], "keep");
         assert_eq!(requests.recv().unwrap()["op"], "list");
 
-        assert_eq!(stop(&found[0], Duration::from_secs(2)).unwrap(), 0);
+        // One more starts before the answer: it was not asked about.
+        let mut asked = found[0].clone();
+        asked.sessions.pop();
+        assert_eq!(stop(&asked, Duration::from_secs(2)).unwrap(), 0);
         assert_eq!(requests.recv().unwrap()["op"], "hello");
-        let shutdown = requests.recv().unwrap();
-        assert_eq!(
-            (shutdown["op"].as_str(), shutdown["killAll"].as_bool()),
-            (Some("shutdown"), Some(true))
-        );
+        let kill = requests.recv().unwrap();
+        assert_eq!((kill["op"].as_str(), kill["id"].as_str()), (Some("kill"), Some("a")));
+        assert_eq!(requests.recv().unwrap()["op"], "list");
+        let left = find(&paths, Duration::from_secs(2));
+        assert_eq!(left[0].sessions.len(), 1);
+        assert_eq!(left[0].sessions[0].id, "b");
+        assert!(other.try_recv().is_err(), "the other channel's daemon was never spoken to");
     }
 
     #[test]
@@ -330,11 +389,17 @@ mod tests {
 
         std::fs::write(paths.config_file(), "old settings").unwrap();
         std::fs::write(paths.session_state_file(), "old tabs").unwrap();
+        std::fs::create_dir_all(paths.scrollback_dir()).unwrap();
+        std::fs::write(paths.scrollback_dir().join("t1.json"), "old output").unwrap();
         keep_copies(&paths).unwrap();
         let copies = dir.path().join(COPIES_DIR);
         assert_eq!(std::fs::read_to_string(copies.join("config.json")).unwrap(), "old settings");
         assert_eq!(std::fs::read_to_string(copies.join("session-state.json")).unwrap(), "old tabs");
         assert!(!copies.join("repos.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(copies.join("scrollback/t1.json")).unwrap(),
+            "old output"
+        );
 
         // What this Tempest writes later does not replace them.
         std::fs::write(paths.config_file(), "new settings").unwrap();

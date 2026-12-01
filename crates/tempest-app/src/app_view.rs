@@ -181,6 +181,8 @@ struct Loaded {
     running: BTreeMap<String, HcTerminal>,
     layout: layout::Layout,
     host_folders: tempest_core::hosts::HostFolders,
+    /// Sessions an earlier Tempest's daemon still keeps.
+    previous: Vec<tempest_core::previous_sessions::PreviousDaemon>,
 }
 
 /// On first run of a development build, start from a copy of the installed
@@ -232,7 +234,22 @@ fn load(paths: Paths, live: bool) -> Loaded {
     }
     let layout = layout::Layout::load(&load_paths);
     let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
-    Loaded { manager, session, scrollback_store, scrollback, host, running, layout, host_folders }
+    let previous = if live {
+        tempest_core::previous_sessions::find(&load_paths, std::time::Duration::from_secs(2))
+    } else {
+        Vec::new()
+    };
+    Loaded {
+        manager,
+        session,
+        scrollback_store,
+        scrollback,
+        host,
+        running,
+        layout,
+        host_folders,
+        previous,
+    }
 }
 
 /// Connect to herdr-core, which hosts terminals so they outlive the app.
@@ -603,6 +620,7 @@ impl AppView {
             running,
             layout,
             host_folders,
+            previous,
         } = loaded;
         self.host_folders = host_folders;
         self.apply_layout(layout);
@@ -624,7 +642,6 @@ impl AppView {
             self.watch_usage(cx);
             self.watch_subscriptions(cx);
             self.offer_onboarding(window, cx);
-            self.offer_to_stop_previous_sessions(window, cx);
             self.watch_machines(cx);
             // Said where it is seen, not only in a log: without it a quit
             // ends what the user may expect to find running.
@@ -674,8 +691,16 @@ impl AppView {
         let manager = Arc::new(Mutex::new(manager));
         self.manager = Some(manager.clone());
 
-        if let Some(path) = remembered.or_else(|| known.first().cloned()) {
-            self.select_workspace(&path, window, cx);
+        let first = remembered.or_else(|| known.first().cloned());
+        if previous.is_empty() {
+            if let Some(path) = first {
+                self.select_workspace(&path, window, cx);
+            }
+        } else {
+            // Opening a workspace restores its tabs, and a restored agent
+            // tab resumes its conversation: not while the earlier
+            // Tempest's daemon may still be running that same one.
+            self.offer_to_stop_previous_sessions(previous, first, window, cx);
         }
 
         // Keep the sidebar's branch names and diff counts fresh, and notice
@@ -985,10 +1010,20 @@ impl AppView {
                     // tab gets a new terminal id, so the old file is moved on.
                     let mut state = state.clone();
                     let mut consumed = Vec::new();
+                    let on_host = tempest_core::hosts::is_host_path(path);
                     state.for_each_tab_mut(&mut |tab| {
                         let Some(old_id) = &tab.terminal_id else {
                             return;
                         };
+                        // On a host, a terminal that is not listed may only
+                        // be out of reach. The tab keeps its id and looks
+                        // again once the host answers; with a new id it
+                        // would start a second copy beside the first.
+                        if on_host {
+                            self.running.remove(old_id);
+                            tab.live = Some(true);
+                            return;
+                        }
                         // Still running in herdr-core: the tab keeps its
                         // terminal and attaches to the same process.
                         if self.running.remove(old_id).is_some() {
@@ -1018,8 +1053,14 @@ impl AppView {
             session.set_selected_workspace_path(path);
         }
         self.schedule_save(cx);
-        // The file tree follows the workspace.
-        if self.sidebar_mode == SidebarMode::Files {
+        // The file tree follows the workspace. A folder on a host has no
+        // files here to show or to search.
+        if tempest_core::hosts::is_host_path(path) {
+            if self.sidebar_mode == SidebarMode::Files {
+                self.sidebar_mode = SidebarMode::Workspaces;
+            }
+            self.find = None;
+        } else if self.sidebar_mode == SidebarMode::Files {
             self.show_files(cx);
         }
         self.focus_current_tab(window, cx);
@@ -3568,16 +3609,19 @@ impl Render for AppView {
                     .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(main))
                     .children(run_pane),
             )
-            .children(self.session_panel.clone().filter(|_| self.session_panel_visible).map(
-                |panel| {
-                    div()
-                        .h_full()
-                        .flex_none()
-                        .flex()
-                        .child(self.render_edge(Edge::SessionPanel, cx))
-                        .child(div().w(px(self.session_panel_width)).h_full().child(panel))
-                },
-            ));
+            .children(
+                self.session_panel
+                    .clone()
+                    .filter(|_| self.session_panel_visible && self.selected_host().is_none())
+                    .map(|panel| {
+                        div()
+                            .h_full()
+                            .flex_none()
+                            .flex()
+                            .child(self.render_edge(Edge::SessionPanel, cx))
+                            .child(div().w(px(self.session_panel_width)).h_full().child(panel))
+                    }),
+            );
         div()
             .relative()
             .size_full()

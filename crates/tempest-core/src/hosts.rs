@@ -52,22 +52,41 @@ pub fn parse_host_path(path: &str) -> Option<(&str, &str)> {
 }
 
 /// The name to give a machine reached by `target` (`me@build.example.com:2222`
-/// becomes `build.example.com`), in the letters a host path allows.
+/// becomes `build-example-com`), in the letters herdr-core allows a name
+/// (a-z, 0-9, `-` and `_`, at most 32) and never shaped like a terminal's
+/// address (`t7`), which it would be taken for.
 pub fn machine_name_for(target: &str) -> String {
     let host = target.rsplit_once('@').map_or(target, |(_, host)| host);
     let host = host.split_once(':').map_or(host, |(host, _)| host);
     let name: String = host
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c.to_ascii_lowercase() } else { '-' })
         .collect();
-    let name = name.trim_matches(['-', '.']).to_owned();
-    if name.is_empty() { "host".to_owned() } else { name.chars().take(64).collect() }
+    let name: String = name.trim_matches('-').chars().take(32).collect();
+    let name = name.trim_matches('-').to_owned();
+    let like_a_terminal = name.strip_prefix('t').is_some_and(|rest| {
+        let digits = rest.trim_end_matches(|c: char| c.is_ascii_lowercase());
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    match name.as_str() {
+        "" => "host".to_owned(),
+        _ if like_a_terminal => format!("host-{name}"),
+        _ => name,
+    }
+}
+
+/// `name`, or `name-2`, `name-3`… if it is among `taken`, kept within
+/// the length a name may have.
+pub fn free_machine_name(name: &str, taken: &[String]) -> String {
+    let mut candidate = name.to_owned();
+    let mut number = 2;
+    while taken.contains(&candidate) {
+        let suffix = format!("-{number}");
+        let stem: String = name.chars().take(32 - suffix.len()).collect();
+        candidate = format!("{stem}{suffix}");
+        number += 1;
+    }
+    candidate
 }
 
 /// A name ssh can be given as a destination and that is safe to pass as
@@ -106,6 +125,11 @@ impl HostFolder {
 #[serde(rename_all = "camelCase", default)]
 pub struct HostFolders {
     pub folders: Vec<HostFolder>,
+    /// What tells this installation's terminals on a host from those of
+    /// another Tempest that logs in to the same account: it names the
+    /// herdr-core session used there. Made when the first host is added.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 fn file(paths: &Paths) -> PathBuf {
@@ -127,6 +151,15 @@ impl HostFolders {
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         write_atomic(&file(paths), text.as_bytes())
+    }
+
+    /// The herdr-core session this installation uses on hosts, making
+    /// the id it is named after if there is none yet.
+    pub fn remote_session(&mut self) -> String {
+        let id = self
+            .client_id
+            .get_or_insert_with(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_owned());
+        format!("tempest-{id}")
     }
 
     /// Add a folder, named after its last part. Returns its workspace
@@ -166,16 +199,24 @@ impl HostFolders {
 
 /// The shell line that starts a program on another machine as the user
 /// would start it there: through their login shell, so that its start-up
-/// files have set `PATH`. Programs installed under the home directory
-/// (`~/.local/bin`, a version manager) are not on the path a bare remote
-/// command gets.
+/// files have set `PATH` and whatever else they set. Programs installed
+/// under the home directory (`~/.local/bin`, a version manager) are not
+/// on the path a bare remote command gets.
+///
+/// The login shell may not be a POSIX one (fish reads quotes its own
+/// way), so it is given only a fixed line that every shell reads alike;
+/// the program and its arguments travel in a variable, and are read by
+/// `/bin/sh`, for which they are quoted.
 pub fn login_line(program: &str, arguments: &[String]) -> String {
     let command = std::iter::once(program)
         .chain(arguments.iter().map(String::as_str))
         .map(shell_quote)
         .collect::<Vec<_>>()
         .join(" ");
-    format!("exec \"${{SHELL:-/bin/sh}}\" -lc {}", shell_quote(&format!("exec {command}")))
+    let carried = shell_quote(&format!("unset TEMPEST_RUN; exec {command}"));
+    format!(
+        "TEMPEST_RUN={carried}; export TEMPEST_RUN; exec \"${{SHELL:-/bin/sh}}\" -l -c 'exec /bin/sh -c \"$TEMPEST_RUN\"'"
+    )
 }
 
 /// The program and arguments that start an agent on another machine:
@@ -348,8 +389,19 @@ mod tests {
     #[test]
     fn a_machine_is_named_after_where_it_is() {
         assert_eq!(machine_name_for("mini"), "mini");
-        assert_eq!(machine_name_for("me@Build.Example.com:2222"), "build.example.com");
-        assert_eq!(machine_name_for("me@10.0.0.7"), "10.0.0.7");
+        assert_eq!(machine_name_for("me@Build.Example.com:2222"), "build-example-com");
+        assert_eq!(machine_name_for("me@10.0.0.7"), "10-0-0-7");
+        // Never a terminal's address, never longer than a name may be.
+        assert_eq!(machine_name_for("t7"), "host-t7");
+        assert_eq!(machine_name_for("t12b"), "host-t12b");
+        assert_eq!(machine_name_for("tower"), "tower");
+        let long = machine_name_for("a-very-long-host-name.of.some.department.example.com");
+        assert!(long.len() <= 32 && !long.ends_with('-'), "{long}");
+        let taken = vec!["mini".to_owned(), "mini-2".to_owned(), long.clone()];
+        assert_eq!(free_machine_name("mini", &taken), "mini-3");
+        assert_eq!(free_machine_name("vps", &taken), "vps");
+        let second = free_machine_name(&long, &taken);
+        assert!(second.len() <= 32 && second.ends_with("-2"), "{second}");
         assert_eq!(machine_name_for("@@"), "host");
         assert!(host_path(&machine_name_for("we ird/host"), "/x").is_some());
     }
@@ -390,7 +442,6 @@ mod tests {
 
     #[test]
     fn an_agent_is_started_through_the_login_shell() {
-        assert!(login_line("claude", &[]).starts_with("exec \"${SHELL:-/bin/sh}\" -lc 'exec "));
         // Run by a real shell, the arguments arrive as they were given.
         let line = login_line(
             "printf",
@@ -403,6 +454,35 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&ran.stdout), "it's|two words|$HOME|");
+        // The variable that carried them is not left for the program.
+        let line = login_line("sh", &["-c".into(), "echo \"[${TEMPEST_RUN-unset}]\"".into()]);
+        let ran = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&line)
+            .env("SHELL", "/bin/sh")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "[unset]");
+        // A shell that reads quotes its own way is given nothing to misread:
+        // an argument ending in a backslash, which fish would take to
+        // escape the quote after it.
+        if let Some(fish) = ["/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish"]
+            .iter()
+            .find(|fish| std::path::Path::new(fish).exists())
+        {
+            let line = login_line("printf", &["%s|".into(), "ends\\".into(), "it's".into()]);
+            let ran = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&line)
+                .env("SHELL", fish)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&ran.stdout), "ends\\|it's|");
+        }
+        let folders = &mut HostFolders::default();
+        let session = folders.remote_session();
+        assert!(session.starts_with("tempest-") && session.len() == 20, "{session}");
+        assert_eq!(folders.remote_session(), session);
     }
 
     #[test]

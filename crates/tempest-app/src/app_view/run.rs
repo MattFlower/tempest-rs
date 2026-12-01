@@ -127,6 +127,10 @@ impl AppView {
         let Some(root) = self.selected.clone() else {
             return;
         };
+        // A folder on another machine has no build files here.
+        if tempest_core::hosts::is_host_path(&root) {
+            return;
+        }
         if !self.scripts_loading.insert(root.clone()) {
             return;
         }

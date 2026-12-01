@@ -33,62 +33,59 @@ fn question(daemons: &[PreviousDaemon]) -> (String, String) {
     };
     let detail = format!(
         "Running in the background: {listed}. This version keeps sessions in a different way and \
-         cannot show them. Agents can be resumed from Chat History after they are stopped; \
-         anything else they were doing is lost."
+         cannot show them. Stopped, their agents pick their conversations up again in the \
+         tabs that open next; anything else they were doing is lost. Left running, an agent \
+         tab that opens next resumes the same conversation beside the one still going."
     );
     (title, detail)
 }
 
 impl AppView {
-    /// Once, at launch: if the earlier Tempest's daemon still keeps
-    /// sessions, ask whether to stop them. Leaving them is safe; the
-    /// question comes back at the next launch while they run.
+    /// At launch, before any workspace is opened: the earlier Tempest's
+    /// daemon still keeps sessions, so ask whether to stop them, and open
+    /// the workspace only once that is answered. Leaving them is safe;
+    /// the question comes back at the next launch while they run.
     pub(super) fn offer_to_stop_previous_sessions(
         &mut self,
+        daemons: Vec<PreviousDaemon>,
+        then_select: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let paths = self.paths.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            let daemons = cx
-                .background_executor()
-                .spawn(async move { previous_sessions::find(&paths, WITHIN) })
-                .await;
-            if daemons.is_empty() {
-                return;
+        let (title, detail) = question(&daemons);
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Info,
+            &title,
+            Some(&detail),
+            &["Stop Them", "Leave Them Running"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let left = cx
+                    .background_executor()
+                    .spawn(async move {
+                        daemons
+                            .iter()
+                            .map(|daemon| match previous_sessions::stop(daemon, WITHIN) {
+                                Ok(remaining) => remaining as usize,
+                                Err(_) => daemon.sessions.len(),
+                            })
+                            .sum::<usize>()
+                    })
+                    .await;
+                if left > 0 {
+                    native::post_notification(
+                        "Tempest",
+                        &format!("{left} earlier sessions could not be stopped."),
+                    );
+                }
             }
-            let (title, detail) = question(&daemons);
-            let answer = cx.update(|window, cx| {
-                window.prompt(
-                    gpui_kit::PromptLevel::Info,
-                    &title,
-                    Some(&detail),
-                    &["Stop Them", "Leave Them Running"],
-                    cx,
-                )
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(path) = then_select {
+                    this.select_workspace(&path, window, cx);
+                }
             });
-            let Ok(answer) = answer else { return };
-            if answer.await != Ok(0) {
-                return;
-            }
-            let left = cx
-                .background_executor()
-                .spawn(async move {
-                    daemons
-                        .iter()
-                        .map(|daemon| match previous_sessions::stop(daemon, WITHIN) {
-                            Ok(remaining) => remaining as usize,
-                            Err(_) => daemon.sessions.len(),
-                        })
-                        .sum::<usize>()
-                })
-                .await;
-            if left > 0 {
-                native::post_notification(
-                    "Tempest",
-                    &format!("{left} earlier sessions could not be stopped."),
-                );
-            }
         })
         .detach();
     }

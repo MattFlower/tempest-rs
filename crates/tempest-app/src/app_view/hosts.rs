@@ -6,6 +6,7 @@
 //! offered for it.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -16,6 +17,7 @@ use gpui_kit::component::setting::{SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, Hsla, SharedString, WeakEntity, Window, div, px};
+use parking_lot::Mutex;
 use tempest_core::config::PathResolver;
 use tempest_core::hosts::{self, HostFolder};
 use tempest_core::pane::PaneTab;
@@ -51,7 +53,8 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
 ];
 
 /// The commands that need the workspace's files on this machine.
-const LOCAL_ONLY: [&str; 14] = [
+const LOCAL_ONLY: [&str; 15] = [
+    "session-panel.toggle",
     "open-repo-in-browser",
     "view-pr-in-browser",
     "palette.files",
@@ -138,24 +141,29 @@ impl AppView {
     /// Keep asking herdr-core which machines it has, and whether it has
     /// a line to each.
     pub(super) fn watch_machines(&mut self, cx: &mut Context<Self>) {
-        let Some(host) = self.host.clone() else {
-            return;
-        };
         cx.spawn(async move |this, cx| {
             loop {
-                let asked = host.clone();
-                let machines =
-                    cx.background_executor().spawn(async move { asked.client().machines() }).await;
-                let alive = this.update(cx, |this, cx| {
-                    if let Ok(machines) = machines
-                        && machines != this.machines
-                    {
-                        this.machines = machines;
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
+                // The connection of the moment: after herdr-core has been
+                // reconnected to, the one from before answers nothing.
+                let Ok(host) = this.update(cx, |this, _| this.host.clone()) else {
                     return;
+                };
+                if let Some(host) = host {
+                    let machines = cx
+                        .background_executor()
+                        .spawn(async move { host.client().machines() })
+                        .await;
+                    let alive = this.update(cx, |this, cx| {
+                        if let Ok(machines) = machines
+                            && machines != this.machines
+                        {
+                            this.machines = machines;
+                            cx.notify();
+                        }
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
                 }
                 cx.background_executor().timer(MACHINES_EVERY).await;
             }
@@ -182,11 +190,24 @@ impl AppView {
     }
 
     fn save_host_folders(&mut self, cx: &mut Context<Self>) {
+        // Each save writes the whole file, on another thread. They are
+        // numbered so that an earlier one, arriving late, does not put
+        // back what a later one took out.
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        static WRITTEN: Mutex<u64> = Mutex::new(0);
+        let number = ASKED.fetch_add(1, Ordering::SeqCst) + 1;
         let (folders, paths) = (self.host_folders.clone(), self.paths.clone());
         cx.background_executor()
             .spawn(async move {
-                if let Err(error) = folders.save(&paths) {
-                    eprintln!("tempest: could not save the folders on hosts: {error}");
+                let mut written = WRITTEN.lock();
+                if *written > number {
+                    return;
+                }
+                match folders.save(&paths) {
+                    Ok(()) => *written = number,
+                    Err(error) => {
+                        eprintln!("tempest: could not save the folders on hosts: {error}")
+                    }
                 }
             })
             .detach();
@@ -622,12 +643,22 @@ impl AppView {
         let Some(host) = self.host.clone() else {
             return self.fail_dialog("herdr-core is not running", cx);
         };
-        let taken: Vec<String> = self.machines.iter().map(|machine| machine.name.clone()).collect();
-        let mut name = hosts::machine_name_for(&target);
-        let mut suffix = 2;
-        while taken.contains(&name) {
-            name = format!("{}-{suffix}", hosts::machine_name_for(&target));
-            suffix += 1;
+        // A name no host has, nor any folder still kept for one that
+        // herdr-core has since forgotten: its folders must not come to
+        // mean another machine.
+        let taken: Vec<String> = self
+            .machines
+            .iter()
+            .map(|machine| machine.name.clone())
+            .chain(self.host_folders.folders.iter().map(|folder| folder.machine.clone()))
+            .collect();
+        let name = hosts::free_machine_name(&hosts::machine_name_for(&target), &taken);
+        // This installation's own session there, so that another Tempest
+        // logging in to the same account neither sees nor ends its terminals.
+        let had_id = self.host_folders.client_id.is_some();
+        let session = self.host_folders.remote_session();
+        if !had_id {
+            self.save_host_folders(cx);
         }
         if let Some(state) = &mut self.dialog {
             state.busy = true;
@@ -642,11 +673,11 @@ impl AppView {
                     if !install {
                         return host
                             .client()
-                            .add_machine(&dialled, Some(&name))
+                            .add_machine(&dialled, Some(&name), Some(&session))
                             .map(drop)
                             .map_err(|error| add_failure(&error, &dialled));
                     }
-                    install_and_add(&dialled, &name).map_err(|error| (error, false))
+                    install_and_add(&dialled, &name, &session).map_err(|error| (error, false))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match added {
@@ -773,6 +804,21 @@ impl AppView {
         let path = path.to_owned();
         if running == 0 {
             return self.forget_host_folder(&path, window, cx);
+        }
+        // Its terminals can be ended only while there is a line to the
+        // host: taken out now, they would run on there with no tab.
+        let machine = hosts::parse_host_path(&path).map(|(machine, _)| machine.to_owned());
+        let reachable = self
+            .machines
+            .iter()
+            .any(|known| Some(&known.name) == machine.as_ref() && known.is_connected());
+        if !reachable && self.machines.iter().any(|known| Some(&known.name) == machine.as_ref()) {
+            self.notice = Some(format!(
+                "{} is out of reach, so the terminals of this folder cannot be closed. Remove it once the host is connected.",
+                machine.unwrap_or_default()
+            ));
+            cx.notify();
+            return;
         }
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
@@ -1057,7 +1103,7 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
 
 /// Add a machine through the `hc` command line, which can copy itself
 /// there first: the API alone only reports that it is missing.
-fn install_and_add(target: &str, name: &str) -> Result<(), String> {
+fn install_and_add(target: &str, name: &str, session: &str) -> Result<(), String> {
     let hc = PathResolver::default()
         .resolve("hc", None)
         .map_err(|_| "herdr-core (hc) was not found on this machine".to_owned())?;
@@ -1069,6 +1115,8 @@ fn install_and_add(target: &str, name: &str) -> Result<(), String> {
         "--json".to_owned(),
         "--name".to_owned(),
         name.to_owned(),
+        "--session".to_owned(),
+        session.to_owned(),
         "--".to_owned(),
         target.to_owned(),
     ];
@@ -1157,6 +1205,32 @@ mod tests {
             assert_eq!(app.current_pane().unwrap().tabs.len(), 2);
         });
 
+        // Opened again, as at the next launch, while nothing is listed
+        // for the host (it may only be out of reach): each tab keeps its
+        // terminal's id, so that it finds its program rather than
+        // starting another.
+        view.update_in(cx, |app, window, cx| {
+            let ids = |app: &AppView| -> Vec<String> {
+                app.current_pane()
+                    .unwrap()
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| tab.terminal_id.clone())
+                    .collect()
+            };
+            let before = ids(app);
+            assert_eq!(before.len(), 2);
+            app.trees.remove(&path);
+            app.select_workspace(&path, window, cx);
+            assert_eq!(ids(app), before);
+            // The files sidebar and the search do not follow it there.
+            app.sidebar_mode = super::super::SidebarMode::Files;
+            app.select_workspace(&scratch.workspace, window, cx);
+            app.select_workspace(&path, window, cx);
+            assert!(app.sidebar_mode == super::super::SidebarMode::Workspaces);
+            assert!(!app.file_trees.contains_key(&path));
+        });
+
         // Taken out of the sidebar (its tabs were never started, so the
         // question about them is answered in the test).
         view.update_in(cx, |app, window, cx| app.remove_host_folder(&path, window, cx));
@@ -1174,6 +1248,38 @@ mod tests {
             &scratch.config,
         ));
         assert!(kept.folders.is_empty());
+    }
+
+    #[test]
+    fn a_terminal_on_a_host_belongs_to_a_folder_there_and_names_no_files_here() {
+        use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKSPACE};
+        let terminal = |address: &str, workspace: &str| -> tempest_hc::HcTerminal {
+            serde_json::from_value(serde_json::json!({
+                "address": address,
+                "state": "live",
+                "labels": {
+                    LABEL_TERMINAL: "id-1",
+                    LABEL_WORKSPACE: workspace,
+                    LABEL_KIND: "pi",
+                    "tempest.transcript": "/etc/passwd",
+                },
+            }))
+            .unwrap()
+        };
+        let read = |address: &str, workspace: &str| {
+            let app_terminals = vec![terminal(address, workspace)];
+            super::super::agents::hosted_of(&app_terminals)
+        };
+        // Here, its labels are its own.
+        let here = read("t7", "/Users/me/app");
+        assert_eq!(here["id-1"].session.as_deref(), Some("/etc/passwd"));
+        // There, it is taken for a folder on its own machine only, and
+        // what it says of a transcript is not a file to read here.
+        let there = read("box/t7", "ssh://box/srv/app");
+        assert_eq!(there["id-1"].workspace, "ssh://box/srv/app");
+        assert_eq!(there["id-1"].session, None);
+        assert!(read("box/t7", "/Users/me/app").is_empty());
+        assert!(read("box/t7", "ssh://other/srv/app").is_empty());
     }
 
     #[test]

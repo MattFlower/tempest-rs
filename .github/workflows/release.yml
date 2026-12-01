@@ -26,6 +26,17 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      - name: The tag is the version being built
+        if: startsWith(github.ref, 'refs/tags/v')
+        # The bundle takes its version from Cargo.toml; the release and the
+        # cask take theirs from the tag. They must be the same.
+        run: |
+          BUILT=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$BUILT" != "$GITHUB_REF_NAME" ]; then
+            echo "ERROR: the tag is $GITHUB_REF_NAME but Cargo.toml says $BUILT" >&2
+            exit 1
+          fi
+
       - name: Import code signing certificate
         env:
           P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12 }}

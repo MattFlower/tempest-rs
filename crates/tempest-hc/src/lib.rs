@@ -414,10 +414,11 @@ pub fn session_name() -> String {
     // The directory as it really is: the same place written two ways
     // (a `.` in it, a link to it) is the same set of terminals.
     let config_dir = var("TEMPEST_CONFIG_DIR").map(|dir| real_path(&dir));
-    let home = var("HOME").map(|home| {
-        std::fs::canonicalize(&home).map_or(home, |real| real.to_string_lossy().into_owned())
+    // The usual directory as it really is too: it may itself be a link.
+    let usual = var("HOME").map(|home| {
+        real_path(&format!("{}/.config/{}", home.trim_end_matches('/'), default_session()))
     });
-    session_for(var("TEMPEST_HC_SESSION"), config_dir, home)
+    session_for(var("TEMPEST_HC_SESSION"), config_dir, usual)
 }
 
 /// A directory's path as it really is, whether or not the directory has
@@ -449,14 +450,13 @@ fn real_path(dir: &str) -> String {
 
 /// Two data directories are two sets of terminals: were they to share a
 /// session, stopping the sessions of one would end the other's.
-fn session_for(named: Option<String>, config_dir: Option<String>, home: Option<String>) -> String {
+fn session_for(named: Option<String>, config_dir: Option<String>, usual: Option<String>) -> String {
     if let Some(named) = named {
         return named;
     }
-    let usual =
-        home.map(|home| format!("{}/.config/{}", home.trim_end_matches('/'), default_session()));
+    let usual = usual.as_deref().map(|usual| usual.trim_end_matches('/'));
     match config_dir {
-        Some(dir) if Some(dir.trim_end_matches('/')) != usual.as_deref() => {
+        Some(dir) if Some(dir.trim_end_matches('/')) != usual => {
             // FNV-1a: the name only has to be the same every time.
             let hash =
                 dir.trim_end_matches('/').bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -747,6 +747,22 @@ impl HcClient {
         Ok(terminals.into_iter().filter_map(|terminal| Self::terminal(terminal).ok()).collect())
     }
 
+    /// Every terminal carrying all of `labels`, finished ones too, and
+    /// the machines as they were in that same answer. A machine the
+    /// answer does not show as connected had its terminals left out, so
+    /// their absence says nothing.
+    pub fn list_with_machines(
+        &self,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<(Vec<HcTerminal>, Vec<Machine>), HcError> {
+        let result = self.call("terminal.list", json!({ "labels": labels, "all": true }))?;
+        let of = |key: &str| result.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok((
+            of("terminals").into_iter().filter_map(|value| Self::terminal(value).ok()).collect(),
+            of("machines").into_iter().filter_map(|value| Self::machine(value).ok()).collect(),
+        ))
+    }
+
     fn machine(value: Value) -> Result<Machine, HcError> {
         serde_json::from_value(value).map_err(|error| HcError::Refused {
             kind: "unreadable".into(),
@@ -768,10 +784,19 @@ impl HcClient {
     /// there. Refused with kind `hc_missing` or `incompatible` when it has
     /// no hc, or one too old; `unreachable` when ssh could not get there.
     /// Slow: it is a login to another machine.
-    pub fn add_machine(&self, target: &str, name: Option<&str>) -> Result<Machine, HcError> {
+    pub fn add_machine(
+        &self,
+        target: &str,
+        name: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<Machine, HcError> {
         let mut request = json!({ "target": target });
         if let Some(name) = name {
             request["name"] = Value::from(name);
+        }
+        // The hc session to use there, rather than that account's default.
+        if let Some(session) = session {
+            request["session"] = Value::from(session);
         }
         Self::machine(self.call_within("machine.add", request, MACHINE_TIMEOUT)?)
     }
@@ -897,13 +922,17 @@ mod tests {
     #[test]
     fn a_data_directory_of_its_own_has_terminals_of_its_own() {
         let text = |value: &str| Some(value.to_owned());
-        assert_eq!(session_for(text("named"), text("/x"), text("/Users/me")), "named");
-        assert_eq!(session_for(None, None, text("/Users/me")), default_session());
+        let home = "/Users/me/.config/usual";
+        assert_eq!(session_for(text("named"), text("/x"), text(home)), "named");
+        assert_eq!(session_for(None, None, text(home)), default_session());
         let usual = format!("/Users/me/.config/{}/", default_session());
-        assert_eq!(session_for(None, text(&usual), text("/Users/me")), default_session());
-        let one = session_for(None, text("/tmp/one"), text("/Users/me"));
+        assert_eq!(
+            session_for(None, text(&usual), text(usual.trim_end_matches('/'))),
+            default_session()
+        );
+        let one = session_for(None, text("/tmp/one"), text(home));
         assert_eq!(one, session_for(None, text("/tmp/one/"), None));
-        assert_ne!(one, session_for(None, text("/tmp/two"), text("/Users/me")));
+        assert_ne!(one, session_for(None, text("/tmp/two"), text(home)));
         assert!(one.starts_with("tempest3-") && one.len() == 17, "{one}");
     }
 

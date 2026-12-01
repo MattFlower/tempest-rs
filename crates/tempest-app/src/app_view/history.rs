@@ -142,7 +142,8 @@ impl AppView {
     /// Make the Session panel when it is first shown, and keep it on the
     /// agent in front.
     pub(super) fn sync_session_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.session_panel_visible {
+        // Not for a folder on a host: what the panel reads is on this machine.
+        if !self.session_panel_visible || self.selected_host().is_some() {
             return;
         }
         self.refresh_pr_detail(cx);

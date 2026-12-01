@@ -88,7 +88,9 @@ impl AppView {
 
     /// The query or its options changed: search again once typing pauses.
     fn find_changed(&mut self, cx: &mut Context<Self>) {
-        let workspace = self.selected.clone();
+        // Never a folder on another machine: there is nothing here to search.
+        let workspace =
+            self.selected.clone().filter(|path| !tempest_core::hosts::is_host_path(path));
         let Some(panel) = &mut self.find else {
             return;
         };

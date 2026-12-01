@@ -52,6 +52,10 @@ impl AppView {
         let Some(root) = self.selected.clone() else {
             return;
         };
+        // A folder on another machine is not a directory here.
+        if tempest_core::hosts::is_host_path(&root) {
+            return;
+        }
         if !self.file_trees.contains_key(&root) {
             let (changed, mut heard) = futures::channel::mpsc::unbounded::<PathBuf>();
             let watcher = TreeWatcher::new(Path::new(&root), move |dir| {

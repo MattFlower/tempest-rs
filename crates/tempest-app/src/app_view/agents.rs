@@ -2,7 +2,7 @@
 //! activity dots, which follow the status each agent's hooks report to
 //! herdr-core.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use std::time::Duration;
 
@@ -105,14 +105,32 @@ pub(super) struct Hosted {
     pub session: Option<String>,
 }
 
+/// The terminals of a listing that are Tempest's, by their tab's terminal id.
+pub(super) fn hosted_of(terminals: &[HcTerminal]) -> HashMap<String, Hosted> {
+    terminals.iter().filter_map(Hosted::from_terminal).collect()
+}
+
 impl Hosted {
     fn from_terminal(terminal: &HcTerminal) -> Option<(String, Hosted)> {
         let label = |key: &str| terminal.labels.get(key).cloned();
         let kind = label(LABEL_KIND).unwrap_or_default();
+        let workspace = label(LABEL_WORKSPACE).unwrap_or_default();
+        // A terminal on another machine carries labels that machine can
+        // set. It belongs to a folder on that same machine or to nothing,
+        // and what it says of sessions and transcripts names files there,
+        // not here.
+        let remote = tempest_term::hosted::is_remote(&terminal.address);
+        if remote {
+            let machine = terminal.address.split('/').next().unwrap_or_default();
+            let of = tempest_core::hosts::parse_host_path(&workspace).map(|(machine, _)| machine);
+            if of != Some(machine) {
+                return None;
+            }
+        }
         let hosted = Hosted {
             address: terminal.address.clone(),
-            workspace: label(LABEL_WORKSPACE).unwrap_or_default(),
-            session: label(session_label(&kind)),
+            workspace,
+            session: if remote { None } else { label(session_label(&kind)) },
             kind,
             state: terminal.reported_state().map(str::to_owned),
             labelled_at: terminal.labelled_state().map_or(0, |(at, _)| at),
@@ -141,7 +159,7 @@ impl AppView {
         terminals: Vec<HcTerminal>,
         cx: &mut Context<Self>,
     ) {
-        self.hosted = terminals.iter().filter_map(Hosted::from_terminal).collect();
+        self.hosted = hosted_of(&terminals);
         self.hosted_addresses =
             self.hosted.iter().map(|(id, hosted)| (hosted.address.clone(), id.clone())).collect();
         // A session that started while the app was away.
@@ -210,12 +228,18 @@ impl AppView {
                     }
                     hosted.state = Some(state.to_owned());
                 }
-                let session =
-                    event.data["labels"][session_label(&hosted.kind)].as_str().map(str::to_owned);
+                // From another machine, neither a session nor a page is
+                // taken: both name files, and the files would be read here.
+                let here = !tempest_term::hosted::is_remote(&hosted.address);
+                let session = event.data["labels"][session_label(&hosted.kind)]
+                    .as_str()
+                    .filter(|_| here)
+                    .map(str::to_owned);
                 hosted.session = session.clone().or(hosted.session.take());
                 // A page its agent wants shown, named after a counter and a colon.
                 let page = event.data["labels"][labels::SHOW]
                     .as_str()
+                    .filter(|_| here)
                     .and_then(|value| value.split_once(':'))
                     .map(|(_, file)| {
                         (
@@ -519,6 +543,15 @@ impl AppView {
                 .background_executor()
                 .spawn(async move { host.hosted().unwrap_or_default() })
                 .await;
+            // Stopping is for what runs on this machine. What runs on a
+            // host stays, whatever the setting: it is ended by closing its
+            // tab, and an agent there does not say whether it is busy.
+            let hosted: BTreeMap<String, HcTerminal> = hosted
+                .into_iter()
+                .filter(|(_, terminal)| {
+                    !stopping || !tempest_term::hosted::is_remote(&terminal.address)
+                })
+                .collect();
             let is_agent = |terminal: &HcTerminal| {
                 matches!(
                     terminal.labels.get(LABEL_KIND).map(String::as_str),

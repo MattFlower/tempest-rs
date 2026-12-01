@@ -24,13 +24,24 @@ them, in `hosts.json` beside the settings.
 Its path is `ssh://<machine>/<absolute path there>` wherever a workspace
 path is used: the pane trees, saved session state, terminal labels. The
 machine part is herdr-core's name for the machine, which Tempest chooses
-when it adds one (`machine_name_for`) and never renames.
+when it adds one (`machine_name_for`: a-z, 0-9, `-`, `_`, at most 32, never
+shaped like a terminal's address) and never renames. The name is also kept
+free of any machine that folders are still kept for, so that old folders
+never come to mean a new machine.
+
+On the host Tempest uses an hc session of its own, `tempest-<client id>`
+(`HostFolders::remote_session`; the id is made once and kept in
+`hosts.json`). Another Tempest logging in to the same account has another,
+so neither sees nor ends the other's terminals.
 
 Host workspaces are not in `AppView::workspaces` and have no repository.
 Code that looks a workspace up there finds nothing, which is what keeps
 local-only features away from them; `refused_on_host` turns the commands
 that would otherwise act on the path (`LOCAL_ONLY`) into a notice. If you
-add a command that reads the workspace's files, add it to that list.
+add a command that reads the workspace's files, add it to that list. The
+things that follow the selection by themselves are guarded where they
+start: `show_files`, `refresh_scripts`, `find_changed`, the Session panel
+(`select_workspace` also leaves the Files sidebar and closes Find).
 
 `SessionStateStore::load` drops saved workspaces whose directory is gone; a
 host path is exempt, and goes when the folder is removed
@@ -45,9 +56,33 @@ host path is exempt, and goes when the folder is removed
   Nothing else of this machine is: no hooks, no MCP server, no keys, no
   `TEMPEST_*` variables. Those are files and secrets here, and
   `tempest-hook` and `tempest` are not on the host.
+- The login shell may be fish, which reads quotes its own way. So it is
+  given a fixed line (`exec /bin/sh -c "$TEMPEST_RUN"`) and the command
+  travels in that variable, quoted for `/bin/sh`, which unsets it again
+  (`hosts::login_line`, tested against fish when it is installed).
 - So an agent on a host reports no status (no activity dots, no Attention
   entry) and its session id is not known; "Continue" resumes its last
   conversation in the folder.
+
+## What comes back from a host is not trusted with this machine
+
+herdr-core forwards a remote terminal's labels, and the remote machine can
+set them. `Hosted::from_terminal` takes a remote terminal only for a folder
+on its own machine (the machine in its address), and neither a session id,
+a transcript path nor a page to show (`SHOW`) is taken from one: each
+names a file, and the file would be read here.
+
+## Quitting, closing, removing
+
+- "Stop sessions on quit" stops what runs on this machine. What runs on a
+  host is never stopped by a quit (`SessionHost::close_all` skips remote
+  addresses, and the busy question does not count them).
+- Closing a tab ends its program, if the host is in reach. If it is not,
+  the program runs on, and is given a tab again the next time the folder
+  is opened with the host connected (`adopt_running_terminals`).
+- A folder with open terminals cannot be removed while its host is out of
+  reach, for the same reason. Removing a host leaves what runs there
+  running, by design; adding it again shows it again.
 
 ## Losing the line
 
@@ -57,7 +92,12 @@ Found by experiment with hc 0.1.22, and pinned by tests in
 - While a machine is `unreachable`, its terminals are **not listed** and no
   event says they were removed. Absence from the list does not mean a
   program ended. This is why `connect_terminal` waits for the machine
-  first: looking at once would find nothing and start the program again.
+  first, and then believes "not there" only from a `terminal.list` answer
+  that itself shows the machine connected (`list_with_machines`): looking
+  at once, or after the line dropped again, would find nothing and start
+  the program a second time. For the same reason a restored tab of a host
+  folder always keeps its terminal id (`select_workspace`), where a local
+  tab whose terminal is not listed gets a new one.
 - `terminal.run` and `machine.exec` are refused with kind `unavailable`.
 - An attach stream that was open stays open and carries on when the line
   is back. Nothing has to reattach.

@@ -100,6 +100,11 @@ impl AttachSink for Sink {
     }
 }
 
+/// Whether a terminal's address (`machine/t7`) is on another machine.
+pub fn is_remote(address: &str) -> bool {
+    address.contains('/')
+}
+
 /// What a terminal says while the machine it belongs to is out of reach.
 pub fn waiting_line(machine: &tempest_hc::Machine) -> String {
     match (machine.state.as_str(), machine.why.as_deref()) {
@@ -202,17 +207,34 @@ impl SessionHost {
         backend: &HcBackend,
         feeder: &Feeder,
     ) -> Result<(), HcError> {
-        if let Some(machine) = &spec.machine {
-            // Until the machine answers, nothing is known about what runs
-            // there: starting the program now could start it twice.
-            if !self.await_machine(machine, backend, feeder)? {
-                return Ok(());
-            }
-        }
-        let existing = self.find(&spec.terminal_id)?;
+        let existing = match &spec.machine {
+            None => self.find(&spec.terminal_id)?,
+            Some(machine) => loop {
+                // Until the machine answers, nothing is known about what
+                // runs there: starting the program now could start it twice.
+                if !self.await_machine(machine, backend, feeder)? {
+                    return Ok(());
+                }
+                // And the answer that says the terminal is not there must
+                // itself show the machine connected: one that dropped, or
+                // was slow, between the two questions is left out of it.
+                let labels =
+                    BTreeMap::from([(LABEL_TERMINAL.to_owned(), spec.terminal_id.clone())]);
+                let (mut found, machines) = self.client.list_with_machines(&labels)?;
+                if machines.iter().any(|known| known.name == *machine && known.is_connected()) {
+                    found.sort_by_key(|terminal| !terminal.is_live());
+                    break found.into_iter().next();
+                }
+            },
+        };
         let terminal = match existing {
             Some(terminal) => terminal,
             None => {
+                // The tab was hidden or closed while this was under way:
+                // nothing is started for a view that is gone.
+                if backend.0.lock().released {
+                    return Ok(());
+                }
                 let mut labels = spec.labels.clone();
                 labels.extend(Self::ours());
                 labels.insert(LABEL_TERMINAL.to_owned(), spec.terminal_id.clone());
@@ -335,13 +357,17 @@ impl SessionHost {
         Ok(purged)
     }
 
-    /// End every terminal of Tempest's. Returns how many there were.
+    /// End every terminal of Tempest's on this machine. Returns how many
+    /// there were. Those on other machines are left: they are there to
+    /// keep running, and are ended one by one, by closing their tabs.
     pub fn close_all(&self) -> Result<usize, HcError> {
         let hosted = self.hosted()?;
-        for terminal in hosted.values() {
+        let here: Vec<&HcTerminal> =
+            hosted.values().filter(|terminal| !is_remote(&terminal.address)).collect();
+        for terminal in &here {
             self.end(terminal)?;
         }
-        Ok(hosted.len())
+        Ok(here.len())
     }
 }
 

@@ -1433,6 +1433,47 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     #[gpui_kit::test]
+    fn files_opened_lately_are_offered_once_closed(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let notes = format!("{}/notes.txt", scratch.workspace);
+        std::fs::write(scratch.repo.join("other.txt"), "other\n").unwrap();
+        let other = format!("{}/other.txt", scratch.workspace);
+        for file in [&notes, &other] {
+            view.update_in(cx, |app, window, cx| app.open_file(file, None, None, window, cx));
+            cx.run_until_parked();
+        }
+        let offered = |cx: &mut gpui_kit::VisualTestContext| {
+            view.update_in(cx, |app, window, cx| {
+                app.run_command("palette.recent-files", window, cx)
+            });
+            let listed = view.read_with(cx, |app, _| {
+                app.palette.as_ref().unwrap().files.as_ref().unwrap().files.to_vec()
+            });
+            view.update_in(cx, |app, window, cx| app.run_command("palette.toggle", window, cx));
+            listed
+        };
+        // Both are open, so neither is offered.
+        assert!(offered(cx).is_empty());
+
+        // Close the first; it is offered, and Enter opens it again.
+        let (pane, tab) = view.read_with(cx, |app, _| {
+            let pane = app.current_pane().unwrap();
+            let tab = pane.tabs.iter().find(|tab| tab.editor_file_path.as_deref() == Some(&notes));
+            (pane.id.clone(), tab.unwrap().id.clone())
+        });
+        view.update_in(cx, |app, window, cx| app.close_tab_now(&pane, &tab, window, cx));
+        cx.run_until_parked();
+        assert_eq!(offered(cx), std::slice::from_ref(&notes));
+        view.update_in(cx, |app, window, cx| app.run_command("palette.recent-files", window, cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            let tab = app.current_pane().and_then(|pane| pane.selected_tab()).unwrap();
+            assert_eq!(tab.editor_file_path.as_deref(), Some(notes.as_str()));
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_row_of_the_palette_can_be_clicked(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
         view.update_in(cx, |app, window, cx| app.run_command("palette.toggle", window, cx));

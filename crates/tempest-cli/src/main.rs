@@ -42,6 +42,18 @@ fn hook_binary() -> Option<PathBuf> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Run by an agent, this inherits the keys Tempest gave that agent. They
+    // are the agent's alone: what this starts (a prepare script, git, jj)
+    // must not see them. An agent launched from here is given its own,
+    // from the Keychain.
+    let config = tempest_core::config::AppConfig::load(&Paths::from_env());
+    let given =
+        [&config.pi_env_var_names, &config.codex_env_var_names, &config.antigravity_env_var_names];
+    for name in given.into_iter().flatten().flatten() {
+        // SAFETY: nothing else is running yet; this is the first thing
+        // the program does, before any thread is started.
+        unsafe { std::env::remove_var(name) };
+    }
     let cwd =
         std::env::current_dir().map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default();
     let mut connect = || {

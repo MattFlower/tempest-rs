@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use gpui_kit::component::input::{
-    CompletionProvider, DefinitionProvider, HoverProvider, Rope, RopeExt,
+    CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, Rope,
+    RopeExt,
 };
 use gpui_kit::{App, Task, Window};
 use lsp_types::{CompletionContext, CompletionResponse, Hover, Location, LocationLink};
@@ -207,6 +208,192 @@ impl DocumentSync {
                 None => Ok(Value::Null),
                 Some(answer) => answer.map_err(|error| anyhow!("{method}: {error}")),
             }
+        })
+    }
+}
+
+impl DocumentSync {
+    /// Ask the server something that is not about one position, on a
+    /// background thread. Nothing comes back where there is no server.
+    fn ask(&self, method: &'static str, params: Value, cx: &mut App) -> Task<Result<Value>> {
+        let (registry, workspace, language) =
+            (self.registry.clone(), self.workspace_path.clone(), self.language_id.clone());
+        cx.background_executor().spawn(async move {
+            match registry.request(&workspace, &language, method, params, REQUEST_TIMEOUT) {
+                None => Ok(Value::Null),
+                Some(answer) => answer.map_err(|error| anyhow!("{method}: {error}")),
+            }
+        })
+    }
+}
+
+/// Where a byte of the text is, as a server counts: lines from 0, and
+/// columns in UTF-16 units.
+pub fn position_at(text: &str, offset: usize) -> lsp_types::Position {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &text[..offset];
+    let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+    lsp_types::Position::new(
+        before.matches('\n').count() as u32,
+        before[line_start..].encode_utf16().count() as u32,
+    )
+}
+
+/// The byte a server's position names. One past a line's end is its end;
+/// a line past the text's is the text's end.
+pub fn offset_of(text: &str, position: lsp_types::Position) -> usize {
+    let mut line_start = 0;
+    for _ in 0..position.line {
+        match text[line_start..].find('\n') {
+            Some(newline) => line_start += newline + 1,
+            None => return text.len(),
+        }
+    }
+    let line = text[line_start..].split('\n').next().unwrap_or_default();
+    let mut units = 0;
+    for (at, c) in line.char_indices() {
+        if units >= position.character {
+            return line_start + at;
+        }
+        units += c.len_utf16() as u32;
+    }
+    line_start + line.len()
+}
+
+/// The text with a server's edits made to it. They name places in the
+/// text as it was, so they are made from the last to the first; one that
+/// overlaps another already made is left out.
+pub fn with_edits(text: &str, edits: &[lsp_types::TextEdit]) -> String {
+    let mut places: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|edit| {
+            let (start, end) = (offset_of(text, edit.range.start), offset_of(text, edit.range.end));
+            (start.min(end), start.max(end), edit.new_text.as_str())
+        })
+        .collect();
+    places.sort_by_key(|(start, end, _)| std::cmp::Reverse((*start, *end)));
+    let mut result = text.to_owned();
+    let mut limit = text.len();
+    for (start, end, new_text) in places {
+        if end > limit {
+            continue;
+        }
+        result.replace_range(start..end, new_text);
+        limit = start;
+    }
+    result
+}
+
+/// The edits a workspace edit makes to one document.
+fn edits_for(edit: &lsp_types::WorkspaceEdit, uri: &str) -> Vec<lsp_types::TextEdit> {
+    let mut found = Vec::new();
+    for (target, edits) in edit.changes.iter().flatten() {
+        if target.as_str() == uri {
+            found.extend(edits.iter().cloned());
+        }
+    }
+    let documents = match &edit.document_changes {
+        Some(lsp_types::DocumentChanges::Edits(edits)) => edits.iter().collect(),
+        Some(lsp_types::DocumentChanges::Operations(operations)) => operations
+            .iter()
+            .filter_map(|operation| match operation {
+                lsp_types::DocumentChangeOperation::Edit(edit) => Some(edit),
+                lsp_types::DocumentChangeOperation::Op(_) => None,
+            })
+            .collect::<Vec<_>>(),
+        None => Vec::new(),
+    };
+    for document in documents.into_iter().filter(|d| d.text_document.uri.as_str() == uri) {
+        found.extend(document.edits.iter().map(|edit| match edit {
+            lsp_types::OneOf::Left(edit) => edit.clone(),
+            lsp_types::OneOf::Right(annotated) => annotated.text_edit.clone(),
+        }));
+    }
+    found
+}
+
+/// The code actions among a server's answer. A bare command (a name and
+/// arguments, for the server to run) is left out: only an action that
+/// says what to change, or can be asked to, is offered.
+pub fn code_actions_in(answer: Value) -> Vec<lsp_types::CodeAction> {
+    let Value::Array(items) = answer else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter(|item| !item["command"].is_string())
+        .filter_map(|item| serde_json::from_value::<lsp_types::CodeAction>(item).ok())
+        .filter(|action| action.disabled.is_none())
+        .filter(|action| action.edit.is_some() || action.data.is_some())
+        .collect()
+}
+
+impl CodeActionProvider for Provider {
+    fn id(&self) -> gpui_kit::SharedString {
+        "tempest-lsp".into()
+    }
+
+    fn code_actions(
+        &self,
+        state: gpui_kit::Entity<EditorState>,
+        range: std::ops::Range<usize>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<lsp_types::CodeAction>>> {
+        let text = state.read(cx).text().to_string();
+        // The answer must be about the text as it is now.
+        if self.0.stale.get() {
+            self.0.flush(&text);
+        }
+        let params = json!({
+            "textDocument": { "uri": self.0.uri },
+            "range": {
+                "start": position_at(&text, range.start),
+                "end": position_at(&text, range.end),
+            },
+            "context": { "diagnostics": [], "triggerKind": 1 },
+        });
+        let answer = self.0.ask("textDocument/codeAction", params, cx);
+        cx.background_executor().spawn(async move { Ok(code_actions_in(answer.await?)) })
+    }
+
+    fn perform_code_action(
+        &self,
+        state: gpui_kit::Entity<EditorState>,
+        action: lsp_types::CodeAction,
+        _push_to_history: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        // An action may come without its edit, to be asked for when chosen.
+        let resolved = (action.edit.is_none() && action.data.is_some()).then(|| {
+            let whole = serde_json::to_value(&action).unwrap_or(Value::Null);
+            self.0.ask("codeAction/resolve", whole, cx)
+        });
+        let own = self.0.uri.clone();
+        window.spawn(cx, async move |cx| {
+            let action = match resolved {
+                Some(answer) => serde_json::from_value(answer.await?).unwrap_or(action),
+                None => action,
+            };
+            let Some(edit) = action.edit else {
+                return Ok(());
+            };
+            // Only this document: an edit to another file is not made.
+            let edits = edits_for(&edit, &own);
+            state.update_in(cx, |state, window, cx| {
+                let text = state.text().to_string();
+                let changed = with_edits(&text, &edits);
+                if changed != text {
+                    let cursor = state.cursor_position();
+                    state.set_value(changed, window, cx);
+                    state.set_cursor_position(cursor, window, cx);
+                }
+            })?;
+            Ok(())
         })
     }
 }
@@ -423,6 +610,42 @@ mod tests {
             Some("/plain/%zz"),
             "a stray % is kept"
         );
+    }
+
+    #[test]
+    fn a_servers_edits_are_made_to_the_text() {
+        let text = "let 😀 = 1;\nsecond line\n";
+        let at = |line, character| lsp_types::Position::new(line, character);
+        // Bytes to positions and back, across a character of two units.
+        let one = text.find('1').unwrap();
+        assert_eq!(position_at(text, one), at(0, 9));
+        assert_eq!(offset_of(text, at(0, 9)), one);
+        assert_eq!(offset_of(text, at(0, 99)), text.find('\n').unwrap());
+        assert_eq!(offset_of(text, at(9, 0)), text.len());
+        let edit = |from, to, new: &str| lsp_types::TextEdit {
+            range: lsp_types::Range::new(from, to),
+            new_text: new.to_owned(),
+        };
+        // Given in any order, made from the end, each where it was meant.
+        let edits = [edit(at(0, 9), at(0, 10), "2"), edit(at(1, 0), at(1, 6), "third")];
+        assert_eq!(with_edits(text, &edits), "let 😀 = 2;\nthird line\n");
+        // One that overlaps another is left out, not made on top of it.
+        let clash = [edit(at(1, 0), at(1, 6), "A"), edit(at(1, 3), at(1, 8), "B")];
+        assert_eq!(with_edits(text, &clash), "let 😀 = 1;\nsecBine\n");
+    }
+
+    #[test]
+    fn only_actions_that_say_what_to_change_are_offered() {
+        let actions = code_actions_in(json!([
+            { "title": "Run the thing", "command": "thing.run", "arguments": [] },
+            { "title": "Import it", "kind": "quickfix", "edit": { "changes": {} } },
+            { "title": "Later", "data": { "id": 1 } },
+            { "title": "Cannot", "edit": { "changes": {} }, "disabled": { "reason": "no" } },
+            { "title": "Nothing to it" },
+        ]));
+        let titles: Vec<&str> = actions.iter().map(|action| action.title.as_str()).collect();
+        assert_eq!(titles, ["Import it", "Later"]);
+        assert!(code_actions_in(Value::Null).is_empty());
     }
 
     #[test]

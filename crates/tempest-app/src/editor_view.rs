@@ -314,6 +314,8 @@ impl EditorView {
             state.update(cx, |state, _| {
                 let lsp = state.lsp_mut();
                 lsp.hover_provider = Some(provider.clone());
+                // ⌘. offers what the server can change at the cursor.
+                lsp.code_action_providers = vec![provider.clone()];
                 lsp.definition_provider = Some(provider.clone());
                 lsp.completion_provider = Some(provider);
                 // A definition in another file opens that file; one in this

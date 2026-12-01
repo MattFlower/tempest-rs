@@ -185,6 +185,8 @@ pub struct GitView {
     left_width: f32,
     width_drag: Option<gpui_kit::Pixels>,
     status_request: u64,
+    /// The menu of a changed file: where, which file, and whether staged.
+    file_menu: Option<(gpui_kit::Point<gpui_kit::Pixels>, String, bool)>,
     ai: AiContext,
 }
 
@@ -248,6 +250,7 @@ impl GitView {
             left_width: LEFT_WIDTH,
             width_drag: None,
             status_request: 0,
+            file_menu: None,
             ai: AiContext::new(history),
         };
         // Development aids, for screenshots: TEMPEST_VCS_SELECT=path chooses
@@ -494,6 +497,74 @@ impl GitView {
         );
     }
 
+    /// The menu of a changed file, where it was right-clicked.
+    fn render_file_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (position, path, staged) = self.file_menu.clone()?;
+        let item = |id: &'static str, label: &'static str, danger: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1p5()
+                .text_size(px(12.))
+                .cursor_pointer()
+                .when(danger, |item| item.text_color(theme::red()))
+                .hover(|style| style.bg(theme::surface1()))
+                .child(label)
+        };
+        let (open, toggle, copy, revert) = (path.clone(), path.clone(), path.clone(), path);
+        let list = div()
+            .min_w(px(180.))
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme::surface1())
+            .bg(theme::surface0())
+            .shadow_xl()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.file_menu = None;
+                cx.notify();
+            }))
+            .child(item("git-menu-open", "Open File", false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.file_menu = None;
+                    let full = this.workspace.join(&open);
+                    cx.emit(GitViewEvent::OpenFile(full.to_string_lossy().into_owned()));
+                    cx.notify();
+                },
+            )))
+            .child(
+                item("git-menu-stage", if staged { "Unstage" } else { "Stage" }, false).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.file_menu = None;
+                        this.toggle_staged(toggle.clone(), staged, cx);
+                    }),
+                ),
+            )
+            .child(item("git-menu-copy", "Copy Path", false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.file_menu = None;
+                    let full = this.workspace.join(&copy);
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                        full.to_string_lossy().into_owned(),
+                    ));
+                    cx.notify();
+                },
+            )))
+            .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
+            .child(item("git-menu-revert", "Revert…", true).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.file_menu = None;
+                    this.confirm_revert(revert.clone(), window, cx);
+                },
+            )));
+        Some(
+            gpui_kit::deferred(gpui_kit::anchored().position(position).child(list))
+                .with_priority(2)
+                .into_any_element(),
+        )
+    }
+
     fn confirm_revert(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -735,8 +806,9 @@ impl GitView {
                         }))
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, _, window, cx| {
-                                this.confirm_revert(revert.clone(), window, cx)
+                            cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                                this.file_menu = Some((event.position, revert.clone(), staged));
+                                cx.notify();
                             }),
                         )
                         .child(
@@ -1267,6 +1339,7 @@ impl Render for GitView {
                 ),
             )
             .children(self.render_picker(cx))
+            .children(self.render_file_menu(cx))
             .children(self.toast.clone().map(|(text, is_error)| {
                 div()
                     .id("git-toast")

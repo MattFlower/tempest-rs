@@ -160,7 +160,7 @@ impl AppView {
             let _ = this.update_in(cx, |this, window, cx| match opened {
                 Ok(pr_url) => {
                     this.close_dialog(window, cx);
-                    cx.open_url(&pr_url);
+                    this.open_in_browser_tab(&pr_url, window, cx);
                     this.pr_details.remove(&workspace.path);
                     this.remember_pr(&workspace.path, OpenPrState { bookmark_name, pr_url }, cx);
                 }
@@ -215,18 +215,19 @@ impl AppView {
 
     /// Show the workspace's pull request: the one opened from here, or
     /// the one GitHub has for its branch.
-    pub(super) fn view_pr_in_browser(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn view_pr_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((workspace, vcs)) = self.pr_workspace() else {
             return;
         };
         if let Some(known) =
             self.session.as_ref().and_then(|session| session.pr_state(&workspace.path))
         {
-            cx.open_url(&known.pr_url);
+            let url = known.pr_url.clone();
+            self.open_in_browser_tab(&url, window, cx);
             return;
         }
         let tools = self.pr_tools();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let (path, repo) =
                 (PathBuf::from(&workspace.path), PathBuf::from(&workspace.repo_path));
             let found = cx
@@ -238,9 +239,9 @@ impl AppView {
                     Ok::<_, String>((url, (vcs == VcsType::Jj).then_some(head)))
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| match found {
+            let _ = this.update_in(cx, |this, window, cx| match found {
                 Ok((pr_url, bookmark_name)) => {
-                    cx.open_url(&pr_url);
+                    this.open_in_browser_tab(&pr_url, window, cx);
                     this.remember_pr(&workspace.path, OpenPrState { bookmark_name, pr_url }, cx);
                 }
                 Err(error) => {
@@ -307,7 +308,9 @@ impl AppView {
                 let view = cx.new(|cx| CodeReviewView::new(tools, repos, window, cx));
                 cx.subscribe_in(&view, window, |this, _, event: &CodeReviewEvent, window, cx| {
                     match event {
-                        CodeReviewEvent::OpenUrl(url) => cx.open_url(url),
+                        CodeReviewEvent::OpenUrl(url) => {
+                            this.open_in_browser_tab(&url.clone(), window, cx)
+                        }
                         CodeReviewEvent::ShowWorkspace(path) => {
                             let path = path.clone();
                             this.select_workspace(&path, window, cx);

@@ -1,0 +1,108 @@
+//! Turning what is typed into the browser's address field into an address.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+static SCHEME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^[a-z][a-z0-9+.-]*://").unwrap());
+static BARE_SCHEME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(about|file|data|javascript|chrome|view-source):").unwrap());
+static LOCALHOST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^localhost(:\d+)?(/.*)?$").unwrap());
+static IPV4: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d{1,3}\.){3}\d{1,3}(:\d+)?(/.*)?$").unwrap());
+static HOST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,}$")
+        .unwrap()
+});
+
+/// Percent-encode a search query as JavaScript's `encodeURIComponent` does.
+fn encode_component(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn search_url(query: &str) -> String {
+    format!("https://www.google.com/search?q={}", encode_component(query))
+}
+
+/// The address to go to for what was typed: an address is kept (with
+/// `https://` added to a bare host), anything else becomes a search.
+pub fn resolve_omnibox_input(raw: &str) -> String {
+    let input = raw.trim();
+    if input.is_empty() || SCHEME.is_match(input) || BARE_SCHEME.is_match(input) {
+        return input.to_owned();
+    }
+    if input.contains(char::is_whitespace) {
+        return search_url(input);
+    }
+    let host = input.split(['/', '?', '#', ':']).next().unwrap_or_default();
+    if LOCALHOST.is_match(input) || IPV4.is_match(input) || HOST.is_match(host) {
+        return format!("https://{input}");
+    }
+    search_url(input)
+}
+
+/// Whether the browser pane will go to an address: web pages and local
+/// files only, never a script.
+pub fn is_navigable(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    ["http://", "https://", "file://", "about:blank"].iter().any(|prefix| lower.starts_with(prefix))
+}
+
+/// The host of an address, for a tab's label.
+pub fn host_of(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_text_becomes_an_address_or_a_search() {
+        let resolve = resolve_omnibox_input;
+        assert_eq!(resolve(""), "");
+        assert_eq!(resolve("  https://example.com/a b  "), "https://example.com/a b");
+        assert_eq!(resolve("HTTP://Example.com"), "HTTP://Example.com");
+        assert_eq!(resolve("about:blank"), "about:blank");
+        assert_eq!(resolve("file:///tmp/x.html"), "file:///tmp/x.html");
+        assert_eq!(resolve("example.com"), "https://example.com");
+        assert_eq!(resolve("docs.rs/regex?x=1#top"), "https://docs.rs/regex?x=1#top");
+        assert_eq!(resolve("example.com:8080/path"), "https://example.com:8080/path");
+        assert_eq!(resolve("localhost:3000/app"), "https://localhost:3000/app");
+        assert_eq!(resolve("LOCALHOST"), "https://LOCALHOST");
+        assert_eq!(resolve("192.168.1.10:8080"), "https://192.168.1.10:8080");
+        // Not addresses: searched for.
+        assert_eq!(resolve("rust gpui"), "https://www.google.com/search?q=rust%20gpui");
+        assert_eq!(resolve("what is a.b?"), "https://www.google.com/search?q=what%20is%20a.b%3F");
+        assert_eq!(resolve("main.rs1"), "https://www.google.com/search?q=main.rs1");
+        assert_eq!(resolve("-bad.com"), "https://www.google.com/search?q=-bad.com");
+        assert_eq!(resolve("café"), "https://www.google.com/search?q=caf%C3%A9");
+        assert_eq!(resolve("localhostess"), "https://www.google.com/search?q=localhostess");
+    }
+
+    #[test]
+    fn only_pages_and_files_are_gone_to() {
+        for url in ["https://example.com", "HTTP://x", "file:///tmp/a.html", "about:blank"] {
+            assert!(is_navigable(url), "{url}");
+        }
+        for url in ["javascript:alert(1)", "data:text/html,x", "ftp://x", "", "example.com"] {
+            assert!(!is_navigable(url), "{url}");
+        }
+        assert_eq!(host_of("https://user@docs.rs:443/regex"), Some("docs.rs"));
+        assert_eq!(host_of("file:///tmp/a.html"), None);
+        assert_eq!(host_of("nothing"), None);
+    }
+}

@@ -1,0 +1,141 @@
+//! Browser tabs: making their pages, and keeping each tab's address and
+//! label as the page moves.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use gpui_kit::prelude::*;
+use gpui_kit::{Context, Window};
+use tempest_core::config::PathResolver;
+use tempest_core::pane::{PaneNode, PaneTab};
+use tempest_core::pr;
+use tempest_core::types::PaneTabKind;
+
+use super::AppView;
+use crate::browser_view::{BrowserView, BrowserViewEvent};
+
+impl AppView {
+    /// Open an address in a new browser tab of the pane in front. An
+    /// empty address opens a tab waiting for one.
+    pub(super) fn open_in_browser_tab(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
+            // No workspace to put a tab in: the default browser will do.
+            if !url.is_empty() {
+                cx.open_url(url);
+            }
+            return;
+        };
+        let mut tab = PaneTab::new(PaneTabKind::Browser, "Browser");
+        tab.browser_url = Some(url.to_owned());
+        self.add_tab(&pane_id, tab, window, cx);
+    }
+
+    /// Show the selected workspace's repository on GitHub.
+    pub(super) fn open_repo_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let repo_path = self.selected.as_deref().and_then(|path| {
+            let workspace =
+                self.workspaces.values().flatten().find(|workspace| workspace.path == path)?;
+            Some(PathBuf::from(&workspace.repo_path))
+        });
+        let Some(repo_path) = repo_path else {
+            return;
+        };
+        let tools = pr::Tools::new(&self.config, &PathResolver::default());
+        cx.spawn_in(window, async move |this, cx| {
+            let slug = cx
+                .background_executor()
+                .spawn(async move { pr::review::repo_slugs(&tools, &repo_path).into_iter().next() })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match slug {
+                Some(slug) => {
+                    this.open_in_browser_tab(&format!("https://github.com/{slug}"), window, cx)
+                }
+                None => {
+                    this.notice = Some("This repository has no GitHub remote.".to_owned());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Make the page of each browser tab that is in front, and drop the
+    /// pages of tabs that are gone.
+    pub(super) fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open: HashSet<String> = self
+            .trees
+            .values()
+            .flat_map(PaneNode::all_panes)
+            .flat_map(|pane| pane.tabs.iter())
+            .filter(|tab| tab.kind == PaneTabKind::Browser)
+            .map(|tab| tab.id.clone())
+            .collect();
+        self.browsers.retain(|tab_id, _| open.contains(tab_id));
+        let in_front: Vec<PaneTab> = match self.current_tree() {
+            Some((_, tree)) => tree
+                .all_panes()
+                .into_iter()
+                .filter_map(|pane| pane.selected_tab())
+                .filter(|tab| {
+                    tab.kind == PaneTabKind::Browser && !self.browsers.contains_key(&tab.id)
+                })
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+        for tab in in_front {
+            let url = tab.browser_url.clone().unwrap_or_default();
+            let view = cx.new(|cx| BrowserView::new(&url, window, cx));
+            let tab_id = tab.id.clone();
+            cx.subscribe_in(&view, window, move |this, view, event: &BrowserViewEvent, _, cx| {
+                match event {
+                    BrowserViewEvent::Changed => {
+                        let (url, label) = {
+                            let view = view.read(cx);
+                            (view.url().to_owned(), view.label())
+                        };
+                        this.browser_moved(&tab_id, url, label, cx);
+                    }
+                    BrowserViewEvent::OpenExternally(url) => cx.open_url(url),
+                }
+            })
+            .detach();
+            self.browsers.insert(tab.id, view);
+        }
+    }
+
+    /// A page went somewhere: its tab remembers where, and is named after it.
+    fn browser_moved(&mut self, tab_id: &str, url: String, label: String, cx: &mut Context<Self>) {
+        let found = self.trees.iter().find_map(|(path, tree)| {
+            let pane = tree.all_panes().into_iter().find(|pane| {
+                pane.tabs.iter().any(|tab| {
+                    tab.id == tab_id
+                        && (tab.browser_url.as_deref() != Some(&url) || tab.label != label)
+                })
+            })?;
+            Some((path.clone(), pane.id.clone()))
+        });
+        let Some((path, pane_id)) = found else {
+            return;
+        };
+        let Some(tree) = self.trees.get(&path) else {
+            return;
+        };
+        let tree = tree.updating_pane(&pane_id, &|pane| {
+            let mut pane = pane.clone();
+            if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                tab.browser_url = Some(url.clone());
+                tab.label = label.clone();
+            }
+            pane
+        });
+        self.trees.insert(path.clone(), tree);
+        self.save_tree(&path, cx);
+        cx.notify();
+    }
+}

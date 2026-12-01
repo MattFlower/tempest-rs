@@ -164,9 +164,11 @@ impl AppView {
                         SessionPanelEvent::OpenFile(file) => {
                             this.open_file(file, None, None, window, cx)
                         }
-                        SessionPanelEvent::OpenUrl(url) => cx.open_url(url),
+                        SessionPanelEvent::OpenUrl(url) => {
+                            this.open_in_browser_tab(&url.clone(), window, cx)
+                        }
                         SessionPanelEvent::OpenOrUpdatePr => this.open_or_update_pr(window, cx),
-                        SessionPanelEvent::ViewPr => this.view_pr_in_browser(cx),
+                        SessionPanelEvent::ViewPr => this.view_pr_in_browser(window, cx),
                     },
                 )
                 .detach();

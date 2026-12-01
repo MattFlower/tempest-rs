@@ -9,6 +9,7 @@
 //! parsing only.
 
 mod agents;
+mod browser;
 mod dialogs;
 mod files;
 mod find;
@@ -63,6 +64,8 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "palette.toggle",
     "help.keymap",
     "history",
+    "new-browser",
+    "open-repo-in-browser",
     "pr-dashboard",
     "session-panel.toggle",
     "view-pr-in-browser",
@@ -305,6 +308,8 @@ pub struct AppView {
     jj_views: HashMap<String, Entity<crate::jj_view::JjView>>,
     /// Every agent's past sessions, for AI Context and the history viewer.
     history: crate::ai_context_view::History,
+    /// Browser tabs' pages, by tab id.
+    browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
     /// The Chat History view, shared by every history tab.
     history_view: Option<Entity<crate::history_view::HistoryView>>,
     /// The Code Review view, shared by every Code Review tab.
@@ -404,6 +409,7 @@ impl AppView {
             git_views: HashMap::new(),
             jj_views: HashMap::new(),
             history,
+            browsers: HashMap::new(),
             history_view: None,
             code_review: None,
             code_review_shown: false,
@@ -570,6 +576,10 @@ impl AppView {
         // Search the workspace: TEMPEST_FIND=query
         if let Ok(query) = std::env::var("TEMPEST_FIND") {
             self.find_for_testing(&query, window, cx);
+        }
+        // Open an address in a browser tab: TEMPEST_OPEN_URL=https://example.com
+        if let Ok(url) = std::env::var("TEMPEST_OPEN_URL") {
+            self.open_in_browser_tab(&url, window, cx);
         }
         // And open a file in the editor: TEMPEST_OPEN_FILE=/path/to/file[:line]
         if let Ok(target) = std::env::var("TEMPEST_OPEN_FILE") {
@@ -1267,8 +1277,10 @@ impl AppView {
             "palette.toggle" => self.toggle_palette(window, cx),
             "help.keymap" => self.show_single_tab(PaneTabKind::KeymapHelp, window, cx),
             "history" => self.show_single_tab(PaneTabKind::HistoryViewer, window, cx),
+            "new-browser" => self.open_in_browser_tab("", window, cx),
+            "open-repo-in-browser" => self.open_repo_in_browser(window, cx),
             "pr-dashboard" => self.show_single_tab(PaneTabKind::PrDashboard, window, cx),
-            "view-pr-in-browser" => self.view_pr_in_browser(cx),
+            "view-pr-in-browser" => self.view_pr_in_browser(window, cx),
             "session-panel.toggle" => {
                 self.session_panel_visible = !self.session_panel_visible;
                 cx.notify();
@@ -2306,6 +2318,10 @@ impl AppView {
                 None => div().into_any_element(),
             },
             Some(tab) if tab.kind == PaneTabKind::KeymapHelp => self.render_keymap_help(),
+            Some(tab) if tab.kind == PaneTabKind::Browser => match self.browsers.get(&tab.id) {
+                Some(view) => view.clone().into_any_element(),
+                None => div().into_any_element(),
+            },
             Some(tab) if tab.kind == PaneTabKind::PrDashboard => match &self.code_review {
                 Some(view) => view.clone().into_any_element(),
                 None => div().into_any_element(),
@@ -2399,6 +2415,7 @@ impl Render for AppView {
             self.select_tab(&pane_id, &tab_id, window, cx);
         }
         self.sync_editors(window, cx);
+        self.sync_browsers(window, cx);
         self.sync_history(window, cx);
         self.sync_session_panel(window, cx);
         self.sync_code_review(window, cx);

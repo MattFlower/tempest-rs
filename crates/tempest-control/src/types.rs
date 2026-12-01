@@ -211,6 +211,9 @@ pub struct WorkspaceInfo {
     pub repo_path: String,
     /// The most urgent activity among its agents, or "none".
     pub activity_state: String,
+    /// tempest2's `WorkspaceStatus`: "idle", "working" or "needsInput".
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

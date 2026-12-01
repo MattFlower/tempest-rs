@@ -33,6 +33,19 @@ pub fn read(paths: &Paths, agent_id: &str) -> Vec<InboxMessage> {
 
 /// Add a message, dropping the oldest beyond [`MAX_MESSAGES`].
 pub fn append(paths: &Paths, agent_id: &str, message: &InboxMessage) -> std::io::Result<()> {
+    let path = file(paths, agent_id);
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    // Two senders at once would each write back what they read plus their
+    // own message, losing the other's. A lock file beside the inbox is
+    // held from the read to the write; it is let go when it is closed.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
     let mut messages = read(paths, agent_id);
     messages.push(message.clone());
     let skip = messages.len().saturating_sub(MAX_MESSAGES);
@@ -41,10 +54,6 @@ pub fn append(paths: &Paths, agent_id: &str, message: &InboxMessage) -> std::io:
         .filter_map(|message| serde_json::to_string(message).ok())
         .map(|line| line + "\n")
         .collect();
-    let path = file(paths, agent_id);
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
     write_atomic(&path, text.as_bytes())
 }
 
@@ -80,6 +89,23 @@ mod tests {
         assert_eq!(kept[0].text, "m5");
         assert_eq!(kept.last().unwrap().text, format!("m{}", MAX_MESSAGES + 4));
         assert!(read(&paths, "a2").is_empty(), "inboxes are separate");
+    }
+
+    #[test]
+    fn messages_sent_at_once_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        std::thread::scope(|scope| {
+            for sender in 0..8 {
+                let paths = &paths;
+                scope.spawn(move || {
+                    for n in 0..5 {
+                        append(paths, "agent", &message(&format!("{sender}-{n}"))).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(read(&paths, "agent").len(), 40);
     }
 
     #[test]

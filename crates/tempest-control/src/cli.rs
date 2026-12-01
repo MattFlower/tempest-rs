@@ -187,7 +187,10 @@ fn execute(
             io.show(json, &inbox, format::messages(&inbox));
         }
         Command::AgentWait { target, timeout_sec, wait_for } => {
-            let timeout = (timeout_sec > 0.0).then(|| Duration::from_secs_f64(timeout_sec));
+            // A time too long to count is no limit at all.
+            let timeout = (timeout_sec > 0.0)
+                .then(|| Duration::try_from_secs_f64(timeout_sec).ok())
+                .flatten();
             let result = connect()?.wait(&target, wait_for, timeout)?;
             io.show(json, &result, format::waited(&result));
             return Ok(result.exit_code);

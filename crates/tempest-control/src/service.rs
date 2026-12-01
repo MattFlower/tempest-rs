@@ -320,6 +320,13 @@ impl Control {
             repo_id: repo.id.clone(),
             repo_name: repo.name.clone(),
             repo_path: repo.path.clone(),
+            // tempest2's older field, which its callers may still read.
+            status: match activity {
+                Some(ActivityLabel::NeedsInput) => "needsInput",
+                Some(ActivityLabel::Working) => "working",
+                _ => "idle",
+            }
+            .to_owned(),
             activity_state: match activity {
                 Some(ActivityLabel::NeedsInput) => "needs_input",
                 Some(ActivityLabel::Working) => "working",
@@ -877,7 +884,7 @@ impl Control {
             return Ok(WaitResult { reason, ..Self::wait_result(&agent, WaitStatus::Unsupported) });
         }
 
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         // Messages the agent sends the caller from here on end the wait.
         let me = self.caller.agent_id.clone();
         let started = iso8601(now_ms());

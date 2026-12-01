@@ -307,6 +307,7 @@ mod tests {
             repo_name: "api".into(),
             repo_path: "/code/api".into(),
             activity_state: "none".into(),
+            status: "idle".into(),
         };
         let result = CreateWorkspaceResult {
             workspace,

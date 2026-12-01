@@ -123,6 +123,22 @@ impl Flags {
     }
 }
 
+/// Whether a word is `--`, a request for help, or an option the command has.
+fn is_option(word: &str, spec: &[Flag]) -> bool {
+    if matches!(word, "--" | "--help" | "-h" | "--skill") {
+        return true;
+    }
+    if let Some(long) = word.strip_prefix("--") {
+        let name = long.split_once('=').map_or(long, |(name, _)| name);
+        return spec.iter().any(|flag| flag.0 == name);
+    }
+    let mut letters = word.strip_prefix('-').unwrap_or_default().chars();
+    match (letters.next(), letters.next()) {
+        (Some(letter), None) => spec.iter().any(|flag| flag.1 == Some(letter)),
+        _ => false,
+    }
+}
+
 fn parse_flags(args: &[String], spec: &[Flag]) -> Result<Flags, ArgError> {
     // `--json` anywhere decides how a mistake is reported.
     let json = args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--json");
@@ -163,7 +179,10 @@ fn parse_flags(args: &[String], spec: &[Flag]) -> Result<Flags, ArgError> {
         let value = if flag.2 {
             match inline {
                 Some(value) => value,
-                None if index < args.len() => {
+                // What follows is the value unless it is itself an option
+                // of this command: `--prompt --json` is a missing prompt.
+                // (`--prompt=--json` gives that text.)
+                None if index < args.len() && !is_option(&args[index], spec) => {
                     index += 1;
                     args[index - 1].clone()
                 }
@@ -662,6 +681,11 @@ mod tests {
         assert!(error("agent launch").starts_with("Usage: tempest agent launch"));
         assert!(error("agent launch gemini").starts_with("Unsupported agent 'gemini'"));
         assert_eq!(error("agent launch claude --model"), "Missing value for --model");
+        // Another option is not a value; with `=` it is.
+        assert_eq!(error("agent launch codex --prompt --json"), "Missing value for --prompt");
+        assert_eq!(error("agent launch codex --prompt --"), "Missing value for --prompt");
+        assert!(run("agent launch codex --prompt=--json").is_ok());
+        assert!(run("agent launch codex --prompt -5").is_ok());
         assert_eq!(error("agent launch claude --speed 9"), "Unknown option: --speed");
     }
 

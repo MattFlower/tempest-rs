@@ -5,7 +5,8 @@ use gpui_kit::{
     AnyElement, Context, Entity, IntoElement, MouseButton, Pixels, Point, SharedString, Window,
     anchored, deferred, div, prelude::*, px,
 };
-use tempest_core::types::VcsType;
+use tempest_core::config::{AppConfig, McpToolConfig, SessionsOnQuit};
+use tempest_core::types::{PaneTabKind, VcsType};
 use tempest_core::vcs::VcsError;
 use tempest_core::workspace::{SourceRepo, Workspace};
 
@@ -26,6 +27,10 @@ pub(super) enum Dialog {
     },
     Archive {
         workspace: Workspace,
+    },
+    /// The app's settings, edited in a copy until saved.
+    Settings {
+        draft: Box<tempest_core::config::AppConfig>,
     },
     /// The values of a script's parameters, before it runs.
     ScriptParameters {
@@ -89,7 +94,7 @@ impl AppView {
                 }
                 values.first().cloned()
             }
-            Dialog::Archive { .. } => None,
+            Dialog::Archive { .. } | Dialog::Settings { .. } => None,
             Dialog::OpenPr { bookmark, title, .. } => {
                 self.submit_on_enter(bookmark, window, cx);
                 Some(title.clone())
@@ -267,6 +272,29 @@ impl AppView {
                             this.close_dialog(window, cx);
                         }
                         Err(error) => this.fail_dialog(error.0, cx),
+                    });
+                })
+                .detach();
+            }
+            Dialog::Settings { draft } => {
+                let draft = (**draft).clone();
+                state.busy = true;
+                state.error = None;
+                cx.spawn_in(window, async move |this, cx| {
+                    let saving = draft.clone();
+                    let saved = cx
+                        .background_executor()
+                        .spawn(async move { manager.lock().save_config(saving) })
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| match saved {
+                        Ok(()) => {
+                            this.sessions_on_quit = draft
+                                .sessions_on_quit
+                                .unwrap_or(tempest_core::config::SessionsOnQuit::Keep);
+                            this.config = draft;
+                            this.close_dialog(window, cx);
+                        }
+                        Err(error) => this.fail_dialog(error.to_string(), cx),
                     });
                 })
                 .detach();
@@ -500,6 +528,7 @@ impl AppView {
                     .into_any_element();
                 (format!("Archive {}?", workspace.name).into(), body, "Archive")
             }
+            Dialog::Settings { draft } => ("Settings".into(), settings_form(draft, cx), "Save"),
             Dialog::ScriptParameters { choice, values, .. } => {
                 let mut body = div().flex().flex_col().gap_2();
                 for (parameter, value) in choice.parameters.iter().zip(values) {
@@ -737,4 +766,185 @@ impl AppView {
                 .into_any_element(),
         )
     }
+}
+
+/// Change the settings being edited, if the Settings dialog is open.
+fn edit_settings(
+    this: &mut AppView,
+    cx: &mut Context<AppView>,
+    change: impl FnOnce(&mut AppConfig),
+) {
+    if let Some(DialogState { dialog: Dialog::Settings { draft }, .. }) = &mut this.dialog {
+        change(draft);
+        cx.notify();
+    }
+}
+
+/// The Settings dialog's rows: what tempest2 has on its General, MCP Tools
+/// and LSP tabs.
+fn settings_form(draft: &AppConfig, cx: &mut Context<AppView>) -> AnyElement {
+    let heading = |text: &'static str| {
+        div().pt_1().text_size(px(11.)).text_color(theme::overlay()).child(text.to_uppercase())
+    };
+    // One of several values, as a row of buttons.
+    fn choice(
+        id: String,
+        label: &'static str,
+        chosen: bool,
+        cx: &mut Context<AppView>,
+        change: impl Fn(&mut AppConfig) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(SharedString::from(id))
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_size(px(12.))
+            .when(chosen, |button| button.bg(theme::blue()).text_color(theme::crust()))
+            .when(!chosen, |button| button.bg(theme::surface1()))
+            .on_click(cx.listener(move |this, _, _, cx| edit_settings(this, cx, &change)))
+            .child(label)
+            .into_any_element()
+    }
+    // Something that is on or off.
+    fn toggle(
+        id: &'static str,
+        label: &'static str,
+        on: bool,
+        cx: &mut Context<AppView>,
+        change: impl Fn(&mut AppConfig) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .text_size(px(12.))
+            .on_click(cx.listener(move |this, _, _, cx| edit_settings(this, cx, &change)))
+            .child(if on { "☑" } else { "☐" })
+            .child(label)
+            .into_any_element()
+    }
+    let row = |label: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .child(div().w(px(120.)).flex_none().text_size(px(12.)).child(label))
+    };
+
+    let builtin = draft.editor.as_deref() == Some("monaco");
+    let vim = draft.monaco_vim_mode == Some(true);
+    let keep = draft.sessions_on_quit != Some(SessionsOnQuit::Stop);
+    let opens_with = draft.default_pane_kind.unwrap_or(PaneTabKind::Claude);
+    let tools = draft.mcp_tools.clone().unwrap_or_default();
+    let lsp = draft.lsp_disabled != Some(true);
+
+    let mut kinds = row("New workspaces");
+    for kind in PaneTabKind::DEFAULT_WORKSPACE_KINDS {
+        let label = match kind {
+            PaneTabKind::Claude => "Claude",
+            PaneTabKind::Pi => "Pi",
+            PaneTabKind::Codex => "Codex",
+            PaneTabKind::Antigravity => "Antigravity",
+            PaneTabKind::Shell => "Shell",
+            PaneTabKind::Browser => "Browser",
+            PaneTabKind::HistoryViewer => "History",
+            PaneTabKind::PrDashboard => "Code Review",
+            _ => "Shortcuts",
+        };
+        kinds = kinds.child(choice(
+            format!("settings-kind-{label}"),
+            label,
+            kind == opens_with,
+            cx,
+            move |config| config.default_pane_kind = Some(kind),
+        ));
+    }
+    let tool = |id,
+                label,
+                on: Option<bool>,
+                cx: &mut Context<AppView>,
+                set: fn(&mut McpToolConfig, bool)| {
+        let on = on != Some(false);
+        toggle(id, label, on, cx, move |config| {
+            set(config.mcp_tools.get_or_insert_with(Default::default), !on)
+        })
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(heading("General"))
+        .child(
+            row("Editor")
+                .child(choice("settings-editor-nvim".into(), "Neovim", !builtin, cx, |config| {
+                    config.editor = Some("nvim".to_owned())
+                }))
+                .child(choice(
+                    "settings-editor-builtin".into(),
+                    "Built-in",
+                    builtin,
+                    cx,
+                    |config| config.editor = Some("monaco".to_owned()),
+                )),
+        )
+        .child(toggle("settings-vim", "Vim keys in the built-in editor", vim, cx, move |config| {
+            config.monaco_vim_mode = Some(!vim)
+        }))
+        .child(kinds)
+        .child(toggle(
+            "settings-keep",
+            "Keep terminals running when Tempest quits",
+            keep,
+            cx,
+            move |config| {
+                config.sessions_on_quit =
+                    Some(if keep { SessionsOnQuit::Stop } else { SessionsOnQuit::Keep })
+            },
+        ))
+        .child(heading("Tools offered to agents"))
+        .child(tool("settings-tool-web", "Show a web page", tools.show_webpage, cx, |tools, on| {
+            tools.show_webpage = Some(on)
+        }))
+        .child(tool(
+            "settings-tool-mermaid",
+            "Show a Mermaid diagram",
+            tools.show_mermaid_diagram,
+            cx,
+            |tools, on| tools.show_mermaid_diagram = Some(on),
+        ))
+        .child(tool(
+            "settings-tool-markdown",
+            "Show markdown",
+            tools.show_markdown,
+            cx,
+            |tools, on| tools.show_markdown = Some(on),
+        ))
+        .child(tool(
+            "settings-tool-agents",
+            "Control other agents",
+            tools.agent_control,
+            cx,
+            |tools, on| tools.agent_control = Some(on),
+        ))
+        .child(heading("Language servers"))
+        .child(toggle(
+            "settings-lsp",
+            "Start language servers for open files",
+            lsp,
+            cx,
+            move |config| config.lsp_disabled = Some(lsp),
+        ))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(theme::overlay())
+                .child("Changes apply to tabs opened from now on."),
+        )
+        .into_any_element()
 }

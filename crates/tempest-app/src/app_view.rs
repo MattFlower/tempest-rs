@@ -72,6 +72,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "view-pr-in-browser",
     "palette.files",
     "run-script",
+    "open-settings",
     "run-pane.toggle",
     "find-in-files",
     "vcs-view",
@@ -1299,6 +1300,10 @@ impl AppView {
             }
             "palette.files" => self.open_file_palette(None, window, cx),
             "run-script" => self.open_script_palette(window, cx),
+            "open-settings" => {
+                let draft = Box::new(self.config.clone());
+                self.open_dialog(dialogs::Dialog::Settings { draft }, window, cx)
+            }
             "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
             "vcs-view" => self.toggle_vcs_view(window, cx),

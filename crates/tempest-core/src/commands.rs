@@ -134,6 +134,8 @@ pub const COMMANDS: &[Command] = &[
     command("open-repo-in-browser", "Open Repo in Browser", Github, None, true),
     command("view-pr-in-browser", "View PR in Browser", Github, None, true),
     command("toggle-sidebar", "Toggle Sidebar", App, None, false),
+    // tempest2 opens its Settings from the app menu alone.
+    command("open-settings", "Settings…", App, Some("cmd+,"), false),
     command("help.keymap", "Keyboard Shortcuts", Help, None, true),
 ];
 

@@ -293,6 +293,19 @@ pub fn format_tokens(count: f64) -> String {
     }
 }
 
+/// A token count in full, with commas: 163,409,497.
+pub fn format_tokens_exact(count: f64) -> String {
+    let digits = format!("{}", count.round().max(0.) as u64);
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 pub fn format_cost(cost: f64) -> String {
     if cost > 0. && cost < 0.01 { "<$0.01".to_owned() } else { format!("${cost:.2}") }
 }
@@ -617,6 +630,10 @@ mod tests {
         assert_eq!(format_tokens(999_949.), "999.9K");
         assert_eq!(format_tokens(999_950.), "1.0M");
         assert_eq!(format_tokens(12_700_000.), "12.7M");
+        assert_eq!(format_tokens_exact(0.), "0");
+        assert_eq!(format_tokens_exact(999.), "999");
+        assert_eq!(format_tokens_exact(1_000.), "1,000");
+        assert_eq!(format_tokens_exact(163_409_497.4), "163,409,497");
         assert_eq!(format_cost(0.), "$0.00");
         assert_eq!(format_cost(0.004), "<$0.01");
         assert_eq!(format_cost(12.345), "$12.35");

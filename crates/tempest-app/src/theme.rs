@@ -24,6 +24,11 @@ colors! {
     green = 0x5ec85e;
     red = 0xeb6f92;
     terminal_background = 0x242424;
+    mantle = 0x303030;
+    yellow = 0xf0d399;
+    teal = 0x6ec2b8;
+    subtext1 = 0xc8c8c8;
+    surface2 = 0x555555;
 }
 
 /// Give the component library's buttons, menus and tooltips these colours,

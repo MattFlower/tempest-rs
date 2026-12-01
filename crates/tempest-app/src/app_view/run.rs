@@ -8,6 +8,7 @@ use std::sync::Arc;
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, SharedString, Window, div, px};
+use tempest_core::config::RepoSettings;
 use tempest_core::scripts::{self, Launch};
 use tempest_core::usage;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
@@ -46,7 +47,112 @@ pub(super) struct RunPane {
     height: Option<f32>,
 }
 
+/// The scripts a workspace offers: the repository's own, then those its
+/// build files declare, less any the repository has turned off or hidden.
+/// Reads the build files: call it off the main thread.
+pub(super) fn gather_scripts(settings: &RepoSettings, dir: &std::path::Path) -> Vec<ScriptChoice> {
+    let mut choices: Vec<ScriptChoice> = settings
+        .custom_scripts
+        .iter()
+        .flatten()
+        .cloned()
+        .map(|script| ScriptChoice {
+            source: "Custom",
+            name: script.name,
+            script: Some(script.script).filter(|text| !text.is_empty()),
+            script_path: script.script_path,
+            parameters: script.parameters.unwrap_or_default(),
+        })
+        .collect();
+    let offered = |off: Option<bool>, hidden: &Option<Vec<String>>, found: Vec<scripts::Script>| {
+        let hidden = hidden.clone().unwrap_or_default();
+        found
+            .into_iter()
+            .filter(|script| off != Some(true) && !hidden.contains(&script.name))
+            .collect::<Vec<_>>()
+    };
+    let declared = [
+        (
+            "package.json",
+            offered(
+                settings.disable_package_scripts,
+                &settings.hidden_package_scripts,
+                scripts::package_scripts(dir),
+            ),
+        ),
+        (
+            "Maven",
+            offered(
+                settings.disable_maven_scripts,
+                &settings.hidden_maven_scripts,
+                scripts::maven_scripts(dir),
+            ),
+        ),
+        (
+            "Gradle",
+            offered(
+                settings.disable_gradle_scripts,
+                &settings.hidden_gradle_scripts,
+                scripts::gradle_scripts(dir),
+            ),
+        ),
+    ];
+    for (source, found) in declared {
+        choices.extend(found.into_iter().map(|script| ScriptChoice {
+            source,
+            name: script.name,
+            script: Some(script.command),
+            script_path: None,
+            parameters: Vec::new(),
+        }));
+    }
+    choices
+}
+
 impl AppView {
+    /// A workspace's repository settings, as they stand.
+    fn workspace_repo_settings(&self, workspace_path: &str) -> RepoSettings {
+        self.workspaces
+            .values()
+            .flatten()
+            .find(|workspace| workspace.path == workspace_path)
+            .zip(self.manager.as_ref())
+            .map(|(workspace, manager)| manager.lock().repo_settings(&workspace.repo_path))
+            .unwrap_or_default()
+    }
+
+    /// Find the scripts of the workspace in front again, for the toolbar's
+    /// menu. One search at a time for each workspace.
+    pub(super) fn refresh_scripts(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.selected.clone() else {
+            return;
+        };
+        if !self.scripts_loading.insert(root.clone()) {
+            return;
+        }
+        let settings = self.workspace_repo_settings(&root);
+        cx.spawn(async move |this, cx| {
+            let dir = PathBuf::from(&root);
+            let choices = cx
+                .background_executor()
+                .spawn(async move { gather_scripts(&settings, &dir) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.scripts_loading.remove(&root);
+                this.scripts.insert(root, Arc::new(choices));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Look for the scripts of a workspace seen for the first time.
+    pub(super) fn ensure_scripts(&mut self, cx: &mut Context<Self>) {
+        if self.selected.as_ref().is_some_and(|path| !self.scripts.contains_key(path)) {
+            self.refresh_scripts(cx);
+        }
+    }
+
     /// Show or hide the Run pane of the workspace in front.
     pub(super) fn toggle_run_pane(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.selected.clone() {
@@ -90,15 +196,7 @@ impl AppView {
         let Some(root) = self.selected.clone() else {
             return;
         };
-        let settings = self
-            .workspaces
-            .values()
-            .flatten()
-            .find(|workspace| workspace.path == root)
-            .zip(self.manager.as_ref())
-            .map(|(workspace, manager)| manager.lock().repo_settings(&workspace.repo_path))
-            .unwrap_or_default();
-        let custom = settings.custom_scripts.clone().unwrap_or_default();
+        let settings = self.workspace_repo_settings(&root);
         let list = FileList {
             root: root.clone(),
             editor: None,
@@ -113,64 +211,7 @@ impl AppView {
             let dir = PathBuf::from(&root);
             let choices = cx
                 .background_executor()
-                .spawn(async move {
-                    let mut choices: Vec<ScriptChoice> = custom
-                        .into_iter()
-                        .map(|script| ScriptChoice {
-                            source: "Custom",
-                            name: script.name,
-                            script: Some(script.script).filter(|text| !text.is_empty()),
-                            script_path: script.script_path,
-                            parameters: script.parameters.unwrap_or_default(),
-                        })
-                        .collect();
-                    // A repository can turn a kind of script off, or hide some.
-                    let offered = |off: Option<bool>,
-                                   hidden: &Option<Vec<String>>,
-                                   found: Vec<scripts::Script>| {
-                        let hidden = hidden.clone().unwrap_or_default();
-                        found
-                            .into_iter()
-                            .filter(|script| off != Some(true) && !hidden.contains(&script.name))
-                            .collect::<Vec<_>>()
-                    };
-                    let declared = [
-                        (
-                            "package.json",
-                            offered(
-                                settings.disable_package_scripts,
-                                &settings.hidden_package_scripts,
-                                scripts::package_scripts(&dir),
-                            ),
-                        ),
-                        (
-                            "Maven",
-                            offered(
-                                settings.disable_maven_scripts,
-                                &settings.hidden_maven_scripts,
-                                scripts::maven_scripts(&dir),
-                            ),
-                        ),
-                        (
-                            "Gradle",
-                            offered(
-                                settings.disable_gradle_scripts,
-                                &settings.hidden_gradle_scripts,
-                                scripts::gradle_scripts(&dir),
-                            ),
-                        ),
-                    ];
-                    for (source, found) in declared {
-                        choices.extend(found.into_iter().map(|script| ScriptChoice {
-                            source,
-                            name: script.name,
-                            script: Some(script.command),
-                            script_path: None,
-                            parameters: Vec::new(),
-                        }));
-                    }
-                    choices
-                })
+                .spawn(async move { gather_scripts(&settings, &dir) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // For smoke runs: TEMPEST_RUN_SCRIPT=name runs that script

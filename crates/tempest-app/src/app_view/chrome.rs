@@ -3,7 +3,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable, TitleBar};
 use gpui_kit::prelude::*;
@@ -11,15 +11,12 @@ use gpui_kit::{AnyElement, Context, Hsla, SharedString, Window, div, px};
 use tempest_core::attention::Activity;
 use tempest_core::pane::default_workspace_tab;
 use tempest_core::types::PaneTabKind;
-use tempest_core::usage;
 
 use super::{AppView, SidebarMode};
 use crate::theme;
 
 /// The width of the activity bar.
 const ACTIVITY_BAR_WIDTH: f32 = 44.;
-/// The height of the status bar.
-const STATUS_BAR_HEIGHT: f32 = 26.;
 
 /// The icon that stands for a kind of tab.
 pub(super) fn tab_icon(kind: PaneTabKind) -> IconName {
@@ -74,19 +71,16 @@ impl AppView {
         }
     }
 
-    /// The title bar. Beside the window's buttons: the sidebar's switch,
-    /// the workspace in front and how it is doing; at the far end, what
-    /// can be opened or run in it.
+    /// The title bar: the window's buttons, the sidebar's switch and the
+    /// app's name. It is also what the window is dragged by.
     pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let view = cx.entity().downgrade();
-        let workspace = self.selected.as_ref().and_then(|path| {
-            self.workspaces.values().flatten().find(|workspace| &workspace.path == path)
+        let repo = self.selected.as_ref().and_then(|path| {
+            let workspace =
+                self.workspaces.values().flatten().find(|workspace| &workspace.path == path)?;
+            self.repos.iter().find(|repo| repo.path == workspace.repo_path)
         });
-        let repo = workspace
-            .and_then(|workspace| self.repos.iter().find(|repo| repo.path == workspace.repo_path));
-
-        let mut left = div().flex().items_center().gap_2().min_w_0().child(
-            Button::new("toolbar-sidebar")
+        let left = div().flex().items_center().gap_2().child(
+            Button::new("title-sidebar")
                 .ghost()
                 .small()
                 .icon(if self.sidebar_visible {
@@ -99,145 +93,197 @@ impl AppView {
                     this.run_command("toggle-sidebar", window, cx)
                 })),
         );
-        match workspace {
-            Some(workspace) => {
-                if let Some(repo) = repo {
-                    left = left
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(theme::subtext())
-                                .child(repo.name.clone()),
-                        )
-                        .child(div().text_size(px(12.)).text_color(theme::overlay()).child("/"));
-                }
-                left = left.child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .truncate()
-                        .child(workspace.name.clone()),
-                );
-                if let Some(activity) = self.workspace_activity(&workspace.path) {
-                    left = left.child(status_badge(activity));
-                }
-            }
-            None => {
-                left = left
-                    .child(div().text_size(px(13.)).text_color(theme::subtext()).child("Tempest"));
-            }
-        }
+        let title = div()
+            .flex_1()
+            .flex()
+            .justify_center()
+            .text_size(px(12.))
+            .text_color(theme::overlay())
+            .child(match repo {
+                Some(repo) => format!("{} — Tempest", repo.name),
+                None => "Tempest".to_owned(),
+            });
+        // As wide as the left side and the window's buttons, so that the
+        // title sits in the middle of the window.
+        let right = div().w(px(112.)).flex_none();
+        TitleBar::new().child(left).child(title).child(right).into_any_element()
+    }
 
-        let mut right = div().flex().items_center().gap_1().pr_2();
-        if workspace.is_some() {
-            let menu_of = |split: bool| {
-                let view = view.clone();
-                move |mut menu: gpui_kit::component::menu::PopupMenu,
-                      _: &mut Window,
-                      _: &mut Context<_>| {
-                    for (index, (label, kind, resume)) in NEW_ITEMS.into_iter().enumerate() {
-                        // The viewers come after the things that run.
-                        if index == 9 {
-                            menu = menu.separator();
-                        }
-                        let view = view.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(label).icon(Icon::new(tab_icon(kind))).on_click(
+    /// The workspace's toolbar, above its panes: its name and how its
+    /// agents are doing; then what can be opened or run in it.
+    pub(super) fn render_workspace_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let path = self.selected.clone()?;
+        let workspace =
+            self.workspaces.values().flatten().find(|workspace| workspace.path == path)?;
+        let repo = self.repos.iter().find(|repo| repo.path == workspace.repo_path).cloned();
+        let view = cx.entity().downgrade();
+
+        let mut left = div().flex().items_center().gap_2().min_w_0().child(
+            div()
+                .text_size(px(13.))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .truncate()
+                .child(workspace.name.clone()),
+        );
+        left = left.child(status_badge(
+            self.workspace_activity(&workspace.path).unwrap_or(Activity::Idle),
+        ));
+
+        // New and Split offer the same things, in a tab or in a pane.
+        let menu_of = |split: bool| {
+            let view = view.clone();
+            move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                for (index, (label, kind, resume)) in NEW_ITEMS.into_iter().enumerate() {
+                    // The viewers come after the things that run.
+                    if index == 9 {
+                        menu = menu.separator();
+                    }
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label).icon(Icon::new(tab_icon(kind))).on_click(
+                            move |_, window, cx| {
+                                let view = view.clone();
+                                // After the menu has closed and given focus back.
+                                window.defer(cx, move |window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.open_tab_of_kind(kind, resume, split, window, cx)
+                                    });
+                                });
+                            },
+                        ),
+                    );
+                }
+                menu
+            }
+        };
+        let tool = |id: &'static str, icon: IconName, label: &'static str| {
+            Button::new(id).ghost().xsmall().icon(icon).label(label).dropdown_caret(true)
+        };
+
+        let apps = self.installed_apps.clone();
+        let (open_in_view, open_in_path) = (view.clone(), path.clone());
+        let scripts = self.scripts.get(&path).cloned().unwrap_or_default();
+        let (scripts_view, scripts_path) = (view.clone(), path.clone());
+        let refresh_view = view.clone();
+
+        let right = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(tool("toolbar-new", IconName::Plus, "New").dropdown_menu(menu_of(false)))
+            .child(tool("toolbar-split", IconName::Columns2, "Split").dropdown_menu(menu_of(true)))
+            .when(!apps.is_empty(), |right| {
+                right.child(
+                    tool("toolbar-open-in", IconName::ExternalLink, "Open In").dropdown_menu(
+                        move |mut menu, _, _| {
+                            for app in &apps {
+                                let (view, path, id) =
+                                    (open_in_view.clone(), open_in_path.clone(), app.id);
+                                menu = menu.item(PopupMenuItem::new(app.name).on_click(
+                                    move |_, window, cx| {
+                                        let (view, path) = (view.clone(), path.clone());
+                                        window.defer(cx, move |window, cx| {
+                                            let _ = view.update(cx, |this, cx| {
+                                                this.open_workspace_in(id, &path, window, cx)
+                                            });
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        },
+                    ),
+                )
+            })
+            .child(
+                // The workspace's scripts, by where they are declared.
+                Button::new("toolbar-scripts")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Play).text_color(theme::green()))
+                    .tooltip("Run a Script")
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        let mut source = None;
+                        for script in scripts.iter() {
+                            if source.is_some_and(|last| last != script.source) {
+                                menu = menu.separator();
+                            }
+                            source = Some(script.source);
+                            let (view, path, script) =
+                                (scripts_view.clone(), scripts_path.clone(), script.clone());
+                            menu = menu.item(PopupMenuItem::new(script.name.clone()).on_click(
                                 move |_, window, cx| {
-                                    let view = view.clone();
-                                    // After the menu has closed and given focus back.
+                                    let (view, path, script) =
+                                        (view.clone(), path.clone(), script.clone());
                                     window.defer(cx, move |window, cx| {
                                         let _ = view.update(cx, |this, cx| {
-                                            this.open_tab_of_kind(kind, resume, split, window, cx)
+                                            this.run_script(path, script, window, cx)
                                         });
                                     });
                                 },
-                            ),
-                        );
-                    }
-                    menu
-                }
-            };
-            let apps = self.installed_apps.clone();
-            let open_in_view = view.clone();
-            let workspace_path = self.selected.clone().unwrap_or_default();
-            right = right
-                .child(
-                    Button::new("toolbar-new")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Plus)
-                        .label("New")
-                        .dropdown_caret(true)
-                        .dropdown_menu(menu_of(false)),
-                )
-                .child(
-                    Button::new("toolbar-split")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Columns2)
-                        .label("Split")
-                        .dropdown_caret(true)
-                        .dropdown_menu(menu_of(true)),
-                )
-                .when(!apps.is_empty(), |right| {
-                    right.child(
-                        Button::new("toolbar-open-in")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ExternalLink)
-                            .label("Open In")
-                            .dropdown_caret(true)
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for app in &apps {
-                                    let (view, path, id) =
-                                        (open_in_view.clone(), workspace_path.clone(), app.id);
-                                    menu = menu.item(PopupMenuItem::new(app.name).on_click(
-                                        move |_, window, cx| {
-                                            let (view, path) = (view.clone(), path.clone());
-                                            window.defer(cx, move |window, cx| {
-                                                let _ = view.update(cx, |this, cx| {
-                                                    this.open_workspace_in(id, &path, window, cx)
-                                                });
-                                            });
-                                        },
-                                    ));
-                                }
-                                menu
-                            }),
-                    )
-                })
-                .child(div().w(px(1.)).h(px(16.)).mx_1().bg(theme::surface1()))
-                .child(
-                    Button::new("toolbar-run")
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::Play).text_color(theme::green()))
-                        .tooltip("Run Script…")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.run_command("run-script", window, cx)
-                        })),
-                )
-                .child(
-                    Button::new("toolbar-session-panel")
-                        .ghost()
-                        .small()
-                        .icon(if self.session_panel_visible {
-                            IconName::PanelRightClose
-                        } else {
-                            IconName::PanelRightOpen
-                        })
-                        .tooltip(if self.session_panel_visible {
-                            "Hide Session Panel"
-                        } else {
-                            "Show Session Panel"
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.run_command("session-panel.toggle", window, cx)
-                        })),
-                );
-        }
-        TitleBar::new().child(left).child(right).into_any_element()
+                            ));
+                        }
+                        if !scripts.is_empty() {
+                            menu = menu.separator();
+                        }
+                        let (view, repo) = (scripts_view.clone(), repo.clone());
+                        menu.item(PopupMenuItem::new("Manage Scripts…").on_click(
+                            move |_, window, cx| {
+                                let (view, repo) = (view.clone(), repo.clone());
+                                window.defer(cx, move |window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        if let Some(repo) = repo {
+                                            this.open_repo_settings(repo, window, cx);
+                                        }
+                                    });
+                                });
+                            },
+                        ))
+                    })
+                    // Build files change: look again whenever the menu opens.
+                    .on_open_change(move |open, _, cx| {
+                        if *open {
+                            let _ = refresh_view.update(cx, |this, cx| this.refresh_scripts(cx));
+                        }
+                    }),
+            )
+            .child(
+                Button::new("toolbar-session-panel")
+                    .ghost()
+                    .xsmall()
+                    .icon(if self.session_panel_visible {
+                        IconName::PanelRightClose
+                    } else {
+                        IconName::PanelRightOpen
+                    })
+                    .tooltip(if self.session_panel_visible {
+                        "Hide Session Panel"
+                    } else {
+                        "Show Session Panel"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.run_command("session-panel.toggle", window, cx)
+                    })),
+            );
+
+        Some(
+            div()
+                .h(px(30.))
+                .w_full()
+                .flex_none()
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_3()
+                .bg(theme::mantle())
+                .border_b_1()
+                .border_color(theme::surface0())
+                .child(left)
+                .child(div().flex_1())
+                .child(right)
+                .into_any_element(),
+        )
     }
 
     /// The strip of icons down the left edge that chooses what the
@@ -412,115 +458,6 @@ impl AppView {
                     }),
             )
             .into_any_element()
-    }
-
-    /// The status bar along the bottom: where the workspace stands on the
-    /// left, what today has cost on the right.
-    pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut bar = div()
-            .h(px(STATUS_BAR_HEIGHT))
-            .w_full()
-            .flex_none()
-            .px_3()
-            .flex()
-            .items_center()
-            .gap_3()
-            .bg(theme::crust())
-            .border_t_1()
-            .border_color(theme::surface0())
-            .text_size(px(11.))
-            .text_color(theme::subtext());
-
-        // The branch or bookmark, and what has changed on it.
-        let info = self.selected.as_ref().and_then(|path| self.sidebar_info.get(path));
-        if let Some(branch) = info.and_then(|info| info.bookmark_name.clone()) {
-            bar = bar.child(
-                div()
-                    .id("status-branch")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
-                    .tooltip(|window, cx| Tooltip::new("Version Control").build(window, cx))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.run_command("vcs-view", window, cx)),
-                    )
-                    .child(Icon::new(IconName::GitBranch).xsmall())
-                    .child(branch),
-            );
-        }
-        if let Some(stats) =
-            info.and_then(|info| info.diff_stats).filter(|stats| stats.files_changed > 0)
-        {
-            bar = bar.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().text_color(theme::green()).child(format!("+{}", stats.additions)))
-                    .child(div().text_color(theme::red()).child(format!("−{}", stats.deletions))),
-            );
-        }
-        bar = bar.child(div().flex_1());
-
-        if let Some(shown) = &self.usage
-            && let Some(today) = shown.data.daily_totals
-        {
-            let stale = shown.is_stale;
-            let pill = |label: &'static str, tokens: &usage::UsageTokens| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(theme::surface0())
-                    .when(stale, |pill| pill.opacity(0.6))
-                    .child(
-                        div()
-                            .text_size(px(9.))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(theme::overlay())
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::text())
-                            .child(usage::format_cost(tokens.total_cost)),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::overlay())
-                            .child(usage::format_tokens(tokens.total_tokens)),
-                    )
-            };
-            // The agents behind today's figure, dearest first.
-            let agents = usage::sort_agent_breakdowns(&shown.data.agent_breakdowns);
-            if agents.len() > 1 {
-                let shares = agents
-                    .iter()
-                    .map(|(name, tokens)| {
-                        format!("{name} {}", usage::format_cost(tokens.total_cost))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("  ·  ");
-                bar = bar.child(div().truncate().text_color(theme::overlay()).child(shares));
-            }
-            bar = bar.child(pill("TODAY", &today));
-            let project = self
-                .selected
-                .as_ref()
-                .and_then(|path| shown.data.project_breakdowns.get(&usage::project_slug(path)));
-            if let Some(project) = project {
-                bar = bar.child(pill("PROJECT", project));
-            }
-        }
-        bar.into_any_element()
     }
 }
 

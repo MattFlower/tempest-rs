@@ -17,6 +17,7 @@ mod find;
 mod history;
 mod pr;
 mod run;
+mod status;
 #[cfg(test)]
 mod test_support;
 mod vcs;
@@ -338,12 +339,20 @@ pub struct AppView {
     /// Each workspace's Run pane, once it has been used.
     run_panes: HashMap<String, run::RunPane>,
     run_counter: u64,
+    /// The scripts each workspace offers, for the toolbar's menu, and the
+    /// workspaces being searched for theirs.
+    scripts: HashMap<String, Arc<Vec<crate::palette::ScriptChoice>>>,
+    scripts_loading: HashSet<String>,
     /// Where the pointer was when the Run pane's top edge was last moved.
     run_pane_drag: Option<Pixels>,
     /// What agents about to be started are to be told first, by terminal.
     first_prompts: HashMap<String, String>,
     /// Whether this is the app proper rather than one under test.
     live: bool,
+    /// How much of each subscription is used, once asked; and the
+    /// service that asks, made on first use off the main thread.
+    subscriptions: Option<tempest_core::subscription::Response>,
+    subscription_service: Arc<Mutex<Option<tempest_core::subscription::Service>>>,
     /// Today's token usage, once it is known.
     usage: Option<tempest_core::usage::UsageResponse>,
     /// The agent tab the panel was last about, by workspace.
@@ -458,8 +467,12 @@ impl AppView {
             session_panel_visible: false,
             run_panes: HashMap::new(),
             run_counter: 0,
+            scripts: HashMap::new(),
+            scripts_loading: HashSet::new(),
             run_pane_drag: None,
             live,
+            subscriptions: None,
+            subscription_service: Arc::default(),
             usage: None,
             first_prompts: HashMap::new(),
             session_panel_tabs: HashMap::new(),
@@ -485,6 +498,7 @@ impl AppView {
         self.start_lsp(cx);
         if self.live {
             self.watch_usage(cx);
+            self.watch_subscriptions(cx);
             self.offer_onboarding(window, cx);
         }
         // Which apps a workspace can be opened in; looked up once, off this thread.
@@ -2403,7 +2417,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut tab_bar = div()
-            .h(px(34.))
+            .h(px(28.))
             .flex_none()
             .flex()
             .items_center()
@@ -2651,6 +2665,7 @@ impl Render for AppView {
         self.sync_browsers(window, cx);
         self.sync_history(window, cx);
         self.sync_session_panel(window, cx);
+        self.ensure_scripts(cx);
         self.sync_code_review(window, cx);
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
@@ -2717,6 +2732,7 @@ impl Render for AppView {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
+                    .children(self.render_workspace_toolbar(cx))
                     .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(main))
                     .children(run_pane),
             )
@@ -2735,6 +2751,7 @@ impl Render for AppView {
             .child(self.render_title_bar(cx))
             .child(body)
             .child(self.render_status_bar(cx))
+            .children(self.render_debug_card(cx))
             .children(palette)
             .children(find)
             .children(self.render_context_menu(cx))

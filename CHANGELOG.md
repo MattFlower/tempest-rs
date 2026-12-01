@@ -39,6 +39,8 @@ launch keeps copies of the earlier `config.json`, `repos.json`,
 - A link that opens a new window opens in the same browser pane on every page, through WebKit itself.
 - A rename that reaches files that are not open is applied all or nothing, and refused if a file has unsaved changes its language server has not seen.
 - Opening a file at a line when it is already open moves the cursor to that line.
+- Checking a pull request out, from Code Review or the Session panel, shows the repository's prepare script and asks before running it in the pull request's code, whoever wrote it.
+- The AI marker on a file goes by the path the agent edited, not just the file's name.
 - The Session panel's pull request buttons sit under the list, where they no longer run off the edge.
 - Homebrew: the cask links the real `tempest` binary, which is in the app from the moment it is installed; the shim that waited for the first launch is gone.
 

@@ -213,6 +213,7 @@ impl AppView {
         }
         bar = bar.child(div().flex_1());
 
+        bar = bar.children(self.render_lsp_pill());
         bar = bar.children(self.render_subscription_pills(cx));
 
         if let Some(shown) = &self.usage
@@ -357,6 +358,97 @@ fn marked(element: gpui_kit::Div, name: &'static str) -> gpui_kit::Div {
 #[cfg(not(test))]
 fn marked(element: gpui_kit::Div, _: &'static str) -> gpui_kit::Div {
     element
+}
+
+/// How a language server's state is said, and in what colour.
+fn server_status(status: tempest_lsp::server::Status) -> (&'static str, gpui_kit::Hsla) {
+    use tempest_lsp::server::Status;
+    match status {
+        Status::Installing => ("installing", theme::yellow()),
+        Status::Starting => ("starting", theme::yellow()),
+        Status::Ready => ("ready", theme::green()),
+        Status::Indexing => ("indexing", theme::blue()),
+        Status::Error => ("error", theme::red()),
+        Status::Stopped => ("stopped", theme::overlay()),
+    }
+}
+
+impl AppView {
+    /// The language servers of the current workspace: how many, a dot for
+    /// the worst of their states, and each by name on hover. Nothing when
+    /// none has been asked for.
+    fn render_lsp_pill(&self) -> Option<AnyElement> {
+        use tempest_lsp::server::Status;
+        let workspace = self.selected.as_ref()?;
+        let servers: Vec<_> = self
+            .lsp_states
+            .values()
+            .filter(|state| &state.workspace_path == workspace)
+            .cloned()
+            .collect();
+        if servers.is_empty() {
+            return None;
+        }
+        // The state most in need of being seen.
+        let worst = [Status::Error, Status::Installing, Status::Starting, Status::Indexing]
+            .into_iter()
+            .find(|status| servers.iter().any(|server| server.status == *status))
+            .unwrap_or(Status::Ready);
+        let pill = marked(div(), "status-lsp")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
+            .child(div().size(px(6.)).rounded_full().bg(server_status(worst).1))
+            .child(format!("LSP {}", servers.len()));
+        Some(
+            HoverCard::new("status-lsp-card")
+                .anchor(Anchor::BottomRight)
+                .open_delay(CARD_DELAY)
+                .appearance(false)
+                .trigger(pill)
+                .content(move |_, _, _| {
+                    let mut body = div().p_3().flex().flex_col().gap_2().min_w(px(260.));
+                    for server in &servers {
+                        let (word, colour) = server_status(server.status);
+                        let mut row = div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(12.))
+                            .child(div().size(px(6.)).flex_none().rounded_full().bg(colour))
+                            .child(div().flex_1().child(server.server_name.clone()))
+                            .child(div().text_color(theme::subtext()).child(word));
+                        if server.restart_count > 0 {
+                            row = row.child(chip(format!("restarted {}×", server.restart_count)));
+                        }
+                        body = body.child(row);
+                        if let Some(error) = &server.last_error {
+                            body = body.child(
+                                div()
+                                    .pl_4()
+                                    .max_w(px(360.))
+                                    .text_size(px(11.))
+                                    .text_color(theme::red())
+                                    .child(error.clone()),
+                            );
+                        }
+                    }
+                    card(
+                        div().child(
+                            div()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("Language Servers"),
+                        ),
+                        body,
+                    )
+                })
+                .into_any_element(),
+        )
+    }
 }
 
 /// The frame every card has: a header over a body, above the bar.

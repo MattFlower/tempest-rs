@@ -14,6 +14,7 @@ pub mod find_in_files;
 pub mod formatters;
 pub mod fuzzy;
 pub mod keystroke;
+pub mod layout;
 pub mod line_changes;
 pub mod markdown;
 pub mod open_in;

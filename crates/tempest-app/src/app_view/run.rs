@@ -15,6 +15,7 @@ use tempest_term::{SpawnOptions, TermSize, Terminal};
 
 use super::AppView;
 use super::dialogs::Dialog;
+use super::layout::RunPaneLayout;
 use crate::palette::{FileList, ScriptChoice};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
@@ -158,6 +159,7 @@ impl AppView {
             let pane = self.run_panes.entry(path).or_default();
             pane.visible = !pane.visible;
             cx.notify();
+            self.save_layout(cx);
         }
     }
 
@@ -195,6 +197,32 @@ impl AppView {
     #[cfg(test)]
     pub(super) fn run_pane_height(&self, workspace: &str) -> f32 {
         self.run_panes.get(workspace).and_then(|pane| pane.height).unwrap_or(HEIGHT)
+    }
+
+    /// Which Run panes are showing and how tall, to be kept.
+    pub(super) fn run_pane_layouts(&self) -> std::collections::BTreeMap<String, RunPaneLayout> {
+        self.run_panes
+            .iter()
+            .filter(|(_, pane)| pane.visible || pane.height.is_some())
+            .map(|(path, pane)| {
+                (path.clone(), RunPaneLayout { visible: pane.visible, height: pane.height })
+            })
+            .collect()
+    }
+
+    /// Show the Run panes that were showing, at the heights they had.
+    pub(super) fn restore_run_panes(
+        &mut self,
+        kept: &std::collections::BTreeMap<String, RunPaneLayout>,
+    ) {
+        for (path, layout) in kept {
+            let pane = self.run_panes.entry(path.clone()).or_default();
+            pane.visible = layout.visible;
+            pane.height = layout
+                .height
+                .filter(|height| height.is_finite())
+                .map(|height| height.clamp(MIN_HEIGHT, MAX_HEIGHT));
+        }
     }
 
     pub(super) fn run_pane_visible(&self, workspace: &str) -> bool {
@@ -317,6 +345,7 @@ impl AppView {
                         pane.tabs.push(RunTab { id: id.clone(), label: choice.name, launch, view });
                         pane.active = Some(id);
                         pane.visible = true;
+                        this.save_layout(cx);
                     }
                     None => this.notice = Some(format!("Could not start {}", choice.name)),
                 }

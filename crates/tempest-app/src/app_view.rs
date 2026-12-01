@@ -15,6 +15,7 @@ mod dialogs;
 mod files;
 mod find;
 mod history;
+mod layout;
 mod pr;
 mod run;
 mod settings;
@@ -167,6 +168,7 @@ struct Loaded {
     scrollback: HashMap<String, ScrollbackRecord>,
     host: Option<SessionHost>,
     running: BTreeMap<String, HcTerminal>,
+    layout: layout::Layout,
 }
 
 /// On first run of a development build, start from a copy of the installed
@@ -190,6 +192,7 @@ fn load(paths: Paths, live: bool) -> Loaded {
     }
     let mut session = SessionStateStore::new(&paths);
     session.load();
+    let load_paths = paths.clone();
     let manager =
         WorkspaceManager::load(paths, PathResolver::default(), &|id| session.is_repo_collapsed(id));
     // Saved contents for every terminal a saved tab refers to; files for
@@ -207,7 +210,8 @@ fn load(paths: Paths, live: bool) -> Loaded {
         let referenced = session.terminal_ids();
         let _ = host.purge_finished(&|id| referenced.contains(id));
     }
-    Loaded { manager, session, scrollback_store, scrollback, host, running }
+    let layout = layout::Layout::load(&load_paths);
+    Loaded { manager, session, scrollback_store, scrollback, host, running, layout }
 }
 
 /// Connect to herdr-core, which hosts terminals so they outlive the app.
@@ -352,6 +356,9 @@ pub struct AppView {
     sidebar_width: f32,
     session_panel_width: f32,
     edge_drag: Option<(Edge, Pixels)>,
+    /// The layout as last written to disk.
+    saved_layout: layout::Layout,
+    layout_save_scheduled: bool,
     /// What agents about to be started are to be told first, by terminal.
     first_prompts: HashMap<String, String>,
     /// Each repository's settings, as last read or saved.
@@ -489,6 +496,8 @@ impl AppView {
             sidebar_width: 260.,
             session_panel_width: crate::session_panel::WIDTH,
             edge_drag: None,
+            saved_layout: layout::Layout::default(),
+            layout_save_scheduled: false,
             repo_settings: HashMap::new(),
             saving_config: false,
             config_changed_while_saving: false,
@@ -511,7 +520,9 @@ impl AppView {
     }
 
     fn finish_loading(&mut self, loaded: Loaded, window: &mut Window, cx: &mut Context<Self>) {
-        let Loaded { manager, session, scrollback_store, scrollback, host, running } = loaded;
+        let Loaded { manager, session, scrollback_store, scrollback, host, running, layout } =
+            loaded;
+        self.apply_layout(layout);
         self.host = host;
         // Known before anything is drawn, so a tab whose terminal is still
         // running attaches to it rather than preparing to start it.
@@ -1425,6 +1436,7 @@ impl AppView {
             "view-pr-in-browser" => self.view_pr_in_browser(window, cx),
             "session-panel.toggle" => {
                 self.session_panel_visible = !self.session_panel_visible;
+                self.save_layout(cx);
                 cx.notify();
             }
             "palette.files" => self.open_file_palette(None, window, cx),
@@ -2195,8 +2207,9 @@ impl AppView {
     }
 
     fn end_divider_drag(&mut self, cx: &mut Context<Self>) {
-        self.run_pane_drag = None;
-        self.edge_drag = None;
+        if self.run_pane_drag.take().is_some() | self.edge_drag.take().is_some() {
+            self.save_layout(cx);
+        }
         if self.divider_drag.take().is_some()
             && let Some(path) = self.selected.clone()
         {

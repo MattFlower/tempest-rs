@@ -890,6 +890,12 @@ impl Terminal {
             .then(|| Cursor {
                 row: cursor_row as u16,
                 col: cursor_point.column.0 as u16,
+                shape: match content.cursor.shape {
+                    CursorShape::Beam => CursorKind::Beam,
+                    CursorShape::Underline => CursorKind::Underline,
+                    CursorShape::HollowBlock => CursorKind::Hollow,
+                    _ => CursorKind::Block,
+                },
                 color: palette::resolve(
                     alacritty_terminal::vte::ansi::Color::Named(NamedColor::Cursor),
                     colors,
@@ -977,6 +983,19 @@ pub struct Cursor {
     pub row: u16,
     pub col: u16,
     pub color: u32,
+    /// The shape the program asked for (DECSCUSR).
+    pub shape: CursorKind,
+}
+
+/// How a cursor is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorKind {
+    Block,
+    /// A thin bar at the cell's left.
+    Beam,
+    Underline,
+    /// A block's outline.
+    Hollow,
 }
 
 /// Everything needed to paint one frame of a terminal.
@@ -1160,6 +1179,21 @@ mod tests {
     fn numbered_lines(extra: &str) -> SpawnOptions {
         let script = format!("for i in $(seq 1 30); do echo line-$i{extra}; done; sleep 5");
         SpawnOptions { command: vec!["/bin/sh".into(), "-c".into(), script], ..Default::default() }
+    }
+
+    #[test]
+    fn the_cursor_takes_the_shape_asked_for() {
+        // DECSCUSR 6: a steady bar.
+        let script = r"printf 'plain\n'; sleep 0.3; printf '\033[6 qbar\n'; sleep 5";
+        let options = SpawnOptions {
+            command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            ..Default::default()
+        };
+        let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
+        let before = wait_for(&terminal, "plain");
+        assert_eq!(before.cursor.map(|cursor| cursor.shape), Some(CursorKind::Block));
+        let after = wait_for(&terminal, "bar");
+        assert_eq!(after.cursor.map(|cursor| cursor.shape), Some(CursorKind::Beam));
     }
 
     #[test]

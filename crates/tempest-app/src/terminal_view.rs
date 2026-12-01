@@ -657,11 +657,33 @@ impl Render for TerminalView {
                 cursor_bounds.set(snapshot.cursor.map(|cursor| {
                     Bounds::new(cell_origin(cursor.row, cursor.col), size(cell_width, line_height))
                 }));
-                if let Some(rect) = cursor_bounds.get() {
-                    window.paint_quad(fill(
-                        rect,
-                        color(snapshot.cursor.map_or(0, |c| c.color)).opacity(0.6),
-                    ));
+                if let (Some(rect), Some(cursor)) = (cursor_bounds.get(), snapshot.cursor) {
+                    use tempest_term::CursorKind;
+                    let paint = color(cursor.color);
+                    // A terminal that does not have the keys shows where
+                    // its cursor is without claiming them.
+                    let shape =
+                        if focus.is_focused(window) { cursor.shape } else { CursorKind::Hollow };
+                    let thin = px(2.);
+                    match shape {
+                        CursorKind::Block => window.paint_quad(fill(rect, paint.opacity(0.6))),
+                        CursorKind::Beam => window.paint_quad(fill(
+                            Bounds::new(rect.origin, size(thin, rect.size.height)),
+                            paint,
+                        )),
+                        CursorKind::Underline => window.paint_quad(fill(
+                            Bounds::new(
+                                point(rect.origin.x, rect.origin.y + rect.size.height - thin),
+                                size(rect.size.width, thin),
+                            ),
+                            paint,
+                        )),
+                        CursorKind::Hollow => window.paint_quad(gpui_kit::outline(
+                            rect,
+                            paint.opacity(0.8),
+                            gpui_kit::BorderStyle::Solid,
+                        )),
+                    }
                 }
                 for (row, col, line) in &lines {
                     let _ = line.paint(

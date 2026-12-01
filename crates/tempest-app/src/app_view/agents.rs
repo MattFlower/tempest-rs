@@ -298,7 +298,7 @@ impl AppView {
         for (id, subject, activity) in observed {
             effects.extend(self.attention.observe(&id, subject, activity, now, &config));
         }
-        self.perform(effects);
+        self.perform(effects, cx);
         self.schedule_attention_tick(cx);
     }
 
@@ -322,18 +322,20 @@ impl AppView {
         let now = self.now_ms();
         let effects =
             self.attention.set_visibility(window_active, visible.iter().cloned(), now, &config);
-        self.perform(effects);
+        self.perform(effects, cx);
         self.schedule_attention_tick(cx);
     }
 
-    fn perform(&mut self, effects: Vec<Effect>) {
+    fn perform(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
         for effect in effects {
             match effect {
-                Effect::Notify(notification) => {
-                    native::post_notification(&notification.title, &notification.body)
-                }
-                // Banners posted through osascript cannot be taken back.
-                Effect::Withdraw(_) => {}
+                Effect::Notify(notification) => native::post_notification(
+                    &notification.identifier,
+                    &notification.title,
+                    &notification.body,
+                    cx,
+                ),
+                Effect::Withdraw(identifier) => native::withdraw_notification(&identifier, cx),
                 Effect::Sound(name) => native::play_sound(&name),
                 Effect::Badge(label) => native::set_dock_badge(&label),
             }
@@ -357,7 +359,7 @@ impl AppView {
                     this.attention_tick_at = None;
                 }
                 let effects = this.attention.tick(this.now_ms(), &this.notifications_config());
-                this.perform(effects);
+                this.perform(effects, cx);
                 this.schedule_attention_tick(cx);
             });
         })
@@ -370,12 +372,17 @@ impl AppView {
         terminal_id: &str,
         title: &str,
         body: Option<&str>,
+        cx: &mut Context<Self>,
     ) {
         let Some(hosted) = self.hosted.get(terminal_id) else {
             // Not hosted: a plain local terminal.
+            let identifier =
+                self.attention.terminal_notification_identifier(terminal_id, self.now_ms());
             native::post_notification(
+                &identifier,
                 if title.is_empty() { "Terminal notification" } else { title },
                 body.unwrap_or_default(),
+                cx,
             );
             return;
         };
@@ -390,7 +397,7 @@ impl AppView {
             self.now_ms(),
             &config,
         );
-        self.perform(effects);
+        self.perform(effects, cx);
     }
 
     /// The user answered a permission prompt. Claude says nothing until
@@ -403,6 +410,31 @@ impl AppView {
             self.sync_attention(cx);
             cx.notify();
         }
+    }
+
+    /// Bring a terminal's tab forward, in its workspace, at the next frame:
+    /// a click on its notification.
+    pub fn focus_terminal(&mut self, terminal_id: String, cx: &mut Context<Self>) {
+        self.focus_request = Some(terminal_id);
+        cx.notify();
+    }
+
+    /// Development aid: post a notification about the last terminal tab of
+    /// every workspace's, as a program in it would (TEMPEST_SMOKE_NOTIFY).
+    pub fn post_smoke_notification(&mut self, cx: &mut Context<Self>) {
+        let terminal_id = self
+            .trees
+            .values()
+            .flat_map(|tree| tree.all_panes())
+            .flat_map(|pane| pane.tabs.iter().filter_map(|tab| tab.terminal_id.clone()))
+            .last();
+        let Some(terminal_id) = terminal_id else {
+            eprintln!("tempest: TEMPEST_SMOKE_NOTIFY found no terminal to notify about");
+            return;
+        };
+        let identifier =
+            self.attention.terminal_notification_identifier(&terminal_id, self.now_ms());
+        native::post_notification(&identifier, "Tempest", "A test notification: click it", cx);
     }
 
     /// Show the agent that has waited longest for the user, preferring
@@ -606,15 +638,18 @@ impl AppView {
                 if choice == SessionsOnQuit::Keep && !hosted.is_empty() {
                     let count = hosted.len();
                     native::post_notification(
+                        "tempest-sessions-kept",
                         "Tempest",
                         &format!(
                             "{count} {} still running in the background. Reopen Tempest to pick up where you left off, or run `tempest sessions stop --all`.",
                             if count == 1 { "session is" } else { "sessions are" }
                         ),
+                        cx,
                     );
                 }
-                cx.quit();
             });
+            native::notifications_posted(cx, Duration::from_secs(1)).await;
+            let _ = this.update(cx, |_, cx| cx.quit());
         })
         .detach();
     }
@@ -622,7 +657,7 @@ impl AppView {
     /// Apply changed notification settings and save them.
     fn notifications_changed(&mut self, cx: &mut Context<Self>) {
         let effects = self.attention.config_changed(&self.notifications_config());
-        self.perform(effects);
+        self.perform(effects, cx);
         if let Some(manager) = self.manager.clone() {
             let config = self.config.clone();
             cx.background_executor()

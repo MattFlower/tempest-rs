@@ -20,6 +20,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- Clicking a notification opened Script Editor. Tempest now posts its notifications as itself, through the macOS notification centre: clicking one brings Tempest forward at the tab it is about, and a notification goes away once you have looked at that tab. macOS asks once, with the first notification, whether Tempest may show them. (A build run outside its app bundle still posts through `osascript`.)
+
 ### Changed
 
 ### Removed

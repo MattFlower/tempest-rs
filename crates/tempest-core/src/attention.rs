@@ -433,7 +433,7 @@ impl Attention {
             {
                 continue;
             }
-            let identifier = format!("tempest-attention-{id}");
+            let identifier = format!("{ATTENTION_PREFIX}{id}");
             record.notified = Some(kind);
             record.delivered = Some(identifier.clone());
             effects.push(Effect::Notify(Notification {
@@ -454,6 +454,13 @@ impl Attention {
             self.sound(now, config, &mut effects);
         }
         effects
+    }
+
+    /// A fresh identifier for a notification a program in a terminal asked
+    /// for: each is a banner of its own, but still says which terminal.
+    pub fn terminal_notification_identifier(&mut self, terminal_id: &str, now: u64) -> String {
+        self.osc_count += 1;
+        format!("{OSC_PREFIX}{terminal_id}-{now}-{}", self.osc_count)
     }
 
     /// A program in a terminal asked for a notification (OSC 9 or 99).
@@ -480,9 +487,8 @@ impl Attention {
         {
             return Vec::new();
         }
-        self.osc_count += 1;
         let mut effects = vec![Effect::Notify(Notification {
-            identifier: format!("tempest-osc-{terminal_id}-{now}-{}", self.osc_count),
+            identifier: self.terminal_notification_identifier(terminal_id, now),
             title: if title.is_empty() { "Terminal notification".into() } else { title.to_owned() },
             body: body.unwrap_or_default().to_owned(),
             workspace_path: subject.workspace_path.clone(),
@@ -491,6 +497,26 @@ impl Attention {
         self.sound(now, config, &mut effects);
         effects
     }
+}
+
+const ATTENTION_PREFIX: &str = "tempest-attention-";
+const OSC_PREFIX: &str = "tempest-osc-";
+
+/// The terminal a notification posted by [`Attention`] is about, from its
+/// identifier, so that clicking the banner can bring that tab forward.
+pub fn notification_terminal(identifier: &str) -> Option<&str> {
+    if let Some(id) = identifier.strip_prefix(ATTENTION_PREFIX) {
+        return Some(id).filter(|id| !id.is_empty());
+    }
+    // `{terminal}-{now}-{count}`: the last two parts are numbers, and the
+    // terminal id may itself hold dashes.
+    let rest = identifier.strip_prefix(OSC_PREFIX)?;
+    let mut parts = rest.rsplitn(3, '-');
+    let count = parts.next()?;
+    let now = parts.next()?;
+    let id = parts.next()?;
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    (numeric(count) && numeric(now) && !id.is_empty()).then_some(id)
 }
 
 /// What quitting would interrupt, as a sentence fragment: "2 agents are
@@ -543,6 +569,21 @@ mod tests {
     use super::*;
     use crate::config::NotificationsConfig;
     use Activity::{DoneUnseen, Idle, NeedsInput, Working};
+
+    #[test]
+    fn notifications_name_their_terminal() {
+        assert_eq!(notification_terminal("tempest-attention-t1"), Some("t1"));
+        let id = "6f1c-42ab-9e";
+        assert_eq!(notification_terminal(&format!("tempest-attention-{id}")), Some(id));
+        let mut attention = Attention::new();
+        let osc = attention.terminal_notification_identifier(id, 1234);
+        assert_eq!(notification_terminal(&osc), Some(id));
+        assert_ne!(osc, attention.terminal_notification_identifier(id, 1234));
+        for other in ["tempest-attention-", "tempest-osc-t1-5", "tempest-osc--5-1", "tempest", ""] {
+            assert_eq!(notification_terminal(other), None, "{other}");
+        }
+        assert_eq!(notification_terminal("tempest-osc-t1-x-1"), None);
+    }
 
     fn config() -> ResolvedNotificationsConfig {
         NotificationsConfig::resolve(None)

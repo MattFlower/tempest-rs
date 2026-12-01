@@ -46,6 +46,7 @@ cargo fmt --all && cargo clippy --workspace --all-targets
 # TEMPEST_RUN_COMMANDS=pr-dashboard with TEMPEST_REVIEW_SELECT=owner/repo#12 (and TEMPEST_REVIEW_PAGE=changes, TEMPEST_REVIEW_SPLIT=1 for two columns) opens a pull request in Code Review
 # TEMPEST_RUN_COMMANDS=history with TEMPEST_HISTORY_SELECT=1 opens the first session (and TEMPEST_HISTORY_OPEN_CALLS=1 its first tool calls in full)
 # TEMPEST_SMOKE_CLOSE=seconds presses the window's close button that long after startup (which quits)
+# TEMPEST_SMOKE_NOTIFY=seconds posts a notification about a terminal tab that long after startup (from a bundle, clicking it brings that tab forward)
 # TEMPEST_TERMINAL_FIND=text opens the search bar of the terminal in front and looks for it
 # TEMPEST_RUN_COMMANDS=run-script with TEMPEST_RUN_SCRIPT=name runs that script in the Run pane
 # TEMPEST_EDITOR_SHOW=references|rename|symbols|signature with TEMPEST_OPEN_FILE=path:line does that in the editor once its language server is ready ("@7" puts the cursor at that column first, "+4" waits four more seconds)

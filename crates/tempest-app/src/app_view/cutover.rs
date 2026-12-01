@@ -75,10 +75,14 @@ impl AppView {
                     })
                     .await;
                 if left > 0 {
-                    native::post_notification(
-                        "Tempest",
-                        &format!("{left} earlier sessions could not be stopped."),
-                    );
+                    let _ = this.update(cx, |_, cx| {
+                        native::post_notification(
+                            "tempest-earlier-sessions",
+                            "Tempest",
+                            &format!("{left} earlier sessions could not be stopped."),
+                            cx,
+                        )
+                    });
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {

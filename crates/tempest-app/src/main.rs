@@ -139,6 +139,26 @@ fn main() {
                 }
             });
         });
+        // A click on one of Tempest's banners (only those posted through the
+        // notification centre, from a bundle) brings Tempest and the tab it
+        // is about forward. Registering here installs the centre's delegate
+        // and nothing more: permission is asked for with the first banner.
+        let clicked_view = view.clone();
+        let smoke_view = view.clone();
+        cx.on_system_notification_response(move |response, cx| {
+            let terminal_id =
+                tempest_core::attention::notification_terminal(&response.tag).map(str::to_owned);
+            let view = clicked_view.clone();
+            cx.defer(move |cx| {
+                cx.activate(true);
+                let _ = window.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    if let Some(terminal_id) = terminal_id {
+                        view.update(cx, |view, cx| view.focus_terminal(terminal_id, cx));
+                    }
+                });
+            });
+        });
         cx.on_action(move |command: &RunCommand, cx| {
             let (id, view) = (command.0, view.clone());
             cx.defer(move |cx| {
@@ -159,6 +179,18 @@ fn main() {
             // screenshot of it shows its first frame. This brings it in
             // front for the length of the run, still without the keyboard.
             native::show_windows_without_focus();
+        }
+        // Development aid: TEMPEST_SMOKE_NOTIFY=seconds posts a notification
+        // about a terminal tab that long after startup, to click.
+        if let Some(delay) =
+            std::env::var("TEMPEST_SMOKE_NOTIFY").ok().and_then(|s| s.parse::<f64>().ok())
+        {
+            let view = smoke_view.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs_f64(delay)).await;
+                view.update(cx, |view, cx| view.post_smoke_notification(cx));
+            })
+            .detach();
         }
         // Development aid: TEMPEST_SMOKE_CLOSE=seconds presses the window's
         // close button that long after startup, to see what closing it does.

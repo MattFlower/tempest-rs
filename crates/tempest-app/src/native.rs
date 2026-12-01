@@ -1,12 +1,18 @@
 //! The parts of the desktop that GPUI does not reach: the Dock badge,
 //! notifications and sounds.
 //!
-//! Notifications go through `osascript` for now. The real notification
-//! centre only serves an app with a bundle identifier, which this is not
-//! until it is packaged; with it come banners that can be withdrawn and
-//! that bring the right tab forward when clicked.
+//! Notifications go to the notification centre (UNUserNotificationCenter,
+//! through GPUI) when the app runs from its bundle: the banners are
+//! Tempest's, can be withdrawn, and bring their tab forward when clicked
+//! (see `main.rs`). GPUI asks for permission the first time one is posted;
+//! if it is refused, nothing is shown. An unbundled run (`cargo run`,
+//! `target/release/tempest-app`) has no bundle identifier, and the centre
+//! aborts such a process, so those fall back to `osascript`, whose banners
+//! macOS credits to Script Editor: clicking one opens Script Editor.
 
 use std::process::{Command, Stdio};
+
+use gpui_kit::{App, SystemNotification};
 
 /// Run a short helper program without waiting on the calling thread.
 fn run_detached(mut command: Command) {
@@ -92,11 +98,96 @@ pub fn press_close_buttons() {
 #[cfg(not(target_os = "macos"))]
 pub fn press_close_buttons() {}
 
-/// Show a notification banner.
-pub fn post_notification(title: &str, body: &str) {
-    if !cfg!(target_os = "macos") {
+/// How notifications reach the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// The notification centre, as the app whose bundle this is.
+    Centre,
+    /// `osascript`, for a run outside a bundle.
+    Osascript,
+    /// Nowhere: not macOS.
+    None,
+}
+
+fn route_for(macos: bool, bundle_identifier: Option<&str>) -> Route {
+    match (macos, bundle_identifier) {
+        (false, _) => Route::None,
+        (true, Some(identifier)) if !identifier.is_empty() => Route::Centre,
+        (true, _) => Route::Osascript,
+    }
+}
+
+/// The main bundle's identifier, if the app runs from a bundle.
+#[cfg(target_os = "macos")]
+fn bundle_identifier() -> Option<String> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    // SAFETY: NSBundle is safe from any thread; `UTF8String` points into
+    // the NSString, which the bundle keeps for the life of the process.
+    unsafe {
+        let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+        if bundle.is_null() {
+            return None;
+        }
+        let identifier: *mut AnyObject = msg_send![bundle, bundleIdentifier];
+        if identifier.is_null() {
+            return None;
+        }
+        let text: *const std::ffi::c_char = msg_send![identifier, UTF8String];
+        (!text.is_null()).then(|| std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bundle_identifier() -> Option<String> {
+    None
+}
+
+fn route() -> Route {
+    static ROUTE: std::sync::OnceLock<Route> = std::sync::OnceLock::new();
+    *ROUTE.get_or_init(|| route_for(cfg!(target_os = "macos"), bundle_identifier().as_deref()))
+}
+
+/// Show a notification banner. `identifier` names it: a newer one with
+/// the same identifier replaces it, [`withdraw_notification`] takes it
+/// back, and a click on it is reported with it.
+pub fn post_notification(identifier: &str, title: &str, body: &str, cx: &App) {
+    match route() {
+        Route::Centre => cx.show_system_notification(SystemNotification {
+            tag: identifier.to_owned().into(),
+            title: title.to_owned().into(),
+            body: body.to_owned().into(),
+            actions: Vec::new(),
+        }),
+        Route::Osascript => post_with_osascript(title, body),
+        Route::None => {}
+    }
+}
+
+/// Take back a banner, delivered or not yet shown. Banners posted through
+/// `osascript` cannot be taken back.
+pub fn withdraw_notification(identifier: &str, cx: &App) {
+    if route() == Route::Centre {
+        cx.dismiss_system_notification(identifier).detach();
+    }
+}
+
+/// Wait until the notifications posted so far have been handed to the
+/// notification centre, for at most `limit`: quitting straight after
+/// posting would lose the banner.
+pub async fn notifications_posted(cx: &gpui_kit::AsyncApp, limit: std::time::Duration) {
+    if route() != Route::Centre {
         return;
     }
+    // Requests are carried out in order, so once this one is done the
+    // earlier ones are too. Nothing is posted under this identifier.
+    let done = cx.update(|cx| cx.dismiss_system_notification("tempest-flush"));
+    let timer = cx.background_executor().timer(limit);
+    futures::future::select(std::pin::pin!(done), std::pin::pin!(timer)).await;
+}
+
+fn post_with_osascript(title: &str, body: &str) {
     // The text travels as arguments, never as script source.
     let mut command = Command::new("/usr/bin/osascript");
     command.args([
@@ -142,6 +233,19 @@ pub fn play_sound(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notification_centre_is_used_only_from_a_bundle() {
+        assert_eq!(route_for(true, Some("com.tempest.app")), Route::Centre);
+        assert_eq!(route_for(true, Some("com.tempest.app.dev")), Route::Centre);
+        assert_eq!(route_for(true, None), Route::Osascript);
+        assert_eq!(route_for(true, Some("")), Route::Osascript);
+        assert_eq!(route_for(false, Some("com.tempest.app")), Route::None);
+        // `cargo test` runs outside any bundle.
+        if cfg!(target_os = "macos") {
+            assert_eq!(route(), Route::Osascript);
+        }
+    }
 
     #[test]
     fn sounds_are_found_by_name_only() {

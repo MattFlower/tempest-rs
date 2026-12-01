@@ -71,7 +71,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSMicrophoneUsageDescription</key><string>Tempest needs microphone access for voice input in coding agents.</string>
-    <key>NSAppleEventsUsageDescription</key><string>Tempest shows notifications and moves files to the Trash through the Finder.</string>
+    <key>NSAppleEventsUsageDescription</key><string>Tempest moves files to the Trash through the Finder.</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict>
 </plist>

@@ -1519,7 +1519,7 @@ impl AppView {
                 cx.notify();
             }
             TerminalViewEvent::Notification { title, body } => {
-                self.terminal_notification(terminal_id, title, body.as_deref());
+                self.terminal_notification(terminal_id, title, body.as_deref(), cx);
             }
             TerminalViewEvent::PromptAnswered => self.prompt_answered(terminal_id, cx),
             TerminalViewEvent::OpenUrl { url, in_pane: false } => cx.open_url(url),

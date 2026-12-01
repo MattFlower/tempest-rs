@@ -3,6 +3,8 @@
 //!
 //! Everything here runs `git`, `jj` or `gh` and blocks.
 
+pub mod detail;
+
 use std::path::Path;
 
 use crate::config::{AppConfig, PathResolver};

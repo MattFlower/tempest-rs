@@ -161,9 +161,53 @@ impl AppView {
                 Ok(pr_url) => {
                     this.close_dialog(window, cx);
                     cx.open_url(&pr_url);
+                    this.pr_details.remove(&workspace.path);
                     this.remember_pr(&workspace.path, OpenPrState { bookmark_name, pr_url }, cx);
                 }
                 Err(error) => this.fail_dialog(error.0, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Ask GitHub about the selected workspace's pull request, if what is
+    /// known is more than a minute old.
+    pub(super) fn refresh_pr_detail(&mut self, cx: &mut Context<Self>) {
+        const FRESH: std::time::Duration = std::time::Duration::from_secs(60);
+        let Some((workspace, vcs)) = self.pr_workspace() else {
+            return;
+        };
+        if self.pr_details.get(&workspace.path).is_some_and(|(asked, _)| asked.elapsed() < FRESH) {
+            return;
+        }
+        // Marked as asked now, so that painting does not ask again meanwhile.
+        let known = self.pr_details.get(&workspace.path).and_then(|(_, detail)| detail.clone());
+        self.pr_details.insert(workspace.path.clone(), (std::time::Instant::now(), known));
+        let tools = self.pr_tools();
+        cx.spawn(async move |this, cx| {
+            let (path, repo) =
+                (PathBuf::from(&workspace.path), PathBuf::from(&workspace.repo_path));
+            let detail = cx
+                .background_executor()
+                .spawn(async move {
+                    let head = pr::current_head(&tools, &path, vcs)?;
+                    let detail = pr::detail::fetch(&tools, &repo, &head)?;
+                    Some((detail, head))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // A pull request found this way is the workspace's from now
+                // on, so that Update PR pushes to it.
+                let known =
+                    this.session.as_ref().is_some_and(|s| s.pr_state(&workspace.path).is_some());
+                if let (Some((detail, head)), false) = (&detail, known) {
+                    let bookmark_name = (vcs == VcsType::Jj).then(|| head.clone());
+                    let pr = OpenPrState { bookmark_name, pr_url: detail.url.clone() };
+                    this.remember_pr(&workspace.path, pr, cx);
+                }
+                let detail = detail.map(|(detail, _)| detail);
+                this.pr_details.insert(workspace.path.clone(), (std::time::Instant::now(), detail));
+                cx.notify();
             });
         })
         .detach();

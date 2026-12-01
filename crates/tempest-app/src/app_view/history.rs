@@ -111,22 +111,29 @@ impl AppView {
             .iter()
             .find(|tab| Some(tab.id.as_str()) == in_front)
             .or_else(|| agents.iter().find(|tab| Some(tab.id.as_str()) == last))
-            .or(agents.first())?;
+            .or(agents.first())
+            .copied();
+        // Without an agent the panel is about the workspace alone.
         let target = Target {
             request: Request {
                 workspace_path: path.clone(),
-                agent_kind: agent_kind(tab.kind),
-                session_id: tab.session_id.clone(),
+                agent_kind: tab.and_then(|tab| agent_kind(tab.kind)),
+                session_id: tab.and_then(|tab| tab.session_id.clone()),
             },
-            label: tab.label.clone(),
+            label: match tab {
+                Some(tab) => tab.label.clone(),
+                None => path.rsplit('/').next().unwrap_or(&path).to_owned(),
+            },
             pr_url: self
                 .session
                 .as_ref()
                 .and_then(|session| session.pr_state(&path))
                 .map(|pr| pr.pr_url.clone()),
+            pr: self.pr_details.get(&path).and_then(|(_, detail)| detail.clone()),
         };
-        let tab_id = tab.id.clone();
-        self.session_panel_tabs.insert(path, tab_id);
+        if let Some(tab_id) = tab.map(|tab| tab.id.clone()) {
+            self.session_panel_tabs.insert(path, tab_id);
+        }
         Some(target)
     }
 
@@ -136,6 +143,7 @@ impl AppView {
         if !self.session_panel_visible {
             return;
         }
+        self.refresh_pr_detail(cx);
         let target = self.session_panel_target();
         let panel = match &self.session_panel {
             Some(panel) => panel.clone(),

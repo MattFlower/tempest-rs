@@ -1,0 +1,265 @@
+//! What GitHub says about a branch's pull request: its state, reviews,
+//! checks and review threads.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::{Tools, parse_github_remote, run};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrState {
+    Open,
+    Draft,
+    Merged,
+    Closed,
+}
+
+/// Where a pull request's reviewers stand, each counted by their latest review.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReviewSummary {
+    pub approved: u32,
+    pub changes_requested: u32,
+}
+
+/// A pull request's review threads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommentCounts {
+    /// Open threads nobody has answered.
+    pub no_response: u32,
+    /// Open threads with a reply.
+    pub unresolved: u32,
+    pub resolved: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrDetail {
+    pub number: u64,
+    pub url: String,
+    pub state: PrState,
+    pub title: String,
+    /// ISO 8601.
+    pub opened_at: String,
+    pub merged_at: Option<String>,
+    pub reviews: ReviewSummary,
+    pub comments: CommentCounts,
+    pub checks_passed: u32,
+    pub checks_failed: u32,
+}
+
+/// Read `gh pr view --json number,url,state,title,createdAt,mergedAt,isDraft,reviews,statusCheckRollup`.
+pub fn transform(raw: &Value, comments: CommentCounts) -> PrDetail {
+    let text = |key: &str| raw[key].as_str().unwrap_or_default().to_owned();
+    let state = match raw["state"].as_str() {
+        Some("MERGED") => PrState::Merged,
+        Some("CLOSED") => PrState::Closed,
+        _ if raw["isDraft"].as_bool() == Some(true) => PrState::Draft,
+        _ => PrState::Open,
+    };
+    // A reviewer's later verdict replaces their earlier one; comments are
+    // not verdicts.
+    let mut latest: BTreeMap<&str, &str> = BTreeMap::new();
+    for review in raw["reviews"].as_array().into_iter().flatten() {
+        if let Some(verdict @ ("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED")) =
+            review["state"].as_str()
+        {
+            latest.insert(review["author"]["login"].as_str().unwrap_or("unknown"), verdict);
+        }
+    }
+    let count = |verdict: &str| latest.values().filter(|state| **state == verdict).count() as u32;
+    let (mut checks_passed, mut checks_failed) = (0, 0);
+    for check in raw["statusCheckRollup"].as_array().into_iter().flatten() {
+        match check["conclusion"].as_str().filter(|c| !c.is_empty()).or(check["status"].as_str()) {
+            Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => checks_passed += 1,
+            Some("FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED") => checks_failed += 1,
+            _ => {}
+        }
+    }
+    PrDetail {
+        number: raw["number"].as_u64().unwrap_or(0),
+        url: text("url"),
+        state,
+        title: text("title"),
+        opened_at: text("createdAt"),
+        merged_at: raw["mergedAt"].as_str().filter(|at| !at.is_empty()).map(str::to_owned),
+        reviews: ReviewSummary {
+            approved: count("APPROVED"),
+            changes_requested: count("CHANGES_REQUESTED"),
+        },
+        comments,
+        checks_passed,
+        checks_failed,
+    }
+}
+
+/// The GraphQL query for a pull request's review threads.
+fn threads_query(owner: &str, repo: &str, number: u64) -> String {
+    format!(
+        "query {{ repository(owner: {}, name: {}) {{ pullRequest(number: {number}) {{ \
+         reviewThreads(first: 100) {{ nodes {{ isResolved comments(first: 1) {{ totalCount }} }} }} }} }} }}",
+        Value::String(owner.to_owned()),
+        Value::String(repo.to_owned()),
+    )
+}
+
+/// Count the threads in the answer to [`threads_query`].
+pub fn parse_comment_counts(response: &str) -> CommentCounts {
+    let mut counts = CommentCounts::default();
+    let Ok(data) = serde_json::from_str::<Value>(response) else {
+        return counts;
+    };
+    let threads = &data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"];
+    for thread in threads.as_array().into_iter().flatten() {
+        if thread["isResolved"].as_bool() == Some(true) {
+            counts.resolved += 1;
+        } else if thread["comments"]["totalCount"].as_u64().unwrap_or(0) <= 1 {
+            counts.no_response += 1;
+        } else {
+            counts.unresolved += 1;
+        }
+    }
+    counts
+}
+
+/// Ask GitHub about the pull request a branch has. `None` when there is
+/// none, the repository is not on GitHub, or `gh` cannot answer.
+pub fn fetch(tools: &Tools, repo_path: &Path, branch: &str) -> Option<PrDetail> {
+    let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path).ok()?;
+    let owner_repo = parse_github_remote(&remote)?;
+    let (owner, repo) = owner_repo.split_once('/')?;
+    let fields = "number,url,state,title,createdAt,mergedAt,isDraft,reviews,statusCheckRollup";
+    let viewed =
+        run(&tools.gh, &["pr", "view", branch, "--repo", &owner_repo, "--json", fields], repo_path)
+            .ok()?;
+    let raw: Value = serde_json::from_str(&viewed).ok()?;
+    let query = format!("query={}", threads_query(owner, repo, raw["number"].as_u64()?));
+    // Without the threads the rest is still worth showing.
+    let comments = run(&tools.gh, &["api", "graphql", "-f", &query], repo_path)
+        .map(|response| parse_comment_counts(&response))
+        .unwrap_or_default();
+    Some(transform(&raw, comments))
+}
+
+/// How long an answer is good for.
+const FRESH: Duration = Duration::from_secs(60);
+
+/// Answers from GitHub, kept for a minute so that views which ask often
+/// do not each run `gh`.
+#[derive(Default)]
+pub struct Cache {
+    entries: HashMap<(String, String), (Instant, Option<PrDetail>)>,
+}
+
+impl Cache {
+    /// What was last heard about a branch's pull request, however old.
+    /// The outer `None` means nothing has been heard.
+    pub fn peek(&self, repo_path: &str, branch: &str) -> Option<&Option<PrDetail>> {
+        self.entries.get(&(repo_path.to_owned(), branch.to_owned())).map(|(_, detail)| detail)
+    }
+
+    /// Whether it is time to ask again.
+    pub fn is_stale(&self, repo_path: &str, branch: &str) -> bool {
+        self.entries
+            .get(&(repo_path.to_owned(), branch.to_owned()))
+            .is_none_or(|(at, _)| at.elapsed() >= FRESH)
+    }
+
+    pub fn put(&mut self, repo_path: &str, branch: &str, detail: Option<PrDetail>) {
+        self.entries.insert((repo_path.to_owned(), branch.to_owned()), (Instant::now(), detail));
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_pull_requests_state_reviews_and_checks_are_read() {
+        let raw = json!({
+            "number": 42,
+            "url": "https://github.com/o/r/pull/42",
+            "state": "OPEN",
+            "isDraft": false,
+            "title": "Fix the login",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "mergedAt": null,
+            "reviews": [
+                {"author": {"login": "ann"}, "state": "CHANGES_REQUESTED"},
+                {"author": {"login": "bob"}, "state": "APPROVED"},
+                {"author": {"login": "ann"}, "state": "COMMENTED"},
+                {"author": {"login": "ann"}, "state": "APPROVED"},
+                {"author": {"login": "cy"}, "state": "CHANGES_REQUESTED"},
+                {"author": {"login": "dee"}, "state": "APPROVED"},
+                {"author": {"login": "dee"}, "state": "DISMISSED"},
+                {"state": "APPROVED"},
+            ],
+            "statusCheckRollup": [
+                {"conclusion": "SUCCESS"},
+                {"conclusion": "SKIPPED"},
+                {"conclusion": "FAILURE"},
+                {"conclusion": "", "status": "IN_PROGRESS"},
+                {"status": "ERROR"},
+                {"conclusion": "NEUTRAL"},
+            ],
+        });
+        let comments = CommentCounts { no_response: 1, unresolved: 2, resolved: 3 };
+        let detail = transform(&raw, comments);
+        assert_eq!(
+            (detail.number, detail.state, detail.title.as_str()),
+            (42, PrState::Open, "Fix the login")
+        );
+        assert_eq!((detail.opened_at.as_str(), &detail.merged_at), ("2026-01-01T00:00:00Z", &None));
+        // ann's last verdict, bob, and the nameless one approve; cy does not; dee's was dismissed.
+        assert_eq!(detail.reviews, ReviewSummary { approved: 3, changes_requested: 1 });
+        assert_eq!((detail.checks_passed, detail.checks_failed), (3, 2));
+        assert_eq!(detail.comments, comments);
+
+        let state = |raw: Value| transform(&raw, CommentCounts::default()).state;
+        assert_eq!(state(json!({"state": "OPEN", "isDraft": true})), PrState::Draft);
+        assert_eq!(state(json!({"state": "MERGED", "isDraft": true})), PrState::Merged);
+        assert_eq!(state(json!({"state": "CLOSED"})), PrState::Closed);
+        let merged =
+            transform(&json!({"state": "MERGED", "mergedAt": "2026-01-02T00:00:00Z"}), comments);
+        assert_eq!(merged.merged_at.as_deref(), Some("2026-01-02T00:00:00Z"));
+    }
+
+    #[test]
+    fn review_threads_are_counted() {
+        let thread = |resolved: bool, comments: u64| json!({"isResolved": resolved, "comments": {"totalCount": comments}});
+        let response = json!({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [
+            thread(true, 3), thread(true, 1), thread(false, 1), thread(false, 2), thread(false, 5), {"isResolved": false},
+        ]}}}}});
+        assert_eq!(
+            parse_comment_counts(&response.to_string()),
+            CommentCounts { no_response: 2, unresolved: 2, resolved: 2 }
+        );
+        assert_eq!(parse_comment_counts("not json"), CommentCounts::default());
+        assert_eq!(parse_comment_counts("{}"), CommentCounts::default());
+        // Names go into the query as strings, whatever they hold.
+        let query = threads_query("o\"wner", "repo", 7);
+        assert!(
+            query.contains(r#"repository(owner: "o\"wner", name: "repo")"#)
+                && query.contains("pullRequest(number: 7)")
+        );
+    }
+
+    #[test]
+    fn answers_are_kept_for_a_while() {
+        let mut cache = Cache::default();
+        assert!(cache.is_stale("/repo", "main"));
+        assert_eq!(cache.peek("/repo", "main"), None);
+        cache.put("/repo", "main", None);
+        assert!(!cache.is_stale("/repo", "main"));
+        assert_eq!(cache.peek("/repo", "main"), Some(&None), "no pull request is an answer too");
+        assert!(cache.is_stale("/repo", "other"));
+        cache.clear();
+        assert!(cache.is_stale("/repo", "main"));
+    }
+}

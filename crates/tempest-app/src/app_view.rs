@@ -311,6 +311,8 @@ pub struct AppView {
     session_panel_visible: bool,
     /// The agent tab the panel was last about, by workspace.
     session_panel_tabs: HashMap<String, String>,
+    /// What GitHub last said about each workspace's pull request, and when it was asked.
+    pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
     /// The file tree of each workspace it has been shown for.
@@ -401,6 +403,7 @@ impl AppView {
             session_panel: None,
             session_panel_visible: false,
             session_panel_tabs: HashMap::new(),
+            pr_details: HashMap::new(),
             sidebar_mode: SidebarMode::Workspaces,
             file_trees: HashMap::new(),
             file_menu: None,

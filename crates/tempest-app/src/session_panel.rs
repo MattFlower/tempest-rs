@@ -42,6 +42,8 @@ pub struct Target {
     pub label: String,
     /// The pull request opened from the workspace, if one was.
     pub pr_url: Option<String>,
+    /// What GitHub says about the pull request of the workspace's branch.
+    pub pr: Option<tempest_core::pr::detail::PrDetail>,
 }
 
 pub struct SessionPanel {
@@ -296,11 +298,15 @@ impl SessionPanel {
                 format!("{} turns · {} tool calls", insights.turns, insights.tool_calls),
             ));
         }
-        body = body.child(environment).child(Self::render_context(insights));
-
-        // Changes
-        body = body.child(Self::section("Changes", Some(insights.files.len())));
-        if insights.files.is_empty() {
+        body = body.child(environment);
+        // The context window and the changes are an agent's.
+        let has_agent = insights.agent_kind.is_some();
+        if has_agent {
+            body = body
+                .child(Self::render_context(insights))
+                .child(Self::section("Changes", Some(insights.files.len())));
+        }
+        if has_agent && insights.files.is_empty() {
             body = body.child(Self::empty("No files changed"));
         }
         for file in &insights.files {
@@ -396,12 +402,71 @@ impl SessionPanel {
                 .child(div().flex_1())
                 .child(action(
                     "panel-open-pr",
-                    if workspace_pr.is_some() { "Update PR" } else { "Open PR…" },
+                    if workspace_pr.is_some()
+                        || self.target.as_ref().is_some_and(|t| t.pr.is_some())
+                    {
+                        "Update PR"
+                    } else {
+                        "Open PR…"
+                    },
                     || SessionPanelEvent::OpenOrUpdatePr,
                 ))
                 .child(action("panel-view-pr", "View", || SessionPanelEvent::ViewPr)),
         );
-        if let Some(url) = &workspace_pr {
+        let detail = self.target.as_ref().and_then(|target| target.pr.clone());
+        if let Some(detail) = &detail {
+            use tempest_core::pr::detail::PrState;
+            let (state, color) = match detail.state {
+                PrState::Open => ("Open", theme::green()),
+                PrState::Draft => ("Draft", theme::overlay()),
+                PrState::Merged => ("Merged", gpui_kit::rgb(0xc9a0ff).into()),
+                PrState::Closed => ("Closed", theme::red()),
+            };
+            let open = detail.url.clone();
+            body = body.child(
+                Self::row("workspace-pr".into())
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(SessionPanelEvent::OpenUrl(open.clone()))
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme::blue())
+                            .child(format!("#{}", detail.number)),
+                    )
+                    .child(div().flex_1().truncate().child(detail.title.clone()))
+                    .child(div().flex_none().text_size(px(11.)).text_color(color).child(state)),
+            );
+            // Checks, reviews and threads, when there are any.
+            let mut facts: Vec<(String, Hsla)> = Vec::new();
+            if detail.checks_failed > 0 {
+                facts.push((format!("{} failing", detail.checks_failed), theme::red()));
+            }
+            if detail.checks_passed > 0 {
+                facts.push((format!("{} passing", detail.checks_passed), theme::green()));
+            }
+            if detail.reviews.changes_requested > 0 {
+                facts.push((
+                    format!("{} changes requested", detail.reviews.changes_requested),
+                    theme::red(),
+                ));
+            }
+            if detail.reviews.approved > 0 {
+                facts.push((format!("{} approved", detail.reviews.approved), theme::green()));
+            }
+            let open_threads = detail.comments.no_response + detail.comments.unresolved;
+            if open_threads > 0 {
+                facts.push((format!("{open_threads} open threads"), theme::subtext()));
+            }
+            if !facts.is_empty() {
+                let mut line = div().px_3().pb_1().flex().flex_wrap().gap_2().text_size(px(11.));
+                for (text, color) in facts {
+                    line = line.child(div().text_color(color).child(text));
+                }
+                body = body.child(line);
+            }
+        } else if let Some(url) = &workspace_pr {
             let (_, rest) = url_label(url);
             let open = url.clone();
             body = body.child(
@@ -499,12 +564,7 @@ impl Render for SessionPanel {
                     .justify_center()
                     .gap_1()
                     .text_color(theme::overlay())
-                    .child(div().text_size(px(13.)).child("No agent in this workspace"))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .child("Open a Claude, Codex, Pi or Antigravity tab."),
-                    ),
+                    .child(div().text_size(px(13.)).child("No workspace selected")),
             );
         };
         let agent = match target.request.agent_kind {
@@ -515,9 +575,10 @@ impl Render for SessionPanel {
             None => "Agent",
         };
         let title = self.insights.as_ref().and_then(|insights| insights.title.clone());
-        let session = match &target.request.session_id {
-            Some(id) => format!("{agent} · {}", id.rsplit('/').next().unwrap_or(id)),
-            None => format!("{agent} · no session yet"),
+        let session = match (&target.request.agent_kind, &target.request.session_id) {
+            (None, _) => "No agent in this workspace".to_owned(),
+            (Some(_), Some(id)) => format!("{agent} · {}", id.rsplit('/').next().unwrap_or(id)),
+            (Some(_), None) => format!("{agent} · no session yet"),
         };
         let header = div()
             .flex_none()

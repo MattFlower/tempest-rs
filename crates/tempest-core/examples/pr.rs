@@ -5,6 +5,7 @@
 //! cargo run -p tempest-core --example pr -- open <workspace> <title> <body>
 //! cargo run -p tempest-core --example pr -- update <workspace>
 //! cargo run -p tempest-core --example pr -- lookup <workspace> <branch>
+//! cargo run -p tempest-core --example pr -- detail <workspace> <branch>
 //! ```
 //!
 //! `open` pushes the workspace's branch and opens a draft pull request,
@@ -19,7 +20,7 @@ use tempest_core::vcs::detect_vcs_type;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (Some(command), Some(workspace)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: pr defaults|open|update|lookup <workspace> ...");
+        eprintln!("usage: pr defaults|open|update|lookup|detail <workspace> ...");
         std::process::exit(2);
     };
     let workspace = Path::new(workspace);
@@ -44,6 +45,13 @@ fn main() {
                 .map_err(|error| error.0)
         }
         "lookup" => lookup_pr_url(&tools, workspace, args.get(2).map_or("", String::as_str)),
+        "detail" => tempest_core::pr::detail::fetch(
+            &tools,
+            workspace,
+            args.get(2).map_or("", String::as_str),
+        )
+        .map(|detail| format!("{detail:#?}"))
+        .ok_or_else(|| "no pull request".to_owned()),
         other => Err(format!("unknown command {other}")),
     };
     match outcome {

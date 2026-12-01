@@ -387,6 +387,8 @@ pub struct AppView {
     tree_cursor: Option<String>,
     /// Ignored files are shown in the tree like any other, not dimmed.
     show_ignored: bool,
+    /// The repositories whose hidden workspaces are being shown.
+    hidden_shown: std::collections::HashSet<String>,
     /// Pull requests being checked out: repository and number.
     checking_out: std::collections::HashSet<(String, u64)>,
     /// The settings are showing.
@@ -536,6 +538,7 @@ impl AppView {
             tree_cursor: None,
             show_ignored: false,
             checking_out: Default::default(),
+            hidden_shown: Default::default(),
             settings_open: false,
             env_inputs: None,
             argument_inputs: None,
@@ -2671,12 +2674,81 @@ impl AppView {
             if !repo.is_expanded {
                 continue;
             }
-            for workspace in workspaces {
+            // Those put out of the way are under a line of their own,
+            // which opens to show them.
+            let (hidden, shown): (Vec<&Workspace>, Vec<&Workspace>) =
+                workspaces.iter().partition(|workspace| self.is_workspace_hidden(&workspace.path));
+            for workspace in shown {
                 list = list.child(self.render_workspace_row(workspace, cx));
+            }
+            if hidden.is_empty() {
+                continue;
+            }
+            let open = self.hidden_shown.contains(&repo.id);
+            let repo_id = repo.id.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("hidden-{}", repo.id)))
+                    .h(px(22.))
+                    .pl(px(26.))
+                    .pr_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(theme::overlay())
+                    .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.hidden_shown.remove(&repo_id) {
+                            this.hidden_shown.insert(repo_id.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .with_size(px(11.)),
+                    )
+                    .child(format!("Hidden  {}", hidden.len())),
+            );
+            if open {
+                for workspace in hidden {
+                    list = list
+                        .child(div().opacity(0.6).child(self.render_workspace_row(workspace, cx)));
+                }
             }
         }
 
         div().size_full().flex().flex_col().child(list).into_any_element()
+    }
+
+    /// Whether a workspace has been put out of the way in the sidebar.
+    pub(crate) fn is_workspace_hidden(&self, workspace_path: &str) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|session| session.state())
+            .and_then(|state| state.hidden_workspace_paths.as_ref())
+            .is_some_and(|hidden| hidden.iter().any(|path| path == workspace_path))
+    }
+
+    /// Put a workspace out of the way in the sidebar, or bring it back.
+    /// It goes on as before: only where it is listed changes.
+    pub(crate) fn set_workspace_hidden(
+        &mut self,
+        workspace_path: &str,
+        hidden: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = &mut self.session {
+            session.set_workspace_hidden(workspace_path, hidden);
+        }
+        self.schedule_save(cx);
+        cx.notify();
     }
 
     /// A workspace under its repository: a dot for how its agents are
@@ -3369,6 +3441,22 @@ mod tests {
     use super::test_support::app_on_repo;
     use super::*;
     use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn a_workspace_is_put_out_of_the_way_and_brought_back(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let path = scratch.workspace.clone();
+        view.read_with(cx, |app, _| assert!(!app.is_workspace_hidden(&path)));
+        view.update(cx, |app, cx| app.set_workspace_hidden(&path, true, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.is_workspace_hidden(&path));
+            // Hidden is only where it is listed: it is still the one in front.
+            assert_eq!(app.selected.as_deref(), Some(path.as_str()));
+        });
+        view.update(cx, |app, cx| app.set_workspace_hidden(&path, false, cx));
+        view.read_with(cx, |app, _| assert!(!app.is_workspace_hidden(&path)));
+    }
 
     #[gpui_kit::test]
     fn the_sides_of_a_pane_still_belong_to_what_it_shows(cx: &mut TestAppContext) {

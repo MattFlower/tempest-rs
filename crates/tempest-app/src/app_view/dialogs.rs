@@ -1415,6 +1415,15 @@ impl AppView {
         if !self.installed_apps.is_empty() {
             list = list.child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
         }
+        let hide_target = menu.workspace.path.clone();
+        let is_hidden = self.is_workspace_hidden(&hide_target);
+        list = list.child(
+            item("menu-hide", if is_hidden { "Show in Sidebar" } else { "Hide in Sidebar" }, false)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.set_workspace_hidden(&hide_target, !is_hidden, cx);
+                })),
+        );
         let mute_target = menu.workspace.path.clone();
         let mute_label = if self.is_workspace_muted(&mute_target) {
             "Unmute Notifications"

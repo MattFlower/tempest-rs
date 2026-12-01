@@ -604,12 +604,9 @@ impl AppView {
         value_input.update(cx, |input, cx| input.set_value("", window, cx));
         cx.spawn(async move |this, cx| {
             let stored = name.clone();
-            let kept = cx
-                .background_executor()
-                .spawn(async move {
-                    MacKeychain::new(tempest_core::agents::AGENT_ENV_SERVICE).set(&stored, &value)
-                })
-                .await;
+            let kept = in_keychain_order(move |keychain| keychain.set(&stored, &value))
+                .await
+                .unwrap_or(Err(tempest_core::secrets::SecretError::Unsupported));
             let _ = this.update(cx, |this, cx| match kept {
                 Ok(()) => this.change_config(
                     |config| {
@@ -649,13 +646,43 @@ impl AppView {
             .iter()
             .any(|agent| agent.names(&self.config).iter().flatten().any(|n| *n == name));
         if !still_used {
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = MacKeychain::new(tempest_core::agents::AGENT_ENV_SERVICE).delete(&name);
-                })
-                .detach();
+            let forgotten = in_keychain_order(move |keychain| keychain.delete(&name));
+            cx.spawn(async move |this, cx| {
+                if let Ok(Err(error)) = forgotten.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice = Some(format!("The Keychain kept the value: {error}"));
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
     }
+}
+
+/// Do something to the agents' Keychain items after everything asked
+/// before it: a value removed and then added again must end up there,
+/// whichever of the two the machine would have got to first.
+fn in_keychain_order<T: Send + 'static>(
+    work: impl FnOnce(&MacKeychain) -> T + Send + 'static,
+) -> futures::channel::oneshot::Receiver<T> {
+    type Job = Box<dyn FnOnce(&MacKeychain) + Send>;
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (sender, jobs) = std::sync::mpsc::channel::<Job>();
+        let _ = std::thread::Builder::new().name("keychain".into()).spawn(move || {
+            let keychain = MacKeychain::new(tempest_core::agents::AGENT_ENV_SERVICE);
+            for job in jobs {
+                job(&keychain);
+            }
+        });
+        sender
+    });
+    let (done, result) = futures::channel::oneshot::channel();
+    let _ = queue.send(Box::new(move |keychain| {
+        let _ = done.send(work(keychain));
+    }));
+    result
 }
 
 /// Environment variables for the agents that take them from Tempest.

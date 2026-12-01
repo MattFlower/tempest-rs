@@ -25,6 +25,7 @@ pub mod session_state;
 pub mod time;
 pub mod types;
 pub mod url_utils;
+pub mod usage;
 pub mod vcs;
 pub mod vim;
 pub mod workspace;

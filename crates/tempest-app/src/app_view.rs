@@ -329,6 +329,8 @@ pub struct AppView {
     /// Each workspace's Run pane, once it has been used.
     run_panes: HashMap<String, run::RunPane>,
     run_counter: u64,
+    /// Today's token usage, once it is known.
+    usage: Option<tempest_core::usage::UsageResponse>,
     /// The agent tab the panel was last about, by workspace.
     session_panel_tabs: HashMap<String, String>,
     /// What GitHub last said about each workspace's pull request, and when it was asked.
@@ -428,6 +430,7 @@ impl AppView {
             session_panel_visible: false,
             run_panes: HashMap::new(),
             run_counter: 0,
+            usage: None,
             session_panel_tabs: HashMap::new(),
             pr_details: HashMap::new(),
             sidebar_mode: SidebarMode::Workspaces,
@@ -449,6 +452,7 @@ impl AppView {
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
         self.start_lsp(cx);
+        self.watch_usage(cx);
         // Which apps a workspace can be opened in; looked up once, off this thread.
         cx.spawn(async move |this, cx| {
             let apps = cx
@@ -2525,7 +2529,8 @@ impl Render for AppView {
                     .flex()
                     .flex_col()
                     .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(main))
-                    .children(run_pane),
+                    .children(run_pane)
+                    .children(self.render_footer()),
             )
             .children(self.session_panel.clone().filter(|_| self.session_panel_visible))
             .children(palette)

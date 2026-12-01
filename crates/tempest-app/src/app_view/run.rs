@@ -9,6 +9,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, SharedString, Window, div, px};
 use tempest_core::scripts::{self, Launch};
+use tempest_core::usage;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
 
 use super::AppView;
@@ -394,6 +395,115 @@ impl AppView {
                 .child(toolbar)
                 .child(tabs)
                 .child(div().flex_1().min_h_0().px_2().pt_1().overflow_hidden().child(body))
+                .into_any_element(),
+        )
+    }
+
+    /// Keep today's usage up to date: look once a minute, and fetch when
+    /// what is known is five minutes old or from another day.
+    pub(super) fn watch_usage(&mut self, cx: &mut Context<Self>) {
+        let state_file = self.paths.ccusage_state_file();
+        cx.spawn(async move |this, cx| {
+            let service = Arc::new(parking_lot::Mutex::new(None::<usage::Service>));
+            loop {
+                let service = service.clone();
+                let state_file = state_file.clone();
+                let shown = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let today = usage::today_string()?;
+                        let mut slot = service.lock();
+                        let service = slot.get_or_insert_with(|| usage::Service::load(&state_file));
+                        let now = tempest_core::time::now_ms();
+                        if service.is_due(&today, now) {
+                            let resolver = tempest_core::config::PathResolver::default();
+                            let merged = match usage::ccusage_command(&resolver) {
+                                Some(command) => usage::fetch(
+                                    &|arguments| {
+                                        usage::run_for_output(
+                                            &command,
+                                            arguments,
+                                            resolver.search_path(),
+                                        )
+                                    },
+                                    &today,
+                                    service.previous(&today).as_ref(),
+                                ),
+                                None => return Some(service.current(&today)),
+                            };
+                            service.store(&today, merged, tempest_core::time::now_ms());
+                        }
+                        Some(service.current(&today))
+                    })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    if shown.is_some() && this.usage != shown {
+                        this.usage = shown;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(60)).await;
+            }
+        })
+        .detach();
+    }
+
+    /// The footer: usage today across every agent, and Claude's in the
+    /// workspace in front. Absent until there is something to show.
+    pub(super) fn render_footer(&self) -> Option<AnyElement> {
+        let shown = self.usage.as_ref()?;
+        let today = shown.data.daily_totals?;
+        let project = self
+            .selected
+            .as_ref()
+            .and_then(|path| shown.data.project_breakdowns.get(&usage::project_slug(path)));
+        let stale = shown.is_stale;
+        let pill = |label: &'static str, tokens: &usage::UsageTokens| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .when(stale, |pill| pill.opacity(0.6))
+                .child(div().text_size(px(10.)).text_color(theme::overlay()).child(label))
+                .child(usage::format_cost(tokens.total_cost))
+                .child(
+                    div()
+                        .text_color(theme::overlay())
+                        .child(format!("{} tokens", usage::format_tokens(tokens.total_tokens))),
+                )
+        };
+        // The agents behind today's figure, dearest first.
+        let agents = usage::sort_agent_breakdowns(&shown.data.agent_breakdowns);
+        let shares = (agents.len() > 1).then(|| {
+            agents
+                .iter()
+                .map(|(name, tokens)| format!("{name} {}", usage::format_cost(tokens.total_cost)))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        });
+        Some(
+            div()
+                .h(px(24.))
+                .w_full()
+                .flex_none()
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_4()
+                .border_t_1()
+                .border_color(theme::surface0())
+                .text_size(px(11.))
+                .text_color(theme::subtext())
+                .child(div().flex_1())
+                .children(
+                    shares
+                        .map(|shares| div().truncate().text_color(theme::overlay()).child(shares)),
+                )
+                .child(pill("TODAY", &today))
+                .children(project.map(|project| pill("PROJECT", project)))
                 .into_any_element(),
         )
     }

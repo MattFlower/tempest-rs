@@ -366,6 +366,8 @@ pub struct AppView {
     /// The settings are being written; and they changed again meanwhile.
     saving_config: bool,
     config_changed_while_saving: bool,
+    /// Ignored files are shown in the tree like any other, not dimmed.
+    show_ignored: bool,
     /// The settings are showing.
     settings_open: bool,
     /// The command whose shortcut the next key press sets.
@@ -501,6 +503,7 @@ impl AppView {
             repo_settings: HashMap::new(),
             saving_config: false,
             config_changed_while_saving: false,
+            show_ignored: false,
             settings_open: false,
             recording_key: None,
             live,

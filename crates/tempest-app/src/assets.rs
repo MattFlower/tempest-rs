@@ -20,6 +20,7 @@ gpui_kit::assets::icon_assets!(
         Image,
         FileCode,
         FolderGit2,
+        LocateFixed,
     ]
 );
 

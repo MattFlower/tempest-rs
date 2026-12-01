@@ -17,6 +17,7 @@ use tempest_core::vcs::git_changes::{ChangeType, GitChanges};
 use tempest_core::vcs::jj_changes::JjChanges;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable as _};
 
 use super::AppView;
@@ -348,6 +349,7 @@ impl AppView {
                 return;
             }
         };
+        let active = self.active_file();
         for entry in entries {
             let expanded = entry.is_directory && tree.expanded.contains(&entry.full_path);
             let marker = match (entry.is_directory, expanded) {
@@ -369,7 +371,13 @@ impl AppView {
                     .rounded_md()
                     .cursor_pointer()
                     .text_size(px(12.))
-                    .text_color(if entry.is_ignored { theme::overlay() } else { theme::text() })
+                    .text_color(if entry.is_ignored && !self.show_ignored {
+                        theme::overlay()
+                    } else {
+                        theme::text()
+                    })
+                    // The file in the tab in front is marked.
+                    .when(active == Some(entry.full_path.as_str()), |row| row.bg(theme::surface0()))
                     .hover(|style| style.bg(theme::surface0()))
                     // Dragged onto a terminal, the path is typed there.
                     .on_drag(
@@ -434,6 +442,53 @@ impl AppView {
         }
     }
 
+    /// The file the tab in front shows, if it shows one.
+    fn active_file(&self) -> Option<&str> {
+        let tab = self.current_pane()?.selected_tab()?;
+        tab.editor_file_path
+            .as_deref()
+            .or(tab.markdown_file_path.as_deref())
+            .or(tab.image_file_path.as_deref())
+    }
+
+    /// Open the tree down to the file in the tab in front.
+    pub(super) fn reveal_active_file(&mut self, cx: &mut Context<Self>) {
+        let (Some(root), Some(file)) =
+            (self.selected.clone(), self.active_file().map(str::to_owned))
+        else {
+            return;
+        };
+        let Some(inside) = file.strip_prefix(&format!("{root}/")) else {
+            return;
+        };
+        // Every directory between the workspace and the file.
+        let mut dir = root.clone();
+        let mut ancestors = Vec::new();
+        for part in inside
+            .split('/')
+            .collect::<Vec<_>>()
+            .split_last()
+            .map(|(_, dirs)| dirs)
+            .unwrap_or_default()
+        {
+            dir = format!("{dir}/{part}");
+            ancestors.push(dir.clone());
+        }
+        let mut unlisted = Vec::new();
+        if let Some(tree) = self.file_trees.get_mut(&root) {
+            for dir in ancestors {
+                tree.expanded.insert(dir.clone());
+                if !tree.children.contains_key(&dir) {
+                    unlisted.push(dir);
+                }
+            }
+        }
+        for dir in unlisted {
+            self.list_directory(&root, &dir, cx);
+        }
+        cx.notify();
+    }
+
     /// The sidebar's file tree for the current workspace.
     pub(super) fn render_file_tree(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = Vec::new();
@@ -470,7 +525,30 @@ impl AppView {
                     .flex()
                     .items_center()
                     .text_size(px(11.))
-                    .child(div().flex_1().truncate().text_color(theme::overlay()).child(title)),
+                    .child(div().flex_1().truncate().text_color(theme::overlay()).child(title))
+                    .child(
+                        Button::new("files-reveal")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::LocateFixed)
+                            .tooltip("Reveal the Open File")
+                            .on_click(cx.listener(|this, _, _, cx| this.reveal_active_file(cx))),
+                    )
+                    .child(
+                        Button::new("files-ignored")
+                            .ghost()
+                            .xsmall()
+                            .icon(if self.show_ignored { IconName::Eye } else { IconName::EyeOff })
+                            .tooltip(if self.show_ignored {
+                                "Dim Ignored Files"
+                            } else {
+                                "Show Ignored Files at Full Strength"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_ignored = !this.show_ignored;
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -576,6 +654,39 @@ mod tests {
     use super::super::test_support::{app_on_repo, eventually};
     use gpui_kit::TestAppContext;
     use tempest_core::types::PaneTabKind;
+
+    #[gpui_kit::test]
+    fn the_open_file_is_revealed_in_the_tree(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let root = scratch.workspace.clone();
+        std::fs::create_dir_all(scratch.repo.join("src/deep")).unwrap();
+        std::fs::write(scratch.repo.join("src/deep/file.txt"), "text\n").unwrap();
+        let file = format!("{root}/src/deep/file.txt");
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("sidebar.files", window, cx);
+            app.open_file(&file, None, None, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.active_file(), Some(file.as_str()));
+            assert!(app.file_trees[&root].expanded.is_empty());
+        });
+        view.update(cx, |app, cx| app.reveal_active_file(cx));
+        // Both directories are opened, and read so that the file shows.
+        eventually(cx, "the file's directory is listed", |cx| {
+            view.read_with(cx, |app, _| {
+                let tree = &app.file_trees[&root];
+                let (outer, inner) = (format!("{root}/src"), format!("{root}/src/deep"));
+                tree.expanded.contains(&outer)
+                    && tree.expanded.contains(&inner)
+                    && tree
+                        .children
+                        .get(&inner)
+                        .and_then(|listed| listed.as_ref().ok())
+                        .is_some_and(|entries| entries.iter().any(|entry| entry.full_path == file))
+            })
+        });
+    }
 
     #[gpui_kit::test]
     fn the_tree_marks_changes_makes_files_and_reverts(cx: &mut TestAppContext) {

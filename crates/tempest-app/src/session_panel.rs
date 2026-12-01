@@ -51,7 +51,10 @@ impl EventEmitter<SessionPanelEvent> for SessionPanel {}
 
 /// A token count in few characters: `950`, `1.5k`, `42k`, `1.2M`.
 fn format_tokens(count: u64) -> String {
-    let trim = |value: f64| format!("{value:.1}").trim_end_matches(".0").to_owned();
+    // One decimal, halves rounded up, and no ".0".
+    let trim = |value: f64| {
+        format!("{:.1}", (value * 10.).round() / 10.).trim_end_matches(".0").to_owned()
+    };
     match count {
         1_000_000.. => format!("{}M", trim(count as f64 / 1_000_000.)),
         10_000.. => format!("{}k", (count as f64 / 1000.).round()),

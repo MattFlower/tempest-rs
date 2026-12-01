@@ -2,12 +2,13 @@
 //! change they made, and the conversation around it. This is what the
 //! VCS view's AI Context panel shows.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
+use std::ops::DerefMut;
 
 use serde_json::Value;
 use tempest_core::time::parse_iso8601;
 
-use crate::provider::{Aggregator, Scope, SessionMessage, ToolCallInfo};
+use crate::provider::{Aggregator, Scope, SessionMessage, SessionSummary, ToolCallInfo};
 
 /// One edit or write of the file, by where it is in its session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,28 +68,35 @@ pub struct Timeline {
     pub changes: Vec<VersionChange>,
 }
 
+/// Every provider's sessions, each once: all of them, or with a
+/// workspace only that workspace's. No session is read to list them.
+fn sessions_in(aggregator: &mut Aggregator, workspace: Option<&str>) -> Vec<SessionSummary> {
+    let scope = if workspace.is_some() { Scope::Project } else { Scope::All };
+    let mut seen = HashSet::new();
+    let mut sessions = Vec::new();
+    for provider in aggregator.providers() {
+        for session in provider.sessions(scope, workspace) {
+            if seen.insert(session.file_path.clone()) {
+                sessions.push(session);
+            }
+        }
+    }
+    sessions
+}
+
 /// The sessions that changed a file, from every provider. With a
 /// workspace, only that workspace's sessions are looked at. `None` if no
-/// session changed it.
+/// session changed it. Each session is read once at most.
 pub fn context_for_file(
     aggregator: &mut Aggregator,
     file_path: &str,
     workspace: Option<&str>,
 ) -> Option<FileContext> {
-    let scope = if workspace.is_some() { Scope::Project } else { Scope::All };
-    let mut seen = HashSet::new();
-    let mut matching = Vec::new();
-    for provider in aggregator.providers() {
-        for session in provider.sessions_touching_file(file_path, scope, workspace) {
-            if seen.insert(session.file_path.clone()) {
-                matching.push(session);
-            }
-        }
-    }
-    let sessions: Vec<SessionContext> = matching
+    let asked = [file_path.to_owned()];
+    let sessions: Vec<SessionContext> = sessions_in(aggregator, workspace)
         .into_iter()
         .filter_map(|summary| {
-            let messages = aggregator.messages(&summary.file_path);
+            let messages = aggregator.messages_if_edited(&summary.file_path, &asked)?;
             let file_changes = file_changes(&summary.file_path, &messages, file_path);
             let has_changes = !file_changes.is_empty();
             has_changes.then_some(SessionContext {
@@ -108,37 +116,42 @@ pub fn context_for_file(
 }
 
 /// Which of these files some agent changed: what `context_for_file`
-/// would find something for, without building it. Each session is read
-/// once however many of the files it changed.
-pub fn files_with_context(
-    aggregator: &mut Aggregator,
+/// would find something for, without building it.
+///
+/// `lock` gives the aggregator, which others are waiting for (History,
+/// the Session panel): it is taken once to list the sessions and once
+/// for each session read, and let go in between and while what was read
+/// is looked through. Each session is read once at most, however many
+/// files are asked about, and none once every file is accounted for.
+pub fn files_with_context<Held: DerefMut<Target = Aggregator>>(
+    lock: impl Fn() -> Held,
     file_paths: &[String],
     workspace: Option<&str>,
 ) -> HashSet<String> {
-    let scope = if workspace.is_some() { Scope::Project } else { Scope::All };
-    // By session, the files it is said to have touched.
-    let mut by_session: BTreeMap<String, Vec<&String>> = BTreeMap::new();
-    for file_path in file_paths {
-        for provider in aggregator.providers() {
-            for session in provider.sessions_touching_file(file_path, scope, workspace) {
-                let files = by_session.entry(session.file_path).or_default();
-                if !files.contains(&file_path) {
-                    files.push(file_path);
-                }
-            }
-        }
-    }
     let mut found = HashSet::new();
-    for (session, files) in by_session {
-        if files.iter().all(|file| found.contains(*file)) {
-            continue;
+    if file_paths.is_empty() {
+        return found;
+    }
+    let sessions = sessions_in(&mut lock(), workspace);
+    let mut wanted: Vec<String> = file_paths.to_vec();
+    wanted.sort_unstable();
+    wanted.dedup();
+    for session in sessions {
+        if wanted.is_empty() {
+            break;
         }
-        let messages = aggregator.messages(&session);
-        for file in files {
-            if !found.contains(file) && !file_changes(&session, &messages, file).is_empty() {
+        // The lock is held for this line: for one session's reading.
+        let Some(messages) = lock().messages_if_edited(&session.file_path, &wanted) else {
+            continue;
+        };
+        let edits = edit_targets(&messages);
+        wanted.retain(|file| {
+            let changed = edits.iter().any(|edit| edit.is_of(file));
+            if changed {
                 found.insert(file.clone());
             }
-        }
+            !changed
+        });
     }
     found
 }
@@ -283,24 +296,70 @@ fn base_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// The same path, or the same file name: agents do not always give the
-/// path the way it is asked about here.
+/// Whether a path an agent gave is this file, which is asked about by
+/// its full path. A full path is the file or it is not. A path with
+/// directories in it is taken from the workspace (or somewhere above the
+/// file): the file's path must end with it. Only a bare name, which
+/// says nothing more, is matched as a name: `api/mod.rs` is not
+/// `ui/mod.rs`.
 fn path_matches_file(candidate: &str, file_path: &str) -> bool {
-    candidate == file_path || base_name(candidate) == base_name(file_path)
+    let candidate = candidate.strip_prefix("./").unwrap_or(candidate);
+    if candidate == file_path {
+        return true;
+    }
+    if candidate.starts_with('/') {
+        return false;
+    }
+    if candidate.contains('/') {
+        return file_path.strip_suffix(candidate).is_some_and(|above| above.ends_with('/'));
+    }
+    candidate == base_name(file_path)
+}
+
+/// What an edit or a write says it changed.
+struct EditTarget<'a> {
+    /// The path in its input, when it has one.
+    path: Option<String>,
+    summary: &'a str,
+}
+
+impl<'a> EditTarget<'a> {
+    fn of(call: &'a ToolCallInfo) -> Self {
+        let path = call
+            .input
+            .as_deref()
+            .and_then(|input| serde_json::from_str::<Value>(input).ok())
+            .and_then(|input| {
+                let path = input.get("file_path").and_then(Value::as_str);
+                path.or_else(|| input.get("path").and_then(Value::as_str)).map(str::to_owned)
+            });
+        Self { path, summary: &call.summary }
+    }
+
+    /// Whether it is this file that was changed. The path decides when
+    /// one was given; the summary is all there is to go by otherwise.
+    fn is_of(&self, file_path: &str) -> bool {
+        match &self.path {
+            Some(path) => path_matches_file(path, file_path),
+            None => summary_matches_file(self.summary, file_path),
+        }
+    }
+}
+
+/// What each edit and write in a session says it changed, worked out
+/// once for however many files are asked about.
+fn edit_targets(messages: &[SessionMessage]) -> Vec<EditTarget<'_>> {
+    messages
+        .iter()
+        .filter(|message| message.kind == "assistant")
+        .flat_map(|message| &message.tool_calls)
+        .filter(|call| is_edit_tool(&call.tool))
+        .map(EditTarget::of)
+        .collect()
 }
 
 fn tool_call_matches_file(call: &ToolCallInfo, file_path: &str) -> bool {
-    let input_path =
-        call.input.as_deref().and_then(|input| serde_json::from_str::<Value>(input).ok()).and_then(
-            |input| {
-                let path = input.get("file_path").and_then(Value::as_str);
-                path.or_else(|| input.get("path").and_then(Value::as_str)).map(str::to_owned)
-            },
-        );
-    if input_path.is_some_and(|path| path_matches_file(&path, file_path)) {
-        return true;
-    }
-    summary_matches_file(&call.summary, file_path)
+    EditTarget::of(call).is_of(file_path)
 }
 
 /// Whether a summary names the file, as a whole or as one of its words.
@@ -328,7 +387,11 @@ mod tests {
     use crate::claude_cache::tests::Fixture;
     use crate::claude_store::ClaudeStore;
     use crate::codex_store::CodexStore;
+    use crate::provider::{HistoryProvider, ProviderId};
     use serde_json::json;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use tempest_core::config::PathResolver;
 
     const FILE: &str = "/ws/app/src/main.rs";
@@ -479,7 +542,8 @@ mod tests {
                 assistant("Editing.", None, &[edit("/ws/other/notes.txt", "p", "q")]),
             ],
         );
-        let mut aggregator = aggregator(&fixture);
+        let aggregator = Mutex::new(aggregator(&fixture));
+        let lock = || aggregator.lock().unwrap();
         let asked: Vec<String> = [
             FILE,
             "/ws/app/src/lib.rs",
@@ -489,12 +553,12 @@ mod tests {
         ]
         .map(str::to_owned)
         .into();
-        let all = files_with_context(&mut aggregator, &asked, None);
+        let all = files_with_context(lock, &asked, None);
         // Exactly the files `context_for_file` finds something for.
         for file in &asked {
             assert_eq!(
                 all.contains(file),
-                context_for_file(&mut aggregator, file, None).is_some(),
+                context_for_file(&mut lock(), file, None).is_some(),
                 "{file}"
             );
         }
@@ -502,10 +566,166 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(sorted, ["/ws/app/src/lib.rs", FILE, "/ws/other/notes.txt"]);
         // Within one workspace, another's sessions do not count.
-        let scoped = files_with_context(&mut aggregator, &asked, Some("/ws/app"));
+        let scoped = files_with_context(lock, &asked, Some("/ws/app"));
         assert_eq!(scoped.len(), 2);
         assert!(!scoped.contains("/ws/other/notes.txt"));
-        assert!(files_with_context(&mut aggregator, &[], None).is_empty());
+        assert!(files_with_context(lock, &[], None).is_empty());
+    }
+
+    /// A provider without a record of what its sessions edited, as
+    /// Codex, Pi and Antigravity are, that counts how often each of its
+    /// sessions is read.
+    struct Counting {
+        sessions: Vec<(String, Vec<SessionMessage>)>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl HistoryProvider for Counting {
+        fn id(&self) -> ProviderId {
+            ProviderId::Codex
+        }
+        fn search_available(&self) -> bool {
+            false
+        }
+        fn initialize(&mut self) {}
+        fn sessions(&mut self, _: Scope, _: Option<&str>) -> Vec<SessionSummary> {
+            let summary = |(file, _): &(String, Vec<SessionMessage>)| SessionSummary {
+                file_path: file.clone(),
+                first_prompt: "A prompt".to_owned(),
+                created_at: None,
+                modified_at: None,
+                git_branch: None,
+            };
+            self.sessions.iter().map(summary).collect()
+        }
+        fn search(&mut self, _: &str, _: Scope, _: Option<&str>) -> Vec<SessionSummary> {
+            Vec::new()
+        }
+        fn messages(&mut self, session_file: &str) -> Vec<SessionMessage> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let found = self.sessions.iter().find(|(file, _)| file == session_file);
+            found.map(|(_, messages)| messages.clone()).unwrap_or_default()
+        }
+        fn owns(&self, session_file: &str) -> bool {
+            session_file.starts_with("/counting/")
+        }
+        fn sessions_touching_file(
+            &mut self,
+            _: &str,
+            _: Scope,
+            _: Option<&str>,
+        ) -> Vec<SessionSummary> {
+            panic!("a session is not read once for every file asked about")
+        }
+        fn refresh(&mut self) {}
+        fn resume_id(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    fn edits_of(paths: &[String]) -> Vec<SessionMessage> {
+        let calls = paths
+            .iter()
+            .map(|path| ToolCallInfo {
+                tool: "Edit".into(),
+                summary: path.clone(),
+                input: Some(json!({ "file_path": path }).to_string()),
+                input_param_count: 1,
+            })
+            .collect();
+        vec![SessionMessage {
+            kind: "assistant".into(),
+            text: "Editing.".into(),
+            tool_calls: calls,
+            timestamp: None,
+        }]
+    }
+
+    #[test]
+    fn a_long_list_of_files_reads_each_session_once_and_lets_go_in_between() {
+        let files: Vec<String> = (0..100).map(|n| format!("/ws/app/src/file{n}.rs")).collect();
+        // Fifty sessions; between them they edited the first forty files.
+        let sessions: Vec<(String, Vec<SessionMessage>)> = (0..50)
+            .map(|n| (format!("/counting/s{n}.jsonl"), edits_of(&files[n % 40..n % 40 + 1])))
+            .collect();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut aggregator = Aggregator::default();
+        aggregator.register(Box::new(Counting { sessions, reads: reads.clone() }));
+        let aggregator = Mutex::new(aggregator);
+        // How often the lock is taken, and the most reads under one hold.
+        let (taken, most) = (Cell::new(0), Cell::new(0));
+        let before = Cell::new(0);
+        let lock = || {
+            most.set(most.get().max(reads.load(Ordering::SeqCst) - before.get()));
+            before.set(reads.load(Ordering::SeqCst));
+            taken.set(taken.get() + 1);
+            // Nobody else is kept waiting: the lock is free each time.
+            aggregator.try_lock().expect("the lock was let go")
+        };
+
+        let found = files_with_context(lock, &files, Some("/ws/app"));
+        assert_eq!(found.len(), 40);
+        assert!(found.contains(&files[0]) && found.contains(&files[39]));
+        assert!(!found.contains(&files[40]));
+        // Fifty sessions, read once each: not once for each of 100 files.
+        assert_eq!(reads.load(Ordering::SeqCst), 50);
+        // Once to list them and once for each, with one read at most
+        // under each hold.
+        assert_eq!(taken.get(), 51);
+        assert_eq!(most.get(), 1);
+
+        // Once every file is accounted for, the rest are not read.
+        reads.store(0, Ordering::SeqCst);
+        let found = files_with_context(|| aggregator.lock().unwrap(), &files[..3], None);
+        assert_eq!(found.len(), 3);
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        // And one file's context reads each session once too.
+        reads.store(0, Ordering::SeqCst);
+        let context = context_for_file(&mut aggregator.lock().unwrap(), &files[0], None).unwrap();
+        assert_eq!((context.sessions.len(), context.total_changes), (2, 2));
+        assert_eq!(reads.load(Ordering::SeqCst), 50);
+    }
+
+    #[test]
+    fn an_edit_is_credited_to_the_file_its_path_names() {
+        let (api, ui) = ("/ws/app/src/api/mod.rs", "/ws/app/src/ui/mod.rs");
+        let call = |input: Value, summary: &str| ToolCallInfo {
+            tool: "Edit".into(),
+            summary: summary.into(),
+            input: Some(input.to_string()),
+            input_param_count: 1,
+        };
+        // A full path is that file and no other, whatever the summary says.
+        let full = call(json!({"file_path": api}), api);
+        assert!(tool_call_matches_file(&full, api));
+        assert!(!tool_call_matches_file(&full, ui));
+        assert!(!tool_call_matches_file(&call(json!({"file_path": api}), "mod.rs"), ui));
+        // So is a path from the workspace, or from further down.
+        for relative in ["src/api/mod.rs", "./src/api/mod.rs", "api/mod.rs"] {
+            let relative = call(json!({"path": relative}), "an edit");
+            assert!(tool_call_matches_file(&relative, api));
+            assert!(!tool_call_matches_file(&relative, ui));
+        }
+        // Not a path that merely ends the same way.
+        assert!(!tool_call_matches_file(&call(json!({"path": "pi/mod.rs"}), ""), api));
+        // A bare name says no more than that, and is matched as one.
+        let bare = call(json!({"file_path": "mod.rs"}), "mod.rs");
+        assert!(tool_call_matches_file(&bare, api) && tool_call_matches_file(&bare, ui));
+        // Without a path, the summary is gone by, the same way.
+        let said = |summary: &str| call(json!({}), summary);
+        assert!(tool_call_matches_file(&said("Updated src/api/mod.rs."), api));
+        assert!(!tool_call_matches_file(&said("Updated src/api/mod.rs."), ui));
+        assert!(tool_call_matches_file(&said("Updated (mod.rs)"), ui));
+
+        // And so the marks beside a list of files.
+        let mut aggregator = Aggregator::default();
+        let sessions = vec![("/counting/s.jsonl".to_owned(), edits_of(&[api.to_owned()]))];
+        aggregator.register(Box::new(Counting { sessions, reads: Arc::default() }));
+        let aggregator = Mutex::new(aggregator);
+        let asked = [api.to_owned(), ui.to_owned()];
+        let found = files_with_context(|| aggregator.lock().unwrap(), &asked, None);
+        assert_eq!(found, HashSet::from([api.to_owned()]));
+        assert_eq!(context_for_file(&mut aggregator.lock().unwrap(), ui, None), None);
     }
 
     #[test]
@@ -628,7 +848,9 @@ mod tests {
             input: Some(input.to_string()),
             input_param_count: 1,
         };
-        assert!(tool_call_matches_file(&call(json!({"path": "/elsewhere/main.rs"})), FILE));
+        assert!(tool_call_matches_file(&call(json!({"path": "main.rs"})), FILE));
+        // A full path to another file of the same name is another file.
+        assert!(!tool_call_matches_file(&call(json!({"path": "/elsewhere/main.rs"})), FILE));
         assert!(!tool_call_matches_file(&call(json!({"file_path": "/ws/app/src/lib.rs"})), FILE));
         assert!(!tool_call_matches_file(&call(json!(["main.rs"])), FILE));
     }

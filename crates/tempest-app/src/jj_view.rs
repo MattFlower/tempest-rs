@@ -76,6 +76,8 @@ pub struct JjView {
     bookmark_name: Entity<InputState>,
     overlay: Option<Overlay>,
     busy: Option<&'static str>,
+    /// Counts the logs asked for.
+    log_request: u64,
     toast: Option<(String, bool)>,
     toast_count: u64,
     /// Count requests, so an answer to an older one is ignored.
@@ -134,6 +136,7 @@ impl JjView {
             bookmark_name,
             overlay: None,
             busy: None,
+            log_request: 0,
             toast: None,
             toast_count: 0,
             files_request: 0,
@@ -185,11 +188,15 @@ impl JjView {
     /// Read the log again, and everything that hangs off it.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let revset = self.revset.clone();
+        self.ai.stale();
+        // Only the last log asked for is shown, whichever comes back first.
+        self.log_request += 1;
+        let request = self.log_request;
         self.run(
             cx,
             move |jj| (jj.log(Some(&revset)), jj.bookmarks(), revset),
-            |this, (log, bookmarks, revset), cx| {
-                if this.revset != revset {
+            move |this, (log, bookmarks, revset), cx| {
+                if this.revset != revset || this.log_request != request {
                     return;
                 }
                 match log {
@@ -212,6 +219,10 @@ impl JjView {
                 // A revision that is gone cannot stay chosen.
                 if this.selected.as_deref().is_some_and(|id| this.revision(id).is_none()) {
                     this.selected = None;
+                    // Nor can a panel go on offering to do things to it.
+                    if matches!(this.overlay, Some(Overlay::Rebase | Overlay::Restore(_))) {
+                        this.overlay = None;
+                    }
                 }
                 if this.selected.is_none() && !this.range_mode {
                     // Start on the working copy.
@@ -429,6 +440,10 @@ impl JjView {
         let Some(change_id) = self.selected.clone() else {
             return;
         };
+        // Nothing is taken as saved that could not be started.
+        if self.busy.is_some() {
+            return;
+        }
         let text = self.description.read(cx).value().trim_end().to_owned();
         self.loaded_description = text.clone();
         self.op("Describing…", "Description saved", cx, move |jj| jj.describe(&change_id, &text));
@@ -455,6 +470,9 @@ impl JjView {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
+                if this.busy.is_some() {
+                    return;
+                }
                 let change_id = revision.change_id.clone();
                 this.selected = None;
                 this.op("Abandoning…", "Abandoned", cx, move |jj| jj.abandon(&change_id));

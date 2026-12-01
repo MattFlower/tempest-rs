@@ -189,6 +189,10 @@ impl AppView {
 
     /// A workspace has gone: its scripts end with it.
     pub(super) fn forget_run_pane(&mut self, workspace: &str) {
+        // Its Git or jj view too: a workspace made later at the same place
+        // starts afresh.
+        self.git_views.remove(workspace);
+        self.jj_views.remove(workspace);
         self.run_panes.remove(workspace);
         self.scripts.remove(workspace);
     }

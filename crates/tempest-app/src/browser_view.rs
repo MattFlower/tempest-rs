@@ -59,6 +59,8 @@ pub struct BrowserView {
     /// The repository's bookmarks, once read, and where they are kept.
     bookmarks: Vec<Bookmark>,
     bookmark_store: Option<(PathBuf, String)>,
+    /// Counts the changes made to the bookmarks.
+    bookmark_change: u64,
 }
 
 /// The zoom steps, as browsers have them.
@@ -111,6 +113,7 @@ impl BrowserView {
             find: None,
             bookmarks: Vec::new(),
             bookmark_store: None,
+            bookmark_change: 0,
         };
         if !url.is_empty() {
             view.navigate(url, window, cx);
@@ -248,14 +251,20 @@ impl BrowserView {
         let Some((dir, repo_path)) = self.bookmark_store.clone() else {
             return;
         };
+        // Two changes may finish in either order; the list shown is the
+        // one read after the later of them.
+        self.bookmark_change += 1;
+        let number = self.bookmark_change;
         cx.spawn(async move |this, cx| {
             let bookmarks = cx
                 .background_executor()
                 .spawn(async move { tempest_core::bookmarks::change(&dir, &repo_path, change) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.bookmarks = bookmarks;
-                cx.notify();
+                if this.bookmark_change == number {
+                    this.bookmarks = bookmarks;
+                    cx.notify();
+                }
             });
         })
         .detach();

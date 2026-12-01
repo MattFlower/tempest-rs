@@ -119,7 +119,7 @@ Places where tempest3 does not do what tempest2 does. Everything else is meant t
 
 ## Review findings left open
 
-Four review passes (Codex, 2026-11-30) went over the code; what they found
+Five review passes (four by Codex, one by a Claude reviewer, 2026-11-30) went over the code; what they found
 was fixed, except for these, which are real and still there:
 
 | Where | What | Why it waits |
@@ -129,4 +129,7 @@ was fixed, except for these, which are real and still there:
 | `tempest-app/src/app_view.rs` (`open_history`), `spawn` of local PTYs | Work that can wait on the disk or a child process still starts on the main thread | The login shell's `PATH` is now bounded to five seconds; the rest is quick in practice |
 | `tempest-core::process` | Reader threads of a child that was killed can outlive the call if a grandchild keeps the pipe | Bounded to the 500 ms grace per call; they end when the pipe closes |
 | `tempest-core::agents` | A key given to an agent is in the environment of the login shell that starts it, so its start-up files see it | As in tempest2; the `tempest` command line no longer passes it on |
+| `palette.rs` (`file_matches`) | Go to File matches and sorts the whole list on the main thread at each key and paint | Capped at 5,000 files, where it is quick; wants a cache per query if the cap is raised |
+| `app_view/pr.rs` (`refresh_pr_detail`) | A pull request found for a branch is linked to the workspace even if the branch changed while GitHub was asked | A narrow window; needs the head read again before linking |
+| `vcs_view.rs`, `jj_view.rs` | Merge, rebase and push run on the click, without the question revert and abandon ask | As in tempest2; jj has undo and git the reflog |
 | `tempest-control` | `agent read --raw`: herdr-core returns plain text only | Needs herdr-core to return the escapes |

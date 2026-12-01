@@ -181,6 +181,7 @@ pub struct GitView {
     picker: Option<(BranchOp, BranchList)>,
     /// Counts diff requests, so an answer to an older one is ignored.
     diff_request: u64,
+    status_request: u64,
     ai: AiContext,
 }
 
@@ -241,6 +242,7 @@ impl GitView {
             toast_count: 0,
             picker: None,
             diff_request: 0,
+            status_request: 0,
             ai: AiContext::new(history),
         };
         // Development aids, for screenshots: TEMPEST_VCS_SELECT=path chooses
@@ -286,10 +288,18 @@ impl GitView {
     /// Read everything the current scope shows again.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
+        self.ai.stale();
+        // Several may be on their way at once, and need not come back in
+        // the order they left: only the last asked for is shown.
+        self.status_request += 1;
+        let request = self.status_request;
         self.run(
             cx,
             |git| git.status(),
-            |this, status, cx| {
+            move |this, status, cx| {
+                if this.status_request != request {
+                    return;
+                }
                 this.loading = false;
                 match status {
                     Ok(status) => {
@@ -341,6 +351,10 @@ impl GitView {
             cx,
             |git| git.recent_commits(50),
             |this, commits, cx| {
+                // The view has been turned to something else meanwhile.
+                if this.scope != DiffScope::SingleCommit {
+                    return;
+                }
                 this.commits = commits.map(|(commits, _)| commits).unwrap_or_default();
                 // Start on the newest commit.
                 let known = this

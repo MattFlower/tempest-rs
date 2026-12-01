@@ -53,6 +53,12 @@ impl AppView {
         let workspace = PathBuf::from(path);
         let resolver = PathResolver::default();
         let history = self.history.clone();
+        // A directory that changed hands between git and jj keeps no view
+        // of what it was.
+        match self.workspace_vcs(path) {
+            VcsType::Git => self.jj_views.remove(path).map(drop),
+            VcsType::Jj => self.git_views.remove(path).map(drop),
+        };
         // Coming back to a view, what it shows may be stale.
         match self.workspace_vcs(path) {
             VcsType::Git => match self.git_views.get(path) {

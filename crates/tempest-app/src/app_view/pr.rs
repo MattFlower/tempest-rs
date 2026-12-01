@@ -371,6 +371,12 @@ impl AppView {
         else {
             return;
         };
+        // A second click while the first is at work would make a second
+        // workspace, or fail and hide what the first did.
+        let checking_out = (slug.clone(), number);
+        if !self.checking_out.insert(checking_out.clone()) {
+            return;
+        }
         let tools = self.pr_tools();
         self.notice = Some(format!("Checking out pull request #{number}…"));
         cx.spawn_in(window, async move |this, cx| {
@@ -397,7 +403,25 @@ impl AppView {
                     })
                     .await
             };
-            let _ = this.update_in(cx, |this, window, cx| match made {
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.checking_out.remove(&checking_out);
+                this.finish_check_out(repo_id, made, window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_check_out(
+        &mut self,
+        repo_id: String,
+        made: Result<(tempest_core::workspace::CreatedWorkspace, Vec<Workspace>), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = self;
+        {
+            match made {
                 Ok((created, workspaces)) => {
                     this.workspaces.insert(repo_id, workspaces);
                     this.select_workspace(&created.workspace.path, window, cx);
@@ -409,9 +433,7 @@ impl AppView {
                     this.notice = Some(error);
                     cx.notify();
                 }
-            });
-        })
-        .detach();
-        cx.notify();
+            }
+        }
     }
 }

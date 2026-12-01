@@ -372,6 +372,8 @@ pub struct AppView {
     config_changed_while_saving: bool,
     /// Ignored files are shown in the tree like any other, not dimmed.
     show_ignored: bool,
+    /// Pull requests being checked out: repository and number.
+    checking_out: std::collections::HashSet<(String, u64)>,
     /// The settings are showing.
     settings_open: bool,
     /// Where a new environment variable for an agent is typed.
@@ -512,6 +514,7 @@ impl AppView {
             saving_config: false,
             config_changed_while_saving: false,
             show_ignored: false,
+            checking_out: Default::default(),
             settings_open: false,
             env_inputs: None,
             recording_key: None,

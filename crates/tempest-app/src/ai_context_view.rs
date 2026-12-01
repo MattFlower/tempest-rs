@@ -118,6 +118,12 @@ impl AiContext {
         Self { history, loaded: None, index: 0, wanted: None }
     }
 
+    /// What was found may no longer be so (the file was changed, or
+    /// committed): the next `load` asks again, even for the same file.
+    pub fn stale(&mut self) {
+        self.wanted = None;
+    }
+
     pub fn has_content(&self) -> bool {
         self.loaded.is_some()
     }

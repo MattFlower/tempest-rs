@@ -80,6 +80,10 @@ pub struct CodeReviewView {
     toast_count: u64,
     /// Count requests, so an answer about another pull request is ignored.
     request: u64,
+    /// Counts the diffs asked for, so that only the latest is shown.
+    diff_request: u64,
+    /// An input to empty once the action under way has succeeded.
+    clear_when_done: Option<Typed>,
 }
 
 impl EventEmitter<CodeReviewEvent> for CodeReviewView {}
@@ -109,6 +113,13 @@ fn check_mark(state: CheckState) -> (&'static str, Hsla) {
         CheckState::Success => ("✓", theme::green()),
         CheckState::Neutral | CheckState::Skipped => ("–", theme::overlay()),
     }
+}
+
+/// One of the two places text is typed to be sent.
+#[derive(Clone, Copy)]
+enum Typed {
+    Comment,
+    Reviewer,
 }
 
 impl CodeReviewView {
@@ -163,6 +174,8 @@ impl CodeReviewView {
             toast: None,
             toast_count: 0,
             request: 0,
+            diff_request: 0,
+            clear_when_done: None,
         };
         view.load_lists(cx);
         // Development aid, for screenshots: TEMPEST_REVIEW_SELECT=owner/repo#12
@@ -260,17 +273,22 @@ impl CodeReviewView {
 
     fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
-        if page == Page::Changes && self.diff.is_none() {
+        // A diff that could not be fetched is asked for again.
+        if page == Page::Changes && !matches!(self.diff, Some(Ok(_))) {
             self.load_diff(cx);
         }
         cx.notify();
     }
 
     fn load_diff(&mut self, cx: &mut Context<Self>) {
-        let request = self.request;
+        // Its own count: reading the details again (which every change to
+        // the workspaces does) must not throw away a diff on its way.
+        self.diff_request += 1;
+        let request = self.diff_request;
         let Some((owner, repo, number)) = self.selected.clone() else {
             return;
         };
+        let wanted = self.selected.clone();
         let tools = self.tools.clone();
         cx.spawn(async move |this, cx| {
             let files = cx
@@ -281,7 +299,7 @@ impl CodeReviewView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.request != request {
+                if this.diff_request != request || this.selected != wanted {
                     return;
                 }
                 this.diff = Some(files.map(|files| {
@@ -336,13 +354,32 @@ impl CodeReviewView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
+                // What was typed is kept until it has really been sent.
+                let sent = this.clear_when_done.take();
                 match outcome {
-                    Ok(()) => this.show_toast(done, false, cx),
+                    Ok(()) => {
+                        let (comment, reviewer) = (this.comment.clone(), this.reviewer.clone());
+                        let _ = this.window.update(cx, |_, window, cx| match sent {
+                            Some(Typed::Comment) => {
+                                comment.update(cx, |input, cx| input.set_value("", window, cx))
+                            }
+                            Some(Typed::Reviewer) => {
+                                reviewer.update(cx, |input, cx| input.set_value("", window, cx))
+                            }
+                            None => {}
+                        });
+                        this.show_toast(done, false, cx)
+                    }
                     Err(error) => this.show_toast(error, true, cx),
                 }
                 this.lists_at = None;
                 this.load_lists(cx);
                 this.load_detail(cx);
+                // A merge or a push changes what the diff is.
+                this.diff = None;
+                if this.page == Page::Changes {
+                    this.load_diff(cx);
+                }
             });
         })
         .detach();
@@ -359,11 +396,10 @@ impl CodeReviewView {
             ReviewEvent::RequestChanges => "Changes requested",
             ReviewEvent::Comment => "Comment posted",
         };
-        // The comment has been sent with the review: clear the box.
-        let (input, window) = (self.comment.clone(), self.window);
-        let _ = window.update(cx, |_, window, cx| {
-            input.update(cx, |input, cx| input.set_value("", window, cx))
-        });
+        if self.busy.is_some() || self.selected.is_none() {
+            return;
+        }
+        self.clear_when_done = Some(Typed::Comment);
         self.act("Submitting the review…", done, cx, move |tools, owner, repo, number| {
             review::submit_review(tools, owner, repo, number, event, &body)
         });
@@ -374,10 +410,10 @@ impl CodeReviewView {
         if login.is_empty() {
             return;
         }
-        let (input, window) = (self.reviewer.clone(), self.window);
-        let _ = window.update(cx, |_, window, cx| {
-            input.update(cx, |input, cx| input.set_value("", window, cx))
-        });
+        if self.busy.is_some() || self.selected.is_none() {
+            return;
+        }
+        self.clear_when_done = Some(Typed::Reviewer);
         let done = format!("Review requested from {login}");
         self.act("Requesting a review…", done, cx, move |tools, owner, repo, number| {
             review::add_reviewer(tools, owner, repo, number, &login)

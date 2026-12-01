@@ -148,7 +148,15 @@ impl TerminalView {
             while let Some(event) = events.next().await {
                 let alive = this.update(cx, |this, cx| {
                     match event {
-                        TerminalEvent::Wakeup | TerminalEvent::Bell | TerminalEvent::Title(_) => {}
+                        // What is on the screen has changed: an address that
+                        // was under the pointer may not be there now. It is
+                        // looked for again when the pointer next moves.
+                        TerminalEvent::Wakeup => {
+                            this.link_under_pointer = None;
+                            this.over_link = false;
+                            this.last_reported_cell = None;
+                        }
+                        TerminalEvent::Bell | TerminalEvent::Title(_) => {}
                         TerminalEvent::Exit(code) => {
                             this.exit_code = Some(code);
                             let code = code.map_or(-1, i64::from);

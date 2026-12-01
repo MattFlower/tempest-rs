@@ -132,6 +132,9 @@ pub struct TerminalView {
     /// The search bar, while it is open, and whether the last search found anything.
     search: Option<Entity<InputState>>,
     search_missed: bool,
+    /// Every match of the search on the screen: a row and the columns it
+    /// runs between.
+    search_marks: Vec<(u16, u16, u16)>,
     /// How the bar looks for what is typed in it.
     search_options: tempest_term::SearchOptions,
     _events: Task<()>,
@@ -152,6 +155,12 @@ impl TerminalView {
                         // was under the pointer may not be there now. It is
                         // looked for again when the pointer next moves.
                         TerminalEvent::Wakeup => {
+                            // And the marks of a search follow what is there.
+                            if let Some(input) = &this.search {
+                                let text = input.read(cx).value().to_string();
+                                this.search_marks =
+                                    this.terminal.visible_matches(&text, this.search_options);
+                            }
                             this.link_under_pointer = None;
                             this.over_link = false;
                             this.last_reported_cell = None;
@@ -202,6 +211,7 @@ impl TerminalView {
             cursor_bounds: Rc::default(),
             search: None,
             search_missed: false,
+            search_marks: Vec::new(),
             search_options: Default::default(),
             _events: task,
         }
@@ -333,12 +343,16 @@ impl TerminalView {
         let text = input.read(cx).value().to_string();
         self.search_missed =
             !text.is_empty() && !self.terminal.search_with(&text, forward, self.search_options);
+        // After the search, which may have scrolled: every match now on
+        // the screen is marked, the chosen one being the selection.
+        self.search_marks = self.terminal.visible_matches(&text, self.search_options);
         cx.notify();
     }
 
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search = None;
         self.search_missed = false;
+        self.search_marks.clear();
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -601,6 +615,7 @@ impl Render for TerminalView {
         let composing = self.composing.clone();
         let cursor_bounds = self.cursor_bounds.clone();
         let underlined = self.link_under_pointer.clone().unwrap_or_default();
+        let marks = self.search_marks.clone();
         let focus = self.focus.clone();
         let this = cx.entity();
 
@@ -718,6 +733,16 @@ impl Render for TerminalView {
                         window,
                         cx,
                     );
+                }
+                // Where a search matches, lit a little behind the text.
+                for (row, from, to) in &marks {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            cell_origin(*row, *from),
+                            size(cell_width * (to - from) as f32, line_height),
+                        ),
+                        gpui_kit::rgb(0xf0d399).opacity(0.28),
+                    ));
                 }
                 // The address under the pointer, underlined along its length.
                 for (row, from, to) in &underlined {

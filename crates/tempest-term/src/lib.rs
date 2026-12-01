@@ -797,6 +797,61 @@ impl Terminal {
         true
     }
 
+    /// Everywhere on the screen the text appears, looked for as the
+    /// options say: a row, and the columns each match runs between. No
+    /// more than a few hundred, which is more than can be seen.
+    pub fn visible_matches(&self, text: &str, options: SearchOptions) -> Vec<(u16, u16, u16)> {
+        use alacritty_terminal::index::Direction;
+        use alacritty_terminal::term::search::{RegexIter, RegexSearch};
+        const MOST: usize = 500;
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let Ok(mut regex) = RegexSearch::new(&search_pattern(text, options)) else {
+            return Vec::new();
+        };
+        let term = self.term.lock();
+        let offset = term.grid().display_offset() as i32;
+        let (rows, columns) = (term.screen_lines() as i32, term.columns());
+        if rows == 0 || columns == 0 {
+            return Vec::new();
+        }
+        let start = Point::new(Line(-offset), Column(0));
+        let end = Point::new(Line(rows - 1 - offset), Column(columns - 1));
+        let is_word = |point: Point| {
+            let c = term.grid()[point].c;
+            c.is_alphanumeric() || c == '_'
+        };
+        let mut cells = Vec::new();
+        for found in RegexIter::new(start, end, Direction::Right, &*term, &mut regex) {
+            let (from, to) = (*found.start(), *found.end());
+            if options.whole_word {
+                let before =
+                    from.column.0 > 0 && is_word(Point::new(from.line, Column(from.column.0 - 1)));
+                let after = to.column.0 + 1 < columns
+                    && is_word(Point::new(to.line, Column(to.column.0 + 1)));
+                if before || after {
+                    continue;
+                }
+            }
+            // A match that wraps is a stretch of each row it is on.
+            let mut line = from.line;
+            while line <= to.line {
+                let row = line.0 + offset;
+                if (0..rows).contains(&row) {
+                    let first = if line == from.line { from.column.0 } else { 0 };
+                    let last = if line == to.line { to.column.0 } else { columns - 1 };
+                    cells.push((row as u16, first as u16, last as u16 + 1));
+                }
+                line += 1;
+            }
+            if cells.len() >= MOST {
+                break;
+            }
+        }
+        cells
+    }
+
     /// The selected text, if anything is selected.
     pub fn selection_text(&self) -> Option<String> {
         self.term.lock().selection_to_string().filter(|text| !text.is_empty())
@@ -1192,6 +1247,14 @@ mod tests {
         assert_eq!(terminal.selection_text().as_deref(), Some("Cat"));
         // Nothing that stands alone: no match, and no endless looking.
         assert!(!terminal.search_with("conca", true, word));
+        // Every place on the screen, for marking: all three, or the two
+        // that stand alone.
+        assert_eq!(
+            terminal.visible_matches("cat", plain),
+            [(0, 0, 3), (0, 7, 10), (0, 11, 14), (1, 4, 7)]
+        );
+        assert_eq!(terminal.visible_matches("cat", word), [(0, 0, 3), (1, 4, 7)]);
+        assert!(terminal.visible_matches("", plain).is_empty());
         // A pattern, when asked for as one.
         let pattern = SearchOptions { regex: true, ..plain };
         assert!(terminal.search_with("s[ae]t", true, pattern));

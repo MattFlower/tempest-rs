@@ -1900,6 +1900,25 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_command_opens_its_tab_in_a_pane_to_the_side(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        view.update_in(cx, |app, window, cx| app.run_command("palette.toggle", window, cx));
+        cx.simulate_input("keyboard shortcuts");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_none());
+            let (_, tree) = app.current_tree().unwrap();
+            let panes = tree.all_panes();
+            assert_eq!(panes.len(), 2);
+            // The new pane is on the right, with the shortcuts in it.
+            assert_eq!(panes[1].selected_tab().unwrap().kind, PaneTabKind::KeymapHelp);
+            assert_eq!(panes[0].tabs.len(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_file_is_opened_in_a_pane_to_the_side(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         std::fs::write(scratch.repo.join("beside.txt"), "text\n").unwrap();

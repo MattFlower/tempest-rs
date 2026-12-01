@@ -1842,6 +1842,16 @@ impl AppView {
                 }
                 self.run_palette_selection(window, cx);
             }
+            // And a command that opens a tab can open it in a pane of
+            // its own, to that side.
+            side @ ("left" | "right") if palette.files.is_none() => {
+                let chosen = palette.matches(&is_available, cx).get(palette.selected).copied();
+                if !chosen.is_some_and(|command| command.can_open_as_pane) {
+                    return false;
+                }
+                self.open_pane_beside(side == "left", window, cx);
+                self.run_palette_selection(window, cx);
+            }
             _ => return false,
         }
         cx.notify();

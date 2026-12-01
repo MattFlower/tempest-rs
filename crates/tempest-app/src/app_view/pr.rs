@@ -312,11 +312,70 @@ impl AppView {
                             let path = path.clone();
                             this.select_workspace(&path, window, cx);
                         }
+                        CodeReviewEvent::CheckOut { repo_id, number } => {
+                            this.check_out_pr(repo_id.clone(), *number, window, cx)
+                        }
                     }
                 })
                 .detach();
                 self.code_review = Some(view);
             }
         }
+    }
+
+    /// Fetch a pull request's head and make a workspace on it, then go there.
+    fn check_out_pr(
+        &mut self,
+        repo_id: String,
+        number: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(manager), Some(repo)) =
+            (self.manager.clone(), self.repos.iter().find(|repo| repo.id == repo_id).cloned())
+        else {
+            return;
+        };
+        let tools = self.pr_tools();
+        self.notice = Some(format!("Checking out pull request #{number}…"));
+        cx.spawn_in(window, async move |this, cx| {
+            let made = {
+                let repo_id = repo_id.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let review = pr::review::fetch_review_branch(
+                            &tools,
+                            &PathBuf::from(&repo.path),
+                            number,
+                        )?;
+                        let mut manager = manager.lock();
+                        let created = manager
+                            .create_workspace(
+                                &repo_id,
+                                &review.workspace_name,
+                                Some(&review.branch),
+                                true,
+                            )
+                            .map_err(|error| error.0)?;
+                        Ok::<_, String>((created, manager.workspaces(&repo_id)))
+                    })
+                    .await
+            };
+            let _ = this.update_in(cx, |this, window, cx| match made {
+                Ok((created, workspaces)) => {
+                    this.workspaces.insert(repo_id, workspaces);
+                    this.select_workspace(&created.workspace.path, window, cx);
+                    // The workspace exists even if its prepare script failed.
+                    this.notice = created.prepare_error;
+                    cx.notify();
+                }
+                Err(error) => {
+                    this.notice = Some(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 }

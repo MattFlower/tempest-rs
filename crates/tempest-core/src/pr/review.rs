@@ -615,6 +615,71 @@ pub fn fetch_diff(tools: &Tools, owner: &str, repo: &str, number: u64) -> Result
     Ok(output.stdout)
 }
 
+// --- Checking a pull request out ---
+
+/// The name of the workspace a pull request is reviewed in:
+/// `pr-12-fix-the-login`, at most 50 characters.
+pub fn review_workspace_name(number: u64, title: &str) -> String {
+    let prefix = format!("pr-{number}-");
+    let mut slug = String::new();
+    for c in title.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let room = 50usize.saturating_sub(prefix.len());
+    slug.truncate(room);
+    format!("{prefix}{}", slug.trim_end_matches('-'))
+}
+
+/// What a review workspace is made from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewBranch {
+    pub workspace_name: String,
+    /// The local branch the pull request's head was fetched into.
+    pub branch: String,
+    pub url: String,
+}
+
+/// Fetch a pull request's head into `tempest/pr-<number>` in a local
+/// repository, ready for a workspace to be made on it.
+pub fn fetch_review_branch(
+    tools: &Tools,
+    repo_path: &Path,
+    number: u64,
+) -> Result<ReviewBranch, String> {
+    let remote = super::run(&tools.git, &["remote", "get-url", "origin"], repo_path)
+        .map_err(|error| format!("Could not get git remote: {error}"))?;
+    let slug = parse_github_remote(&remote)
+        .ok_or_else(|| format!("Could not parse GitHub remote from '{remote}'"))?;
+    let output = gh(
+        tools,
+        &["pr", "view", &number.to_string(), "--repo", &slug, "--json", "title,headRefName,url"],
+    )?;
+    if output.code != 0 {
+        return Err(gh_error(&output, &format!("No pull request #{number} found.")));
+    }
+    let info: Value = serde_json::from_str(&output.stdout)
+        .map_err(|_| "Could not parse PR metadata from GitHub CLI output.".to_owned())?;
+    let text = |key: &str| info[key].as_str().unwrap_or_default().to_owned();
+    let branch = format!("tempest/pr-{number}");
+    // GitHub keeps every pull request's head under refs/pull, forks'
+    // too. A remote that does not is asked for the branch itself.
+    let from_pull = format!("+refs/pull/{number}/head:refs/heads/{branch}");
+    if super::run(&tools.git, &["fetch", "origin", &from_pull], repo_path).is_err() {
+        let from_branch = format!("+refs/heads/{}:refs/heads/{branch}", text("headRefName"));
+        super::run(&tools.git, &["fetch", "origin", &from_branch], repo_path)
+            .map_err(|error| format!("Failed to fetch PR #{number} head: {error}"))?;
+    }
+    Ok(ReviewBranch {
+        workspace_name: review_workspace_name(number, &text("title")),
+        branch,
+        url: text("url"),
+    })
+}
+
 // --- Acting on a pull request ---
 
 fn action(tools: &Tools, args: &[String], fallback: &str) -> Result<(), String> {
@@ -965,6 +1030,18 @@ mod tests {
         assert_eq!(state("closed", false), DetailState::Closed);
         assert_eq!(parse_detail("{}", "o", "r"), None);
         assert_eq!(parse_detail("not json", "o", "r"), None);
+    }
+
+    #[test]
+    fn review_workspaces_are_named_after_the_pull_request() {
+        assert_eq!(review_workspace_name(12, "Fix the login!"), "pr-12-fix-the-login");
+        assert_eq!(
+            review_workspace_name(7, "  [WIP]  Añadir: soporte / UTF-8  "),
+            "pr-7-wip-a-adir-soporte-utf-8"
+        );
+        assert_eq!(review_workspace_name(3, "???"), "pr-3-");
+        let long = review_workspace_name(123, &"word ".repeat(30));
+        assert!(long.len() <= 50 && long.starts_with("pr-123-word-word") && !long.ends_with('-'));
     }
 
     #[test]

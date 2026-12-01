@@ -36,6 +36,8 @@ pub enum CodeReviewEvent {
     OpenUrl(String),
     /// Go to the workspace that has the pull request checked out.
     ShowWorkspace(String),
+    /// Make a workspace for reviewing a pull request of this repository.
+    CheckOut { repo_id: String, number: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -550,6 +552,13 @@ impl CodeReviewView {
                     row.child(button("review-workspace", "Go to Workspace").on_click(cx.listener(
                         move |_, _, _, cx| cx.emit(CodeReviewEvent::ShowWorkspace(path.clone())),
                     )));
+            } else {
+                let (repo_id, number) = (local.repo_id.clone(), detail.number);
+                row = row.child(button("review-check-out", "Check Out").on_click(cx.listener(
+                    move |_, _, _, cx| {
+                        cx.emit(CodeReviewEvent::CheckOut { repo_id: repo_id.clone(), number })
+                    },
+                )));
             }
             body = body.child(row);
         }

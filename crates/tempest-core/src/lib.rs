@@ -22,6 +22,7 @@ pub mod scripts;
 pub mod scrollback_store;
 pub mod secrets;
 pub mod session_state;
+pub mod subscription;
 pub mod time;
 pub mod types;
 pub mod url_utils;

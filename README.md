@@ -28,7 +28,8 @@ What is there:
   with activity dots, an Attention list, notifications, and the `tempest`
   command line and MCP tools they use to show pages and talk to each other.
 - **Editor**: Neovim in a tab, or a built-in editor with Vim keys, language
-  servers, formatters and change marks.
+  servers (hover, completion, go to definition, code actions), formatters
+  and change marks.
 - **Version control**: a Git view and a jj view (stage, commit, push, rebase,
   bookmarks) with syntax-coloured diffs, and an AI Context panel that shows
   which agent sessions touched a file.
@@ -39,6 +40,8 @@ What is there:
   run in a Run pane.
 - **Usage**: today's tokens and cost, and how much of each subscription plan
   is used, in the status bar.
+- **Settings** in one place (⌘,): dark or light, the editor, notifications,
+  agents and their keys (kept in the Keychain), shortcuts, programs.
 
 ## Build and run
 
@@ -74,7 +77,8 @@ cargo test --workspace
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-`CLAUDE.md` has the layout of the crates, the rules the code keeps to (the main
+`AI_DOCS/` explains the parts that are easy to get wrong (terminals and
+herdr-core; testing and smoke runs). `CLAUDE.md` has the layout of the crates, the rules the code keeps to (the main
 thread only paints; logic crates know nothing of the UI; contracts with other
 programs match tempest2), and the environment variables that script a run of
 the app for a screenshot.

@@ -641,11 +641,51 @@ mod native {
             let view =
                 unsafe { NativeView::new(NonNull::from(&*web_view).cast(), window, cx).ok()? };
             view.set_background(theme::base(), cx);
-            Some(Self { view, web_view })
+            let page = Self { view, web_view };
+            page.keep_links_in_the_pane();
+            Some(page)
         }
 
         pub fn element(&self) -> AnyElement {
             self.view.clone().into_any_element()
+        }
+
+        /// A link that asks for a new window (`target="_blank"`,
+        /// `window.open`) would go nowhere: there is no window to give it.
+        /// Every page is told, before its own scripts run, to open such
+        /// links where it is. Two fingers swiped sideways go back and
+        /// forward, as in Safari.
+        fn keep_links_in_the_pane(&self) {
+            const SCRIPT: &str = r#"(() => {
+  document.addEventListener('click', (event) => {
+    const link = event.target && event.target.closest && event.target.closest('a[target]');
+    if (link && !['_self', '_parent', '_top'].includes(link.target)) link.target = '_self';
+  }, true);
+  window.open = (address) => { if (address) window.location.href = address; return window; };
+})();"#;
+            let Some(source) = ns_string(SCRIPT) else {
+                return;
+            };
+            // SAFETY: WebKit calls on the main thread, on the view just
+            // made. `WKUserScript`'s initialiser takes the source, when to
+            // run it (0: at the document's start) and whether only in the
+            // main frame.
+            unsafe {
+                let configuration: *mut AnyObject = msg_send![&*self.web_view, configuration];
+                let controller: *mut AnyObject = msg_send![configuration, userContentController];
+                let allocated: Allocated<AnyObject> = msg_send![class!(WKUserScript), alloc];
+                let script: Retained<AnyObject> = msg_send![
+                    allocated,
+                    initWithSource: &*source,
+                    injectionTime: 0isize,
+                    forMainFrameOnly: Bool::NO,
+                ];
+                if !controller.is_null() {
+                    let _: () = msg_send![controller, addUserScript: &*script];
+                }
+                let _: () =
+                    msg_send![&*self.web_view, setAllowsBackForwardNavigationGestures: Bool::YES];
+            }
         }
 
         pub fn load(&self, url: &str) {

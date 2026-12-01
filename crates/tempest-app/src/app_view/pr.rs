@@ -7,6 +7,7 @@ use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Window};
 use tempest_core::config::PathResolver;
+use tempest_core::pane::{PaneTab, default_workspace_tab};
 use tempest_core::pr::{self, NewPr, Tools};
 use tempest_core::session_state::OpenPrState;
 use tempest_core::types::VcsType;
@@ -317,6 +318,21 @@ impl AppView {
                         }
                         CodeReviewEvent::CheckOut { repo_id, number } => {
                             this.check_out_pr(repo_id.clone(), *number, window, cx)
+                        }
+                        CodeReviewEvent::AskAgent { workspace, kind, label, prompt } => {
+                            // A new agent tab in the pull request's workspace,
+                            // started with the question.
+                            this.select_workspace(&workspace.clone(), window, cx);
+                            let Some(pane_id) = this.current_pane().map(|pane| pane.id.clone())
+                            else {
+                                return;
+                            };
+                            let mut tab = PaneTab::new(*kind, label.clone());
+                            tab.terminal_id = default_workspace_tab(Some(*kind)).terminal_id;
+                            if let Some(terminal) = &tab.terminal_id {
+                                this.first_prompts.insert(terminal.clone(), prompt.clone());
+                            }
+                            this.add_tab(&pane_id, tab, window, cx);
                         }
                     }
                 })

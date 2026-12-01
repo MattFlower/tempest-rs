@@ -22,6 +22,7 @@ use tempest_core::pr::review::{
 };
 use tempest_core::pr::unified_diff::{DiffFile, parse_unified_diff};
 use tempest_core::time::{now_ms, parse_iso8601};
+use tempest_core::types::PaneTabKind;
 
 use crate::theme;
 use crate::vcs_view::{button, file_row, section, unified_row};
@@ -38,6 +39,8 @@ pub enum CodeReviewEvent {
     ShowWorkspace(String),
     /// Make a workspace for reviewing a pull request of this repository.
     CheckOut { repo_id: String, number: u64 },
+    /// Start an agent in the pull request's workspace with this prompt.
+    AskAgent { workspace: String, kind: PaneTabKind, label: String, prompt: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +73,8 @@ pub struct CodeReviewView {
     diff: Option<Result<ShownDiff, String>>,
     comment: Entity<TextareaState>,
     reviewer: Entity<InputState>,
+    /// What to ask an agent about the pull request; empty asks for a review.
+    question: Entity<InputState>,
     busy: Option<&'static str>,
     toast: Option<(String, bool)>,
     toast_count: u64,
@@ -129,6 +134,10 @@ impl CodeReviewView {
         .detach();
         let comment = cx.new(|cx| TextareaState::new(window, cx).placeholder("Leave a comment"));
         let reviewer = cx.new(|cx| InputState::new(window, cx).placeholder("user or org/team"));
+        let question = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Ask about this pull request, or leave empty for a review")
+        });
         cx.subscribe(&reviewer, |this, _, event: &InputEvent, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.add_reviewer(cx);
@@ -149,6 +158,7 @@ impl CodeReviewView {
             diff: None,
             comment,
             reviewer,
+            question,
             busy: None,
             toast: None,
             toast_count: 0,
@@ -531,6 +541,7 @@ impl CodeReviewView {
 
         // Where it is checked out here.
         if let Some(local) = &detail.local {
+            let mut asking = None;
             let line = match (&local.workspace_path, local.up_to_date) {
                 (Some(_), Some(false)) => {
                     format!("Checked out in {}, behind the pull request", local.repo_name)
@@ -548,10 +559,41 @@ impl CodeReviewView {
                 .text_color(theme::subtext())
                 .child(line);
             if let Some(path) = local.workspace_path.clone() {
+                let shown = path.clone();
                 row =
                     row.child(button("review-workspace", "Go to Workspace").on_click(cx.listener(
-                        move |_, _, _, cx| cx.emit(CodeReviewEvent::ShowWorkspace(path.clone())),
+                        move |_, _, _, cx| cx.emit(CodeReviewEvent::ShowWorkspace(shown.clone())),
                     )));
+                // An agent can be asked once the work is here to look at.
+                let mut ask = div().flex().items_center().gap_2().child(
+                    div()
+                        .flex_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::surface1())
+                        .child(Input::new(&self.question).appearance(false)),
+                );
+                let agents = [
+                    ("review-ask-claude", "Ask Claude", PaneTabKind::Claude),
+                    ("review-ask-codex", "Ask Codex", PaneTabKind::Codex),
+                    ("review-ask-pi", "Ask Pi", PaneTabKind::Pi),
+                ];
+                for (id, label, kind) in agents {
+                    let (workspace, detail) = (path.clone(), detail.clone());
+                    ask = ask.child(button(id, label).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            let question = this.question.read(cx).value().to_string();
+                            this.question.update(cx, |input, cx| input.set_value("", window, cx));
+                            cx.emit(CodeReviewEvent::AskAgent {
+                                workspace: workspace.clone(),
+                                kind,
+                                label: format!("PR #{}", detail.number),
+                                prompt: review::agent_prompt(&detail, &question),
+                            });
+                        },
+                    )));
+                }
+                asking = Some(ask);
             } else {
                 let (repo_id, number) = (local.repo_id.clone(), detail.number);
                 row = row.child(button("review-check-out", "Check Out").on_click(cx.listener(
@@ -560,7 +602,7 @@ impl CodeReviewView {
                     },
                 )));
             }
-            body = body.child(row);
+            body = body.child(row).children(asking);
         }
 
         // Merge state.

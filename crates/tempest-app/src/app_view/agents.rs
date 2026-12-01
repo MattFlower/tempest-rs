@@ -784,6 +784,8 @@ impl AppView {
             // A tab that had a session picks it up again.
             resume: tab.resume || tab.session_id.is_some(),
             session_id: tab.session_id.clone(),
+            // What the agent was started to do, if anything.
+            prompt: self.first_prompts.remove(terminal_id),
             ..Default::default()
         };
         let (terminal_id, tab_id) = (terminal_id.to_owned(), tab.id.clone());

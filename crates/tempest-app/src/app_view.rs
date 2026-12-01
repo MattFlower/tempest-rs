@@ -330,6 +330,8 @@ pub struct AppView {
     /// Each workspace's Run pane, once it has been used.
     run_panes: HashMap<String, run::RunPane>,
     run_counter: u64,
+    /// What agents about to be started are to be told first, by terminal.
+    first_prompts: HashMap<String, String>,
     /// Today's token usage, once it is known.
     usage: Option<tempest_core::usage::UsageResponse>,
     /// The agent tab the panel was last about, by workspace.
@@ -432,6 +434,7 @@ impl AppView {
             run_panes: HashMap::new(),
             run_counter: 0,
             usage: None,
+            first_prompts: HashMap::new(),
             session_panel_tabs: HashMap::new(),
             pr_details: HashMap::new(),
             sidebar_mode: SidebarMode::Workspaces,

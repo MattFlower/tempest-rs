@@ -350,6 +350,7 @@ impl AppView {
             }
         };
         let active = self.active_file();
+        let under_keys = self.tree_cursor.as_deref();
         for entry in entries {
             let expanded = entry.is_directory && tree.expanded.contains(&entry.full_path);
             let marker = match (entry.is_directory, expanded) {
@@ -378,6 +379,10 @@ impl AppView {
                     })
                     // The file in the tab in front is marked.
                     .when(active == Some(entry.full_path.as_str()), |row| row.bg(theme::surface0()))
+                    // Where the keys are, while the tree has them.
+                    .when(under_keys == Some(entry.full_path.as_str()), |row| {
+                        row.bg(theme::surface1())
+                    })
                     .hover(|style| style.bg(theme::surface0()))
                     // Dragged onto a terminal, the path is typed there.
                     .on_drag(
@@ -388,7 +393,11 @@ impl AppView {
                         },
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.tree_cursor = Some(clicked.full_path.clone());
                         if clicked.is_directory {
+                            // A directory keeps the keys in the tree; a file
+                            // takes them with it to its tab.
+                            this.tree_focus.focus(window, cx);
                             this.toggle_directory(&click_workspace, &clicked.full_path, cx);
                         } else {
                             this.open_file(&clicked.full_path, None, None, window, cx);
@@ -493,6 +502,86 @@ impl AppView {
         cx.notify();
     }
 
+    /// The entries the tree shows, top to bottom, each with the directory
+    /// it is in.
+    fn visible_entries(&self, workspace: &str) -> Vec<(String, DirEntry)> {
+        fn walk(tree: &FileTree, dir: &str, into: &mut Vec<(String, DirEntry)>) {
+            let Some(Ok(entries)) = tree.children.get(dir) else {
+                return;
+            };
+            for entry in entries {
+                into.push((dir.to_owned(), entry.clone()));
+                if entry.is_directory && tree.expanded.contains(&entry.full_path) {
+                    walk(tree, &entry.full_path, into);
+                }
+            }
+        }
+        let mut shown = Vec::new();
+        if let Some(tree) = self.file_trees.get(workspace) {
+            walk(tree, workspace, &mut shown);
+        }
+        shown
+    }
+
+    /// A key pressed in the tree: the arrows move through it, open and
+    /// close directories; Return opens.
+    fn tree_key(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.platform || modifiers.control || modifiers.alt {
+            return;
+        }
+        let Some(workspace) = self.selected.clone() else {
+            return;
+        };
+        let shown = self.visible_entries(&workspace);
+        let at = self
+            .tree_cursor
+            .as_ref()
+            .and_then(|cursor| shown.iter().position(|(_, entry)| &entry.full_path == cursor));
+        let key = event.keystroke.key.as_str();
+        let Some(at) = at else {
+            // Nothing chosen yet: any arrow starts at the top.
+            if matches!(key, "up" | "down" | "left" | "right") {
+                self.tree_cursor = shown.first().map(|(_, entry)| entry.full_path.clone());
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        };
+        let (parent, entry) = shown[at].clone();
+        let expanded = entry.is_directory
+            && self
+                .file_trees
+                .get(&workspace)
+                .is_some_and(|t| t.expanded.contains(&entry.full_path));
+        let move_to = |this: &mut Self, index: usize| {
+            this.tree_cursor = shown.get(index).map(|(_, entry)| entry.full_path.clone());
+        };
+        match key {
+            "down" => move_to(self, (at + 1).min(shown.len() - 1)),
+            "up" => move_to(self, at.saturating_sub(1)),
+            "right" if entry.is_directory && !expanded => {
+                self.toggle_directory(&workspace, &entry.full_path, cx)
+            }
+            "right" if entry.is_directory => move_to(self, (at + 1).min(shown.len() - 1)),
+            "left" if expanded => self.toggle_directory(&workspace, &entry.full_path, cx),
+            // Out of a directory, to the directory itself.
+            "left" if parent != workspace => self.tree_cursor = Some(parent),
+            "enter" | "space" if entry.is_directory => {
+                self.toggle_directory(&workspace, &entry.full_path, cx)
+            }
+            "enter" => self.open_file(&entry.full_path, None, None, window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     /// The sidebar's file tree for the current workspace.
     pub(super) fn render_file_tree(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = Vec::new();
@@ -557,6 +646,8 @@ impl AppView {
             .child(
                 div()
                     .id("file-tree")
+                    .track_focus(&self.tree_focus)
+                    .on_key_down(cx.listener(Self::tree_key))
                     .flex_1()
                     .overflow_y_scroll()
                     .px_1()
@@ -658,6 +749,48 @@ mod tests {
     use super::super::test_support::{app_on_repo, eventually};
     use gpui_kit::TestAppContext;
     use tempest_core::types::PaneTabKind;
+
+    #[gpui_kit::test]
+    fn the_arrows_move_through_the_tree(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let root = scratch.workspace.clone();
+        std::fs::create_dir_all(scratch.repo.join("src")).unwrap();
+        std::fs::write(scratch.repo.join("src/inner.txt"), "text\n").unwrap();
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("sidebar.files", window, cx);
+            app.tree_focus.focus(window, cx);
+        });
+        let listed = |dir: String, cx: &mut gpui_kit::VisualTestContext| {
+            eventually(cx, "the directory is listed", |cx| {
+                view.read_with(cx, |app, _| {
+                    app.file_trees.get(&root).is_some_and(|tree| tree.children.contains_key(&dir))
+                })
+            });
+        };
+        listed(root.clone(), cx);
+        let src = format!("{root}/src");
+        // Down from nothing starts at the top; on to the directory.
+        let names = view.read_with(cx, |app, _| app.visible_entries(&root));
+        let steps = names.iter().position(|(_, entry)| entry.full_path == src).unwrap() + 1;
+        for _ in 0..steps {
+            cx.simulate_keystrokes("down");
+        }
+        view.read_with(cx, |app, _| assert_eq!(app.tree_cursor.as_deref(), Some(src.as_str())));
+        // Right opens it, right again goes in; left comes out and closes.
+        cx.simulate_keystrokes("right");
+        listed(src.clone(), cx);
+        cx.simulate_keystrokes("right");
+        let inner = format!("{src}/inner.txt");
+        view.read_with(cx, |app, _| assert_eq!(app.tree_cursor.as_deref(), Some(inner.as_str())));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| assert_eq!(app.active_file(), Some(inner.as_str())));
+        view.update_in(cx, |app, window, cx| app.tree_focus.focus(window, cx));
+        cx.simulate_keystrokes("left");
+        view.read_with(cx, |app, _| assert_eq!(app.tree_cursor.as_deref(), Some(src.as_str())));
+        cx.simulate_keystrokes("left");
+        view.read_with(cx, |app, _| assert!(!app.file_trees[&root].expanded.contains(&src)));
+    }
 
     #[gpui_kit::test]
     fn the_open_file_is_revealed_in_the_tree(cx: &mut TestAppContext) {

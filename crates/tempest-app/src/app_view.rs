@@ -370,6 +370,10 @@ pub struct AppView {
     /// The settings are being written; and they changed again meanwhile.
     saving_config: bool,
     config_changed_while_saving: bool,
+    /// The file tree's place for the keys, and the entry they are on (a
+    /// full path).
+    tree_focus: FocusHandle,
+    tree_cursor: Option<String>,
     /// Ignored files are shown in the tree like any other, not dimmed.
     show_ignored: bool,
     /// Pull requests being checked out: repository and number.
@@ -513,6 +517,8 @@ impl AppView {
             repo_settings: HashMap::new(),
             saving_config: false,
             config_changed_while_saving: false,
+            tree_focus: cx.focus_handle(),
+            tree_cursor: None,
             show_ignored: false,
             checking_out: Default::default(),
             settings_open: false,

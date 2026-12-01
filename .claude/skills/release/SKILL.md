@@ -1,0 +1,82 @@
+---
+name: release
+description: Cut a release of Tempest 3. Reads CHANGELOG.md, suggests a version, updates the changelog and Cargo.toml, tags, pushes, and verifies the GitHub release. Use when the user says "cut a release", "make a release", "release", or "tag a release".
+allowed-tools: Bash, Read, Edit, AskUserQuestion
+---
+
+# Release Skill
+
+Cut a new release of Tempest 3. Follow these steps exactly. Nothing is
+pushed until the user has confirmed the version in Step 1.
+
+## Step 1: Determine the version
+
+1. Check that you are in the main checkout, not a git worktree: if `git rev-parse --git-dir` and `git rev-parse --git-common-dir` print different paths, stop and tell the user to run the release from the main checkout.
+2. Check that the checkout has a remote to release from: `gh repo view --json nameWithOwner -q .nameWithOwner`. Call what it prints REPO. If there is none, stop and say so.
+3. Read `CHANGELOG.md` and review the items under the `## Unreleased` section.
+4. If the Unreleased section has no meaningful entries (only empty headings), stop and tell the user there is nothing to release.
+5. Based on the scope of changes, suggest a version number following semver. Show the user the summary and your suggested version.
+6. Ask the user to confirm or provide a different version number. Do not proceed until confirmed.
+
+## Step 2: Determine today's date
+
+Run `date +%Y-%m-%d`. Do not guess or hardcode the date.
+
+## Step 3: Update CHANGELOG.md
+
+1. Replace `## Unreleased` with `## [VERSION] - YYYY-MM-DD`. Under that heading, delete any `###` subsection that has no entries.
+2. Above the new version heading, add a fresh Unreleased section with empty subsections, so `## Unreleased` stays at the top:
+
+```
+## Unreleased
+
+### Added
+
+### Fixed
+
+### Changed
+
+### Removed
+```
+
+3. Read the first 25 lines of `CHANGELOG.md` to check the edit. The release workflow takes its notes from the `## [VERSION]` section, so the heading must have exactly that form.
+
+## Step 4: Update the version
+
+The version is in one place: `version` under `[workspace.package]` in the root `Cargo.toml`. Every crate, the bundle's `Info.plist` (`scripts/bundle.sh` reads it from there) and `TERM_PROGRAM_VERSION` follow it.
+
+1. Change it with the Edit tool.
+2. Run `cargo check --workspace` so that `Cargo.lock` takes the new version.
+3. Run `cargo test --workspace`. If anything fails, stop and report it; do not release.
+
+## Step 5: Commit
+
+```
+git add CHANGELOG.md Cargo.toml Cargo.lock
+git commit -m "Release VERSION"
+git push
+```
+
+(If the checkout has a `.jj` directory, use jj instead: `jj describe -m "Release VERSION"`, `jj new`, `jj bookmark set main -r @-`, `jj git push`. Never use git to commit in a jj repository.)
+
+## Step 6: Tag the release
+
+```
+git tag -a vVERSION -m "Release VERSION"
+git push origin vVERSION
+```
+
+(With jj: `jj tag set vVERSION -r main`, then `git push origin vVERSION`.)
+
+## Step 7: Verify the release workflow
+
+1. Wait a few seconds, then `gh run list --repo REPO --limit 3`.
+2. Find the Release Build run the tag started and watch it in the background, with a 20-minute timeout (a cold Rust build, two notarisations): `gh run watch RUN_ID --repo REPO --exit-status`.
+3. When it completes:
+   - **success**: check the release with `gh release view vVERSION --repo REPO` and give the user its URL.
+   - **failure**: fetch the logs with `gh run view RUN_ID --repo REPO --log-failed` and report the error. Do not delete the tag or retry without asking.
+
+## Notes
+
+- The workflow (`.github/workflows/release.yml`) signs with a Developer ID and notarises; it needs the `APPLE_*` secrets on the repository. Its first run has not happened yet: expect to fix something.
+- The Homebrew cask is not updated: tempest2 owns `tempest` in the tap until the cutover (`PLAN.md`, Phase 10).

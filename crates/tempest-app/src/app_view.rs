@@ -1177,7 +1177,9 @@ impl AppView {
                     env: BTreeMap::from([
                         ("TERM".to_owned(), "xterm-256color".to_owned()),
                         ("COLORTERM".to_owned(), "truecolor".to_owned()),
-                        ("TERM_PROGRAM".to_owned(), "Tempest".to_owned()),
+                        // As tempest2 names itself to programs, and with our version.
+                        ("TERM_PROGRAM".to_owned(), "tempest".to_owned()),
+                        ("TERM_PROGRAM_VERSION".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
                     ])
                     .into_iter()
                     .chain(launch.env)

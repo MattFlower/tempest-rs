@@ -23,6 +23,8 @@ pub struct Layout {
     /// How wide the lists of the Git view and of the jj view are.
     pub git_list_width: Option<f32>,
     pub jj_list_width: Option<f32>,
+    /// The share of the height the AI Context panel takes under a diff.
+    pub ai_panel_ratio: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -79,6 +81,7 @@ mod tests {
             )]),
             git_list_width: Some(340.),
             jj_list_width: None,
+            ai_panel_ratio: Some(0.25),
         };
         std::fs::write(&file, serde_json::to_string(&layout).unwrap()).unwrap();
         assert_eq!(Layout::load_from(&file), layout);

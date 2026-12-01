@@ -2,7 +2,7 @@
 //! change they made, and the conversation around it. This is what the
 //! VCS view's AI Context panel shows.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::Value;
 use tempest_core::time::parse_iso8601;
@@ -105,6 +105,42 @@ pub fn context_for_file(
         sessions,
         total_changes,
     })
+}
+
+/// Which of these files some agent changed: what `context_for_file`
+/// would find something for, without building it. Each session is read
+/// once however many of the files it changed.
+pub fn files_with_context(
+    aggregator: &mut Aggregator,
+    file_paths: &[String],
+    workspace: Option<&str>,
+) -> HashSet<String> {
+    let scope = if workspace.is_some() { Scope::Project } else { Scope::All };
+    // By session, the files it is said to have touched.
+    let mut by_session: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+    for file_path in file_paths {
+        for provider in aggregator.providers() {
+            for session in provider.sessions_touching_file(file_path, scope, workspace) {
+                let files = by_session.entry(session.file_path).or_default();
+                if !files.contains(&file_path) {
+                    files.push(file_path);
+                }
+            }
+        }
+    }
+    let mut found = HashSet::new();
+    for (session, files) in by_session {
+        if files.iter().all(|file| found.contains(*file)) {
+            continue;
+        }
+        let messages = aggregator.messages(&session);
+        for file in files {
+            if !found.contains(file) && !file_changes(&session, &messages, file).is_empty() {
+                found.insert(file.clone());
+            }
+        }
+    }
+    found
 }
 
 /// Every change to a file, oldest first.
@@ -414,6 +450,62 @@ mod tests {
         // Within one workspace.
         let scoped = context_for_file(&mut aggregator, FILE, Some("/ws/app")).unwrap();
         assert_eq!((scoped.sessions.len(), scoped.total_changes), (1, 2));
+    }
+
+    #[test]
+    fn the_files_agents_changed_are_picked_out_of_a_list() {
+        let fixture = Fixture::new();
+        fixture.session(
+            "-ws-app",
+            "s1",
+            &[
+                user("Fix main", "2026-01-01T10:00:00Z"),
+                assistant(
+                    "Editing.",
+                    None,
+                    &[
+                        edit(FILE, "old", "new"),
+                        write("/ws/app/src/lib.rs", "pub fn lib() {}"),
+                        json!({"type": "tool_use", "name": "Read", "input": {"file_path": "/ws/app/README.md"}}),
+                    ],
+                ),
+            ],
+        );
+        fixture.session(
+            "-ws-other",
+            "s2",
+            &[
+                user("Other", "2026-01-01T11:00:00Z"),
+                assistant("Editing.", None, &[edit("/ws/other/notes.txt", "p", "q")]),
+            ],
+        );
+        let mut aggregator = aggregator(&fixture);
+        let asked: Vec<String> = [
+            FILE,
+            "/ws/app/src/lib.rs",
+            "/ws/app/README.md",
+            "/ws/other/notes.txt",
+            "/ws/app/x.rs",
+        ]
+        .map(str::to_owned)
+        .into();
+        let all = files_with_context(&mut aggregator, &asked, None);
+        // Exactly the files `context_for_file` finds something for.
+        for file in &asked {
+            assert_eq!(
+                all.contains(file),
+                context_for_file(&mut aggregator, file, None).is_some(),
+                "{file}"
+            );
+        }
+        let mut sorted: Vec<&str> = all.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        assert_eq!(sorted, ["/ws/app/src/lib.rs", FILE, "/ws/other/notes.txt"]);
+        // Within one workspace, another's sessions do not count.
+        let scoped = files_with_context(&mut aggregator, &asked, Some("/ws/app"));
+        assert_eq!(scoped.len(), 2);
+        assert!(!scoped.contains("/ws/other/notes.txt"));
+        assert!(files_with_context(&mut aggregator, &[], None).is_empty());
     }
 
     #[test]

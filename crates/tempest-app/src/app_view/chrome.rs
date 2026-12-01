@@ -120,7 +120,7 @@ impl AppView {
 
         let mut left = div().flex().items_center().gap_2().min_w_0().child(
             div()
-                .text_size(px(13.))
+                .text_size(px(12.))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .truncate()
                 .child(workspace.name.clone()),

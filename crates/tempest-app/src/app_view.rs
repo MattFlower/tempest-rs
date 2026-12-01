@@ -2387,10 +2387,15 @@ impl AppView {
                             .text_color(if selected { theme::text() } else { theme::subtext1() })
                             .child(div().flex_1().truncate().child(workspace.name.clone()))
                             .children(stats.map(|stats| {
+                                // In a box of their own, apart from the name.
                                 div()
                                     .flex_none()
                                     .flex()
                                     .gap_1()
+                                    .px_1p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(theme::surface1())
                                     .text_size(px(10.))
                                     .child(
                                         div()

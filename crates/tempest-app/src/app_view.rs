@@ -3073,6 +3073,10 @@ impl AppView {
 
         div()
             .id(SharedString::from(format!("workspace-{}", workspace.id)))
+            .debug_selector({
+                let id = workspace.id.clone();
+                move || format!("workspace-{id}")
+            })
             .relative()
             // Past the repository's chevron.
             .pl(px(26.))

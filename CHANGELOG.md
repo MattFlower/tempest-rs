@@ -17,6 +17,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 - **Tempest updates itself.** A released Tempest looks for a new release a minute after it opens and every six hours after that, and shows it in the status bar. **Check for Updates…**, in the command palette and the Tempest menu, looks at once. Installing asks first: Install and Restart, Install When I Quit, Skip This Version or Not Now. The update is checked the same way as by the install script, and the app is replaced only after it has quit. Settings → General has **Check for updates automatically** (`checkForUpdates`, on by default) and **Install updates when Tempest quits** (`installUpdatesOnQuit`, off by default), which installs without asking each time. A copy installed with Homebrew is told to run `brew upgrade --cask tempest`; development builds never update.
 - Releases publish `SHA256SUMS`, the SHA-256 of `Tempest.dmg` and `Tempest.zip`.
 - Archiving a workspace offers to delete its local Git branch (or forget its local Jujutsu bookmark), checked by default. The repository's default branch and the branch checked out in the main checkout are never offered for deletion, and if deleting the branch fails the archive still completes and reports the error.
+- **Copy Branch Name** in the menu you get by right-clicking a workspace in the sidebar copies the branch it has checked out (or, with Jujutsu, its first bookmark). It is offered only when the sidebar shows a branch: not for a detached HEAD or a change with no bookmark.
 
 ### Fixed
 

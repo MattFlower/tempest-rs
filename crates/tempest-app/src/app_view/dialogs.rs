@@ -1734,6 +1734,7 @@ impl AppView {
         let item = |id: &'static str, label: &'static str, danger: bool| {
             div()
                 .id(id)
+                .debug_selector(move || id.to_owned())
                 .px_3()
                 .py_1p5()
                 .text_size(px(12.))
@@ -1777,6 +1778,19 @@ impl AppView {
         }
         if !self.installed_apps.is_empty() {
             list = list.child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
+        }
+        // The branch the sidebar shows, already read in the background; a
+        // detached HEAD or a change with no bookmark has none to copy.
+        let branch =
+            self.sidebar_info.get(&menu.workspace.path).and_then(|info| info.bookmark_name.clone());
+        if let Some(branch) = branch {
+            list = list.child(item("menu-copy-branch", "Copy Branch Name", false).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(branch.clone()));
+                    cx.notify();
+                }),
+            ));
         }
         let hide_target = menu.workspace.path.clone();
         let is_hidden = self.is_workspace_hidden(&hide_target);
@@ -2674,5 +2688,66 @@ mod tests {
             assert!(notice.contains("shared"), "{notice}");
             assert!(!app.workspaces[&repo.id].iter().any(|ws| ws.name == "shared-a"));
         });
+    }
+
+    /// Right-click the workspace's row in the sidebar.
+    fn open_workspace_menu(
+        view: &gpui_kit::Entity<AppView>,
+        path: &str,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        let id = view.read_with(cx, |app, _| {
+            app.workspaces.values().flatten().find(|ws| ws.path == path).unwrap().id.clone()
+        });
+        let row: &'static str = format!("workspace-{id}").leak();
+        let place = cx.debug_bounds(row).expect("the workspace's row is drawn").center();
+        cx.simulate_mouse_down(place, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_up(place, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| assert!(app.context_menu.is_some(), "the menu is open"));
+    }
+
+    #[gpui_kit::test]
+    fn a_workspaces_branch_name_is_copied_from_its_menu(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let path = scratch.workspace.clone();
+        eventually(cx, "the sidebar knows the branch", |cx| {
+            view.read_with(cx, |app, _| {
+                app.sidebar_info.get(&path).and_then(|info| info.bookmark_name.as_deref())
+                    == Some("main")
+            })
+        });
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+        open_workspace_menu(&view, &path, cx);
+        let item = cx.debug_bounds("menu-copy-branch").expect("the item is offered").center();
+        cx.simulate_click(item, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| assert!(app.context_menu.is_none(), "the menu closed"));
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("main"));
+    }
+
+    #[gpui_kit::test]
+    fn no_branch_name_is_offered_for_a_detached_head(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let path = scratch.workspace.clone();
+        eventually(cx, "the sidebar knows the branch", |cx| {
+            view.read_with(cx, |app, _| app.sidebar_info.contains_key(&path))
+        });
+        git(&scratch.repo, &["checkout", "-q", "--detach"]);
+        // Read again as the sidebar's refresh does, without waiting for it.
+        let target = view.read_with(cx, |app, _| {
+            let manager = app.manager.as_ref().unwrap().lock();
+            manager.sidebar_targets().into_iter().find(|t| t.workspace_path == path).unwrap()
+        });
+        let info = target.info().expect("git answers");
+        assert_eq!(info.bookmark_name, None);
+        view.update(cx, |app, cx| {
+            app.sidebar_info.insert(path.clone(), info);
+            cx.notify();
+        });
+        open_workspace_menu(&view, &path, cx);
+        assert!(cx.debug_bounds("menu-copy-branch").is_none(), "nothing to copy");
+        assert!(cx.debug_bounds("menu-hide").is_some(), "the rest of the menu is there");
     }
 }

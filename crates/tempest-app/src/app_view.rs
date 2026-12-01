@@ -393,6 +393,8 @@ pub struct AppView {
     settings_open: bool,
     /// Where a new environment variable for an agent is typed.
     env_inputs: Option<settings::EnvInputs>,
+    /// Where each agent's extra arguments are typed.
+    argument_inputs: Option<settings::ArgumentInputs>,
     /// The command whose shortcut the next key press sets.
     recording_key: Option<&'static str>,
     /// Whether this is the app proper rather than one under test.
@@ -536,6 +538,7 @@ impl AppView {
             checking_out: Default::default(),
             settings_open: false,
             env_inputs: None,
+            argument_inputs: None,
             recording_key: None,
             live,
             subscriptions: None,
@@ -1548,6 +1551,8 @@ impl AppView {
             "open-settings" => {
                 self.settings_open = !self.settings_open;
                 if self.settings_open && self.env_inputs.is_none() {
+                    self.argument_inputs =
+                        Some(settings::ArgumentInputs::new(&self.config.clone(), window, cx));
                     self.env_inputs = Some(settings::EnvInputs::new(window, cx));
                 }
                 cx.notify();

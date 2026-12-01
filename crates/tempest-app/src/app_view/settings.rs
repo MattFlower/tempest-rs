@@ -4,7 +4,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::setting::{
     SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
@@ -260,6 +260,119 @@ const SOUNDS: &[(&str, &str)] = &[
     ("Submarine", "Submarine"),
     ("Tink", "Tink"),
 ];
+
+/// The agents that can be given extra arguments, by their programs' names.
+const ARGUMENT_PROGRAMS: [&str; 4] = ["claude", "codex", "pi", "agy"];
+
+fn arguments_of(config: &AppConfig, program: &str) -> Vec<String> {
+    match program {
+        "claude" => config.claude_args.clone(),
+        "codex" => config.codex_args.clone().unwrap_or_default(),
+        "pi" => config.pi_args.clone().unwrap_or_default(),
+        _ => config.antigravity_args.clone().unwrap_or_default(),
+    }
+}
+
+fn set_arguments(config: &mut AppConfig, program: &str, arguments: Vec<String>) {
+    let kept = Some(arguments.clone()).filter(|arguments| !arguments.is_empty());
+    match program {
+        "claude" => config.claude_args = arguments,
+        "codex" => config.codex_args = kept,
+        "pi" => config.pi_args = kept,
+        _ => config.antigravity_args = kept,
+    }
+}
+
+/// Where each agent's extra arguments are typed.
+pub(super) struct ArgumentInputs(Vec<(&'static str, Entity<InputState>)>);
+
+impl ArgumentInputs {
+    pub(super) fn new(config: &AppConfig, window: &mut Window, cx: &mut Context<AppView>) -> Self {
+        Self(
+            ARGUMENT_PROGRAMS
+                .into_iter()
+                .map(|program| {
+                    let shown = joined_arguments(&arguments_of(config, program));
+                    let input = cx.new(|cx| {
+                        let mut input = InputState::new(window, cx).placeholder("none");
+                        input.set_value(shown, window, cx);
+                        input
+                    });
+                    // Kept as they are typed.
+                    cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let arguments = split_arguments(&input.read(cx).value());
+                            if arguments != arguments_of(&this.config, program) {
+                                this.change_config(
+                                    |config| set_arguments(config, program, arguments),
+                                    cx,
+                                );
+                            }
+                        }
+                    })
+                    .detach();
+                    (program, input)
+                })
+                .collect(),
+        )
+    }
+
+    fn of(&self, program: &str) -> Option<Entity<InputState>> {
+        self.0.iter().find(|(name, _)| *name == program).map(|(_, input)| input.clone())
+    }
+}
+
+/// Arguments as typed on one line: spaces between them, and single or
+/// double quotes round one with a space in it. A quote left open takes
+/// the rest of the line.
+pub(super) fn split_arguments(line: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let (mut quote, mut started) = (None, false);
+    for c in line.chars() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (Some(_), c) => current.push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    arguments.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            (None, c) => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        arguments.push(current);
+    }
+    arguments
+}
+
+/// Arguments as one line that `split_arguments` reads back the same.
+pub(super) fn joined_arguments(arguments: &[String]) -> String {
+    arguments
+        .iter()
+        .map(|argument| {
+            let plain = !argument.is_empty()
+                && !argument.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+            if plain {
+                argument.clone()
+            } else if argument.contains('"') {
+                format!("'{argument}'")
+            } else {
+                format!("\"{argument}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// A line of text; for a path, empty means "find it".
 fn text(
@@ -629,6 +742,38 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
     let path = |title: &'static str, get: Get<SharedString>, set: Set<SharedString>| {
         SettingItem::new(title, text(view, get, set))
     };
+    // Inputs of their own: a field kept in step with the settings would
+    // take away a space as soon as it was typed.
+    let mut extra = SettingGroup::new().title("Extra arguments").description(
+        "Given to each agent whenever Tempest starts it, with spaces between; put quotes round one that has a space in it.",
+    );
+    for program in ARGUMENT_PROGRAMS {
+        let view = view.clone();
+        extra = extra.item(SettingItem::render(move |_, _, cx| {
+            let input =
+                view.upgrade().and_then(|app| app.read(cx).argument_inputs.as_ref()?.of(program));
+            let Some(input) = input else {
+                return div().into_any_element();
+            };
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().w(px(64.)).flex_none().text_size(px(13.)).child(program))
+                .child(
+                    div()
+                        .flex_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::surface1())
+                        .child(Input::new(&input).appearance(false)),
+                )
+                .into_any_element()
+        }));
+    }
+    let agents = agents.group(extra);
+
     let programs = SettingPage::new("Programs")
         .icon(Icon::new(IconName::SquareTerminal))
         .description("Where each program is. Left empty, it is looked for on your PATH.")
@@ -1040,6 +1185,52 @@ fn shortcut_field(command: &'static Command, view: &WeakEntity<AppView>, cx: &Ap
 mod tests {
     use super::super::test_support::{app_on_repo, eventually};
     use gpui_kit::TestAppContext;
+
+    #[test]
+    fn arguments_are_split_and_joined_the_same_way() {
+        use super::{joined_arguments, split_arguments};
+        let split = |line: &str| split_arguments(line);
+        assert_eq!(split("  --verbose   --model opus "), ["--verbose", "--model", "opus"]);
+        assert_eq!(split(r#"--prompt "two words" -x"#), ["--prompt", "two words", "-x"]);
+        assert_eq!(split("--name 'it is' ''"), ["--name", "it is", ""]);
+        assert_eq!(split(r#"a"b c"d"#), ["ab cd"]);
+        assert!(split("   ").is_empty());
+        // What is shown for the settings reads back as the settings.
+        for arguments in [
+            vec!["--verbose".to_owned(), "two words".to_owned(), String::new()],
+            vec![r#"say "hi""#.to_owned()],
+        ] {
+            assert_eq!(split(&joined_arguments(&arguments)), arguments);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_agents_arguments_are_kept_as_they_are_typed(cx: &mut gpui_kit::TestAppContext) {
+        let (_scratch, view, cx) = crate::app_view::test_support::app_on_repo(cx);
+        view.update_in(cx, |app, window, cx| app.run_command("open-settings", window, cx));
+        let input =
+            view.read_with(cx, |app, _| app.argument_inputs.as_ref().unwrap().of("codex").unwrap());
+        // A space at the end is not an argument, and is not taken away.
+        // (The page it is on is not the one showing, so it cannot be typed
+        // into here: its value is set and the change announced, as typing does.)
+        let typed = |text: &'static str, cx: &mut gpui_kit::VisualTestContext| {
+            input.update_in(cx, |input, window, cx| {
+                input.set_value(text, window, cx);
+                cx.emit(super::InputEvent::Change);
+            });
+            cx.run_until_parked();
+        };
+        typed("--model \"gpt five\" ", cx);
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.config.codex_args.as_deref().unwrap(), ["--model", "gpt five"]);
+        });
+        assert_eq!(
+            input.read_with(cx, |input, _| input.value().to_string()),
+            "--model \"gpt five\" "
+        );
+        typed("", cx);
+        view.read_with(cx, |app, _| assert_eq!(app.config.codex_args, None));
+    }
 
     #[gpui_kit::test]
     fn a_shortcut_is_recorded_used_removed_and_put_back(cx: &mut TestAppContext) {

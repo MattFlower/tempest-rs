@@ -22,6 +22,18 @@ fn script(runner: &str, name: &str) -> Script {
     Script { name: name.to_owned(), command: format!("{runner} {name}") }
 }
 
+/// A script that is run by its name, where the name is whatever the
+/// project's author chose. It is one word to the shell, whatever is in
+/// it: `build preview`, or something with a `;`.
+fn named_script(runner: &str, name: &str) -> Script {
+    let plain = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.:/@+=".contains(c));
+    let word = if plain { name.to_owned() } else { format!("'{}'", name.replace('\'', "'\\''")) };
+    // `--` so that a name beginning with a dash is not read as an option.
+    let separator = if name.starts_with('-') { "-- " } else { "" };
+    Script { name: name.to_owned(), command: format!("{runner} {separator}{word}") }
+}
+
 fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("a valid pattern"))
 }
@@ -48,7 +60,7 @@ pub fn package_scripts(workspace: &Path) -> Vec<Script> {
     } else {
         "npm"
     };
-    scripts.keys().map(|name| script(&format!("{runner} run"), name)).collect()
+    scripts.keys().map(|name| named_script(&format!("{runner} run"), name)).collect()
 }
 
 /// Maven's lifecycle phases, and the goals of well-known plugins the
@@ -253,6 +265,16 @@ mod tests {
 
     fn names(scripts: &[Script]) -> Vec<&str> {
         scripts.iter().map(|script| script.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_scripts_name_is_one_word_to_the_shell() {
+        let command = |name: &str| named_script("npm run", name).command;
+        assert_eq!(command("build:prod"), "npm run build:prod");
+        assert_eq!(command("build preview"), "npm run 'build preview'");
+        assert_eq!(command("x; rm -rf ~"), "npm run 'x; rm -rf ~'");
+        assert_eq!(command("it's"), "npm run 'it'\\''s'");
+        assert_eq!(command("--help"), "npm run -- --help");
     }
 
     #[test]

@@ -26,6 +26,24 @@ fn io_error(action: &str, path: &Path, error: std::io::Error) -> VcsError {
     VcsError::new(format!("Failed to {action} {}: {error}", path.display()))
 }
 
+impl JjProvider {
+    /// Whether a directory is a workspace of this repository: a jj
+    /// workspace's `.jj/repo` is a file naming the repository's store.
+    fn is_own_workspace(&self, path: &Path) -> bool {
+        let link = path.join(".jj").join("repo");
+        let Ok(target) = std::fs::read_to_string(&link) else {
+            return false;
+        };
+        let named = path.join(".jj").join(target.trim());
+        let (Ok(named), Ok(ours)) =
+            (named.canonicalize(), self.repo_path.join(".jj").join("repo").canonicalize())
+        else {
+            return false;
+        };
+        named == ours
+    }
+}
+
 impl VcsProvider for JjProvider {
     fn vcs_type(&self) -> VcsType {
         VcsType::Jj
@@ -66,10 +84,20 @@ impl VcsProvider for JjProvider {
                 };
                 WorkspaceEntry { name, path }
             })
+            // A workspace made elsewhere is not at that place, and whatever
+            // is there instead is not ours to show, or to archive.
+            .filter(|entry| entry.name == "default" || self.is_own_workspace(&entry.path))
             .collect())
     }
 
     fn archive_workspace(&self, name: &str, path: &Path) -> Result<(), VcsError> {
+        // Nothing is deleted that is not this repository's workspace.
+        if path.exists() && !self.is_own_workspace(path) {
+            return Err(VcsError::new(format!(
+                "{} is not a workspace of this repository; nothing was removed",
+                path.display()
+            )));
+        }
         self.jj.run(&["workspace", "forget", name], &self.repo_path)?;
         if path.exists() {
             std::fs::remove_dir_all(path).map_err(|error| io_error("remove", path, error))?;

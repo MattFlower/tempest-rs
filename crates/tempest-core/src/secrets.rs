@@ -82,17 +82,53 @@ impl SecretStore for MacKeychain {
         if !is_valid_env_var_name(name) {
             return Err(SecretError::InvalidName(name.to_owned()));
         }
-        // `security` only takes the password as an argument, so it is briefly
-        // visible in the process list. `-U` updates an existing item.
-        let args = ["add-generic-password", "-a", name, "-s", &self.service, "-U", "-w", value];
-        match self.run("save", name, &args)? {
-            (0, _) => Ok(()),
-            (code, _) => Err(SecretError::Keychain {
-                action: "save",
-                name: name.to_owned(),
-                detail: format!("exit {code}"),
-            }),
+        let failed = |detail: String| SecretError::Keychain {
+            action: "save",
+            name: name.to_owned(),
+            detail,
+        };
+        if !cfg!(target_os = "macos") {
+            return Err(SecretError::Unsupported);
         }
+        // The value is one quoted word of a command line; a line break or
+        // other control character in it could start another command.
+        if value.chars().any(char::is_control) || self.service.chars().any(char::is_control) {
+            return Err(failed("the value holds a control character".to_owned()));
+        }
+        // Given to `security -i` on its standard input, never as an
+        // argument: arguments can be read by any process on the machine.
+        // `-U` updates an existing item.
+        let quoted =
+            |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+        let line = format!(
+            "add-generic-password -a {} -s {} -U -w {}\n",
+            quoted(name),
+            quoted(&self.service),
+            quoted(value)
+        );
+        let mut child = Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| failed(error.to_string()))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin.write_all(line.as_bytes()).map_err(|error| failed(error.to_string()))?;
+        }
+        let output = child.wait_with_output().map_err(|error| failed(error.to_string()))?;
+        // In this mode the tool exits with 0 even when a command fails,
+        // and says what went wrong.
+        let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if !output.status.success() || !said.is_empty() {
+            return Err(failed(if said.is_empty() {
+                "the Keychain refused".to_owned()
+            } else {
+                said
+            }));
+        }
+        Ok(())
     }
 
     fn get(&self, name: &str) -> Result<Option<String>, SecretError> {
@@ -152,6 +188,14 @@ mod tests {
         keychain.set(name, "first").unwrap();
         keychain.set(name, "second value with spaces").unwrap();
         assert_eq!(keychain.get(name), Ok(Some("second value with spaces".to_owned())));
+        // Whatever a key may hold comes back as it went in.
+        // (ASCII only: for anything else `security` prints the value
+        // back as hexadecimal, which is its doing, and tempest2 has the
+        // same limit.)
+        let awkward = r#"a "quoted" \ back$lash 'single' #!"#;
+        keychain.set(name, awkward).unwrap();
+        assert_eq!(keychain.get(name), Ok(Some(awkward.to_owned())));
+        assert!(keychain.set(name, "two\nlines").is_err());
         keychain.delete(name).unwrap();
         keychain.delete(name).unwrap();
         assert_eq!(keychain.get(name), Ok(None));

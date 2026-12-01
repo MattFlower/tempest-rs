@@ -177,7 +177,17 @@ pub struct WorkspaceManager {
     config: AppConfig,
     repo_settings: RepoSettingsStore,
     repos: Vec<RepoEntry>,
+    /// Repositories in `repos.json` that could not be opened this time.
+    unopened: Vec<String>,
     remote_repos_cache: HashMap<String, Vec<String>>,
+}
+
+/// Whether a workspace may be called this: one plain directory name.
+/// The same rule as tempest2's dialog.
+pub fn is_valid_workspace_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.chars().any(|c| "/\\:*?\"<>|. ".contains(c) || c.is_control())
 }
 
 impl WorkspaceManager {
@@ -191,12 +201,15 @@ impl WorkspaceManager {
             paths,
             resolver,
             repos: Vec::new(),
+            unopened: Vec::new(),
             remote_repos_cache: HashMap::new(),
         };
         for path in load_repo_paths(&manager.paths) {
-            if Path::new(&path).exists() {
-                let expanded = !is_collapsed(&stable_id(&path));
-                let _ = manager.add_repo_internal(&path, expanded);
+            let expanded = !is_collapsed(&stable_id(&path));
+            let opened =
+                Path::new(&path).exists() && manager.add_repo_internal(&path, expanded).is_ok();
+            if !opened {
+                manager.unopened.push(path);
             }
         }
         manager
@@ -318,7 +331,14 @@ impl WorkspaceManager {
     }
 
     fn persist_repo_list(&self) -> Result<(), VcsError> {
-        let paths: Vec<String> = self.repos.iter().map(|entry| entry.repo.path.clone()).collect();
+        // With those that could not be opened this time: a repository on
+        // a disk that is not plugged in is still the user's.
+        let paths: Vec<String> = self
+            .repos
+            .iter()
+            .map(|entry| entry.repo.path.clone())
+            .chain(self.unopened.iter().cloned())
+            .collect();
         save_repo_paths(&self.paths, &paths).map_err(|error| VcsError::new(error.to_string()))
     }
 
@@ -384,6 +404,16 @@ impl WorkspaceManager {
         branch: Option<&str>,
         use_existing_branch: bool,
     ) -> Result<CreatedWorkspace, VcsError> {
+        // The name becomes a directory under the workspace root and the
+        // branch an argument: neither may be a path or read as an option,
+        // whoever asks (the app's dialog checks; the command line and the
+        // agents' tools come straight here).
+        if !is_valid_workspace_name(name) {
+            return Err(VcsError::new("Name contains invalid characters"));
+        }
+        if branch.is_some_and(|branch| branch.starts_with('-') || branch.is_empty()) {
+            return Err(VcsError::new("That is not a branch's name"));
+        }
         let entry = self.entry(repo_id).ok_or_else(|| VcsError::new("Repository not found"))?;
         let repo_path = entry.repo.path.clone();
         let provider = entry.provider.clone();
@@ -872,7 +902,15 @@ mod tests {
             manager.repo_github_url(&repo.path).unwrap(),
             "https://github.com/Owner/App/tree/main"
         );
-        let created = manager.create_workspace(&repo.id, "topic/one", None, false).unwrap();
+        let created = manager.create_workspace(&repo.id, "topic-one", None, false).unwrap();
+        // A name is one plain directory name, whoever asks.
+        for bad in ["topic/one", "../escape", "/abs", "-flag", "a b", "", "."] {
+            let refused = manager.create_workspace(&repo.id, bad, None, false).unwrap_err();
+            assert_eq!(refused.0, "Name contains invalid characters", "{bad:?}");
+        }
+        let refused =
+            manager.create_workspace(&repo.id, "fine", Some("--detach"), true).unwrap_err();
+        assert_eq!(refused.0, "That is not a branch's name");
         assert_eq!(
             manager.repo_github_url(&created.workspace.path).unwrap(),
             "https://github.com/Owner/App",

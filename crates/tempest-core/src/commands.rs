@@ -122,6 +122,10 @@ pub const COMMANDS: &[Command] = &[
     command("vcs-view", "Toggle VCS View", View, Some("cmd+5"), false),
     command("vcs.refresh", "Refresh VCS View", View, Some("cmd+r"), false),
     command("terminal-view", "Terminal View", View, None, false),
+    // tempest2 runs scripts from its workspace toolbar and shows the Run
+    // pane from its activity bar; here both are commands.
+    command("run-script", "Run Script…", View, None, false),
+    command("run-pane.toggle", "Toggle Run Pane", View, None, false),
     command("add-repo", "Add Repository", Repo, None, false),
     command("clone-repo", "Add Remote Repository", Repo, None, false),
     command("open-plan", "Open Current Plan", Claude, None, true),

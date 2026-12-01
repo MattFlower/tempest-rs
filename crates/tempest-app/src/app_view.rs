@@ -15,6 +15,7 @@ mod files;
 mod find;
 mod history;
 mod pr;
+mod run;
 mod vcs;
 
 use std::cell::RefCell;
@@ -70,6 +71,8 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "session-panel.toggle",
     "view-pr-in-browser",
     "palette.files",
+    "run-script",
+    "run-pane.toggle",
     "find-in-files",
     "vcs-view",
     "vcs.refresh",
@@ -322,6 +325,9 @@ pub struct AppView {
     /// The Session panel, once it has been shown, and whether it is showing.
     session_panel: Option<Entity<crate::session_panel::SessionPanel>>,
     session_panel_visible: bool,
+    /// Each workspace's Run pane, once it has been used.
+    run_panes: HashMap<String, run::RunPane>,
+    run_counter: u64,
     /// The agent tab the panel was last about, by workspace.
     session_panel_tabs: HashMap<String, String>,
     /// What GitHub last said about each workspace's pull request, and when it was asked.
@@ -419,6 +425,8 @@ impl AppView {
             code_review_shown: false,
             session_panel: None,
             session_panel_visible: false,
+            run_panes: HashMap::new(),
+            run_counter: 0,
             session_panel_tabs: HashMap::new(),
             pr_details: HashMap::new(),
             sidebar_mode: SidebarMode::Workspaces,
@@ -1290,6 +1298,8 @@ impl AppView {
                 cx.notify();
             }
             "palette.files" => self.open_file_palette(None, window, cx),
+            "run-script" => self.open_script_palette(window, cx),
+            "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
             "vcs-view" => self.toggle_vcs_view(window, cx),
             "vcs.refresh" => self.refresh_vcs_view(cx),
@@ -1407,6 +1417,7 @@ impl AppView {
             editor,
             loading: known.is_none(),
             files: known.unwrap_or_default(),
+            scripts: None,
         };
         self.palette = None;
         self.open_palette(Some(list), window, cx);
@@ -1420,6 +1431,7 @@ impl AppView {
                 this.file_lists.insert(root.clone(), files.clone());
                 if let Some(list) = this.palette.as_mut().and_then(|palette| palette.files.as_mut())
                     && list.root == root
+                    && list.scripts.is_none()
                 {
                     list.files = files;
                     list.loading = false;
@@ -1462,6 +1474,17 @@ impl AppView {
         };
         if let Some(list) = &palette.files {
             let chosen = palette.file_matches(cx).get(palette.selected).cloned();
+            if let Some(scripts) = &list.scripts {
+                let script = chosen
+                    .and_then(|shown| list.files.iter().position(|file| *file == shown))
+                    .and_then(|index| scripts.get(index).cloned());
+                self.focus_current_tab(window, cx);
+                if let Some(script) = script {
+                    self.run_script(list.root.clone(), script, window, cx);
+                }
+                cx.notify();
+                return;
+            }
             match chosen {
                 Some(file) => {
                     let path = format!("{}/{file}", list.root.trim_end_matches('/'));
@@ -2465,6 +2488,7 @@ impl Render for AppView {
                 .into_any_element(),
         };
 
+        let run_pane = self.selected.clone().and_then(|path| self.render_run_pane(&path, cx));
         let find = self.render_find(window, cx);
         let palette = self.palette.as_ref().map(|palette| {
             let left = (window.viewport_size().width - px(560.)) / 2.;
@@ -2488,7 +2512,16 @@ impl Render for AppView {
             .on_mouse_move(cx.listener(Self::drag_divider))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_divider_drag(cx)))
             .when(self.sidebar_visible, |root| root.child(self.render_sidebar(cx)))
-            .child(div().flex_1().h_full().overflow_hidden().child(main))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(main))
+                    .children(run_pane),
+            )
             .children(self.session_panel.clone().filter(|_| self.session_panel_visible))
             .children(palette)
             .children(find)

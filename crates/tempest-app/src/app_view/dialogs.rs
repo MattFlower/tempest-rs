@@ -27,6 +27,12 @@ pub(super) enum Dialog {
     Archive {
         workspace: Workspace,
     },
+    /// The values of a script's parameters, before it runs.
+    ScriptParameters {
+        workspace: String,
+        choice: crate::palette::ScriptChoice,
+        values: Vec<Entity<InputState>>,
+    },
     /// A new file or folder in a directory of the file tree.
     NewEntry {
         dir: String,
@@ -77,6 +83,12 @@ impl AppView {
             }
             Dialog::Rename { name, .. } => Some(name.clone()),
             Dialog::NewEntry { name, .. } => Some(name.clone()),
+            Dialog::ScriptParameters { values, .. } => {
+                for value in values.iter().skip(1) {
+                    self.submit_on_enter(value, window, cx);
+                }
+                values.first().cloned()
+            }
             Dialog::Archive { .. } => None,
             Dialog::OpenPr { bookmark, title, .. } => {
                 self.submit_on_enter(bookmark, window, cx);
@@ -258,6 +270,19 @@ impl AppView {
                     });
                 })
                 .detach();
+            }
+            Dialog::ScriptParameters { workspace, choice, values } => {
+                let parameters = choice
+                    .parameters
+                    .iter()
+                    .zip(values)
+                    .map(|(parameter, value)| {
+                        (parameter.name.clone(), value.read(cx).value().to_string())
+                    })
+                    .collect();
+                let (workspace, choice) = (workspace.clone(), choice.clone());
+                self.close_dialog(window, cx);
+                self.start_script(workspace, choice, parameters, cx);
             }
             Dialog::NewEntry { dir, folder, name } => {
                 let (dir, folder) = (std::path::PathBuf::from(dir), *folder);
@@ -474,6 +499,20 @@ impl AppView {
                     ))
                     .into_any_element();
                 (format!("Archive {}?", workspace.name).into(), body, "Archive")
+            }
+            Dialog::ScriptParameters { choice, values, .. } => {
+                let mut body = div().flex().flex_col().gap_2();
+                for (parameter, value) in choice.parameters.iter().zip(values) {
+                    let shown = if parameter.display_name.is_empty() {
+                        parameter.name.clone()
+                    } else {
+                        parameter.display_name.clone()
+                    };
+                    body = body
+                        .child(div().text_size(px(11.)).text_color(theme::subtext()).child(shown))
+                        .child(field(value));
+                }
+                (format!("Run {}", choice.name).into(), body.into_any_element(), "Run")
             }
             Dialog::NewEntry { dir, folder, name } => {
                 let shown = dir.rsplit('/').next().unwrap_or(dir).to_owned();

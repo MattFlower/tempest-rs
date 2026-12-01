@@ -21,6 +21,27 @@ pub struct FileList {
     pub files: Arc<Vec<String>>,
     /// The workspace is still being read.
     pub loading: bool,
+    /// Set when the list is of scripts to run, not files: one for each
+    /// entry of `files`, which then holds what is shown for it.
+    pub scripts: Option<Arc<Vec<ScriptChoice>>>,
+}
+
+/// A script "Run Script" offers.
+#[derive(Clone, Debug)]
+pub struct ScriptChoice {
+    /// Where it is declared: the repository's settings or a build file.
+    pub source: &'static str,
+    pub name: String,
+    pub script: Option<String>,
+    pub script_path: Option<String>,
+    pub parameters: Vec<tempest_core::config::ScriptParameter>,
+}
+
+impl ScriptChoice {
+    /// What the list shows and matches: the source, then the name.
+    pub fn shown(&self) -> String {
+        format!("{}/{}", self.source, self.name)
+    }
 }
 
 /// How many files are offered at once.
@@ -37,6 +58,7 @@ impl Palette {
     pub fn new(files: Option<FileList>, window: &mut Window, cx: &mut App) -> Self {
         use tempest_core::pane::EditorType;
         let placeholder = match files.as_ref().map(|list| list.editor) {
+            _ if files.as_ref().is_some_and(|list| list.scripts.is_some()) => "Run a script…",
             Some(Some(EditorType::Neovim)) => "Open with Neovim…",
             Some(Some(EditorType::BuiltIn)) => "Open with the built-in editor…",
             Some(None) => "Go to file…",
@@ -69,16 +91,21 @@ impl Palette {
     /// The list of files, for the palette in its file mode.
     pub fn render_files(&self, matches: &[String]) -> impl IntoElement {
         let mut list = div().id("palette-files").max_h(px(360.)).overflow_y_scroll().py_1();
+        let scripts = self.files.as_ref().is_some_and(|list| list.scripts.is_some());
         if matches.is_empty() {
             let loading = self.files.as_ref().is_some_and(|list| list.loading);
             list = list.child(div().px_3().py_2().text_color(theme::overlay()).child(if loading {
                 "Reading the workspace…"
+            } else if scripts {
+                "No matching scripts"
             } else {
                 "No matching files"
             }));
         }
         for (index, file) in matches.iter().enumerate() {
-            let (folder, name) = match file.rsplit_once('/') {
+            // A script's name may hold a slash; its source does not.
+            let split = if scripts { file.split_once('/') } else { file.rsplit_once('/') };
+            let (folder, name) = match split {
                 Some((folder, name)) => (folder.to_owned(), name.to_owned()),
                 None => (String::new(), file.clone()),
             };

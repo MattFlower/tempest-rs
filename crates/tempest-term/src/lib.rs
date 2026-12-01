@@ -423,6 +423,12 @@ impl Terminal {
         Ok((terminal, receiver))
     }
 
+    /// End the program, keeping what it printed. A terminal hosted by the
+    /// session daemon is only let go of.
+    pub fn kill(&self) {
+        self.shared.backend.release();
+    }
+
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }

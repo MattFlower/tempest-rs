@@ -1,0 +1,116 @@
+# Builds, signs, notarises and publishes Tempest 3 when a v* tag is pushed.
+#
+# Not yet run: it was written from tempest2's workflow and the steps of
+# scripts/bundle.sh that were tried locally (the ad hoc build and the disk
+# image). The signing and notarising steps need the same secrets tempest2's
+# workflow uses: APPLE_CERTIFICATE_P12, APPLE_CERTIFICATE_PASSWORD,
+# APPLE_DEVELOPER_ID, APPLE_ID, APPLE_APP_PASSWORD, APPLE_TEAM_ID.
+#
+# The Homebrew cask is not touched here: tempest2 still owns `tempest` in
+# the tap until the cutover (PLAN.md, Phase 10).
+name: Release Build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Import code signing certificate
+        env:
+          P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          echo "$P12_BASE64" | base64 --decode > certificate.p12
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          security create-keychain -p "actions" "$KEYCHAIN_PATH"
+          security default-keychain -s "$KEYCHAIN_PATH"
+          security unlock-keychain -p "actions" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security import certificate.p12 -P "$P12_PASSWORD" -A -T /usr/bin/codesign -T /usr/bin/security -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "actions" "$KEYCHAIN_PATH"
+          rm certificate.p12
+
+      - name: Build and sign
+        env:
+          SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID }}
+          DMG: 1
+        run: scripts/bundle.sh
+
+      - name: Notarize app
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          APP=target/bundle/Tempest3.app
+          ditto -c -k --keepParent "$APP" "$APP.zip"
+          xcrun notarytool submit "$APP.zip" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple "$APP"
+          rm "$APP.zip"
+
+      - name: Rebuild the disk image around the stapled app, and notarize it
+        env:
+          SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          APP=target/bundle/Tempest3.app
+          DMG_PATH=target/bundle/Tempest3.dmg
+          STAGING=$(mktemp -d)
+          cp -R "$APP" "$STAGING/"
+          ln -s /Applications "$STAGING/Applications"
+          rm -f "$DMG_PATH"
+          hdiutil create -quiet -volname "Tempest 3" -srcfolder "$STAGING" -format UDZO "$DMG_PATH"
+          codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
+          xcrun notarytool submit "$DMG_PATH" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple "$DMG_PATH"
+          cp "$DMG_PATH" Tempest3.dmg
+          ditto -c -k --keepParent "$APP" Tempest3.zip
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tempest3
+          path: |
+            Tempest3.dmg
+            Tempest3.zip
+
+      - name: Extract changelog for release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VERSION="${{ github.ref_name }}"
+          VERSION="${VERSION#v}"
+          awk "/^## \\[${VERSION}\\]/{found=1; next} /^## \\[/{if(found) exit} found" CHANGELOG.md > release_notes.md
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" Tempest3.dmg Tempest3.zip \
+            --repo "${{ github.repository }}" \
+            --title "${{ github.ref_name }}" \
+            --notes-file release_notes.md

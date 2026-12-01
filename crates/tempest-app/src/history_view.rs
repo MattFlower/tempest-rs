@@ -507,8 +507,9 @@ impl HistoryView {
             );
         let messages = self.messages.clone();
         let (open, view) = (self.open_calls.clone(), cx.weak_entity());
+        let query: Rc<str> = self.search.read(cx).value().trim().into();
         let stream = list(self.message_list.clone(), move |index, _, _| {
-            message_row(&messages[index], index, &open, &view).into_any_element()
+            message_row(&messages[index], index, &open, &view, &query).into_any_element()
         })
         .size_full();
         div()
@@ -534,11 +535,38 @@ impl HistoryView {
     }
 }
 
+/// Where some text appears in another, whatever the case: byte ranges
+/// of `text`, none of them overlapping.
+fn occurrences(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let wanted: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    // Each character with where it starts and ends, compared in lower
+    // case one for one, so that the ranges are of the text as it is.
+    let letters: Vec<(usize, usize, char)> = text
+        .char_indices()
+        .map(|(at, c)| (at, at + c.len_utf8(), c.to_lowercase().next().unwrap_or(c)))
+        .collect();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + wanted.len() <= letters.len() {
+        if letters[at..at + wanted.len()].iter().map(|(_, _, c)| c).eq(wanted.iter()) {
+            found.push(letters[at].0..letters[at + wanted.len() - 1].1);
+            at += wanted.len();
+        } else {
+            at += 1;
+        }
+    }
+    found
+}
+
 fn message_row(
     message: &SessionMessage,
     index: usize,
     open: &Rc<std::collections::HashSet<(usize, usize)>>,
     view: &gpui_kit::WeakEntity<HistoryView>,
+    query: &str,
 ) -> gpui_kit::Div {
     let (who, color) = match message.kind.as_str() {
         "user" => ("You", theme::green()),
@@ -577,7 +605,15 @@ fn message_row(
                             .selectable(true),
                         )
                     } else {
-                        bubble.child(text)
+                        // What was searched for is picked out in what was typed.
+                        let found = occurrences(&text, query);
+                        let style = gpui_kit::HighlightStyle {
+                            background_color: Some(theme::yellow().opacity(0.35)),
+                            ..Default::default()
+                        };
+                        bubble.child(gpui_kit::StyledText::new(text).with_highlights(
+                            found.into_iter().map(|range| (range, style)).collect::<Vec<_>>(),
+                        ))
                     }
                 }),
         );
@@ -644,6 +680,16 @@ impl Render for HistoryView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_searched_for_is_found_in_a_message() {
+        assert_eq!(occurrences("Fix the fix, FIXED", "fix"), [0..3, 8..11, 13..16]);
+        // Ranges are bytes of the text as written.
+        assert_eq!(occurrences("née Née", "née"), [0..4, 5..9]);
+        assert_eq!(occurrences("aaaa", "aa"), [0..2, 2..4]);
+        assert!(occurrences("anything", "").is_empty());
+        assert!(occurrences("short", "much longer").is_empty());
+    }
     use crate::ai_context_view::open_history;
     use serde_json::json;
     use tempest_core::config::{PathResolver, Paths};

@@ -325,6 +325,7 @@ impl AppView {
                 state.busy = true;
                 state.error = None;
                 cx.spawn_in(window, async move |this, cx| {
+                    let (path, kept) = (repo_path.clone(), settings.clone());
                     let saved = cx
                         .background_executor()
                         .spawn(
@@ -332,7 +333,12 @@ impl AppView {
                         )
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| match saved {
-                        Ok(()) => this.close_dialog(window, cx),
+                        Ok(()) => {
+                            this.repo_settings.insert(path, kept);
+                            // The toolbar's menu of scripts follows.
+                            this.refresh_scripts(cx);
+                            this.close_dialog(window, cx)
+                        }
                         Err(error) => this.fail_dialog(error.to_string(), cx),
                     });
                 })
@@ -991,10 +997,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(manager) = &self.manager else {
-            return;
-        };
-        let draft = Box::new(manager.lock().repo_settings(&repo.path));
+        let draft = Box::new(self.repo_settings.get(&repo.path).cloned().unwrap_or_default());
         let area = |text: &str, hint: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             let text = text.to_owned();
             cx.new(|cx| {

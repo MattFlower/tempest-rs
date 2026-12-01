@@ -116,8 +116,7 @@ impl AppView {
             .values()
             .flatten()
             .find(|workspace| workspace.path == workspace_path)
-            .zip(self.manager.as_ref())
-            .map(|(workspace, manager)| manager.lock().repo_settings(&workspace.repo_path))
+            .and_then(|workspace| self.repo_settings.get(&workspace.repo_path).cloned())
             .unwrap_or_default()
     }
 

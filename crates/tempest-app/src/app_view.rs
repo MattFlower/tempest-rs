@@ -349,8 +349,15 @@ pub struct AppView {
     run_pane_drag: Option<Pixels>,
     /// What agents about to be started are to be told first, by terminal.
     first_prompts: HashMap<String, String>,
+    /// Each repository's settings, as last read or saved.
+    repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
+    /// The settings are being written; and they changed again meanwhile.
+    saving_config: bool,
+    config_changed_while_saving: bool,
     /// The settings are showing.
     settings_open: bool,
+    /// The command whose shortcut the next key press sets.
+    recording_key: Option<&'static str>,
     /// Whether this is the app proper rather than one under test.
     live: bool,
     /// How much of each subscription is used, once asked; and the
@@ -474,7 +481,11 @@ impl AppView {
             scripts: HashMap::new(),
             scripts_loading: HashSet::new(),
             run_pane_drag: None,
+            repo_settings: HashMap::new(),
+            saving_config: false,
+            config_changed_while_saving: false,
             settings_open: false,
+            recording_key: None,
             live,
             subscriptions: None,
             subscription_service: Arc::default(),
@@ -520,6 +531,13 @@ impl AppView {
         self.keybinding_overrides = manager.config().keybindings.clone();
         self.keymap = Keymap::new(self.keybinding_overrides.as_ref());
         self.repos = manager.repos();
+        // A copy for this thread: the manager can be busy for a long time
+        // (a prepare script), and nothing here may wait for it.
+        self.repo_settings = self
+            .repos
+            .iter()
+            .map(|repo| (repo.path.clone(), manager.repo_settings(&repo.path)))
+            .collect();
         for repo in &self.repos {
             self.workspaces.insert(repo.id.clone(), manager.workspaces(&repo.id));
         }
@@ -1317,6 +1335,18 @@ impl AppView {
     /// window sees it, so Tempest's shortcuts win over a focused terminal.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open {
+            // A shortcut being recorded takes the next key press whole.
+            if let Some(command) = self.recording_key {
+                if event.keystroke.key == "escape" {
+                    self.recording_key = None;
+                    cx.notify();
+                } else if let Some(chord) = chord_from_event(event) {
+                    self.recording_key = None;
+                    self.set_keybinding(command, Some(Some(chord)), cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
             // The settings take the keyboard; Escape puts them away.
             if event.keystroke.key == "escape" {
                 self.settings_open = false;
@@ -1833,9 +1863,10 @@ impl AppView {
             .values()
             .flatten()
             .find(|workspace| workspace.path == workspace_path)?;
-        let disabled = self.manager.as_ref().is_some_and(|manager| {
-            manager.lock().repo_settings(&workspace.repo_path).disable_lsp == Some(true)
-        });
+        let disabled = self
+            .repo_settings
+            .get(&workspace.repo_path)
+            .is_some_and(|settings| settings.disable_lsp == Some(true));
         if disabled {
             return None;
         }
@@ -1920,8 +1951,8 @@ impl AppView {
             .values()
             .flatten()
             .find(|workspace| workspace.path == workspace_path)
-            .and_then(|workspace| {
-                Some(self.manager.as_ref()?.lock().repo_settings(&workspace.repo_path))
+            .map(|workspace| {
+                self.repo_settings.get(&workspace.repo_path).cloned().unwrap_or_default()
             });
         Some(FormatSettings { config: self.config.clone(), repo, workspace_path })
     }

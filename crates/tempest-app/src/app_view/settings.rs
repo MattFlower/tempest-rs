@@ -7,10 +7,12 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::setting::{
     SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
-use gpui_kit::component::{Icon, Sizable};
+use gpui_kit::component::{Icon, Selectable, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, MouseButton, SharedString, WeakEntity, div, px};
+use tempest_core::commands::{COMMANDS, Command, CommandCategory, Keymap, effective_keystroke_for};
 use tempest_core::config::{AppConfig, McpToolConfig, NotificationsConfig, SessionsOnQuit};
+use tempest_core::keystroke::format_keystroke;
 use tempest_core::types::PaneTabKind;
 
 use super::AppView;
@@ -46,23 +48,66 @@ impl AppView {
         if quotas_were_off != (self.config.subscription_quotas_disabled == Some(true)) {
             self.refresh_subscriptions(false, cx);
         }
+        // Shortcuts are looked up in a map made from the settings.
+        if self.keybinding_overrides != self.config.keybindings {
+            self.keybinding_overrides = self.config.keybindings.clone();
+            self.keymap = Keymap::new(self.keybinding_overrides.as_ref());
+        }
         cx.notify();
+        self.save_config(cx);
+    }
+
+    /// Write the settings as they now stand. One write at a time: two at
+    /// once could finish in the wrong order and leave the older on disk.
+    fn save_config(&mut self, cx: &mut Context<Self>) {
+        if self.saving_config {
+            self.config_changed_while_saving = true;
+            return;
+        }
         let (Some(manager), config) = (self.manager.clone(), self.config.clone()) else {
             return;
         };
+        self.saving_config = true;
         cx.spawn(async move |this, cx| {
             let saved = cx
                 .background_executor()
                 .spawn(async move { manager.lock().save_config(config) })
                 .await;
-            if let Err(error) = saved {
-                let _ = this.update(cx, |this, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.saving_config = false;
+                if let Err(error) = saved {
                     this.notice = Some(format!("Could not save the settings: {error}"));
                     cx.notify();
-                });
-            }
+                }
+                if std::mem::take(&mut this.config_changed_while_saving) {
+                    this.save_config(cx);
+                }
+            });
         })
         .detach();
+    }
+
+    /// Give a command a shortcut (`Some(Some(keys))`), take its shortcut
+    /// away (`Some(None)`), or put back the one it comes with (`None`).
+    pub(super) fn set_keybinding(
+        &mut self,
+        command: &'static str,
+        binding: Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_config(
+            |config| {
+                let overrides = config.keybindings.get_or_insert_with(Default::default);
+                match binding {
+                    Some(binding) => overrides.insert(command.to_owned(), binding),
+                    None => overrides.remove(command),
+                };
+                if overrides.is_empty() {
+                    config.keybindings = None;
+                }
+            },
+            cx,
+        );
     }
 
     /// The settings, over the rest of the window, while they are open.
@@ -460,5 +505,159 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
                 )),
         );
 
-    vec![general, editor, notifications_page, agents, programs]
+    vec![general, editor, notifications_page, agents, keyboard_page(view), programs]
+}
+
+/// Every command and its shortcut, by category. A shortcut is changed by
+/// clicking it and pressing the new keys.
+fn keyboard_page(view: &WeakEntity<AppView>) -> SettingPage {
+    let mut page = SettingPage::new("Keyboard").icon(Icon::new(IconName::Keyboard)).description(
+        "Click a shortcut, then press the keys it should be. Escape leaves it as it was.",
+    );
+    for category in CommandCategory::ALL {
+        let commands: Vec<&'static Command> =
+            COMMANDS.iter().filter(|command| command.category == category).collect();
+        if commands.is_empty() {
+            continue;
+        }
+        let mut group = SettingGroup::new().title(category.title());
+        for command in commands {
+            let view = view.clone();
+            group = group.item(SettingItem::new(
+                command.label,
+                SettingField::render(move |_, _, cx| shortcut_field(command, &view, cx)),
+            ));
+        }
+        page = page.group(group);
+    }
+    page
+}
+
+/// A command's shortcut as a button that records a new one, with ways to
+/// take it away or put the original back.
+fn shortcut_field(command: &'static Command, view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
+    let Some(app) = view.upgrade() else {
+        return div().into_any_element();
+    };
+    let app = app.read(cx);
+    let overrides = app.config.keybindings.as_ref();
+    let keys = effective_keystroke_for(command.id, overrides).map(str::to_owned);
+    let recording = app.recording_key == Some(command.id);
+    let changed = overrides.is_some_and(|overrides| overrides.contains_key(command.id));
+    // Another command with the same keys: only one of them will answer.
+    let clash = keys.as_ref().and_then(|keys| {
+        COMMANDS.iter().find(|other| {
+            other.id != command.id
+                && effective_keystroke_for(other.id, overrides) == Some(keys.as_str())
+        })
+    });
+    let id = |part: &str| SharedString::from(format!("shortcut-{part}-{}", command.id));
+    let (record, clear, reset) = (view.clone(), view.clone(), view.clone());
+    let command_id = command.id;
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .children(clash.map(|other| {
+            div()
+                .mr_1()
+                .text_size(px(11.))
+                .text_color(theme::yellow())
+                .child(format!("also {}", other.label))
+        }))
+        .child(
+            Button::new(id("record"))
+                .outline()
+                .xsmall()
+                .label(match (&keys, recording) {
+                    (_, true) => "Press keys…".to_owned(),
+                    (Some(keys), false) => format_keystroke(keys),
+                    (None, false) => "None".to_owned(),
+                })
+                .selected(recording)
+                .on_click(move |_, _, cx| {
+                    let _ = record.update(cx, |this, cx| {
+                        this.recording_key =
+                            (this.recording_key != Some(command_id)).then_some(command_id);
+                        cx.notify();
+                    });
+                }),
+        )
+        .when(keys.is_some(), |row| {
+            row.child(
+                Button::new(id("clear"))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::X)
+                    .tooltip("Remove the shortcut")
+                    .on_click(move |_, _, cx| {
+                        let _ = clear
+                            .update(cx, |this, cx| this.set_keybinding(command_id, Some(None), cx));
+                    }),
+            )
+        })
+        .when(changed, |row| {
+            row.child(
+                Button::new(id("reset"))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Undo2)
+                    .tooltip("Put back the original")
+                    .on_click(move |_, _, cx| {
+                        let _ =
+                            reset.update(cx, |this, cx| this.set_keybinding(command_id, None, cx));
+                    }),
+            )
+        })
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{app_on_repo, eventually};
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn a_shortcut_is_recorded_used_removed_and_put_back(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let saved =
+            || std::fs::read_to_string(scratch.config.join("config.json")).unwrap_or_default();
+        view.update_in(cx, |app, window, cx| app.run_command("open-settings", window, cx));
+        view.update(cx, |app, cx| {
+            app.recording_key = Some("run-pane.toggle");
+            cx.notify();
+        });
+        // Escape leaves the shortcut alone and the settings open.
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |app, _| {
+            assert!(app.recording_key.is_none() && app.settings_open);
+            assert!(app.config.keybindings.is_none());
+        });
+
+        view.update(cx, |app, cx| {
+            app.recording_key = Some("run-pane.toggle");
+            cx.notify();
+        });
+        cx.simulate_keystrokes("cmd-alt-r");
+        view.read_with(cx, |app, _| {
+            assert!(app.recording_key.is_none());
+            let keys = app.config.keybindings.as_ref().and_then(|keys| keys.get("run-pane.toggle"));
+            assert_eq!(keys, Some(&Some("cmd+alt+r".to_owned())));
+        });
+        eventually(cx, "the shortcut is saved", |_| saved().contains("cmd+alt+r"));
+
+        // With the settings away, the keys do what they were given to do.
+        cx.simulate_keystrokes("escape");
+        let workspace = scratch.workspace.clone();
+        cx.simulate_keystrokes("cmd-alt-r");
+        view.read_with(cx, |app, _| assert!(app.run_pane_visible(&workspace)));
+
+        // Removed, they do nothing; put back, the command has none again.
+        view.update(cx, |app, cx| app.set_keybinding("run-pane.toggle", Some(None), cx));
+        cx.simulate_keystrokes("cmd-alt-r");
+        view.read_with(cx, |app, _| assert!(app.run_pane_visible(&workspace)));
+        view.update(cx, |app, cx| app.set_keybinding("run-pane.toggle", None, cx));
+        view.read_with(cx, |app, _| assert!(app.config.keybindings.is_none()));
+        eventually(cx, "the shortcut is gone from the file", |_| !saved().contains("keybindings"));
+    }
 }

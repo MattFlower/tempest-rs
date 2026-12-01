@@ -1536,7 +1536,8 @@ impl AppView {
 
     /// Open a custom script's file in an editor tab, making it first if
     /// it is not there yet. A path that is not absolute is in the
-    /// workspace, where the script is run from.
+    /// workspace, where the script is run from; one kept with a `~` is
+    /// in the home directory.
     pub(super) fn edit_script_file(
         &mut self,
         repo_path: &str,
@@ -1555,7 +1556,12 @@ impl AppView {
             })
             .cloned()
             .unwrap_or_else(|| repo_path.to_owned());
-        let file = tempest_core::scripts::script_file(&script_path, &workspace);
+        // The file Run runs: both ask `script_file` where it is.
+        let file = tempest_core::scripts::script_file(
+            &script_path,
+            &workspace,
+            &tempest_core::config::home_dir(),
+        );
         cx.spawn_in(window, async move |this, cx| {
             let made = {
                 let file = file.clone();

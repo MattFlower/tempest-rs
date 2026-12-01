@@ -758,6 +758,49 @@ impl AppView {
         if let Ok(url) = std::env::var("TEMPEST_OPEN_URL") {
             self.open_in_browser_tab(&url, window, cx);
         }
+        // TEMPEST_BROWSER_SCRIPT=script runs it in every browser page that
+        // is open, once the pages have had time to load: a smoke run's
+        // way to follow a link.
+        if let Ok(script) = std::env::var("TEMPEST_BROWSER_SCRIPT") {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let _ = this.update(cx, |this, cx| {
+                    for view in this.browsers.values() {
+                        view.read(cx).run_script_for_testing(&script);
+                    }
+                });
+            })
+            .detach();
+        }
+        // TEMPEST_BROWSER_KEYS="cmd-= cmd-f" gives the page of the browser
+        // tab in front the keyboard and presses those keys, as GPUI would
+        // dispatch them: a smoke run's way to see the pane's own keys work
+        // while the page has the keyboard.
+        if let Ok(keys) = std::env::var("TEMPEST_BROWSER_KEYS") {
+            // Keys are parsed from text that lasts; this is said once.
+            let keys: &'static str = keys.leak();
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let browser = this.update(cx, |this, _| {
+                    let tab = this.current_pane()?.selected_tab()?;
+                    this.browsers.get(&tab.id).cloned()
+                });
+                let Ok(Some(browser)) = browser else {
+                    return;
+                };
+                let _ = cx.update(|window, cx| {
+                    browser.update(cx, |browser, cx| browser.focus(window, cx));
+                });
+                for key in keys.split_whitespace() {
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    let Ok(keystroke) = gpui_kit::Keystroke::parse(key) else {
+                        continue;
+                    };
+                    let _ = cx.update(|window, cx| window.dispatch_keystroke(keystroke, cx));
+                }
+            })
+            .detach();
+        }
         // TEMPEST_TERMINAL_FIND=text searches the terminal in front, once
         // it has had time to print something.
         if let Ok(text) = std::env::var("TEMPEST_TERMINAL_FIND") {
@@ -1354,6 +1397,16 @@ impl AppView {
             .cloned();
         if let Some(editor) = editor {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
+            return;
+        }
+        // A browser's page, or its address field while it has no page.
+        let browser = self
+            .current_pane()
+            .and_then(|pane| pane.selected_tab())
+            .and_then(|tab| self.browsers.get(&tab.id))
+            .cloned();
+        if let Some(browser) = browser {
+            browser.update(cx, |browser, cx| browser.focus(window, cx));
             return;
         }
         let target = self.selected.clone().and_then(|path| {

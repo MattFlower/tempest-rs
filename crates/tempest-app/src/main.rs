@@ -102,6 +102,8 @@ fn main() {
         theme::set_light(config.theme == Some(tempest_core::config::Theme::Light), cx);
         // Everything but quitting goes through Tempest's own keymap; see AppView::on_key.
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        // And a browser pane's own keys, which apply only inside one.
+        cx.bind_keys(browser_view::key_bindings());
         cx.set_menus(menus());
 
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);

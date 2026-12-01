@@ -47,6 +47,7 @@ pub(super) fn app_on_repo(
     cx: &mut TestAppContext,
 ) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
     cx.update(gpui_kit::init);
+    cx.update(|cx| cx.bind_keys(crate::browser_view::key_bindings()));
     cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
     // The path as the tools report it, without symbolic links.

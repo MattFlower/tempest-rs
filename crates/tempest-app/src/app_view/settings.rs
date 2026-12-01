@@ -329,9 +329,20 @@ pub(super) fn split_arguments(line: &str) -> Vec<String> {
     let mut arguments = Vec::new();
     let mut current = String::new();
     let (mut quote, mut started) = (None, false);
-    for c in line.chars() {
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
         match (quote, c) {
             (Some(open), c) if c == open => quote = None,
+            // Inside double quotes a backslash stands before a quote or a
+            // backslash that is meant as itself.
+            (Some('"'), '\\') => match chars.next() {
+                Some(escaped @ ('"' | '\\')) => current.push(escaped),
+                Some(other) => {
+                    current.push('\\');
+                    current.push(other);
+                }
+                None => current.push('\\'),
+            },
             (Some(_), c) => current.push(c),
             (None, '"' | '\'') => {
                 quote = Some(c);
@@ -355,19 +366,19 @@ pub(super) fn split_arguments(line: &str) -> Vec<String> {
     arguments
 }
 
-/// Arguments as one line that `split_arguments` reads back the same.
+/// Arguments as one line that `split_arguments` reads back the same,
+/// whatever is in them.
 pub(super) fn joined_arguments(arguments: &[String]) -> String {
     arguments
         .iter()
         .map(|argument| {
             let plain = !argument.is_empty()
-                && !argument.contains(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+                && !argument
+                    .contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
             if plain {
                 argument.clone()
-            } else if argument.contains('"') {
-                format!("'{argument}'")
             } else {
-                format!("\"{argument}\"")
+                format!("\"{}\"", argument.replace('\\', "\\\\").replace('"', "\\\""))
             }
         })
         .collect::<Vec<_>>()
@@ -895,6 +906,11 @@ impl AppView {
         // (taking the same name from another agent, say) can take the
         // value for unused; taken out again if the Keychain will not keep it.
         let already = agent.names(&self.config).iter().flatten().any(|known| *known == name);
+        // Which asking this is, of all those for this name: only the
+        // latest may take the name out again if the Keychain refuses.
+        self.env_asked += 1;
+        let asked = self.env_asked;
+        self.env_latest.insert(name.clone(), asked);
         let added = name.clone();
         self.change_config(
             |config| {
@@ -915,7 +931,7 @@ impl AppView {
                     return;
                 };
                 this.notice = Some(format!("Could not keep {name} in the Keychain: {error}"));
-                if !already {
+                if !already && this.env_latest.get(&name) == Some(&asked) {
                     let failed = name.clone();
                     this.change_config(
                         |config| {
@@ -1199,6 +1215,7 @@ mod tests {
         for arguments in [
             vec!["--verbose".to_owned(), "two words".to_owned(), String::new()],
             vec![r#"say "hi""#.to_owned()],
+            vec![r#"it's "both" and a \ too"#.to_owned(), r"back\slash".to_owned()],
         ] {
             assert_eq!(split(&joined_arguments(&arguments)), arguments);
         }

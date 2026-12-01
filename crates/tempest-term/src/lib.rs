@@ -1374,14 +1374,18 @@ mod tests {
         let (terminal, _events) = Terminal::spawn(options, TermSize::new(40, 5)).unwrap();
         terminal.write(b"hello");
         let deadline = Instant::now() + Duration::from_secs(5);
-        let latency = loop {
+        // The echo may come in more than one piece; the time is reported
+        // with whichever snapshot first sees any of it.
+        let mut latency = None;
+        loop {
             let snapshot = terminal.snapshot();
+            latency = latency.or(snapshot.echo_latency);
             if snapshot.runs.iter().any(|run| run.text.contains("hello")) {
-                break snapshot.echo_latency;
+                break;
             }
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
-        };
+        }
         assert!(latency.is_some());
         assert!(terminal.snapshot().echo_latency.is_none());
     }
@@ -1445,7 +1449,10 @@ mod tests {
     fn scrollback_and_selection() {
         let (terminal, _events) =
             Terminal::spawn(numbered_lines(" word"), TermSize::new(40, 5)).unwrap();
-        let live = wait_for(&terminal, "line-30");
+        // All of the last line, and the line ending after it.
+        wait_for(&terminal, "line-30");
+        std::thread::sleep(Duration::from_millis(150));
+        let live = terminal.snapshot();
         assert_eq!(live.scrolled_back, 0);
         assert!(live.cursor.is_some());
 

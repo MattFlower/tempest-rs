@@ -400,6 +400,10 @@ pub struct AppView {
     env_inputs: Option<settings::EnvInputs>,
     /// Where each agent's extra arguments are typed.
     argument_inputs: Option<settings::ArgumentInputs>,
+    /// How many times a variable has been added, and the latest of those
+    /// for each name.
+    env_asked: u64,
+    env_latest: HashMap<String, u64>,
     /// The command whose shortcut the next key press sets.
     recording_key: Option<&'static str>,
     /// Whether this is the app proper rather than one under test.
@@ -547,6 +551,8 @@ impl AppView {
             settings_open: false,
             env_inputs: None,
             argument_inputs: None,
+            env_asked: 0,
+            env_latest: HashMap::new(),
             recording_key: None,
             live,
             subscriptions: None,
@@ -1656,12 +1662,12 @@ impl AppView {
             "open-plan" => self.open_current_plan(window, cx),
             "open-user-claude-settings" => {
                 let file = tempest_core::config::home_dir().join(".claude/settings.json");
-                self.open_claude_settings(file, window, cx);
+                self.open_claude_settings(file, None, window, cx);
             }
             "open-workspace-claude-settings" => {
                 if let Some(workspace) = self.selected.clone() {
-                    let file = PathBuf::from(workspace).join(".claude/settings.json");
-                    self.open_claude_settings(file, window, cx);
+                    let file = PathBuf::from(&workspace).join(".claude/settings.json");
+                    self.open_claude_settings(file, Some(PathBuf::from(workspace)), window, cx);
                 }
             }
             // Commands whose features are not ported yet.
@@ -1812,7 +1818,28 @@ impl AppView {
                 if count == 0 {
                     return true;
                 }
-                self.open_pane_beside(side == "left", window, cx);
+                // A file already in a tab is gone to, where it is: a pane
+                // made for it would be left empty.
+                let chosen = palette.file_matches(cx).get(palette.selected).cloned();
+                let root = palette.files.as_ref().map(|list| (list.root.clone(), list.recent));
+                let already_open = chosen.zip(root).is_some_and(|(file, (root, recent))| {
+                    let path = if recent {
+                        file
+                    } else {
+                        format!("{}/{file}", root.trim_end_matches('/'))
+                    };
+                    self.current_tree().is_some_and(|(_, tree)| {
+                        tree.all_panes().iter().flat_map(|pane| pane.tabs.iter()).any(|tab| {
+                            [&tab.editor_file_path, &tab.markdown_file_path, &tab.image_file_path]
+                                .into_iter()
+                                .flatten()
+                                .any(|open| *open == path)
+                        })
+                    })
+                });
+                if !already_open {
+                    self.open_pane_beside(side == "left", window, cx);
+                }
                 self.run_palette_selection(window, cx);
             }
             _ => return false,
@@ -2385,7 +2412,16 @@ impl AppView {
 
     /// Open one of Claude's settings files in the editor. One that is not
     /// there yet is made, empty, once the user has agreed.
-    fn open_claude_settings(&mut self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// `within` is the directory a new file must really be in: a
+    /// workspace's `.claude` may be a link to somewhere else, and nothing
+    /// is made there.
+    fn open_claude_settings(
+        &mut self,
+        file: PathBuf,
+        within: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let path = file.to_string_lossy().into_owned();
         cx.spawn_in(window, async move |this, cx| {
             let looked = file.clone();
@@ -2411,6 +2447,18 @@ impl AppView {
                     .spawn(async move {
                         if let Some(folder) = file.parent() {
                             std::fs::create_dir_all(folder)?;
+                            let inside = match &within {
+                                None => true,
+                                Some(within) => matches!(
+                                    (folder.canonicalize(), within.canonicalize()),
+                                    (Ok(folder), Ok(within)) if folder.starts_with(&within)
+                                ),
+                            };
+                            if !inside {
+                                return Err(std::io::Error::other(
+                                    "its folder is a link to somewhere outside the workspace",
+                                ));
+                            }
                         }
                         // Not over a file made in the meantime.
                         match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {

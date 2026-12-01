@@ -119,7 +119,7 @@ Places where tempest3 does not do what tempest2 does. Everything else is meant t
 
 ## Review findings left open
 
-Six review passes (five by Codex, one by a Claude reviewer, 2026-11-30 and 12-01) went over the code; what they found
+Seven review passes (six by Codex, one by a Claude reviewer, 2026-11-30 and 12-01) went over the code; what they found
 was fixed, except for these, which are real and still there:
 
 | Where | What | Why it waits |
@@ -135,4 +135,7 @@ was fixed, except for these, which are real and still there:
 | `tempest-lsp` (`server.rs`) | A server that stops reading is told nothing more once 512 messages wait for it, but is not restarted | Its documents go stale until it is restarted by hand from the editor's strip |
 | `tempest-core::agents`, `workspace.rs` | A key taken out of the settings stays in the environment of agents already running; the command line drops it, a script the agent itself starts does not | The agent was given it; only restarting the agent takes it back |
 | `browser_view.rs` | A link that asks for a new window is kept in the pane by a script in the page, not by WebKit's own delegate | Needs an Objective-C delegate class; the script lets through only web pages |
+| `tempest-app/src/lsp.rs` (code actions) | Making a code action's change replaces the editor's text, which empties its undo history; an action that would also change another file is not offered | The editor component has no way yet to make several edits as one undoable step |
+| `app_view/agents.rs` | A turn counted from a status that came by labels is kept only in memory; after the app restarts, "finished, unseen" for such an agent can be missed | Needs the count kept in herdr-core, which counts only what it sees itself |
+| `tempest-lsp` (`server.rs`) | A server being started at the very moment of quitting may not be ended | A window of microseconds between its start and its being listed |
 | `tempest-control` | `agent read --raw`: herdr-core returns plain text only | Needs herdr-core to return the escapes |

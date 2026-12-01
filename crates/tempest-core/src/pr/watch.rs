@@ -394,7 +394,8 @@ fn new_feedback(watch: &mut Watch, feedback: &Feedback, viewer: Option<&str>) ->
         if watch.handled.contains(&remark.id) {
             continue;
         }
-        let before = watch.fix_since.as_deref().is_some_and(|since| remark.created_at.as_str() < since);
+        let before =
+            watch.fix_since.as_deref().is_some_and(|since| remark.created_at.as_str() < since);
         // Plain comments from bots are mostly reports (coverage, previews);
         // reviews from them are reviews.
         let skip = remark.body.trim().is_empty()
@@ -424,13 +425,13 @@ pub fn fetch(
     with_feedback: bool,
 ) -> Result<(Detail, Option<Feedback>), String> {
     let detail = review::fetch_detail(tools, &[], owner, repo, number)?;
-    let feedback = if with_feedback && matches!(detail.state, DetailState::Open | DetailState::Draft)
-    {
-        // The checks are still worth acting on without the comments.
-        fetch_feedback(tools, owner, repo, number).ok()
-    } else {
-        None
-    };
+    let feedback =
+        if with_feedback && matches!(detail.state, DetailState::Open | DetailState::Draft) {
+            // The checks are still worth acting on without the comments.
+            fetch_feedback(tools, owner, repo, number).ok()
+        } else {
+            None
+        };
     Ok((detail, feedback))
 }
 
@@ -498,12 +499,16 @@ mod tests {
     #[test]
     fn failing_checks_are_told_once_per_commit_after_they_finish() {
         let mut watch = Watch { auto_fix: true, ..Watch::default() };
-        let running =
-            detail(DetailState::Open, &[("build", CheckState::Failure), ("lint", CheckState::Pending)]);
+        let running = detail(
+            DetailState::Open,
+            &[("build", CheckState::Failure), ("lint", CheckState::Pending)],
+        );
         assert!(decide(&mut watch, &running, None, Some("me")).is_empty());
 
-        let failed =
-            detail(DetailState::Open, &[("build", CheckState::Failure), ("lint", CheckState::Success)]);
+        let failed = detail(
+            DetailState::Open,
+            &[("build", CheckState::Failure), ("lint", CheckState::Success)],
+        );
         let actions = decide(&mut watch, &failed, None, Some("me"));
         let message = told(&actions);
         assert_eq!(message.len(), 1);

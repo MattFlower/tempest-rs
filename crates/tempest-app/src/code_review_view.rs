@@ -243,6 +243,12 @@ impl CodeReviewView {
         cx.notify();
     }
 
+    /// Show a pull request's changes.
+    pub fn open_changes(&mut self, pr: PrRef, cx: &mut Context<Self>) {
+        self.select(pr, cx);
+        self.show_page(Page::Changes, cx);
+    }
+
     fn select(&mut self, pr: PrRef, cx: &mut Context<Self>) {
         if self.selected.as_ref() == Some(&pr) {
             return;

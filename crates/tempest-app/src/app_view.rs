@@ -22,6 +22,7 @@ mod hosts;
 mod language_tests;
 mod layout;
 mod pr;
+mod pr_watch;
 mod run;
 mod settings;
 mod status;
@@ -84,6 +85,9 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "pr-dashboard",
     "session-panel.toggle",
     "view-pr-in-browser",
+    "pr.create",
+    "pr.link",
+    "pr.review",
     "palette.files",
     "run-script",
     "palette.recent-files",
@@ -469,6 +473,16 @@ pub struct AppView {
     session_panel_tabs: HashMap<String, String>,
     /// What GitHub last said about each workspace's pull request, and when it was asked.
     pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
+    /// What each pull request is watched for (`pr-watch.json`).
+    pr_watch: tempest_core::pr::watch::WatchStore,
+    /// What GitHub last said about each pull request, by address, and when it was asked.
+    pr_statuses: HashMap<String, (Instant, Option<tempest_core::pr::review::Detail>)>,
+    /// The pull requests the Session panel lists for each workspace.
+    panel_prs: HashMap<String, Vec<String>>,
+    /// The GitHub account `gh` is signed in as, once known.
+    pr_viewer: Option<String>,
+    /// A pull request Code Review is to show the changes of when it next comes up.
+    pending_review: Option<(String, String, u64)>,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
     /// The file tree of each workspace it has been shown for.
@@ -632,6 +646,11 @@ impl AppView {
             first_prompts: HashMap::new(),
             session_panel_tabs: HashMap::new(),
             pr_details: HashMap::new(),
+            pr_watch: Default::default(),
+            pr_statuses: HashMap::new(),
+            panel_prs: HashMap::new(),
+            pr_viewer: None,
+            pending_review: None,
             sidebar_mode: SidebarMode::Workspaces,
             file_trees: HashMap::new(),
             file_menu: None,
@@ -786,6 +805,7 @@ impl AppView {
         });
         self._tasks.push(autosave);
         self.watch_session_host(cx);
+        self.start_pr_watch(window, cx);
 
         // On quit, write the layout and every terminal's contents before exiting.
         cx.on_app_quit(|this, cx| {
@@ -863,7 +883,7 @@ impl AppView {
         if let Ok(commands) = std::env::var("TEMPEST_RUN_COMMANDS") {
             for command_id in commands.split(',').filter(|id| !id.is_empty()) {
                 match command_id {
-                    "debug.open-pr" => self.open_or_update_pr(window, cx),
+                    "debug.open-pr" => self.open_or_update_pr(true, window, cx),
                     "debug.new-workspace" => {
                         if let Some(repo_id) = self.repos.first().map(|repo| repo.id.clone()) {
                             self.open_new_workspace(&repo_id, window, cx);
@@ -1837,6 +1857,9 @@ impl AppView {
                 self.show_single_tab(PaneTabKind::PrDashboard, window, cx)
             }
             "view-pr-in-browser" => self.view_pr_in_browser(window, cx),
+            "pr.create" => self.open_or_update_pr(false, window, cx),
+            "pr.link" => self.open_link_pr(window, cx),
+            "pr.review" => self.open_review_pr(window, cx),
             "session-panel.toggle" => {
                 self.session_panel_visible = !self.session_panel_visible;
                 self.save_layout(cx);

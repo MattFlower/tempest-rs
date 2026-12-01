@@ -47,7 +47,12 @@ impl AppView {
     ) {
         let quotas_were_off = self.config.subscription_quotas_disabled == Some(true);
         let servers_were_on = self.config.lsp_disabled != Some(true);
+        let was_light = self.config.theme == Some(tempest_core::config::Theme::Light);
         change(&mut self.config);
+        let is_light = self.config.theme == Some(tempest_core::config::Theme::Light);
+        if was_light != is_light {
+            theme::set_light(is_light, cx);
+        }
         // Turned off, language servers stop now, not when their files are
         // closed. (Turned on, they start with the next file opened.)
         if servers_were_on && self.config.lsp_disabled == Some(true) {
@@ -299,6 +304,32 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
     let general = SettingPage::new("General")
         .icon(Icon::new(IconName::Settings2))
         .default_open(true)
+        .group(
+            SettingGroup::new().title("Appearance").item(
+                SettingItem::new(
+                    "Theme",
+                    choice(
+                        view,
+                        &[("dark", "Dark"), ("light", "Light")],
+                        |config| {
+                            if config.theme == Some(tempest_core::config::Theme::Light) {
+                                "light".into()
+                            } else {
+                                "dark".into()
+                            }
+                        },
+                        |config, value| {
+                            config.theme = Some(if value == "light" {
+                                tempest_core::config::Theme::Light
+                            } else {
+                                tempest_core::config::Theme::Dark
+                            });
+                        },
+                    ),
+                )
+                .description("Terminals are dark in both."),
+            ),
+        )
         .group(
             SettingGroup::new()
                 .title("Workspaces")

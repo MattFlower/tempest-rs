@@ -105,7 +105,7 @@ fn state_label(state: DetailState) -> (&'static str, Hsla) {
     match state {
         DetailState::Open => ("Open", theme::green()),
         DetailState::Draft => ("Draft", theme::overlay()),
-        DetailState::Merged => ("Merged", gpui_kit::rgb(0xc9a0ff).into()),
+        DetailState::Merged => ("Merged", theme::mauve()),
         DetailState::Closed => ("Closed", theme::red()),
     }
 }
@@ -113,7 +113,7 @@ fn state_label(state: DetailState) -> (&'static str, Hsla) {
 fn check_mark(state: CheckState) -> (&'static str, Hsla) {
     match state {
         CheckState::Failure => ("✗", theme::red()),
-        CheckState::Pending => ("•", gpui_kit::rgb(0xf0c674).into()),
+        CheckState::Pending => ("•", theme::yellow()),
         CheckState::Success => ("✓", theme::green()),
         CheckState::Neutral | CheckState::Skipped => ("–", theme::overlay()),
     }

@@ -1,34 +1,67 @@
-//! Colours. These are tempest2's dark theme; the light theme is not ported yet.
+//! Colours: tempest2's dark and light themes. The terminal is dark in
+//! both, as it is in tempest2.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::{Hsla, rgb};
 
-fn color(hex: u32) -> Hsla {
-    rgb(hex).into()
+/// Whether the light theme is the one in use.
+static LIGHT: AtomicBool = AtomicBool::new(false);
+
+pub fn is_light() -> bool {
+    LIGHT.load(Ordering::Relaxed)
+}
+
+/// Take up the dark or the light theme: the app's own colours, and the
+/// component library's to match. Windows are drawn again.
+pub fn set_light(light: bool, cx: &mut gpui_kit::App) {
+    use gpui_kit::component::{Theme, ThemeMode};
+    LIGHT.store(light, Ordering::Relaxed);
+    Theme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
+    apply_to_components(cx);
+    cx.refresh_windows();
+}
+
+fn color(dark: u32, light: u32) -> Hsla {
+    rgb(if is_light() { light } else { dark }).into()
 }
 
 macro_rules! colors {
-    ($($name:ident = $hex:literal;)*) => {
-        $(pub fn $name() -> Hsla { color($hex) })*
+    ($($name:ident = $dark:literal, $light:literal;)*) => {
+        $(pub fn $name() -> Hsla { color($dark, $light) })*
     };
 }
 
+// Each in the dark theme, then in the light.
 colors! {
-    text = 0xe5e5e5;
-    subtext = 0xaaaaaa;
-    overlay = 0x6e6e6e;
-    surface1 = 0x484848;
-    surface0 = 0x3a3a3a;
-    base = 0x2e2e2e;
-    crust = 0x2a2a2a;
-    blue = 0x4a9eff;
-    green = 0x5ec85e;
-    red = 0xeb6f92;
-    terminal_background = 0x242424;
-    mantle = 0x303030;
-    yellow = 0xf0d399;
-    teal = 0x6ec2b8;
-    subtext1 = 0xc8c8c8;
-    surface2 = 0x555555;
+    text = 0xe5e5e5, 0x1a1a1a;
+    subtext = 0xaaaaaa, 0x555555;
+    overlay = 0x6e6e6e, 0x8c8c8c;
+    surface1 = 0x484848, 0xcccccc;
+    surface0 = 0x3a3a3a, 0xdfdfdf;
+    base = 0x2e2e2e, 0xf0f0f0;
+    crust = 0x2a2a2a, 0xdcdcdc;
+    blue = 0x4a9eff, 0x1a6fdb;
+    green = 0x5ec85e, 0x2c9e2c;
+    red = 0xeb6f92, 0xd20f39;
+    terminal_background = 0x242424, 0x242424;
+    mantle = 0x303030, 0xe5e5e5;
+    yellow = 0xf0d399, 0xd4970b;
+    teal = 0x6ec2b8, 0x179299;
+    subtext1 = 0xc8c8c8, 0x333333;
+    surface2 = 0x555555, 0xb8b8b8;
+    mauve = 0xc4a7e7, 0x8839ef;
+}
+
+/// What lies behind a pane's contents. A terminal is dark in both
+/// themes; anything else is as light as the rest in the light one.
+pub fn pane_background(terminal: bool) -> Hsla {
+    if terminal || !is_light() { terminal_background() } else { base() }
+}
+
+/// Text written on a terminal's background: light, whichever theme.
+pub fn on_terminal(dimmed: bool) -> Hsla {
+    rgb(if dimmed { 0xaaaaaa } else { 0xe5e5e5 }).into()
 }
 
 /// Give the component library's buttons, menus and tooltips these colours,
@@ -52,7 +85,9 @@ pub fn apply_to_components(cx: &mut gpui_kit::App) {
         colors.primary = blue();
         colors.primary_hover = blue().opacity(0.9);
         colors.primary_active = blue().opacity(0.8);
-        colors.primary_foreground = crust();
+        // What is written on the accent colour: dark on it in the dark
+        // theme, white on it in the light.
+        colors.primary_foreground = if is_light() { rgb(0xffffff).into() } else { crust() };
         colors.list_hover = surface1();
         colors.list_active = surface1();
         colors.title_bar = crust();
@@ -65,11 +100,11 @@ pub fn apply_to_components(cx: &mut gpui_kit::App) {
         colors.sidebar_accent = surface0();
         colors.sidebar_accent_foreground = text();
         colors.sidebar_primary = blue();
-        colors.sidebar_primary_foreground = crust();
+        colors.sidebar_primary_foreground = if is_light() { rgb(0xffffff).into() } else { crust() };
         colors.group_box = base();
         colors.group_box_foreground = text();
         colors.switch = surface1();
-        colors.switch_thumb = text();
+        colors.switch_thumb = if is_light() { rgb(0xffffff).into() } else { text() };
         colors.list = base();
     });
 }

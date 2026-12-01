@@ -2882,6 +2882,9 @@ impl AppView {
             }));
         for tab in &pane.tabs {
             let selected = Some(&tab.id) == pane.selected_tab_id.as_ref();
+            let tab_background = theme::pane_background(tab.needs_terminal());
+            // In the light theme a terminal's tab is still dark when in front.
+            let on_dark = selected && theme::is_light() && tab.needs_terminal();
             let (pane_id, tab_id) = (pane.id.clone(), tab.id.clone());
             let (close_pane_id, close_tab_id) = (pane.id.clone(), tab.id.clone());
             tab_bar = tab_bar.child(
@@ -2898,19 +2901,26 @@ impl AppView {
                     .relative()
                     .border_r_1()
                     .border_color(theme::surface0())
-                    .text_color(if selected { theme::text() } else { theme::overlay() })
+                    .text_color(match (selected, on_dark) {
+                        (true, true) => theme::on_terminal(false),
+                        (true, false) => theme::text(),
+                        (false, _) => theme::overlay(),
+                    })
                     .when(selected, |tab| {
-                        // The tab in front is lit along its top edge.
-                        tab.bg(theme::terminal_background()).child(
+                        // The tab in front is lit along its top edge, and is
+                        // of a piece with what is under it.
+                        tab.bg(tab_background).child(
                             div().absolute().top_0().left_0().right_0().h(px(2.)).bg(theme::blue()),
                         )
                     })
                     .hover(|style| style.text_color(theme::text()))
-                    .child(
-                        Icon::new(chrome::tab_icon(tab.kind))
-                            .with_size(px(13.))
-                            .text_color(if selected { theme::subtext() } else { theme::overlay() }),
-                    )
+                    .child(Icon::new(chrome::tab_icon(tab.kind)).with_size(px(13.)).text_color(
+                        match (selected, on_dark) {
+                            (true, true) => theme::on_terminal(true),
+                            (true, false) => theme::subtext(),
+                            (false, _) => theme::overlay(),
+                        },
+                    ))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(&pane_id, &tab_id, window, cx)
                     }))
@@ -3075,19 +3085,26 @@ impl AppView {
             None => div().into_any_element(),
         };
 
-        div().size_full().flex().flex_col().bg(theme::terminal_background()).child(tab_bar).child(
-            div()
-                .flex_1()
-                .overflow_hidden()
-                .relative()
-                .pl_2()
-                .pt_1()
-                .child(content)
-                // A tab dropped on a side of the pane makes a pane of
-                // its own there.
-                .child(self.split_drop_zone(&pane.id, true, cx))
-                .child(self.split_drop_zone(&pane.id, false, cx)),
-        )
+        let shows_terminal = pane.selected_tab().is_none_or(PaneTab::needs_terminal);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::pane_background(shows_terminal))
+            .child(tab_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .relative()
+                    .pl_2()
+                    .pt_1()
+                    .child(content)
+                    // A tab dropped on a side of the pane makes a pane of
+                    // its own there.
+                    .child(self.split_drop_zone(&pane.id, true, cx))
+                    .child(self.split_drop_zone(&pane.id, false, cx)),
+            )
     }
 
     /// A quarter of a pane, at its left or right, that takes a dragged tab

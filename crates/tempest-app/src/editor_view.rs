@@ -956,7 +956,7 @@ impl Render for EditorView {
             .flex_col()
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::key_down))
-            .bg(theme::terminal_background())
+            .bg(theme::pane_background(false))
             .children(self.changed_on_disk.then(|| {
                 let choice = |id: &'static str, label: &'static str| {
                     div()

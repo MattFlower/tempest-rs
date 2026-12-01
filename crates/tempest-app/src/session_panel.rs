@@ -117,10 +117,10 @@ fn relative_time(timestamp: Option<&str>, now: u64) -> String {
 fn category_color(key: ContextKey) -> Hsla {
     match key {
         ContextKey::System => theme::overlay(),
-        ContextKey::Attachments => gpui_kit::rgb(0xc9a0ff).into(),
+        ContextKey::Attachments => theme::mauve(),
         ContextKey::User => theme::green(),
         ContextKey::Assistant => theme::blue(),
-        ContextKey::ToolCalls => gpui_kit::rgb(0xf0c674).into(),
+        ContextKey::ToolCalls => theme::yellow(),
         ContextKey::ToolResults => theme::red(),
     }
 }
@@ -470,7 +470,7 @@ impl SessionPanel {
             let (state, color) = match detail.state {
                 PrState::Open => ("Open", theme::green()),
                 PrState::Draft => ("Draft", theme::overlay()),
-                PrState::Merged => ("Merged", gpui_kit::rgb(0xc9a0ff).into()),
+                PrState::Merged => ("Merged", theme::mauve()),
                 PrState::Closed => ("Closed", theme::red()),
             };
             let open = detail.url.clone();

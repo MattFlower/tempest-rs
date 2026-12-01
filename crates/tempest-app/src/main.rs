@@ -93,10 +93,13 @@ fn main() {
 
     gpui_kit::application().with_assets(assets::AppAssets).run(|cx: &mut App| {
         gpui_kit::init(cx);
-        // Tempest is dark until its light theme is ported; without this the
-        // component library follows the system and can come up light.
-        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
-        theme::apply_to_components(cx);
+        // The theme the settings ask for, known before the first frame so
+        // that the window does not come up in the other one. (A small file,
+        // read once at startup.) Without this the component library
+        // follows the system.
+        let config =
+            tempest_core::config::AppConfig::load(&tempest_core::config::Paths::from_env());
+        theme::set_light(config.theme == Some(tempest_core::config::Theme::Light), cx);
         // Everything but quitting goes through Tempest's own keymap; see AppView::on_key.
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.set_menus(menus());

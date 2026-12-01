@@ -420,6 +420,74 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
                 )),
         )
         .group(
+            SettingGroup::new()
+                .title("On save, in the built-in editor")
+                .item(
+                    SettingItem::new(
+                        "Format the file",
+                        switch(
+                            view,
+                            |config| {
+                                config.formatting.as_ref().and_then(|f| f.format_on_save)
+                                    == Some(true)
+                            },
+                            |config, on| {
+                                config
+                                    .formatting
+                                    .get_or_insert_with(Default::default)
+                                    .format_on_save = Some(on)
+                            },
+                        ),
+                    )
+                    .description(
+                        "With the project's formatter, or the language server where there is none.",
+                    ),
+                )
+                .item(SettingItem::new(
+                    "Trim trailing whitespace",
+                    switch(
+                        view,
+                        |config| {
+                            config
+                                .editor_save_actions
+                                .as_ref()
+                                .and_then(|actions| actions.trim_trailing_whitespace)
+                                == Some(true)
+                        },
+                        |config, on| {
+                            config
+                                .editor_save_actions
+                                .get_or_insert_with(Default::default)
+                                .trim_trailing_whitespace = Some(on)
+                        },
+                    ),
+                ))
+                .item(
+                    SettingItem::new(
+                        "End the file with a line ending",
+                        switch(
+                            view,
+                            |config| {
+                                config
+                                    .editor_save_actions
+                                    .as_ref()
+                                    .and_then(|actions| actions.insert_final_newline)
+                                    == Some(true)
+                            },
+                            |config, on| {
+                                config
+                                    .editor_save_actions
+                                    .get_or_insert_with(Default::default)
+                                    .insert_final_newline = Some(on)
+                            },
+                        ),
+                    )
+                    .description(
+                        "An .editorconfig in the project has the last word on whitespace. These apply to files opened from now on.",
+                    ),
+                ),
+        )
+        .group(
             SettingGroup::new().title("Language servers").item(
                 SettingItem::new(
                     "Start language servers for open files",

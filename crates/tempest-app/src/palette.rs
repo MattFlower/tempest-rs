@@ -11,6 +11,33 @@ use std::sync::Arc;
 
 use crate::theme;
 
+/// Text with the characters a query matched picked out.
+fn marked(text: &str, matched: &[usize]) -> gpui_kit::StyledText {
+    let style = gpui_kit::HighlightStyle {
+        color: Some(theme::blue()),
+        font_weight: Some(gpui_kit::FontWeight::SEMIBOLD),
+        ..Default::default()
+    };
+    let highlights = marked_ranges(text, matched).into_iter().map(|range| (range, style));
+    gpui_kit::StyledText::new(text.to_owned()).with_highlights(highlights.collect::<Vec<_>>())
+}
+
+/// The bytes of the characters at some positions, runs joined.
+fn marked_ranges(text: &str, matched: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for (index, (start, c)) in text.char_indices().enumerate() {
+        if !matched.contains(&index) {
+            continue;
+        }
+        let end = start + c.len_utf8();
+        match ranges.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ => ranges.push(start..end),
+        }
+    }
+    ranges
+}
+
 /// The files "Go to File" chooses from.
 pub struct FileList {
     /// The workspace they are in.
@@ -106,7 +133,7 @@ impl Palette {
     }
 
     /// The list of files, for the palette in its file mode.
-    pub fn render_files(&self, matches: &[String], pick: Pick) -> impl IntoElement {
+    pub fn render_files(&self, matches: &[String], query: &str, pick: Pick) -> impl IntoElement {
         let mut list = div().id("palette-files").max_h(px(360.)).overflow_y_scroll().py_1();
         let scripts = self.files.as_ref().is_some_and(|list| list.scripts.is_some());
         if matches.is_empty() {
@@ -128,12 +155,26 @@ impl Palette {
                 Some((folder, name)) => (folder.to_owned(), name.to_owned()),
                 None => (String::new(), file.clone()),
             };
+            // The characters that matched, in the name and in the folder.
+            let matched =
+                fuzzy_match(query.trim(), file).map(|found| found.indices).unwrap_or_default();
+            let name_starts = file.chars().count() - name.chars().count();
+            let in_name: Vec<usize> =
+                matched.iter().filter_map(|index| index.checked_sub(name_starts)).collect();
+            let whole_folder = folder.chars().count();
             // A recent file's folder is shown from the workspace down.
             let root = self.files.as_ref().map(|list| list.root.as_str()).unwrap_or_default();
             let folder = match folder.strip_prefix(root) {
                 Some(inside) if !root.is_empty() => inside.trim_start_matches('/').to_owned(),
                 _ => folder,
             };
+            // The folder may be shown without the workspace's part of it.
+            let hidden = whole_folder - folder.chars().count();
+            let in_folder: Vec<usize> = matched
+                .iter()
+                .filter(|index| **index < whole_folder)
+                .filter_map(|index| index.checked_sub(hidden))
+                .collect();
             list = list.child(
                 div()
                     .id(SharedString::from(format!("palette-file-{index}")))
@@ -149,14 +190,14 @@ impl Palette {
                     .hover(|style| style.bg(theme::surface1()))
                     .on_click(pick(index))
                     .when(index == self.selected, |row| row.bg(theme::surface1()))
-                    .child(div().flex_none().child(name))
+                    .child(div().flex_none().child(marked(&name, &in_name)))
                     .child(
                         div()
                             .flex_1()
                             .truncate()
                             .text_size(px(12.))
                             .text_color(theme::overlay())
-                            .child(folder),
+                            .child(marked(&folder, &in_folder)),
                     ),
             );
         }
@@ -201,6 +242,7 @@ impl Palette {
     pub fn render(
         &self,
         matches: &[&'static Command],
+        query: &str,
         overrides: Option<&KeybindingOverrides>,
         pick: Pick,
     ) -> impl IntoElement {
@@ -229,10 +271,28 @@ impl Palette {
                     .hover(|style| style.bg(theme::surface1()))
                     .on_click(pick(index))
                     .when(index == self.selected, |row| row.bg(theme::surface1()))
-                    .child(command.label)
+                    .child(marked(
+                        command.label,
+                        &fuzzy_match(query.trim(), command.label)
+                            .map(|found| found.indices)
+                            .unwrap_or_default(),
+                    ))
                     .child(div().text_size(px(12.)).text_color(theme::overlay()).child(shortcut)),
             );
         }
         self.frame(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matched_characters_become_byte_ranges() {
+        assert_eq!(marked_ranges("palette", &[0, 1, 4]), [0..2, 4..5]);
+        // Positions count characters; ranges count bytes.
+        assert_eq!(marked_ranges("été.rs", &[1, 2, 5]), [2..5, 7..8]);
+        assert!(marked_ranges("abc", &[9]).is_empty());
     }
 }

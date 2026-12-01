@@ -2982,13 +2982,14 @@ impl Render for AppView {
                     this.run_palette_selection(window, cx);
                 }))
             };
+            let query = palette.input.read(cx).value().to_string();
             let list = if palette.files.is_some() {
                 let matches = palette.file_matches(cx);
-                palette.render_files(&matches, &mut pick).into_any_element()
+                palette.render_files(&matches, &query, &mut pick).into_any_element()
             } else {
                 let matches = palette.matches(&is_available, cx);
                 palette
-                    .render(&matches, self.keybinding_overrides.as_ref(), &mut pick)
+                    .render(&matches, &query, self.keybinding_overrides.as_ref(), &mut pick)
                     .into_any_element()
             };
             deferred(anchored().position(point(left, px(90.))).child(list)).with_priority(1)

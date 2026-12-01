@@ -35,6 +35,8 @@ pub enum GitViewEvent {
     OpenFile(String),
     /// The lists were dragged to this width, to be remembered.
     ListWidth(f32),
+    /// The AI Context panel was dragged to this share of the height.
+    AiPanelRatio(f32),
 }
 
 /// A branch operation that needs a branch chosen first.
@@ -300,6 +302,32 @@ impl GitView {
         self.left_width = width.clamp(200., 900.);
     }
 
+    /// Take up the AI Context panel's share of the height from before.
+    pub fn set_ai_panel_ratio(&mut self, ratio: f32) {
+        self.ai.set_ratio(ratio);
+    }
+
+    /// Whether an agent changed a listed file, for its marker.
+    fn agent_changed(&self, path: &str) -> bool {
+        self.ai.is_marked(&self.workspace.join(path).to_string_lossy())
+    }
+
+    /// Find out which of the listed files agents changed.
+    fn mark_files(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<&String> = match self.scope {
+            DiffScope::CurrentChange => {
+                self.status.iter().flat_map(|status| &status.files).map(|f| &f.path).collect()
+            }
+            _ => self.scoped.iter().map(|file| &file.path).collect(),
+        };
+        let files = paths
+            .into_iter()
+            .map(|path| self.workspace.join(path).to_string_lossy().into_owned())
+            .collect();
+        let workspace = self.workspace.to_string_lossy().into_owned();
+        ai_context_view::mark(self, cx, |view| &mut view.ai, files, workspace);
+    }
+
     /// Read everything the current scope shows again.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
@@ -332,6 +360,7 @@ impl GitView {
                     Err(error) => this.error = Some(error.0),
                 }
                 if this.scope == DiffScope::CurrentChange {
+                    this.mark_files(cx);
                     this.load_diff(cx);
                 }
             },
@@ -417,6 +446,7 @@ impl GitView {
                         this.summary = "Error loading files".into();
                     }
                 }
+                this.mark_files(cx);
                 this.load_diff(cx);
             },
         );
@@ -798,43 +828,45 @@ impl GitView {
                 let (select, toggle, revert, open) =
                     (file.path.clone(), file.path.clone(), file.path.clone(), file.path.clone());
                 list = list.child(
-                    file_row(id.clone(), &file.path, file.change_type, selected)
-                        .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
-                            if event.click_count() > 1 {
-                                let full = this.workspace.join(&open);
-                                cx.emit(GitViewEvent::OpenFile(
-                                    full.to_string_lossy().into_owned(),
-                                ));
-                                return;
-                            }
-                            this.selected = Some((select.clone(), staged));
-                            this.load_diff(cx);
+                    file_row_marked(
+                        id.clone(),
+                        &file.path,
+                        file.change_type,
+                        selected,
+                        self.agent_changed(&file.path),
+                    )
+                    .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
+                        if event.click_count() > 1 {
+                            let full = this.workspace.join(&open);
+                            cx.emit(GitViewEvent::OpenFile(full.to_string_lossy().into_owned()));
+                            return;
+                        }
+                        this.selected = Some((select.clone(), staged));
+                        this.load_diff(cx);
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                            this.file_menu = Some((event.position, revert.clone(), staged));
                             cx.notify();
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                                this.file_menu = Some((event.position, revert.clone(), staged));
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("toggle-{id}")))
-                                .w(px(18.))
-                                .flex_none()
-                                .text_center()
-                                .rounded_sm()
-                                .text_color(theme::subtext())
-                                .hover(|style| {
-                                    style.bg(theme::surface1()).text_color(theme::text())
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_staged(toggle.clone(), staged, cx)
-                                }))
-                                .child(if staged { "−" } else { "+" }),
-                        ),
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("toggle-{id}")))
+                            .w(px(18.))
+                            .flex_none()
+                            .text_center()
+                            .rounded_sm()
+                            .text_color(theme::subtext())
+                            .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_staged(toggle.clone(), staged, cx)
+                            }))
+                            .child(if staged { "−" } else { "+" }),
+                    ),
                 );
             }
         }
@@ -968,12 +1000,18 @@ impl GitView {
             let path = file.path.clone();
             let selected = self.scoped_selected.as_ref() == Some(&file.path);
             files = files.child(
-                file_row(format!("scoped-{}", file.path), &file.path, file.change_type, selected)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.scoped_selected = Some(path.clone());
-                        this.load_diff(cx);
-                        cx.notify();
-                    })),
+                file_row_marked(
+                    format!("scoped-{}", file.path),
+                    &file.path,
+                    file.change_type,
+                    selected,
+                    self.agent_changed(&file.path),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.scoped_selected = Some(path.clone());
+                    this.load_diff(cx);
+                    cx.notify();
+                })),
             );
         }
         column.child(files).into_any_element()
@@ -1100,6 +1138,17 @@ pub(crate) fn file_row(
     change: ChangeType,
     selected: bool,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    file_row_marked(id, path, change, selected, false)
+}
+
+/// The same, with the marker of a file an agent changed.
+pub(crate) fn file_row_marked(
+    id: String,
+    path: &str,
+    change: ChangeType,
+    selected: bool,
+    ai: bool,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let (name, dir) = split_path(path);
     let (mark, color) = change_mark(change);
     div()
@@ -1117,6 +1166,7 @@ pub(crate) fn file_row(
         .hover(|style| style.bg(theme::surface0()))
         .child(div().w(px(10.)).flex_none().text_color(color).child(mark))
         .child(div().flex_none().max_w(px(180.)).truncate().child(name.to_owned()))
+        .when(ai, |row| row.child(ai_context_view::marker()))
         .child(
             div()
                 .flex_1()
@@ -1325,25 +1375,16 @@ impl Render for GitView {
             )
             .child(self.render_toolbar(cx))
             .child(
+                // The diff and, when agents did anything to this file,
+                // what they did under it.
                 div().flex_1().flex().overflow_hidden().child(left).child(edge).child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .child(render_diff(self.diff.as_ref(), self.side_by_side)),
-                        )
-                        // What agents did to this file, when they did anything.
-                        .when(self.ai.has_content(), |right| {
-                            right.child(div().h(gpui_kit::relative(0.4)).flex_none().children(
-                                ai_context_view::render(&self.ai, cx, |view| &mut view.ai),
-                            ))
-                        }),
+                    ai_context_view::column(
+                        render_diff(self.diff.as_ref(), self.side_by_side),
+                        &self.ai,
+                        cx,
+                        |view| &mut view.ai,
+                        |_, ratio, cx| cx.emit(GitViewEvent::AiPanelRatio(ratio)),
+                    ),
                 ),
             )
             .children(self.render_picker(cx))
@@ -1463,6 +1504,99 @@ mod tests {
             assert_eq!(view.scoped.len(), 1);
             assert!(view.summary.ends_with("second"));
         });
+    }
+
+    #[gpui_kit::test]
+    fn what_agents_did_to_a_file_is_shown_under_its_diff(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Modifiers, point};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        for (key, value) in
+            [("user.name", "Tester"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")]
+        {
+            git(&root, &["config", key, value]);
+        }
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "first"]);
+        // An agent changed a.txt and wrote new.txt; a person wrote plain.txt.
+        std::fs::write(root.join("a.txt"), "ONE\nTWO\n").unwrap();
+        std::fs::write(root.join("new.txt"), "new\n").unwrap();
+        std::fs::write(root.join("plain.txt"), "x\n").unwrap();
+        let history = crate::ai_context_view::tests::history_with_a_session(
+            dir.path(),
+            &root,
+            "a.txt",
+            "new.txt",
+        );
+
+        let tool = Tool::new("git", None, tempest_core::config::PathResolver::default());
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            GitView::new(root.clone(), tool, Some(history), window, cx)
+        });
+        cx.run_until_parked();
+        // The files an agent changed are marked in the list.
+        view.read_with(cx, |view, _| {
+            let marked: Vec<bool> =
+                ["a.txt", "new.txt", "plain.txt"].map(|path| view.agent_changed(path)).into();
+            assert_eq!(marked, [true, true, false]);
+        });
+
+        // Choosing one shows the whole conversation, on its latest change.
+        view.update(cx, |view, cx| {
+            view.selected = Some(("a.txt".into(), false));
+            view.load_diff(cx);
+        });
+        cx.run_until_parked();
+        let outline = |view: &Entity<GitView>, cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| view.ai.outline())
+        };
+        assert_eq!(outline(&view, cx), ["You", "Agent", "Edit", "You", "Agent", "[Edit]", "Agent"]);
+        view.update(cx, |view, cx| {
+            view.ai.step(-1);
+            cx.notify();
+        });
+        assert_eq!(outline(&view, cx), ["You", "Agent", "[Edit]", "You", "Agent", "Edit", "Agent"]);
+
+        // The edge above the panel is dragged up to give it more room,
+        // and the share it ends at is told, to be remembered.
+        let told = Rc::new(std::cell::Cell::new(None));
+        let seen = told.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &GitViewEvent, _| {
+                if let GitViewEvent::AiPanelRatio(ratio) = event {
+                    seen.set(Some(*ratio));
+                }
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        let before = view.read_with(cx, |view, _| view.ai.ratio());
+        let edge = cx.debug_bounds("ai-context-edge").expect("the edge is drawn").center();
+        let higher = point(edge.x, edge.y - px(120.));
+        cx.simulate_mouse_down(edge, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(higher, MouseButton::Left, Modifiers::default());
+        let dragged = view.read_with(cx, |view, _| view.ai.ratio());
+        assert!(dragged > before, "{dragged} > {before}");
+        assert_eq!(told.get(), None);
+        cx.simulate_mouse_up(higher, MouseButton::Left, Modifiers::default());
+        assert_eq!(told.get(), Some(dragged));
+        // Let go, the mouse no longer moves it.
+        cx.simulate_mouse_move(edge, None, Modifiers::default());
+        assert_eq!(view.read_with(cx, |view, _| view.ai.ratio()), dragged);
+
+        // A file no agent changed has no panel.
+        view.update(cx, |view, cx| {
+            view.selected = Some(("plain.txt".into(), false));
+            view.load_diff(cx);
+        });
+        cx.run_until_parked();
+        assert!(outline(&view, cx).is_empty());
+        assert!(cx.debug_bounds("ai-context-edge").is_none());
     }
 
     #[test]

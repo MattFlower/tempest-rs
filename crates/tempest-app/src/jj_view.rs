@@ -20,7 +20,7 @@ use tempest_core::vcs::jj_changes::{
 
 use crate::ai_context_view::{self, AiContext, History};
 use crate::theme;
-use crate::vcs_view::{ShownDiff, button, file_row, lay_out, render_diff, section};
+use crate::vcs_view::{ShownDiff, button, file_row_marked, lay_out, render_diff, section};
 
 const LEFT_WIDTH: f32 = 430.;
 const TOAST_TIME: Duration = Duration::from_secs(4);
@@ -30,6 +30,8 @@ pub enum JjViewEvent {
     OpenFile(String),
     /// The lists were dragged to this width, to be remembered.
     ListWidth(f32),
+    /// The AI Context panel was dragged to this share of the height.
+    AiPanelRatio(f32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -200,6 +202,11 @@ impl JjView {
         self.left_width = width.clamp(200., 900.);
     }
 
+    /// Take up the AI Context panel's share of the height from before.
+    pub fn set_ai_panel_ratio(&mut self, ratio: f32) {
+        self.ai.set_ratio(ratio);
+    }
+
     /// Read the log again, and everything that hangs off it.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let revset = self.revset.clone();
@@ -366,6 +373,14 @@ impl JjView {
                     this.selected_file = None;
                     this.diff = None;
                 }
+                // Which of them agents changed, for the marker.
+                let listed = this
+                    .files
+                    .iter()
+                    .map(|file| this.workspace.join(&file.path).to_string_lossy().into_owned())
+                    .collect();
+                let workspace = this.workspace.to_string_lossy().into_owned();
+                ai_context_view::mark(this, cx, |view| &mut view.ai, listed, workspace);
                 this.load_diff(cx);
             },
         );
@@ -909,25 +924,31 @@ impl JjView {
             let selected = self.selected_file.as_ref() == Some(&file.path);
             let can_restore = !self.range_mode;
             list = list.child(
-                file_row(format!("jj-file-{}", file.path), &file.path, file.change_type, selected)
-                    .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
-                        if event.click_count() > 1 {
-                            let full = this.workspace.join(&open);
-                            cx.emit(JjViewEvent::OpenFile(full.to_string_lossy().into_owned()));
-                            return;
+                file_row_marked(
+                    format!("jj-file-{}", file.path),
+                    &file.path,
+                    file.change_type,
+                    selected,
+                    self.ai.is_marked(&self.workspace.join(&file.path).to_string_lossy()),
+                )
+                .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
+                    if event.click_count() > 1 {
+                        let full = this.workspace.join(&open);
+                        cx.emit(JjViewEvent::OpenFile(full.to_string_lossy().into_owned()));
+                        return;
+                    }
+                    this.selected_file = Some(select.clone());
+                    this.load_diff(cx);
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, window, cx| {
+                        if can_restore {
+                            this.open_overlay(Overlay::Restore(restore.clone()), window, cx)
                         }
-                        this.selected_file = Some(select.clone());
-                        this.load_diff(cx);
-                        cx.notify();
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, _, window, cx| {
-                            if can_restore {
-                                this.open_overlay(Overlay::Restore(restore.clone()), window, cx)
-                            }
-                        }),
-                    ),
+                    }),
+                ),
             );
         }
         list.into_any_element()
@@ -1240,25 +1261,16 @@ impl Render for JjView {
             )
             .child(self.render_toolbar(cx))
             .child(
+                // The diff and, when agents did anything to this file,
+                // what they did under it.
                 div().flex_1().flex().overflow_hidden().child(left).child(edge).child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .child(render_diff(self.diff.as_ref(), self.side_by_side)),
-                        )
-                        // What agents did to this file, when they did anything.
-                        .when(self.ai.has_content(), |right| {
-                            right.child(div().h(gpui_kit::relative(0.4)).flex_none().children(
-                                ai_context_view::render(&self.ai, cx, |view| &mut view.ai),
-                            ))
-                        }),
+                    ai_context_view::column(
+                        render_diff(self.diff.as_ref(), self.side_by_side),
+                        &self.ai,
+                        cx,
+                        |view| &mut view.ai,
+                        |_, ratio, cx| cx.emit(JjViewEvent::AiPanelRatio(ratio)),
+                    ),
                 ),
             )
             .children(self.render_overlay(cx))

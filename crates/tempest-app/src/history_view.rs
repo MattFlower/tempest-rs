@@ -69,7 +69,7 @@ pub struct HistoryView {
 impl EventEmitter<HistoryViewEvent> for HistoryView {}
 
 /// How long ago a time was, for the list: `5m`, `3h`, `2d`.
-fn ago(timestamp: Option<&str>, now: u64) -> String {
+pub(crate) fn ago(timestamp: Option<&str>, now: u64) -> String {
     match timestamp.and_then(parse_iso8601) {
         Some(then) if then >= 0 => elapsed(then as u64, now),
         _ => String::new(),
@@ -118,7 +118,7 @@ fn without_escapes(text: &str) -> String {
 /// commands, their output and its own notes to the model as tagged
 /// text: a command becomes `/name args`, its output loses its wrapper,
 /// and the notes are dropped.
-fn readable(text: &str) -> String {
+pub(crate) fn readable(text: &str) -> String {
     if let Some(name) = tagged(text, "command-name") {
         let args = tagged(text, "command-args").unwrap_or_default().trim();
         return format!("{} {args}", name.trim()).trim().to_owned();

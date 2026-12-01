@@ -58,6 +58,21 @@ impl AppView {
         cx.notify();
     }
 
+    /// Ask which pull request of the workspace's repository to check
+    /// out for review.
+    pub(super) fn open_review_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((workspace, _)) = self.pr_workspace() else {
+            return;
+        };
+        let Some(repo_id) =
+            self.repos.iter().find(|repo| repo.path == workspace.repo_path).map(|r| r.id.clone())
+        else {
+            return;
+        };
+        let number = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 142"));
+        self.open_dialog(Dialog::ReviewPr { repo_id, number }, window, cx);
+    }
+
     /// Push to the workspace's pull request if it has one; otherwise ask
     /// what a new one should say.
     pub(super) fn open_or_update_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -332,7 +347,8 @@ impl AppView {
                             this.select_workspace(&path, window, cx);
                         }
                         CodeReviewEvent::CheckOut { repo_id, slug, number } => {
-                            this.check_out_pr(repo_id.clone(), slug.clone(), *number, window, cx)
+                            let slug = Some(slug.clone());
+                            this.check_out_pr(repo_id.clone(), slug, *number, window, cx)
                         }
                         CodeReviewEvent::AskAgent { workspace, kind, label, prompt } => {
                             // A new agent tab in the pull request's workspace,
@@ -357,11 +373,13 @@ impl AppView {
         }
     }
 
-    /// Fetch a pull request's head and make a workspace on it, then go there.
-    fn check_out_pr(
+    /// Fetch a pull request's head and make a workspace on it, then go
+    /// there. Without a `slug` (`owner/repo`) the pull request is one of
+    /// the repository's `origin`.
+    pub(super) fn check_out_pr(
         &mut self,
         repo_id: String,
-        slug: String,
+        slug: Option<String>,
         number: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -373,7 +391,7 @@ impl AppView {
         };
         // A second click while the first is at work would make a second
         // workspace, or fail and hide what the first did.
-        let checking_out = (slug.clone(), number);
+        let checking_out = (slug.clone().unwrap_or_default(), number);
         if !self.checking_out.insert(checking_out.clone()) {
             return;
         }
@@ -387,7 +405,7 @@ impl AppView {
                         let review = pr::review::fetch_review_branch(
                             &tools,
                             &PathBuf::from(&repo.path),
-                            Some(&slug),
+                            slug.as_deref(),
                             number,
                         )?;
                         let mut manager = manager.lock();
@@ -435,5 +453,49 @@ impl AppView {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{Modifiers, TestAppContext};
+
+    use super::super::test_support::{app_on_repo, eventually};
+    use super::*;
+
+    #[gpui_kit::test]
+    fn the_session_panel_asks_which_pull_request_to_review(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        view.update_in(cx, |app, window, cx| app.run_command("session-panel.toggle", window, cx));
+        eventually(cx, "the panel shows its pull request actions", |cx| {
+            cx.debug_bounds("panel-review-pr").is_some()
+        });
+        let button = cx.debug_bounds("panel-review-pr").unwrap().center();
+        cx.simulate_click(button, Modifiers::default());
+        cx.run_until_parked();
+        let repo_id = view.read_with(cx, |app, _| app.repos[0].id.clone());
+        view.read_with(cx, |app, _| {
+            let state = app.dialog.as_ref().expect("a dialog is open");
+            assert!(
+                matches!(&state.dialog, Dialog::ReviewPr { repo_id: id, .. } if *id == repo_id)
+            );
+        });
+
+        // Something that names no pull request is refused, and nothing
+        // is fetched.
+        cx.simulate_input("o/r");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            let state = app.dialog.as_ref().expect("the dialog stays open");
+            assert_eq!(
+                state.error.as_deref(),
+                Some("Give a pull request's number, or its address")
+            );
+            assert!(app.checking_out.is_empty());
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| assert!(app.dialog.is_none()));
     }
 }

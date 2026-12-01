@@ -53,6 +53,7 @@ impl AppView {
         let workspace = PathBuf::from(path);
         let resolver = PathResolver::default();
         let history = self.history.clone();
+        let ratio = self.ai_panel_ratio;
         // A directory that changed hands between git and jj keeps no view
         // of what it was.
         match self.workspace_vcs(path) {
@@ -71,6 +72,9 @@ impl AppView {
                         if let Some(width) = width {
                             view.set_list_width(width);
                         }
+                        if let Some(ratio) = ratio {
+                            view.set_ai_panel_ratio(ratio);
+                        }
                         view
                     });
                     cx.subscribe_in(&view, window, |this, _, event: &GitViewEvent, window, cx| {
@@ -78,6 +82,10 @@ impl AppView {
                             GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
                             GitViewEvent::ListWidth(width) => {
                                 this.git_list_width = Some(*width);
+                                this.save_layout(cx);
+                            }
+                            GitViewEvent::AiPanelRatio(ratio) => {
+                                this.ai_panel_ratio = Some(*ratio);
                                 this.save_layout(cx);
                             }
                         }
@@ -96,6 +104,9 @@ impl AppView {
                         if let Some(width) = width {
                             view.set_list_width(width);
                         }
+                        if let Some(ratio) = ratio {
+                            view.set_ai_panel_ratio(ratio);
+                        }
                         view
                     });
                     cx.subscribe_in(&view, window, |this, _, event: &JjViewEvent, window, cx| {
@@ -103,6 +114,10 @@ impl AppView {
                             JjViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
                             JjViewEvent::ListWidth(width) => {
                                 this.jj_list_width = Some(*width);
+                                this.save_layout(cx);
+                            }
+                            JjViewEvent::AiPanelRatio(ratio) => {
+                                this.ai_panel_ratio = Some(*ratio);
                                 this.save_layout(cx);
                             }
                         }

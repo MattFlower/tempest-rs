@@ -390,6 +390,7 @@ pub struct AppView {
     /// How wide the Git view's and the jj view's lists were last dragged.
     git_list_width: Option<f32>,
     jj_list_width: Option<f32>,
+    ai_panel_ratio: Option<f32>,
     /// The directories that were open in each workspace's file tree when
     /// the layout was last read.
     remembered_directories: BTreeMap<String, Vec<String>>,
@@ -551,6 +552,7 @@ impl AppView {
             config_changed_while_saving: false,
             git_list_width: None,
             jj_list_width: None,
+            ai_panel_ratio: None,
             remembered_directories: BTreeMap::new(),
             tree_focus: cx.focus_handle(),
             tree_cursor: None,

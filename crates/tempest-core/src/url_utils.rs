@@ -30,7 +30,8 @@ fn encode_component(text: &str) -> String {
     encoded
 }
 
-fn search_url(query: &str) -> String {
+/// Where a search for these words is.
+pub fn search_url(query: &str) -> String {
     format!("https://www.google.com/search?q={}", encode_component(query))
 }
 

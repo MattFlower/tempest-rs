@@ -17,6 +17,9 @@ pub struct Layout {
     pub session_panel_visible: bool,
     /// By workspace path.
     pub run_panes: BTreeMap<String, RunPaneLayout>,
+    /// The directories open in each workspace's file tree, by workspace
+    /// path: full paths, sorted.
+    pub open_directories: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -66,6 +69,10 @@ mod tests {
             run_panes: BTreeMap::from([(
                 "/w".to_owned(),
                 RunPaneLayout { visible: true, height: Some(320.) },
+            )]),
+            open_directories: BTreeMap::from([(
+                "/ws/app".to_owned(),
+                vec!["/ws/app/src".to_owned()],
             )]),
         };
         std::fs::write(&file, serde_json::to_string(&layout).unwrap()).unwrap();

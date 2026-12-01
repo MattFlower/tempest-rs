@@ -15,6 +15,7 @@ impl AppView {
             session_panel_width: Some(self.session_panel_width),
             session_panel_visible: self.session_panel_visible,
             run_panes: self.run_pane_layouts(),
+            open_directories: self.open_directories(),
         }
     }
 
@@ -28,6 +29,7 @@ impl AppView {
         }
         self.session_panel_visible = layout.session_panel_visible;
         self.restore_run_panes(&layout.run_panes);
+        self.remembered_directories = layout.open_directories;
         self.saved_layout = self.layout();
     }
 

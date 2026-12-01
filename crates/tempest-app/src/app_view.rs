@@ -370,6 +370,9 @@ pub struct AppView {
     /// The settings are being written; and they changed again meanwhile.
     saving_config: bool,
     config_changed_while_saving: bool,
+    /// The directories that were open in each workspace's file tree when
+    /// the layout was last read.
+    remembered_directories: BTreeMap<String, Vec<String>>,
     /// The file tree's place for the keys, and the entry they are on (a
     /// full path).
     tree_focus: FocusHandle,
@@ -517,6 +520,7 @@ impl AppView {
             repo_settings: HashMap::new(),
             saving_config: false,
             config_changed_while_saving: false,
+            remembered_directories: BTreeMap::new(),
             tree_focus: cx.focus_handle(),
             tree_cursor: None,
             show_ignored: false,

@@ -58,10 +58,13 @@ impl AppView {
                 let _ = changed.unbounded_send(dir);
             })
             .ok();
+            let remembered: Vec<String> =
+                self.remembered_directories.get(&root).cloned().unwrap_or_default();
             self.file_trees.insert(
                 root.clone(),
                 FileTree {
-                    expanded: HashSet::new(),
+                    // As it was left the last time, where that still exists.
+                    expanded: remembered.iter().cloned().collect(),
                     children: HashMap::new(),
                     _watcher: watcher,
                     badges: HashMap::new(),
@@ -93,6 +96,11 @@ impl AppView {
             })
             .detach();
             self.list_directory(&root, &root, cx);
+            // And what was open in it. One that has gone since is
+            // dropped when it cannot be listed.
+            for dir in &remembered {
+                self.list_directory(&root, dir, cx);
+            }
         }
         self.read_file_badges(&root, cx);
         cx.notify();
@@ -255,7 +263,28 @@ impl AppView {
                 self.list_directory(workspace, dir, cx);
             }
         }
+        // Remembered for the next run.
+        self.save_layout(cx);
         cx.notify();
+    }
+
+    /// The directories open in each workspace's tree, to be remembered:
+    /// those of the trees shown this run, and for the rest what was
+    /// remembered before. A tree's are capped, so that the file stays small.
+    pub(super) fn open_directories(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        const MOST: usize = 200;
+        let mut all = self.remembered_directories.clone();
+        for (workspace, tree) in &self.file_trees {
+            let mut open: Vec<String> = tree.expanded.iter().cloned().collect();
+            open.sort();
+            open.truncate(MOST);
+            if open.is_empty() {
+                all.remove(workspace);
+            } else {
+                all.insert(workspace.clone(), open);
+            }
+        }
+        all
     }
 
     /// Move a file or folder to the Trash, once the user has agreed.
@@ -499,6 +528,7 @@ impl AppView {
         for dir in unlisted {
             self.list_directory(&root, &dir, cx);
         }
+        self.save_layout(cx);
         cx.notify();
     }
 
@@ -749,6 +779,35 @@ mod tests {
     use super::super::test_support::{app_on_repo, eventually};
     use gpui_kit::TestAppContext;
     use tempest_core::types::PaneTabKind;
+
+    #[gpui_kit::test]
+    fn open_directories_are_remembered(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let root = scratch.workspace.clone();
+        std::fs::create_dir_all(scratch.repo.join("src/deep")).unwrap();
+        let (src, deep, gone) =
+            (format!("{root}/src"), format!("{root}/src/deep"), format!("{root}/gone"));
+        // As a layout read from disk would have it.
+        view.update_in(cx, |app, window, cx| {
+            app.remembered_directories =
+                [(root.clone(), vec![src.clone(), deep.clone(), gone.clone()])].into();
+            app.run_command("sidebar.files", window, cx);
+        });
+        eventually(cx, "what was open is listed again", |cx| {
+            view.read_with(cx, |app, _| {
+                let tree = &app.file_trees[&root];
+                [&src, &deep].iter().all(|dir| tree.children.contains_key(*dir))
+                    && tree.expanded.contains(&deep)
+                    && !tree.expanded.contains(&gone)
+            })
+        });
+        // What is remembered next is what is open, less what was not there.
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.open_directories()[&root], [src.clone(), deep.clone()]);
+        });
+        view.update(cx, |app, cx| app.toggle_directory(&root, &deep, cx));
+        view.read_with(cx, |app, _| assert_eq!(app.open_directories()[&root], [src]));
+    }
 
     #[gpui_kit::test]
     fn the_arrows_move_through_the_tree(cx: &mut TestAppContext) {

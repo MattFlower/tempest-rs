@@ -772,6 +772,128 @@ impl AppView {
         )
     }
 
+    /// The menu shown by right-clicking a repository.
+    pub(super) fn render_repo_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (position, repo) = self.repo_menu.as_ref()?;
+        let item = |id: &'static str, label: &'static str, danger: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1p5()
+                .text_size(px(12.))
+                .cursor_pointer()
+                .when(danger, |item| item.text_color(theme::red()))
+                .hover(|style| style.bg(theme::surface1()))
+                .child(label)
+        };
+        let (new_in, refresh, remove) = (repo.id.clone(), repo.id.clone(), repo.clone());
+        let list = div()
+            .min_w(px(180.))
+            .py_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme::surface1())
+            .bg(theme::surface0())
+            .shadow_xl()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.repo_menu = None;
+                cx.notify();
+            }))
+            .child(item("repo-new-workspace", "New Workspace…", false).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.repo_menu = None;
+                    this.open_new_workspace(&new_in, window, cx);
+                },
+            )))
+            .child(item("repo-refresh", "Refresh Workspaces", false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.repo_menu = None;
+                    this.refresh_repo_workspaces(refresh.clone(), cx);
+                },
+            )))
+            .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
+            .child(item("repo-remove", "Remove Repository", true).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.repo_menu = None;
+                    this.remove_repository(remove.clone(), window, cx);
+                },
+            )));
+        Some(
+            deferred(anchored().position(*position).child(list))
+                .with_priority(2)
+                .into_any_element(),
+        )
+    }
+
+    /// Ask version control again which workspaces a repository has.
+    fn refresh_repo_workspaces(&mut self, repo_id: String, cx: &mut Context<Self>) {
+        let Some(manager) = self.manager.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let id = repo_id.clone();
+            let workspaces = cx
+                .background_executor()
+                .spawn(async move { manager.lock().refresh_workspaces(&id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.workspaces.insert(repo_id, workspaces);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Take a repository out of Tempest, once the user has agreed. Its
+    /// files, and its workspaces on disk, are left as they are.
+    fn remove_repository(&mut self, repo: SourceRepo, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(manager) = self.manager.clone() else {
+            return;
+        };
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            &format!("Remove “{}” from Tempest?", repo.name),
+            Some("The repository and its workspaces stay on disk."),
+            &["Remove", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let id = repo.id.clone();
+            let removed = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut manager = manager.lock();
+                    manager.remove_repo(&id).map(|()| manager.repos())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match removed {
+                    Ok(repos) => {
+                        // Its workspace is no longer the one in front.
+                        let gone = this.workspaces.remove(&repo.id).unwrap_or_default();
+                        if gone
+                            .iter()
+                            .any(|workspace| Some(&workspace.path) == this.selected.as_ref())
+                        {
+                            this.selected = None;
+                        }
+                        this.repos = repos;
+                    }
+                    Err(error) => {
+                        this.notice = Some(format!("Could not remove {}: {}", repo.name, error.0))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.context_menu.as_ref()?;
         let item = |id: &'static str, label: &'static str, danger: bool| {

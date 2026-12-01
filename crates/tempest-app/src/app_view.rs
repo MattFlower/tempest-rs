@@ -285,6 +285,8 @@ pub struct AppView {
     divider_drag: Option<DividerDrag>,
     dialog: Option<dialogs::DialogState>,
     context_menu: Option<dialogs::ContextMenu>,
+    /// The menu shown by right-clicking a repository, and where.
+    repo_menu: Option<(gpui_kit::Point<Pixels>, SourceRepo)>,
     /// A message to show until dismissed, such as a failed prepare script.
     notice: Option<String>,
     /// Terminals closed since scrollback was last saved; their files go next time.
@@ -411,6 +413,7 @@ impl AppView {
             divider_drag: None,
             dialog: None,
             context_menu: None,
+            repo_menu: None,
             notice: None,
             closed_terminals: Vec::new(),
             progress: HashMap::new(),
@@ -2195,6 +2198,14 @@ impl AppView {
                     .text_color(theme::subtext())
                     .hover(|style| style.bg(theme::surface0()))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_repo(&repo_id, cx)))
+                    .on_mouse_down(MouseButton::Right, {
+                        let repo = repo.clone();
+                        cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                            this.context_menu = None;
+                            this.repo_menu = Some((event.position, repo.clone()));
+                            cx.notify();
+                        })
+                    })
                     .child(if repo.is_expanded { "▾" } else { "▸" })
                     .child(
                         div()
@@ -2672,6 +2683,7 @@ impl Render for AppView {
             .children(palette)
             .children(find)
             .children(self.render_context_menu(cx))
+            .children(self.render_repo_menu(cx))
             .children(self.render_file_menu(cx))
             .children(self.notice.clone().map(|notice| {
                 div()

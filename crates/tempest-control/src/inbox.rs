@@ -45,7 +45,13 @@ pub fn append(paths: &Paths, agent_id: &str, message: &InboxMessage) -> std::io:
         .truncate(false)
         .write(true)
         .open(path.with_extension("lock"))?;
-    lock.lock()?;
+    // Not for ever: a sender stuck with the lock must not stop every
+    // other. After two seconds the message is written regardless, which
+    // risks losing one of two rather than sending none.
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while lock.try_lock().is_err() && std::time::Instant::now() < give_up {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let mut messages = read(paths, agent_id);
     messages.push(message.clone());
     let skip = messages.len().saturating_sub(MAX_MESSAGES);

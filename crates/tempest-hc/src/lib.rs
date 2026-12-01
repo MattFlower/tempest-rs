@@ -346,7 +346,15 @@ pub const DEFAULT_SESSION: &str = "tempest3-dev";
 /// for a data directory that is not the usual one; else the default.
 pub fn session_name() -> String {
     let var = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
-    session_for(var("TEMPEST_HC_SESSION"), var("TEMPEST_CONFIG_DIR"), var("HOME"))
+    // The directory as it really is: the same place written two ways
+    // (a `.` in it, a link to it) is the same set of terminals.
+    let config_dir = var("TEMPEST_CONFIG_DIR").map(|dir| {
+        std::fs::canonicalize(&dir).map_or(dir, |real| real.to_string_lossy().into_owned())
+    });
+    let home = var("HOME").map(|home| {
+        std::fs::canonicalize(&home).map_or(home, |real| real.to_string_lossy().into_owned())
+    });
+    session_for(var("TEMPEST_HC_SESSION"), config_dir, home)
 }
 
 /// Two data directories are two sets of terminals: were they to share a

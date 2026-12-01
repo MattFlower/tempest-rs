@@ -604,7 +604,12 @@ impl AppView {
             "right" if entry.is_directory && !expanded => {
                 self.toggle_directory(&workspace, &entry.full_path, cx)
             }
-            "right" if entry.is_directory => move_to(self, (at + 1).min(shown.len() - 1)),
+            // Into an open directory: to its first entry, if it has one.
+            "right" if entry.is_directory => {
+                if shown.get(at + 1).is_some_and(|(parent, _)| *parent == entry.full_path) {
+                    move_to(self, at + 1);
+                }
+            }
             "left" if expanded => self.toggle_directory(&workspace, &entry.full_path, cx),
             // Out of a directory, to the directory itself.
             "left" if parent != workspace => self.tree_cursor = Some(parent),

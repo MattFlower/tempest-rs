@@ -760,11 +760,24 @@ mod native {
         /// forward, as in Safari.
         fn keep_links_in_the_pane(&self) {
             const SCRIPT: &str = r#"(() => {
+  // Only to a web page (or, from a file being viewed, to another file):
+  // never a script address or another program's scheme.
+  const allowed = (address) => {
+    try {
+      const scheme = new URL(address, window.location.href).protocol;
+      return scheme === 'http:' || scheme === 'https:' ||
+        (scheme === 'file:' && window.location.protocol === 'file:');
+    } catch (_) { return false; }
+  };
   document.addEventListener('click', (event) => {
     const link = event.target && event.target.closest && event.target.closest('a[target]');
-    if (link && !['_self', '_parent', '_top'].includes(link.target)) link.target = '_self';
+    if (!link || ['_self', '_parent', '_top'].includes(link.target)) return;
+    if (allowed(link.href)) link.target = '_self'; else event.preventDefault();
   }, true);
-  window.open = (address) => { if (address) window.location.href = address; return window; };
+  window.open = (address) => {
+    if (address && allowed(address)) window.location.href = address;
+    return window;
+  };
 })();"#;
             let Some(source) = ns_string(SCRIPT) else {
                 return;

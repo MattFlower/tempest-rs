@@ -65,7 +65,13 @@ fn with_local_images(html: &str, directory: &std::path::Path) -> String {
         if relative {
             // The source is HTML-escaped and may be percent-encoded; the
             // path wanted is neither.
-            let plain = source.replace("&amp;", "&");
+            let plain = source
+                .replace("&quot;", "\"")
+                .replace("&#x27;", "'")
+                .replace("&#39;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&");
             let (path, suffix) = match plain.find(['?', '#']) {
                 Some(cut) => plain.split_at(cut),
                 None => (plain.as_str(), ""),
@@ -205,6 +211,9 @@ mod tests {
             page.contains(r#"<img src="file:///docs/my%20notes/two%20words.png?v=1""#),
             "{page}"
         );
+        // A name with an apostrophe or an ampersand in it is still the name.
+        let odd = build_markdown_html_in("![x](it's%20&%20more.png)", "t", Some(dir));
+        assert!(odd.contains("file:///docs/my%20notes/it&#39;s%20&amp;%20more.png"), "{odd}");
         // Without a directory nothing is touched.
         assert!(build_markdown_html("![a](img/one.png)", "t").contains(r#"src="img/one.png""#));
     }

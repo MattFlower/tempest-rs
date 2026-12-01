@@ -1,7 +1,6 @@
 # The Homebrew cask for Tempest, written to the tap as Casks/tempest.rb by
-# the release workflow, which fills in @VERSION@, @SHA256@ (of Tempest.dmg)
-# and @REPOSITORY@ (owner/name of the repository whose releases hold the
-# disk image).
+# the release workflow, which fills in the version, the SHA-256 of
+# Tempest.dmg and the repository whose releases hold the disk image.
 #
 # Earlier versions (the Electrobun app) put a shim at bin/tempest from a
 # postflight block, because that bundle unpacked itself on first launch.

@@ -496,6 +496,21 @@ impl AppView {
         focus.focus(window, cx);
         // Coming to the front, or leaving it, changes what the user has seen.
         cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
+        // Closing the window quits, as in tempest2, and the same way as
+        // Cmd+Q: asking first when that would stop something busy, and
+        // saving the layout and terminals. Left to close by itself the
+        // window would take the app's only view with it and leave the
+        // process running with nothing to show, which opening Tempest
+        // again only brings to the front. The window stays until the
+        // quit goes through, so a cancelled one has it still open.
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            if this.update(cx, |this, cx| this.request_quit(window, cx)).is_err() {
+                cx.quit();
+                return true;
+            }
+            false
+        });
         let load_paths = paths.clone();
         let history = crate::ai_context_view::open_history(&paths);
 
@@ -3714,6 +3729,16 @@ mod tests {
             assert_eq!(pane.selected_tab().unwrap().kind, PaneTabKind::HistoryViewer);
             assert_eq!(app.current_pane().unwrap().id, first);
         });
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_quits_instead(cx: &mut TestAppContext) {
+        // Left to close, the window would leave the app running with
+        // nothing on screen and nothing to bring it back.
+        let (_scratch, view, cx) = app_on_repo(cx);
+        view.read_with(cx, |app, _| assert!(!app.quitting));
+        assert!(!cx.simulate_close(), "the window closes only with the app");
+        view.read_with(cx, |app, _| assert!(app.quitting, "closing the window asks to quit"));
     }
 
     #[gpui_kit::test]

@@ -592,6 +592,7 @@ impl AppView {
                         }),
                     ))
                     .child(field(branch))
+                    .children(branch_suggestions(branches, typed, branch, cx))
                     .into_any_element();
                 (format!("New Workspace in {}", repo.name).into(), body, "Create")
             }
@@ -1184,6 +1185,76 @@ impl AppView {
     }
 }
 
+/// The existing branches that match what has been typed, to pick from.
+/// Nothing is listed once the text is a branch's whole name.
+fn branch_suggestions(
+    branches: &[String],
+    typed: &str,
+    input: &Entity<InputState>,
+    cx: &mut Context<AppView>,
+) -> Option<AnyElement> {
+    const SHOWN: usize = 6;
+    let matching = matching_branches(branches, typed);
+    if matching.is_empty() || matching == [typed] {
+        return None;
+    }
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::surface1())
+        .overflow_hidden();
+    for (index, name) in matching.iter().take(SHOWN).enumerate() {
+        let (input, chosen) = (input.clone(), (*name).to_owned());
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("branch-suggestion-{index}")))
+                .px_2()
+                .py_1()
+                .text_size(px(12.))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::surface1()))
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    input.update(cx, |input, cx| {
+                        input.set_value(chosen.clone(), window, cx);
+                        input.focus(window, cx);
+                    });
+                    cx.notify();
+                }))
+                .child((*name).to_owned()),
+        );
+    }
+    if matching.len() > SHOWN {
+        list = list.child(
+            div()
+                .px_2()
+                .py_1()
+                .text_size(px(11.))
+                .text_color(theme::overlay())
+                .child(format!("{} more: keep typing", matching.len() - SHOWN)),
+        );
+    }
+    Some(list.into_any_element())
+}
+
+/// Branches whose names contain what was typed, whatever the case: those
+/// that start with it first, then the rest, each in the order given.
+fn matching_branches<'a>(branches: &'a [String], typed: &str) -> Vec<&'a str> {
+    let wanted = typed.trim().to_lowercase();
+    let (mut starting, mut containing) = (Vec::new(), Vec::new());
+    for name in branches {
+        let lower = name.to_lowercase();
+        if lower.starts_with(&wanted) {
+            starting.push(name.as_str());
+        } else if lower.contains(&wanted) {
+            containing.push(name.as_str());
+        }
+    }
+    starting.extend(containing);
+    starting
+}
+
 impl AppView {
     /// On the first run (no config file yet), ask where workspaces go and
     /// say which tools were found.
@@ -1230,6 +1301,16 @@ mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
     use tempest_core::types::PaneTabKind;
+
+    #[test]
+    fn branches_are_suggested_by_what_was_typed() {
+        let branches: Vec<String> =
+            ["main", "feature/login", "Fix/main-menu", "release"].map(str::to_owned).into();
+        assert_eq!(matching_branches(&branches, "MAIN"), ["main", "Fix/main-menu"]);
+        assert_eq!(matching_branches(&branches, " f"), ["feature/login", "Fix/main-menu"]);
+        assert_eq!(matching_branches(&branches, "").len(), 4);
+        assert!(matching_branches(&branches, "nothing").is_empty());
+    }
 
     #[gpui_kit::test]
     fn files_opened_lately_are_offered_once_closed(cx: &mut TestAppContext) {

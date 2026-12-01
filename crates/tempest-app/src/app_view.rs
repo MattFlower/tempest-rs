@@ -2675,11 +2675,23 @@ impl Render for AppView {
         let find = self.render_find(window, cx);
         let palette = self.palette.as_ref().map(|palette| {
             let left = (window.viewport_size().width - px(560.)) / 2.;
+            // A click on a row chooses it, as Enter does the selected one.
+            let mut pick = |index: usize| -> crate::palette::OnClick {
+                Box::new(cx.listener(move |this, _, window, cx| {
+                    if let Some(palette) = &mut this.palette {
+                        palette.selected = index;
+                    }
+                    this.run_palette_selection(window, cx);
+                }))
+            };
             let list = if palette.files.is_some() {
-                palette.render_files(&palette.file_matches(cx)).into_any_element()
+                let matches = palette.file_matches(cx);
+                palette.render_files(&matches, &mut pick).into_any_element()
             } else {
                 let matches = palette.matches(&is_available, cx);
-                palette.render(&matches, self.keybinding_overrides.as_ref()).into_any_element()
+                palette
+                    .render(&matches, self.keybinding_overrides.as_ref(), &mut pick)
+                    .into_any_element()
             };
             deferred(anchored().position(point(left, px(90.))).child(list)).with_priority(1)
         });

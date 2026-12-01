@@ -1433,6 +1433,23 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     #[gpui_kit::test]
+    fn a_row_of_the_palette_can_be_clicked(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        view.update_in(cx, |app, window, cx| app.run_command("palette.toggle", window, cx));
+        cx.simulate_input("keyboard shortcuts");
+        cx.run_until_parked();
+        // The first row, under the palette's input.
+        let width = cx.update(|window, _| window.viewport_size().width);
+        cx.simulate_click(gpui_kit::point(width / 2., px(160.)), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_none());
+            let tab = app.current_pane().and_then(|pane| pane.selected_tab()).unwrap();
+            assert_eq!(tab.kind, PaneTabKind::KeymapHelp);
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_repositorys_settings_decide_which_scripts_are_offered(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         std::fs::write(scratch.repo.join("package.json"), r#"{"scripts":{"dev":"echo dev"}}"#)

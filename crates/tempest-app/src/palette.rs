@@ -2,7 +2,7 @@
 //! and runs what it picks.
 
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::{App, Entity, IntoElement, SharedString, Window, div, prelude::*, px};
+use gpui_kit::{App, ClickEvent, Entity, IntoElement, SharedString, Window, div, prelude::*, px};
 use tempest_core::commands::{COMMANDS, Command, KeybindingOverrides, effective_keystroke_for};
 use tempest_core::fuzzy::fuzzy_match;
 use tempest_core::keystroke::format_keystroke;
@@ -45,6 +45,12 @@ impl ScriptChoice {
         format!("{}/{}", self.source, self.name)
     }
 }
+
+/// What a click on a row of the palette does, given the row's place.
+pub type Pick<'a> = &'a mut dyn FnMut(usize) -> OnClick;
+
+/// What a click does.
+pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// How many files are offered at once.
 const MAX_FILE_MATCHES: usize = 50;
@@ -100,7 +106,7 @@ impl Palette {
     }
 
     /// The list of files, for the palette in its file mode.
-    pub fn render_files(&self, matches: &[String]) -> impl IntoElement {
+    pub fn render_files(&self, matches: &[String], pick: Pick) -> impl IntoElement {
         let mut list = div().id("palette-files").max_h(px(360.)).overflow_y_scroll().py_1();
         let scripts = self.files.as_ref().is_some_and(|list| list.scripts.is_some());
         if matches.is_empty() {
@@ -139,6 +145,9 @@ impl Palette {
                     .gap_3()
                     .rounded_md()
                     .text_size(px(13.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface1()))
+                    .on_click(pick(index))
                     .when(index == self.selected, |row| row.bg(theme::surface1()))
                     .child(div().flex_none().child(name))
                     .child(
@@ -193,6 +202,7 @@ impl Palette {
         &self,
         matches: &[&'static Command],
         overrides: Option<&KeybindingOverrides>,
+        pick: Pick,
     ) -> impl IntoElement {
         let mut list = div().id("palette-list").max_h(px(360.)).overflow_y_scroll().py_1();
         if matches.is_empty() {
@@ -215,6 +225,9 @@ impl Palette {
                     .justify_between()
                     .rounded_md()
                     .text_size(px(13.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface1()))
+                    .on_click(pick(index))
                     .when(index == self.selected, |row| row.bg(theme::surface1()))
                     .child(command.label)
                     .child(div().text_size(px(12.)).text_color(theme::overlay()).child(shortcut)),

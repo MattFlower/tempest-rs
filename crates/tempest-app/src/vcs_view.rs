@@ -103,6 +103,13 @@ pub(crate) struct ShownDiff {
     scroll: DiffScroll,
 }
 
+#[cfg(test)]
+impl ShownDiff {
+    pub(crate) fn scroll_offset(&self) -> f32 {
+        self.scroll.offset()
+    }
+}
+
 /// A diff laid out off the main thread, ready to be shown.
 pub(crate) struct DiffParts {
     path: String,
@@ -1592,8 +1599,8 @@ pub(crate) fn render_diff_rows(
 
     let measure_scroll = scroll.clone();
     let overlay = gpui_kit::canvas(
-        |_, _, _| (),
-        move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, (), window, cx| {
+        |bounds, window, _| window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal),
+        move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, hitbox, window, cx| {
             let total = f32::from(bounds.size.width);
             let viewport = if side_by_side {
                 ((total - 1.) / 2. - SPLIT_GUTTER).max(0.)
@@ -1608,8 +1615,8 @@ pub(crate) fn render_diff_rows(
             }
             let line_height = window.line_height();
             let wheel_scroll = measure_scroll.clone();
-            window.on_mouse_event(move |event: &gpui_kit::ScrollEvent, phase, _, cx| {
-                if phase != gpui_kit::DispatchPhase::Capture || !bounds.contains(&event.position) {
+            window.on_mouse_event(move |event: &gpui_kit::ScrollEvent, phase, window, cx| {
+                if phase != gpui_kit::DispatchPhase::Capture || !hitbox.is_hovered(window) {
                     return;
                 }
                 let delta = event.delta.pixel_delta(line_height);
@@ -1662,8 +1669,8 @@ fn render_h_scrollbar(scroll: DiffScroll) -> Option<AnyElement> {
     let ratio = (viewport / content).clamp(0.05, 1.);
     let progress = (offset / max_offset).clamp(0., 1.);
     let track = gpui_kit::canvas(
-        |_, _, _| (),
-        move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, (), window, _| {
+        |bounds, window, _| window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal),
+        move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, hitbox, window, _| {
             let track_left = f32::from(bounds.left());
             let track_width = f32::from(bounds.size.width);
             if track_width <= 0. {
@@ -1681,10 +1688,10 @@ fn render_h_scrollbar(scroll: DiffScroll) -> Option<AnyElement> {
 
             let current_view = window.current_view();
             let down_scroll = scroll.clone();
-            window.on_mouse_event(move |event: &gpui_kit::MouseDownEvent, phase, _, cx| {
+            window.on_mouse_event(move |event: &gpui_kit::MouseDownEvent, phase, window, cx| {
                 if phase != gpui_kit::DispatchPhase::Bubble
                     || event.button != MouseButton::Left
-                    || !bounds.contains(&event.position)
+                    || !hitbox.is_hovered(window)
                 {
                     return;
                 }

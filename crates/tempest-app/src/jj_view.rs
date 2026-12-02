@@ -1646,6 +1646,7 @@ impl JjView {
                         .child(
                             div()
                                 .id("jj-restore-diff")
+                                .debug_selector(|| "jj-restore-diff".to_owned())
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_hidden()
@@ -1975,6 +1976,9 @@ impl Render for JjView {
             self.theme_light = is_light;
             if self.diff.is_some() {
                 self.load_diff(cx);
+            }
+            if let Some(source) = self.restore.as_ref().and_then(|dialog| dialog.source.clone()) {
+                self.load_restore_preview(source, true, cx);
             }
         }
         let left = div()
@@ -2386,6 +2390,35 @@ mod tests {
         cx.simulate_click(split, Modifiers::default());
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.restore.as_ref().unwrap().side_by_side));
+
+        // Horizontal scroll over a long line in the restore preview pans the
+        // preview itself without the occluded background diff stealing it.
+        let long_pad = "x".repeat(220);
+        std::fs::write(root.join("a.txt"), format!("one\ntwo\nthree {long_pad}\n")).unwrap();
+        view.update(cx, |view, cx| view.refresh(cx));
+        cx.run_until_parked();
+        let preview_center =
+            cx.debug_bounds("jj-restore-diff").expect("restore diff drawn").center();
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: preview_center,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(-120.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        });
+        view.read_with(cx, |view, _| {
+            let preview_offset =
+                view.restore.as_ref().unwrap().preview.as_ref().unwrap().diff.scroll_offset();
+            let bg_offset = view.diff.as_ref().unwrap().scroll_offset();
+            assert!(
+                preview_offset > 50.,
+                "restore preview should scroll horizontally: {preview_offset}"
+            );
+            assert_eq!(bg_offset, 0., "background diff behind modal must not steal scroll");
+        });
+        std::fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        view.update(cx, |view, cx| view.refresh(cx));
+        cx.run_until_parked();
 
         // Dragging the corner resizes the dialog without dismissing it.
         let corner =

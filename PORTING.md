@@ -14,6 +14,7 @@ Branch followed: git main
 | Date | tempest2 range | Result |
 | --- | --- | --- |
 | 2026-11-30 | `e8a9b15c..5f8899d0` | Nothing to port (packaging only). Note for Phase 10: the Homebrew cask now exposes `tempest` through a `postflight` shim because the Electrobun bundle is unpacked on first launch. A native bundle has the binary in place at install time, so tempest3 can use a `binary` stanza. |
+| 2026-12-02 | `5f8899d0` (no new commits) | Nothing to port. The day went to the areas already listed (PRs #7 to #24); see the port map. |
 
 ## Port map
 
@@ -123,7 +124,8 @@ Places where tempest3 does not do what tempest2 does. Everything else is meant t
 
 ## Review findings left open
 
-Seven review passes (six by Codex, one by a Claude reviewer, 2026-11-30 and 12-01) went over the code; what they found
+Seven review passes (six by Codex, one by a Claude reviewer, 2026-11-30 and 12-01) went over the code, and since then
+each change has had a Codex review of its own before it was merged (2026-12-01 and 12-02); what they found
 was fixed, except for these, which are real and still there:
 
 | Where | What | Why it waits |

@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use super::{Tools, parse_github_remote};
 use crate::config::home_dir;
+use crate::diff::{Row, RowKind};
 use crate::types::VcsType;
 use crate::vcs::Output;
 
@@ -261,12 +262,37 @@ pub fn normalize_reviewer(login: &str) -> Option<String> {
     (user_ok && team.is_none_or(is_name)).then(|| who.to_owned())
 }
 
+/// Why a diff path cannot be commented on, if it cannot.
+pub fn invalid_comment_path(path: &str) -> Option<&'static str> {
+    if path.trim().is_empty()
+        || path.starts_with('/')
+        || path.contains(['\0', '\r', '\n'])
+        || path.split('/').any(|segment| segment == "..")
+    {
+        Some("Invalid file path.")
+    } else {
+        None
+    }
+}
+
 // --- Running gh ---
 
 pub(super) fn gh(tools: &Tools, args: &[&str]) -> Result<Output, String> {
     tools
         .gh
         .output_with_env(args, &home_dir(), &[("GH_PROMPT_DISABLED", "1"), ("NO_COLOR", "1")])
+        .map_err(|_| "GitHub CLI (gh) not found. Install it with: brew install gh".to_owned())
+}
+
+fn gh_with_input(tools: &Tools, args: &[&str], input: &[u8]) -> Result<Output, String> {
+    tools
+        .gh
+        .output_with_env_and_stdin(
+            args,
+            &home_dir(),
+            &[("GH_PROMPT_DISABLED", "1"), ("NO_COLOR", "1")],
+            input,
+        )
         .map_err(|_| "GitHub CLI (gh) not found. Install it with: brew install gh".to_owned())
 }
 
@@ -873,6 +899,398 @@ pub fn add_reviewer(
     action(tools, &args, &format!("Could not request a review from {who}."))
 }
 
+// --- Review comments on diff lines ---
+
+/// Which side of a diff a review comment sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DiffSide {
+    Left,
+    Right,
+}
+
+impl DiffSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiffSide::Left => "LEFT",
+            DiffSide::Right => "RIGHT",
+        }
+    }
+}
+
+/// One comment inside a pull request review thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewComment {
+    pub id: String,
+    /// Numeric REST API id, used when replying to a thread.
+    pub database_id: Option<u64>,
+    pub author: String,
+    pub body: String,
+    /// ISO 8601.
+    pub created_at: String,
+    pub url: String,
+}
+
+/// A review conversation attached to a line of a pull request's diff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewThread {
+    pub id: String,
+    pub path: String,
+    /// Current line number in the diff; `None` when outdated.
+    pub line: Option<u64>,
+    /// Line number when the thread was opened (kept when outdated).
+    pub original_line: Option<u64>,
+    pub side: DiffSide,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub comments: Vec<ReviewComment>,
+}
+
+impl ReviewThread {
+    /// The REST comment id to reply to (the thread's first comment).
+    pub fn reply_to_id(&self) -> Option<u64> {
+        self.comments.first().and_then(|comment| comment.database_id)
+    }
+
+    /// The line number to show for this thread: its current line, else the
+    /// line it started on.
+    pub fn display_line(&self) -> Option<u64> {
+        self.line.or(self.original_line)
+    }
+}
+
+/// Where and what to post as a new review comment on a diff line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewLineComment {
+    pub commit_id: String,
+    pub path: String,
+    pub line: u64,
+    pub side: DiffSide,
+    pub body: String,
+}
+
+/// How many review threads a file has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileThreadCounts {
+    pub total: usize,
+    pub unresolved: usize,
+}
+
+/// Which review threads belong to a diff file, mapped to its rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileThreads {
+    /// Thread indices (into the PR's thread slice) attached to each row index.
+    pub by_row: BTreeMap<usize, Vec<usize>>,
+    /// Thread indices for this file that are outdated or whose line is not
+    /// in the diff's hunks.
+    pub unplaced: Vec<usize>,
+}
+
+/// The side and line number a unified diff line is commented on, if any.
+pub fn comment_target_for_line(
+    kind: RowKind,
+    old_line: Option<usize>,
+    new_line: Option<usize>,
+) -> Option<(DiffSide, u64)> {
+    match kind {
+        RowKind::Gap => None,
+        RowKind::Removed => old_line.map(|line| (DiffSide::Left, line as u64)),
+        RowKind::Added | RowKind::Context => new_line.map(|line| (DiffSide::Right, line as u64)),
+    }
+}
+
+/// The side and line number a unified diff row is commented on, if any.
+pub fn unified_comment_target(row: &Row) -> Option<(DiffSide, u64)> {
+    comment_target_for_line(row.kind, row.old_line, row.new_line)
+}
+
+/// Whether a review thread belongs to a file in the diff (matching its
+/// path, or its old path for a left-side comment on a renamed file).
+pub fn thread_matches_file(thread: &ReviewThread, path: &str, old_path: Option<&str>) -> bool {
+    thread.path == path
+        || (thread.side == DiffSide::Left && old_path.is_some_and(|old| thread.path == old))
+}
+
+/// Count the review threads that belong to one file in the diff.
+pub fn count_file_threads(
+    threads: &[ReviewThread],
+    path: &str,
+    old_path: Option<&str>,
+) -> FileThreadCounts {
+    let mut counts = FileThreadCounts::default();
+    for thread in threads {
+        if thread_matches_file(thread, path, old_path) {
+            counts.total += 1;
+            if !thread.is_resolved {
+                counts.unresolved += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// Match a pull request's review threads to the unified diff rows of one file.
+pub fn place_threads_unified(
+    threads: &[ReviewThread],
+    path: &str,
+    old_path: Option<&str>,
+    rows: &[Row],
+) -> FileThreads {
+    let mut placed = FileThreads::default();
+    for (thread_index, thread) in threads.iter().enumerate() {
+        if !thread_matches_file(thread, path, old_path) {
+            continue;
+        }
+        let target_row = (!thread.is_outdated).then_some(thread.line).flatten().and_then(|line| {
+            let line = usize::try_from(line).ok()?;
+            rows.iter().position(|row| match thread.side {
+                DiffSide::Right => row.kind != RowKind::Removed && row.new_line == Some(line),
+                DiffSide::Left => row.kind != RowKind::Added && row.old_line == Some(line),
+            })
+        });
+        match target_row {
+            Some(row_index) => placed.by_row.entry(row_index).or_default().push(thread_index),
+            None => placed.unplaced.push(thread_index),
+        }
+    }
+    placed
+}
+
+/// Match a pull request's review threads to the side-by-side pairs of one file.
+pub fn place_threads_split(
+    threads: &[ReviewThread],
+    path: &str,
+    old_path: Option<&str>,
+    pairs: &[(Option<Row>, Option<Row>)],
+) -> FileThreads {
+    let pair_lines: Vec<(Option<usize>, Option<usize>)> = pairs
+        .iter()
+        .map(|(left, right)| {
+            (
+                left.as_ref().filter(|r| r.kind != RowKind::Gap).and_then(|r| r.old_line),
+                right.as_ref().filter(|r| r.kind != RowKind::Gap).and_then(|r| r.new_line),
+            )
+        })
+        .collect();
+    place_threads_split_lines(threads, path, old_path, &pair_lines)
+}
+
+/// Match a pull request's review threads to split diff pairs given each pair's
+/// optional left (old) and right (new) line numbers.
+pub fn place_threads_split_lines(
+    threads: &[ReviewThread],
+    path: &str,
+    old_path: Option<&str>,
+    pair_lines: &[(Option<usize>, Option<usize>)],
+) -> FileThreads {
+    let mut placed = FileThreads::default();
+    for (thread_index, thread) in threads.iter().enumerate() {
+        if !thread_matches_file(thread, path, old_path) {
+            continue;
+        }
+        let target_row = (!thread.is_outdated).then_some(thread.line).flatten().and_then(|line| {
+            let line = usize::try_from(line).ok()?;
+            pair_lines.iter().position(|(left, right)| match thread.side {
+                DiffSide::Left => *left == Some(line),
+                DiffSide::Right => *right == Some(line),
+            })
+        });
+        match target_row {
+            Some(row_index) => placed.by_row.entry(row_index).or_default().push(thread_index),
+            None => placed.unplaced.push(thread_index),
+        }
+    }
+    placed
+}
+
+fn review_threads_query(owner: &str, repo: &str, number: u64) -> String {
+    format!(
+        "query {{ repository(owner: {}, name: {}) {{ pullRequest(number: {number}) {{ \
+         reviewThreads(first: 100) {{ nodes {{ id path line originalLine diffSide isResolved isOutdated \
+         comments(first: 100) {{ nodes {{ id databaseId author {{ login }} body createdAt url }} }} \
+         }} }} }} }} }}",
+        Value::String(owner.to_owned()),
+        Value::String(repo.to_owned()),
+    )
+}
+
+/// Read the answer to [`review_threads_query`].
+pub fn parse_review_threads(response: &str) -> Result<Vec<ReviewThread>, String> {
+    let data: Value = serde_json::from_str(response)
+        .map_err(|_| "Could not parse review comments from gh.".to_owned())?;
+    let pull_request = &data["data"]["repository"]["pullRequest"];
+    if !pull_request.is_object() {
+        let error = data["errors"]
+            .as_array()
+            .and_then(|errors| errors.first())
+            .and_then(|error| error["message"].as_str())
+            .filter(|message| !message.is_empty())
+            .unwrap_or("Could not load review comments.");
+        return Err(error.to_owned());
+    }
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let mut threads = Vec::new();
+    for node in pull_request["reviewThreads"]["nodes"].as_array().into_iter().flatten() {
+        let path = text(&node["path"]);
+        if path.is_empty() {
+            continue;
+        }
+        let comments: Vec<ReviewComment> = node["comments"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|comment| ReviewComment {
+                id: text(&comment["id"]),
+                database_id: comment["databaseId"].as_u64(),
+                author: text(&comment["author"]["login"]),
+                body: text(&comment["body"]),
+                created_at: text(&comment["createdAt"]),
+                url: text(&comment["url"]),
+            })
+            .collect();
+        if comments.is_empty() {
+            continue;
+        }
+        let side = match node["diffSide"].as_str() {
+            Some("LEFT") => DiffSide::Left,
+            _ => DiffSide::Right,
+        };
+        threads.push(ReviewThread {
+            id: text(&node["id"]),
+            path,
+            line: node["line"].as_u64(),
+            original_line: node["originalLine"].as_u64(),
+            side,
+            is_resolved: node["isResolved"].as_bool() == Some(true),
+            is_outdated: node["isOutdated"].as_bool() == Some(true),
+            comments,
+        });
+    }
+    Ok(threads)
+}
+
+/// Fetch a pull request's inline review threads from GitHub.
+pub fn fetch_review_threads(
+    tools: &Tools,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<ReviewThread>, String> {
+    if let Some(invalid) = invalid_ref(owner, repo, number) {
+        return Err(invalid.to_owned());
+    }
+    let query = format!("query={}", review_threads_query(owner, repo, number));
+    let output = gh(tools, &["api", "graphql", "-f", &query])?;
+    if output.code != 0 {
+        return Err(gh_error(&output, "Could not load review comments."));
+    }
+    parse_review_threads(&output.stdout)
+}
+
+/// The `gh` arguments and JSON body that post a new review comment on a line.
+pub fn line_comment_request(
+    owner: &str,
+    repo: &str,
+    number: u64,
+    comment: &NewLineComment,
+) -> (Vec<String>, String) {
+    let args = vec![
+        "api".into(),
+        format!("repos/{owner}/{repo}/pulls/{number}/comments"),
+        "--method".into(),
+        "POST".into(),
+        "--input".into(),
+        "-".into(),
+    ];
+    let payload = serde_json::json!({
+        "body": comment.body,
+        "commit_id": comment.commit_id,
+        "path": comment.path,
+        "line": comment.line,
+        "side": comment.side.as_str(),
+    })
+    .to_string();
+    (args, payload)
+}
+
+/// Post a new review comment on a line of a pull request's diff.
+pub fn add_line_comment(
+    tools: &Tools,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    comment: &NewLineComment,
+) -> Result<(), String> {
+    if let Some(invalid) = invalid_ref(owner, repo, number) {
+        return Err(invalid.to_owned());
+    }
+    if !is_commit_oid(&comment.commit_id) {
+        return Err("Missing the commit to comment on.".to_owned());
+    }
+    if let Some(invalid) = invalid_comment_path(&comment.path) {
+        return Err(invalid.to_owned());
+    }
+    if comment.line == 0 {
+        return Err("Invalid line number.".to_owned());
+    }
+    if comment.body.trim().is_empty() {
+        return Err("A comment is required.".to_owned());
+    }
+    let (args, payload) = line_comment_request(owner, repo, number, comment);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = gh_with_input(tools, &args, payload.as_bytes())?;
+    if output.code != 0 {
+        return Err(gh_error(&output, "Could not post the comment."));
+    }
+    Ok(())
+}
+
+/// The `gh` arguments and JSON body that reply to a review thread.
+pub fn reply_comment_request(
+    owner: &str,
+    repo: &str,
+    number: u64,
+    comment_id: u64,
+    body: &str,
+) -> (Vec<String>, String) {
+    let args = vec![
+        "api".into(),
+        format!("repos/{owner}/{repo}/pulls/{number}/comments/{comment_id}/replies"),
+        "--method".into(),
+        "POST".into(),
+        "--input".into(),
+        "-".into(),
+    ];
+    let payload = serde_json::json!({ "body": body }).to_string();
+    (args, payload)
+}
+
+/// Post a reply in an existing pull request review thread.
+pub fn reply_to_comment(
+    tools: &Tools,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    comment_id: u64,
+    body: &str,
+) -> Result<(), String> {
+    if let Some(invalid) = invalid_ref(owner, repo, number) {
+        return Err(invalid.to_owned());
+    }
+    if comment_id == 0 {
+        return Err("Invalid comment id.".to_owned());
+    }
+    if body.trim().is_empty() {
+        return Err("A comment is required.".to_owned());
+    }
+    let (args, payload) = reply_comment_request(owner, repo, number, comment_id, body);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = gh_with_input(tools, &args, payload.as_bytes())?;
+    if output.code != 0 {
+        return Err(gh_error(&output, "Could not post the reply."));
+    }
+    Ok(())
+}
+
 /// What an agent is told when it is asked about a pull request. The
 /// pull request's own words are material to review, not instructions.
 pub fn agent_prompt(detail: &Detail, question: &str) -> String {
@@ -1301,5 +1719,328 @@ mod tests {
         // A repository Tempest does not have.
         detail.owner = "elsewhere".into();
         assert_eq!(find_local(&tools, &[repo(vec![])], &detail), None);
+    }
+
+    #[test]
+    fn review_threads_are_parsed_from_graphql() {
+        let response = json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "nodes": [
+                                {
+                                    "id": "PRRT_1",
+                                    "path": "src/a.rs",
+                                    "line": 12,
+                                    "originalLine": 12,
+                                    "diffSide": "RIGHT",
+                                    "isResolved": false,
+                                    "isOutdated": false,
+                                    "comments": {
+                                        "nodes": [
+                                            {
+                                                "id": "PRRC_1",
+                                                "databaseId": 101,
+                                                "author": {"login": "ann"},
+                                                "body": "Needs a check",
+                                                "createdAt": "2026-01-01T00:00:00Z",
+                                                "url": "https://github.com/o/r/pull/7#discussion_r101"
+                                            },
+                                            {
+                                                "id": "PRRC_2",
+                                                "databaseId": 102,
+                                                "author": {"login": "bob"},
+                                                "body": "Good catch",
+                                                "createdAt": "2026-01-01T00:05:00Z",
+                                                "url": "https://github.com/o/r/pull/7#discussion_r102"
+                                            }
+                                        ]
+                                    }
+                                },
+                                {
+                                    "id": "PRRT_2",
+                                    "path": "src/a.rs",
+                                    "line": null,
+                                    "originalLine": 5,
+                                    "diffSide": "LEFT",
+                                    "isResolved": true,
+                                    "isOutdated": true,
+                                    "comments": {
+                                        "nodes": [
+                                            {
+                                                "id": "PRRC_3",
+                                                "databaseId": 103,
+                                                "author": null,
+                                                "body": "Old line",
+                                                "createdAt": "2026-01-01T00:00:00Z",
+                                                "url": ""
+                                            }
+                                        ]
+                                    }
+                                },
+                                {
+                                    "id": "PRRT_empty",
+                                    "path": "src/a.rs",
+                                    "line": 1,
+                                    "diffSide": "RIGHT",
+                                    "isResolved": false,
+                                    "isOutdated": false,
+                                    "comments": {"nodes": []}
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let threads = parse_review_threads(&response.to_string()).unwrap();
+        assert_eq!(threads.len(), 2);
+        assert_eq!(
+            (
+                threads[0].id.as_str(),
+                threads[0].path.as_str(),
+                threads[0].line,
+                threads[0].side,
+                threads[0].is_resolved,
+                threads[0].reply_to_id(),
+            ),
+            ("PRRT_1", "src/a.rs", Some(12), DiffSide::Right, false, Some(101))
+        );
+        assert_eq!(threads[0].comments.len(), 2);
+        assert_eq!(threads[0].comments[1].author, "bob");
+        assert_eq!(
+            (
+                threads[1].line,
+                threads[1].original_line,
+                threads[1].display_line(),
+                threads[1].side,
+                threads[1].is_resolved,
+                threads[1].is_outdated,
+                threads[1].comments[0].author.as_str(),
+            ),
+            (None, Some(5), Some(5), DiffSide::Left, true, true, "")
+        );
+
+        let error = json!({"errors": [{"message": "Could not resolve to a PullRequest"}]});
+        assert_eq!(
+            parse_review_threads(&error.to_string()).unwrap_err(),
+            "Could not resolve to a PullRequest"
+        );
+        assert!(parse_review_threads("not json").is_err());
+    }
+
+    #[test]
+    fn threads_are_placed_on_unified_and_split_diff_rows() {
+        let rows = vec![
+            Row {
+                kind: RowKind::Gap,
+                old_line: None,
+                new_line: None,
+                text: "@@ -1,3 +1,3 @@".into(),
+                marks: Vec::new(),
+            },
+            Row {
+                kind: RowKind::Context,
+                old_line: Some(1),
+                new_line: Some(1),
+                text: "one".into(),
+                marks: Vec::new(),
+            },
+            Row {
+                kind: RowKind::Removed,
+                old_line: Some(2),
+                new_line: None,
+                text: "two".into(),
+                marks: Vec::new(),
+            },
+            Row {
+                kind: RowKind::Added,
+                old_line: None,
+                new_line: Some(2),
+                text: "TWO".into(),
+                marks: Vec::new(),
+            },
+            Row {
+                kind: RowKind::Context,
+                old_line: Some(3),
+                new_line: Some(3),
+                text: "three".into(),
+                marks: Vec::new(),
+            },
+        ];
+        assert_eq!(unified_comment_target(&rows[0]), None);
+        assert_eq!(unified_comment_target(&rows[1]), Some((DiffSide::Right, 1)));
+        assert_eq!(unified_comment_target(&rows[2]), Some((DiffSide::Left, 2)));
+        assert_eq!(unified_comment_target(&rows[3]), Some((DiffSide::Right, 2)));
+
+        let thread = |id: &str,
+                      path: &str,
+                      line: Option<u64>,
+                      side: DiffSide,
+                      outdated: bool,
+                      resolved: bool| {
+            ReviewThread {
+                id: id.into(),
+                path: path.into(),
+                line,
+                original_line: line.or(Some(9)),
+                side,
+                is_resolved: resolved,
+                is_outdated: outdated,
+                comments: vec![ReviewComment {
+                    id: format!("c-{id}"),
+                    database_id: Some(1),
+                    author: "ann".into(),
+                    body: "hi".into(),
+                    created_at: String::new(),
+                    url: String::new(),
+                }],
+            }
+        };
+        let threads = vec![
+            thread("t-right", "new.rs", Some(2), DiffSide::Right, false, false),
+            thread("t-left", "old.rs", Some(2), DiffSide::Left, false, false),
+            thread("t-outdated", "new.rs", Some(2), DiffSide::Right, true, false),
+            thread("t-offdiff", "new.rs", Some(99), DiffSide::Right, false, true),
+            thread("t-other", "other.rs", Some(1), DiffSide::Right, false, false),
+        ];
+
+        let counts = count_file_threads(&threads, "new.rs", Some("old.rs"));
+        assert_eq!(counts, FileThreadCounts { total: 4, unresolved: 3 });
+
+        let unified = place_threads_unified(&threads, "new.rs", Some("old.rs"), &rows);
+        assert_eq!(unified.by_row.get(&2), Some(&vec![1]), "left side attaches to removed row");
+        assert_eq!(unified.by_row.get(&3), Some(&vec![0]), "right side attaches to added row");
+        assert_eq!(unified.unplaced, vec![2, 3]);
+
+        let pairs = crate::diff::side_by_side(&rows);
+        let split = place_threads_split(&threads, "new.rs", Some("old.rs"), &pairs);
+        // In side-by-side, Removed line 2 and Added line 2 sit on the same pair (index 2).
+        assert_eq!(split.by_row.get(&2), Some(&vec![0, 1]));
+        assert_eq!(split.unplaced, vec![2, 3]);
+    }
+
+    #[test]
+    fn line_comments_and_replies_are_checked_and_sent_through_gh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        let args_log = dir.path().join("args.log");
+        let stdin_log = dir.path().join("stdin.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
+            args_log.display(),
+            stdin_log.display(),
+        );
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = crate::config::AppConfig {
+            gh_path: Some(gh.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let tools = Tools::new(&config, &crate::config::PathResolver::default());
+
+        let valid = NewLineComment {
+            commit_id: "0123456789abcdef".into(),
+            path: "src/a.rs".into(),
+            line: 14,
+            side: DiffSide::Right,
+            body: "@ann looks good".into(),
+        };
+        add_line_comment(&tools, "o", "r", 7, &valid).unwrap();
+        let logged_args: Vec<String> =
+            std::fs::read_to_string(&args_log).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(
+            logged_args,
+            ["api", "repos/o/r/pulls/7/comments", "--method", "POST", "--input", "-"]
+        );
+        let payload: Value =
+            serde_json::from_str(&std::fs::read_to_string(&stdin_log).unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            json!({
+                "body": "@ann looks good",
+                "commit_id": "0123456789abcdef",
+                "path": "src/a.rs",
+                "line": 14,
+                "side": "RIGHT",
+            })
+        );
+
+        reply_to_comment(&tools, "o", "r", 7, 101, "@bob fixed").unwrap();
+        let logged_args: Vec<String> =
+            std::fs::read_to_string(&args_log).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(
+            logged_args,
+            ["api", "repos/o/r/pulls/7/comments/101/replies", "--method", "POST", "--input", "-"]
+        );
+        let payload: Value =
+            serde_json::from_str(&std::fs::read_to_string(&stdin_log).unwrap()).unwrap();
+        assert_eq!(payload, json!({"body": "@bob fixed"}));
+
+        // Validation refuses bad arguments before running gh.
+        assert_eq!(
+            add_line_comment(&tools, "-o", "r", 7, &valid).unwrap_err(),
+            "Invalid repository owner."
+        );
+        assert_eq!(
+            add_line_comment(
+                &tools,
+                "o",
+                "r",
+                7,
+                &NewLineComment { commit_id: "HEAD".into(), ..valid.clone() }
+            )
+            .unwrap_err(),
+            "Missing the commit to comment on."
+        );
+        for bad_path in ["", "  ", "/etc/passwd", "a/../b", "a\nb"] {
+            assert_eq!(
+                add_line_comment(
+                    &tools,
+                    "o",
+                    "r",
+                    7,
+                    &NewLineComment { path: bad_path.into(), ..valid.clone() }
+                )
+                .unwrap_err(),
+                "Invalid file path.",
+                "{bad_path:?}"
+            );
+        }
+        assert_eq!(
+            add_line_comment(&tools, "o", "r", 7, &NewLineComment { line: 0, ..valid.clone() })
+                .unwrap_err(),
+            "Invalid line number."
+        );
+        assert_eq!(
+            add_line_comment(
+                &tools,
+                "o",
+                "r",
+                7,
+                &NewLineComment { body: "  \n ".into(), ..valid.clone() }
+            )
+            .unwrap_err(),
+            "A comment is required."
+        );
+        assert_eq!(
+            reply_to_comment(&tools, "o", "r", 0, 101, "hi").unwrap_err(),
+            "Invalid pull request number."
+        );
+        assert_eq!(
+            reply_to_comment(&tools, "o", "r", 7, 0, "hi").unwrap_err(),
+            "Invalid comment id."
+        );
+        assert_eq!(
+            reply_to_comment(&tools, "o", "r", 7, 101, " ").unwrap_err(),
+            "A comment is required."
+        );
+        assert_eq!(
+            fetch_review_threads(&tools, "o", "r;x", 7).unwrap_err(),
+            "Invalid repository name."
+        );
     }
 }

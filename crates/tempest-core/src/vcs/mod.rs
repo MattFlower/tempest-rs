@@ -198,20 +198,59 @@ impl Tool {
         cwd: &Path,
         env: &[(&str, &str)],
     ) -> Result<Output, VcsError> {
+        self.run_with_env(args, cwd, env, None)
+    }
+
+    /// The same, writing `input` to the tool's standard input.
+    pub(crate) fn output_with_env_and_stdin(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        env: &[(&str, &str)],
+        input: &[u8],
+    ) -> Result<Output, VcsError> {
+        self.run_with_env(args, cwd, env, Some(input))
+    }
+
+    fn run_with_env(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        env: &[(&str, &str)],
+        input: Option<&[u8]>,
+    ) -> Result<Output, VcsError> {
+        use std::io::Write;
         let program = self
             .resolver
             .resolve(&self.binary, self.configured.as_deref())
             .map_err(|error| VcsError::new(error.to_string()))?;
-        let output = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .current_dir(cwd)
             .env("PATH", self.resolver.search_path())
             .envs(env.iter().copied())
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| {
-                VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
-            })?;
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = match input {
+            None => command.output(),
+            Some(bytes) => {
+                let mut child = command.spawn().map_err(|error| {
+                    VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+                })?;
+                let mut stdin = child.stdin.take();
+                std::thread::scope(|scope| {
+                    if let Some(mut pipe) = stdin.take() {
+                        scope.spawn(move || {
+                            let _ = pipe.write_all(bytes);
+                        });
+                    }
+                    child.wait_with_output()
+                })
+            }
+        }
+        .map_err(|error| VcsError::new(format!("{} {}: {error}", self.binary, args.join(" "))))?;
         Ok(Output {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

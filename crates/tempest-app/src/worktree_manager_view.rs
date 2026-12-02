@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use tempest_core::disk_usage::{directory_size, format_size};
 use tempest_core::pr::Tools;
 use tempest_core::pr::detail::{BranchPr, PrState, branch_prs};
-use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
+use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager, holds};
 
 use crate::theme;
 
@@ -56,6 +56,11 @@ pub struct WorktreeManagerView {
     worktrees: Vec<Worktree>,
     /// By worktree path. Missing while it is being measured.
     sizes: HashMap<String, u64>,
+    /// By worktree path: the latest measurement asked for. A size that
+    /// comes back for another (an earlier one, or a worktree since gone)
+    /// is dropped.
+    tickets: HashMap<String, u64>,
+    next_ticket: u64,
     /// By worktree path. `None` for a detached head; missing until read.
     branches: HashMap<String, Option<String>>,
     prs: PrLookup,
@@ -88,6 +93,8 @@ impl WorktreeManagerView {
             tools,
             worktrees: Vec::new(),
             sizes: HashMap::new(),
+            tickets: HashMap::new(),
+            next_ticket: 0,
             branches: HashMap::new(),
             prs: PrLookup::Loading,
             sort: SortBy::Name,
@@ -131,25 +138,20 @@ impl WorktreeManagerView {
             .filter(|ws| !self.worktrees.iter().any(|old| old.id == ws.id))
             .cloned()
             .collect();
-        self.sizes.retain(|path, _| worktrees.iter().any(|ws| ws.path == *path));
-        self.branches.retain(|path, _| worktrees.iter().any(|ws| ws.path == *path));
-        // One that a new worktree is nested in was counted with it.
-        let holding: Vec<Worktree> = worktrees
-            .iter()
-            .filter(|ws| {
-                self.sizes.contains_key(&ws.path)
-                    && new.iter().any(|added| {
-                        added.path != ws.path && Path::new(&added.path).starts_with(&ws.path)
-                    })
-            })
-            .cloned()
-            .collect();
-        for ws in &holding {
-            self.sizes.remove(&ws.path);
-        }
+        let listed = |path: &String| worktrees.iter().any(|ws| ws.path == *path);
+        self.sizes.retain(|path, _| listed(path));
+        self.tickets.retain(|path, _| listed(path));
+        self.branches.retain(|path, _| listed(path));
+        // One that a new worktree is nested in was counted, or is being
+        // counted, with it: it is measured again.
+        let holding = worktrees.iter().filter(|ws| {
+            !new.iter().any(|added| added.id == ws.id)
+                && new.iter().any(|added| holds(&ws.path, &added.path))
+        });
+        let mut to_measure = new.clone();
+        to_measure.extend(holding.cloned());
         self.worktrees = worktrees;
-        let mut to_measure = new;
-        to_measure.extend(holding);
+        self.read_branches(&new, cx);
         self.measure(&to_measure, cx);
         cx.notify();
     }
@@ -160,69 +162,80 @@ impl WorktreeManagerView {
         self.stop_measuring.store(true, Ordering::Relaxed);
         self.stop_measuring = Arc::new(AtomicBool::new(false));
         self.sizes.clear();
+        self.tickets.clear();
         self.branches.clear();
         self.prs = PrLookup::Loading;
         let all = self.worktrees.clone();
+        self.read_branches(&all, cx);
         self.measure(&all, cx);
         self.load_prs(cx);
         cx.notify();
     }
 
-    /// Read each worktree's branch, and measure it, leaving out any other
-    /// worktree nested inside it (Claude Code puts its worktrees in the
-    /// repository's own `.claude/worktrees`), which is counted on its own.
-    ///
-    /// Branches are quick and read on the shared pool. Sizes can take a
-    /// while (a `target` or `node_modules` holds many files), so they are
-    /// measured one after another on a thread of their own, which stops
-    /// between worktrees once the view is closed or refreshed.
-    fn measure(&mut self, worktrees: &[Worktree], cx: &mut Context<Self>) {
-        let generation = self.generation;
-        for worktree in worktrees {
-            let path = worktree.path.clone();
-            let manager = self.manager.clone();
-            cx.spawn(async move |this, cx| {
-                let branch = {
-                    let path = path.clone();
-                    cx.background_executor()
-                        .spawn(async move { manager.lock().branch_name(&path) })
-                        .await
-                };
-                let _ = this.update(cx, |this, cx| {
-                    if this.generation == generation {
-                        this.branches.insert(path, branch);
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+    /// Read each worktree's branch. The manager is locked only to find the
+    /// worktrees' providers; git and jj run without it.
+    fn read_branches(&mut self, worktrees: &[Worktree], cx: &mut Context<Self>) {
+        if worktrees.is_empty() {
+            return;
         }
+        let generation = self.generation;
+        let paths: Vec<String> = worktrees.iter().map(|ws| ws.path.clone()).collect();
+        let manager = self.manager.clone();
+        cx.spawn(async move |this, cx| {
+            let branches = cx
+                .background_executor()
+                .spawn(async move {
+                    let targets = manager.lock().sidebar_targets();
+                    targets
+                        .into_iter()
+                        .filter(|target| paths.contains(&target.worktree_path))
+                        .map(|target| (target.worktree_path.clone(), target.branch()))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation == generation {
+                    this.branches.extend(branches);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
 
-        let jobs: Vec<(String, Vec<PathBuf>)> = worktrees
-            .iter()
-            .map(|worktree| {
-                let path = PathBuf::from(&worktree.path);
-                let nested = self
-                    .worktrees
-                    .iter()
-                    .map(|other| PathBuf::from(&other.path))
-                    .filter(|other| *other != path && other.starts_with(&path))
-                    .collect();
-                (worktree.path.clone(), nested)
-            })
-            .collect();
+    /// Measure each worktree, leaving out any other worktree nested inside
+    /// it (Claude Code puts its worktrees in the repository's own
+    /// `.claude/worktrees`), which is counted on its own.
+    ///
+    /// Sizes can take a while (a `target` or `node_modules` holds many
+    /// files), so they are measured one after another on a thread of their
+    /// own, which stops once the view is closed or refreshed.
+    fn measure(&mut self, worktrees: &[Worktree], cx: &mut Context<Self>) {
+        let mut jobs: Vec<(String, Vec<PathBuf>, u64)> = Vec::new();
+        for worktree in worktrees {
+            self.next_ticket += 1;
+            let ticket = self.next_ticket;
+            self.tickets.insert(worktree.path.clone(), ticket);
+            self.sizes.remove(&worktree.path);
+            let nested = self
+                .worktrees
+                .iter()
+                .filter(|other| holds(&worktree.path, &other.path))
+                .map(|other| PathBuf::from(&other.path))
+                .collect();
+            jobs.push((worktree.path.clone(), nested, ticket));
+        }
         if jobs.is_empty() {
             return;
         }
         let stop = self.stop_measuring.clone();
         let (sender, mut sizes) = futures::channel::mpsc::unbounded();
         let spawned = std::thread::Builder::new().name("worktree-sizes".into()).spawn(move || {
-            for (path, nested) in jobs {
-                if stop.load(Ordering::Relaxed) {
+            for (path, nested, ticket) in jobs {
+                let Some(size) = directory_size(Path::new(&path), &nested, &stop) else {
                     return;
-                }
-                let size = directory_size(Path::new(&path), &nested);
-                if sender.unbounded_send((path, size)).is_err() {
+                };
+                if sender.unbounded_send((path, ticket, size)).is_err() {
                     return;
                 }
             }
@@ -231,15 +244,14 @@ impl WorktreeManagerView {
             return;
         }
         cx.spawn(async move |this, cx| {
-            while let Some((path, size)) = sizes.next().await {
-                let current = this.update(cx, |this, cx| {
-                    if this.generation == generation {
+            while let Some((path, ticket, size)) = sizes.next().await {
+                let open = this.update(cx, |this, cx| {
+                    if this.tickets.get(&path) == Some(&ticket) {
                         this.sizes.insert(path, size);
                         cx.notify();
                     }
-                    this.generation == generation
                 });
-                if !matches!(current, Ok(true)) {
+                if open.is_err() {
                     return;
                 }
             }
@@ -281,8 +293,9 @@ impl WorktreeManagerView {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let measured: u64 = self.sizes.values().sum();
-        let pending = self.worktrees.len() - self.sizes.len().min(self.worktrees.len());
+        let size = |ws: &Worktree| self.sizes.get(&ws.path).copied();
+        let measured: u64 = self.worktrees.iter().filter_map(size).sum();
+        let pending = self.worktrees.iter().filter(|ws| size(ws).is_none()).count();
         let removable: u64 = self
             .worktrees
             .iter()
@@ -397,7 +410,7 @@ impl WorktreeManagerView {
             .child(div().w(px(ACTION_WIDTH)))
     }
 
-    fn render_row(&self, index: usize, worktree: &Worktree, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, index: &str, worktree: &Worktree, cx: &mut Context<Self>) -> AnyElement {
         let main = is_main(worktree);
         let branch = self.branches.get(&worktree.path);
         let branch_text = match branch {
@@ -405,7 +418,8 @@ impl WorktreeManagerView {
             Some(None) => "detached".to_owned(),
             Some(Some(name)) => name.clone(),
         };
-        let pr = self.render_pr(index, branch.cloned().flatten().as_deref(), main, cx);
+        let pr = self.render_pr(index, branch.map(|branch| branch.as_deref()), main, cx);
+        let holder = self.worktrees.iter().any(|other| holds(&worktree.path, &other.path));
         let size = match self.sizes.get(&worktree.path) {
             Some(bytes) => div().text_color(theme::text()).child(format_size(*bytes)),
             None => div().text_color(theme::overlay()).child("Measuring…"),
@@ -467,9 +481,11 @@ impl WorktreeManagerView {
                         .ghost()
                         .small()
                         .icon(IconName::Trash)
-                        .disabled(main)
+                        .disabled(main || holder)
                         .tooltip(if main {
                             "The repository's own checkout cannot be deleted"
+                        } else if holder {
+                            "Holds other worktrees: delete those first"
                         } else {
                             "Delete worktree…"
                         })
@@ -483,8 +499,9 @@ impl WorktreeManagerView {
 
     fn render_pr(
         &self,
-        index: usize,
-        branch: Option<&str>,
+        index: &str,
+        // Outer `None` while the branch is still being read.
+        branch: Option<Option<&str>>,
         main: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -500,7 +517,10 @@ impl WorktreeManagerView {
             PrLookup::Failed(_) => return quiet("—"),
             PrLookup::Ready(prs) => prs,
         };
-        let Some(pr) = branch.filter(|_| !main).and_then(|branch| prs.get(branch)) else {
+        if branch.is_none() && !main {
+            return quiet("…");
+        }
+        let Some(pr) = branch.flatten().filter(|_| !main).and_then(|branch| prs.get(branch)) else {
             return quiet("None");
         };
         let (label, colour) = state_badge(pr.state);
@@ -568,8 +588,8 @@ impl Render for WorktreeManagerView {
             .cloned()
             .collect::<Vec<_>>()
             .iter()
-            .enumerate()
-            .map(|(index, worktree)| self.render_row(index, worktree, cx))
+            // Keyed by the worktree, not its place, which moves as sizes come in.
+            .map(|worktree| self.render_row(&worktree.id, worktree, cx))
             .collect();
         div()
             .size_full()

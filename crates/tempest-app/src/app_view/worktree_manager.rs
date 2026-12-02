@@ -33,8 +33,6 @@ pub(super) fn keeps_worktree_manager(command_id: &str) -> bool {
             | "add-host"
             | "install-herdr-core"
             | "check-for-updates"
-            | "open-repo-in-browser"
-            | "view-pr-in-browser"
     )
 }
 
@@ -75,11 +73,8 @@ impl AppView {
                 WorktreeManagerEvent::Delete(worktree) => {
                     this.open_delete_worktree(worktree.clone(), window, cx)
                 }
-                WorktreeManagerEvent::Open(path) => {
-                    let path = path.clone();
-                    this.close_worktree_manager(window, cx);
-                    this.select_worktree(&path, window, cx);
-                }
+                // Selecting the worktree closes the manager.
+                WorktreeManagerEvent::Open(path) => this.select_worktree(&path.clone(), window, cx),
                 WorktreeManagerEvent::Close => this.close_worktree_manager(window, cx),
             }
         })
@@ -179,5 +174,58 @@ mod tests {
 
         view.update_in(cx, |app, window, cx| app.run_command("worktree-manager", window, cx));
         assert!(view.read_with(cx, |app, _| app.worktree_manager.is_none()), "toggled closed");
+    }
+
+    #[gpui_kit::test]
+    fn the_panes_behind_the_manager_are_left_alone(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let tabs = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, _| {
+                app.current_tree().map_or(0, |(_, tree)| {
+                    tree.all_panes().iter().map(|pane| pane.tabs.len()).sum::<usize>()
+                })
+            })
+        };
+        let before = tabs(cx);
+        view.update_in(cx, |app, window, cx| app.run_command("worktree-manager", window, cx));
+        assert!(view.read_with(cx, |app, _| app.worktree_manager.is_some()));
+
+        // ⌘W closes the manager, not the tab behind it.
+        view.update_in(cx, |app, window, cx| app.run_command("close-tab", window, cx));
+        assert!(view.read_with(cx, |app, _| app.worktree_manager.is_none()));
+        assert_eq!(tabs(cx), before, "no tab was closed");
+
+        // Going to a worktree, however it is asked for, shows it.
+        view.update_in(cx, |app, window, cx| app.run_command("worktree-manager", window, cx));
+        let path = scratch.worktree.clone();
+        view.update_in(cx, |app, window, cx| app.select_worktree(&path, window, cx));
+        assert!(view.read_with(cx, |app, _| app.worktree_manager.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_worktree_holding_another_is_not_deleted(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let repo = scratch.repo.clone();
+        let outer = repo.with_file_name("outer-wt");
+        git(&repo, &["worktree", "add", "-b", "outer", outer.to_str().unwrap()]);
+        let inner = outer.join(".claude/worktrees/inner");
+        git(&repo, &["worktree", "add", "-b", "inner", inner.to_str().unwrap()]);
+        let repo_id = view.read_with(cx, |app, _| app.repos[0].id.clone());
+        let manager = view.read_with(cx, |app, _| app.manager.clone().unwrap());
+        let worktrees = manager.lock().refresh_worktrees(&repo_id);
+        let target = worktrees.iter().find(|ws| ws.path == outer.to_str().unwrap()).cloned();
+        view.update(cx, |app, _| {
+            app.worktrees.insert(repo_id.clone(), worktrees);
+        });
+
+        view.update_in(cx, |app, window, cx| {
+            app.open_delete_worktree(target.expect("outer is listed"), window, cx)
+        });
+        view.read_with(cx, |app, _| {
+            assert!(app.dialog.is_none(), "nothing is offered to confirm");
+            let notice = app.notice.clone().unwrap_or_default();
+            assert!(notice.contains("inner"), "{notice}");
+        });
+        assert!(inner.exists());
     }
 }

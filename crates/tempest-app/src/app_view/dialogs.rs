@@ -12,7 +12,7 @@ use gpui_kit::{
 use tempest_core::config::{CustomScript, RepoSettings};
 use tempest_core::types::VcsType;
 use tempest_core::vcs::VcsError;
-use tempest_core::worktree::{SourceRepo, Worktree};
+use tempest_core::worktree::{SourceRepo, Worktree, holds};
 
 use super::AppView;
 use crate::theme;
@@ -404,6 +404,25 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Removing a directory removes every worktree inside it, with its
+        // uncommitted work, and leaves its terminals in a folder that is gone.
+        let nested: Vec<String> = self
+            .worktrees
+            .values()
+            .flatten()
+            .filter(|other| holds(&worktree.path, &other.path))
+            .map(|other| other.name.clone())
+            .collect();
+        if !nested.is_empty() {
+            let verb = if deleting { "delete" } else { "archive" };
+            self.notice = Some(format!(
+                "Cannot {verb} {} while it holds other worktrees ({}). Delete those first.",
+                worktree.name,
+                nested.join(", ")
+            ));
+            cx.notify();
+            return;
+        }
         let vcs = self
             .repos
             .iter()
@@ -846,6 +865,30 @@ impl AppView {
         let Some(manager) = self.manager.clone() else {
             return;
         };
+        // Asked first by the dialogs; checked again here for every other way
+        // in (the pull request watch archives on its own). Removing the
+        // directory would remove the worktrees inside it with their work.
+        let nested: Vec<String> = self
+            .worktrees
+            .values()
+            .flatten()
+            .filter(|other| holds(&worktree.path, &other.path))
+            .map(|other| other.name.clone())
+            .collect();
+        if !nested.is_empty() {
+            let error = format!(
+                "Kept {}: it holds other worktrees ({}).",
+                worktree.name,
+                nested.join(", ")
+            );
+            if dialog_id.is_some() {
+                self.fail_dialog(error, cx);
+            } else {
+                self.notice = Some(error);
+                cx.notify();
+            }
+            return;
+        }
         // Its terminals go first, so nothing is running inside the
         // directory while it is removed.
         self.forget_worktree(&worktree.path);
@@ -878,7 +921,10 @@ impl AppView {
                         let next =
                             this.worktrees.values().flatten().next().map(|ws| ws.path.clone());
                         if let Some(next) = next {
+                            // Deleted from the Worktree Manager: it stays open.
+                            let managing = this.worktree_manager.take();
                             this.select_worktree(&next, window, cx);
+                            this.worktree_manager = managing;
                         }
                     }
                     if let Some(error) = archived.branch_delete_error {

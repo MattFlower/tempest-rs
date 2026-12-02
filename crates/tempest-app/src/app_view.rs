@@ -1171,6 +1171,8 @@ impl AppView {
     }
 
     fn select_worktree(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Going to a worktree is going to see it, not the Worktree Manager.
+        self.worktree_manager = None;
         self.ensure_worktree_tree(path, cx);
         self.selected = Some(path.to_owned());
         if let Some(session) = &mut self.session {
@@ -1401,6 +1403,8 @@ impl AppView {
             return;
         }
         let visible: HashSet<&str> = match self.current_tree() {
+            // The Worktree Manager covers the panes: none of them is seen.
+            _ if self.worktree_manager.is_some() => HashSet::new(),
             Some((path, tree)) => {
                 let maximized = self.maximized_panes.get(path).and_then(|id| tree.find_pane(id));
                 let panes = maximized.map(|pane| vec![pane]).unwrap_or_else(|| tree.all_panes());
@@ -1647,6 +1651,11 @@ impl AppView {
         if self.palette.is_some() {
             return;
         }
+        // Nothing behind the Worktree Manager may take the keys.
+        if self.worktree_manager.is_some() {
+            self.focus.focus(window, cx);
+            return;
+        }
         let editor = self
             .current_pane()
             .and_then(|pane| pane.selected_tab())
@@ -1683,6 +1692,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A tab is selected to be seen, not left behind the Worktree Manager.
+        self.worktree_manager = None;
         let Some((path, tree)) = self.current_tree() else {
             return;
         };
@@ -1888,10 +1899,28 @@ impl AppView {
         if self.refused_on_host(command_id, cx) {
             return;
         }
+        if self.worktree_manager.is_some() {
+            match command_id {
+                // ⌘W closes what is in front: the manager, not a tab behind it.
+                "close-tab" => return self.close_worktree_manager(window, cx),
+                // ⌘R measures again.
+                "vcs.refresh" => {
+                    if let Some(view) = self.worktree_manager.clone() {
+                        view.update(cx, |view, cx| view.refresh(cx));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         // What a command shows in the worktree's place would be hidden
         // behind the Worktree Manager.
         let was_managing = !worktree_manager::keeps_worktree_manager(command_id)
             && self.worktree_manager.take().is_some();
+        if was_managing {
+            self.focus_current_tab(window, cx);
+            cx.notify();
+        }
         match command_id {
             "palette.toggle" => self.toggle_palette(window, cx),
             "help.keymap" => self.show_single_tab(PaneTabKind::KeymapHelp, window, cx),
@@ -3246,10 +3275,9 @@ impl AppView {
                 )
             })
             .hover(|style| style.bg(theme::surface0()))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.worktree_manager = None;
-                this.select_worktree(&path, window, cx)
-            }))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.select_worktree(&path, window, cx)),
+            )
             .on_mouse_down(MouseButton::Right, {
                 let worktree = worktree.clone();
                 cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {

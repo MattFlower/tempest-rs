@@ -8,7 +8,7 @@
 //! [`Attention::next_due`] says when to call [`Attention::tick`] next.
 //! Times are milliseconds on any steady clock.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::config::ResolvedNotificationsConfig;
 
@@ -123,6 +123,57 @@ struct Record {
     delivered: Option<String>,
 }
 
+/// A banner already present in the system notification centre at startup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveredBanner {
+    pub identifier: String,
+    pub body: Option<String>,
+}
+
+impl DeliveredBanner {
+    pub fn new(identifier: impl Into<String>, body: Option<String>) -> Self {
+        Self { identifier: identifier.into(), body }
+    }
+}
+
+/// Body text for a permission-prompt notification.
+pub const BODY_NEEDS_INPUT: &str = "Waiting for your input";
+/// Body text for a turn-finished notification.
+pub const BODY_TURN_FINISHED: &str = "Finished its turn";
+/// Maximum OSC 9/99 banners tracked per terminal before evicting the oldest.
+pub const MAX_OSC_DELIVERED_PER_TERMINAL: usize = 64;
+
+/// Bounded, O(1)-membership FIFO queue of OSC 9/99 banner identifiers for one terminal.
+#[derive(Clone, Debug, Default)]
+struct OscDelivered {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl OscDelivered {
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+
+    /// Insert `id` if absent, returning the oldest identifier if capacity was exceeded.
+    fn insert(&mut self, id: String) -> Option<String> {
+        if !self.set.insert(id.clone()) {
+            return None;
+        }
+        self.order.push_back(id);
+        if self.order.len() > MAX_OSC_DELIVERED_PER_TERMINAL {
+            let evicted = self.order.pop_front()?;
+            self.set.remove(&evicted);
+            return Some(evicted);
+        }
+        None
+    }
+
+    fn drain(self) -> impl Iterator<Item = String> {
+        self.order.into_iter()
+    }
+}
+
 /// A permission prompt is announced after this long, in case it is
 /// answered or superseded at once.
 pub const NEEDS_INPUT_DEBOUNCE_MS: u64 = 500;
@@ -139,7 +190,12 @@ pub struct Attention {
     /// Notifications waiting out their debounce: what for, and when due.
     pending: HashMap<String, (Waiting, u64)>,
     /// OSC 9/99 banners currently on screen, by terminal id.
-    osc_delivered: HashMap<String, Vec<String>>,
+    osc_delivered: HashMap<String, OscDelivered>,
+    /// Terminals seen or closed while startup notification reconciliation was
+    /// still in flight, so their pre-restart leftovers are withdrawn even if
+    /// the user has already switched away by the time the query returns.
+    dismissed_before_reconcile: HashSet<String>,
+    startup_reconciled: bool,
     window_focused: bool,
     visible: HashSet<String>,
     last_sound: Option<u64>,
@@ -215,19 +271,25 @@ impl Attention {
 
     fn withdraw_osc(&mut self, terminal_id: &str, effects: &mut Vec<Effect>) {
         if let Some(identifiers) = self.osc_delivered.remove(terminal_id) {
-            for identifier in identifiers {
+            for identifier in identifiers.drain() {
                 effects.push(Effect::Withdraw(identifier));
             }
         }
     }
 
     /// Remember an OSC 9/99 banner posted for `terminal_id` so it is
-    /// withdrawn once the tab is seen or closed.
-    pub fn record_osc_delivered(&mut self, terminal_id: &str, identifier: String) {
-        let delivered = self.osc_delivered.entry(terminal_id.to_owned()).or_default();
-        if !delivered.contains(&identifier) {
-            delivered.push(identifier);
-        }
+    /// withdrawn once the tab is seen or closed. Returns a `Withdraw` effect
+    /// for the oldest banner if the per-terminal cap was exceeded.
+    pub fn record_osc_delivered(
+        &mut self,
+        terminal_id: &str,
+        identifier: String,
+    ) -> Option<Effect> {
+        self.osc_delivered
+            .entry(terminal_id.to_owned())
+            .or_default()
+            .insert(identifier)
+            .map(Effect::Withdraw)
     }
 
     fn badge(&mut self, config: &ResolvedNotificationsConfig, effects: &mut Vec<Effect>) {
@@ -352,6 +414,9 @@ impl Attention {
         terminal_id: &str,
         config: &ResolvedNotificationsConfig,
     ) -> Vec<Effect> {
+        if !self.startup_reconciled {
+            self.dismissed_before_reconcile.insert(terminal_id.to_owned());
+        }
         let mut effects = Vec::new();
         self.pending.remove(terminal_id);
         if let Some(mut record) = self.records.remove(terminal_id) {
@@ -381,6 +446,9 @@ impl Attention {
     }
 
     fn see_terminal(&mut self, terminal_id: &str, now: u64, effects: &mut Vec<Effect>) {
+        if !self.startup_reconciled {
+            self.dismissed_before_reconcile.insert(terminal_id.to_owned());
+        }
         self.pending.remove(terminal_id);
         if let Some(record) = self.records.get_mut(terminal_id) {
             Self::withdraw(record, effects);
@@ -437,21 +505,22 @@ impl Attention {
     /// - Non-terminal banners (such as `tempest-sessions-kept`) are ignored.
     /// - Banners already tracked by this run are left untouched.
     /// - Leftover agent banners are adopted if the agent is alive, still
-    ///   waiting, and not currently being looked at; otherwise withdrawn.
+    ///   waiting, not seen or closed before reconciliation finished, and
+    ///   consistent with the current wait (a matching `NeedsInput` banner also
+    ///   suppresses the startup debounce so it does not re-announce or replay
+    ///   its sound; a stale `NeedsInput` banner for a finished turn is
+    ///   withdrawn).
     /// - Leftover OSC 9/99 banners are adopted if their terminal is alive
-    ///   and not currently being looked at; otherwise withdrawn.
-    pub fn reconcile_delivered<I, S>(
-        &mut self,
-        delivered: I,
-        alive: &HashSet<String>,
-    ) -> Vec<Effect>
+    ///   and has not been seen or closed; otherwise withdrawn.
+    pub fn reconcile_delivered<I>(&mut self, delivered: I, alive: &HashSet<String>) -> Vec<Effect>
     where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
+        I: IntoIterator<Item = DeliveredBanner>,
     {
+        self.startup_reconciled = true;
+        let dismissed = std::mem::take(&mut self.dismissed_before_reconcile);
         let mut effects = Vec::new();
-        for identifier in delivered {
-            let identifier: String = identifier.into();
+        for banner in delivered {
+            let DeliveredBanner { identifier, body } = banner;
             match parse_notification(&identifier) {
                 Some(NotificationKind::Attention(terminal_id)) => {
                     if self
@@ -461,31 +530,47 @@ impl Attention {
                     {
                         continue;
                     }
-                    let looking = self.is_looking_at(terminal_id);
-                    let still_waiting = alive.contains(terminal_id)
-                        && self
-                            .records
-                            .get(terminal_id)
-                            .is_some_and(|record| record.state.is_waiting());
-                    if still_waiting && !looking {
-                        if let Some(record) = self.records.get_mut(terminal_id) {
+                    let unavailable = dismissed.contains(terminal_id)
+                        || self.is_looking_at(terminal_id)
+                        || !alive.contains(terminal_id);
+                    if unavailable {
+                        effects.push(Effect::Withdraw(identifier));
+                        continue;
+                    }
+                    match self.records.get_mut(terminal_id) {
+                        Some(record) if record.state == Activity::NeedsInput => {
+                            if body.as_deref() == Some(BODY_NEEDS_INPUT) {
+                                record.notified = Some(Waiting::NeedsInput);
+                                self.pending.remove(terminal_id);
+                            }
                             record.delivered = Some(identifier);
                         }
-                    } else {
-                        effects.push(Effect::Withdraw(identifier));
+                        Some(record) if record.state == Activity::DoneUnseen => {
+                            if body.as_deref() == Some(BODY_NEEDS_INPUT) {
+                                effects.push(Effect::Withdraw(identifier));
+                            } else {
+                                record.delivered = Some(identifier);
+                            }
+                        }
+                        _ => effects.push(Effect::Withdraw(identifier)),
                     }
                 }
                 Some(NotificationKind::Osc(terminal_id)) => {
                     if self
                         .osc_delivered
                         .get(terminal_id)
-                        .is_some_and(|list| list.contains(&identifier))
+                        .is_some_and(|queue| queue.contains(&identifier))
                     {
                         continue;
                     }
-                    if alive.contains(terminal_id) && !self.is_looking_at(terminal_id) {
+                    if !dismissed.contains(terminal_id)
+                        && alive.contains(terminal_id)
+                        && !self.is_looking_at(terminal_id)
+                    {
                         let terminal_id = terminal_id.to_owned();
-                        self.record_osc_delivered(&terminal_id, identifier);
+                        if let Some(evicted) = self.record_osc_delivered(&terminal_id, identifier) {
+                            effects.push(evicted);
+                        }
                     } else {
                         effects.push(Effect::Withdraw(identifier));
                     }
@@ -561,8 +646,8 @@ impl Attention {
                     record.subject.agent_display()
                 ),
                 body: match kind {
-                    Waiting::NeedsInput => "Waiting for your input",
-                    Waiting::Done => "Finished its turn",
+                    Waiting::NeedsInput => BODY_NEEDS_INPUT,
+                    Waiting::Done => BODY_TURN_FINISHED,
                 }
                 .to_owned(),
                 worktree_path: record.subject.worktree_path.clone(),
@@ -605,14 +690,17 @@ impl Attention {
             return Vec::new();
         }
         let identifier = self.terminal_notification_identifier(terminal_id, now);
-        self.record_osc_delivered(terminal_id, identifier.clone());
-        let mut effects = vec![Effect::Notify(Notification {
+        let mut effects = Vec::new();
+        if let Some(evicted) = self.record_osc_delivered(terminal_id, identifier.clone()) {
+            effects.push(evicted);
+        }
+        effects.push(Effect::Notify(Notification {
             identifier,
             title: if title.is_empty() { "Terminal notification".into() } else { title.to_owned() },
             body: body.unwrap_or_default().to_owned(),
             worktree_path: subject.worktree_path.clone(),
             terminal_id: Some(terminal_id.to_owned()),
-        })];
+        }));
         self.sound(now, config, &mut effects);
         effects
     }
@@ -1115,19 +1203,21 @@ mod tests {
             "bg-shell".to_owned(),
         ]);
 
+        let banner =
+            |id: &str, body: Option<&str>| DeliveredBanner::new(id, body.map(str::to_owned));
         let delivered = [
-            "tempest-sessions-kept",
-            "tempest-earlier-sessions",
-            "tempest-attention-dead-agent",
-            "tempest-attention-working-agent",
-            "tempest-attention-seen-agent",
-            "tempest-attention-waiting-done",
-            "tempest-attention-waiting-prompt",
-            "tempest-osc-dead-shell-100-1",
-            "tempest-osc-seen-shell-100-1",
-            fresh_osc.as_str(),
-            "tempest-osc-bg-shell-200-1",
-            "tempest-osc-bg-shell-200-2",
+            banner("tempest-sessions-kept", None),
+            banner("tempest-earlier-sessions", None),
+            banner("tempest-attention-dead-agent", Some(BODY_TURN_FINISHED)),
+            banner("tempest-attention-working-agent", Some(BODY_TURN_FINISHED)),
+            banner("tempest-attention-seen-agent", Some(BODY_TURN_FINISHED)),
+            banner("tempest-attention-waiting-done", Some(BODY_TURN_FINISHED)),
+            banner("tempest-attention-waiting-prompt", Some(BODY_NEEDS_INPUT)),
+            banner("tempest-osc-dead-shell-100-1", Some("ok")),
+            banner("tempest-osc-seen-shell-100-1", Some("ok")),
+            banner(fresh_osc.as_str(), None),
+            banner("tempest-osc-bg-shell-200-1", Some("ok")),
+            banner("tempest-osc-bg-shell-200-2", Some("ok")),
         ];
 
         let effects = attention.reconcile_delivered(delivered, &alive);
@@ -1140,6 +1230,13 @@ mod tests {
                 Effect::Withdraw("tempest-osc-dead-shell-100-1".into()),
                 Effect::Withdraw("tempest-osc-seen-shell-100-1".into()),
             ]
+        );
+        // Matching NeedsInput banner suppressed the startup debounce so it will
+        // not re-announce or replay sound 500ms after restart.
+        assert_eq!(attention.next_due(), None);
+        assert_eq!(
+            attention.tick(10_000, &ResolvedNotificationsConfig { play_sound: true, ..config() }),
+            []
         );
 
         // Adopted leftover banners stay until their tab is seen or state changes.
@@ -1168,6 +1265,127 @@ mod tests {
 
         // And the fresh OSC banner from this run is still tracked until seen again / forgotten.
         assert_eq!(attention.forget("seen-shell", &config()), [Effect::Withdraw(fresh_osc)]);
+    }
+
+    #[test]
+    fn tabs_seen_or_closed_while_reconcile_is_in_flight_still_withdraw_leftovers() {
+        let mut attention = Attention::new();
+        let shell = Subject { kind: "shell".into(), ..subject() };
+
+        // User focuses `viewed-then-left`, switches away to `other`, and also
+        // closes `closed-in-flight` — all BEFORE startup reconciliation returns.
+        attention.set_visibility(true, ["viewed-then-left".to_owned()], 10, &config());
+        attention.set_visibility(true, ["other".to_owned()], 20, &config());
+        attention.forget("closed-in-flight", &config());
+
+        // After switching away, `viewed-then-left` posts a brand-new OSC banner
+        // in THIS run; reconciliation must keep the fresh one while withdrawing
+        // the old pre-restart banner.
+        let fresh = notification(&attention.terminal_notification(
+            "viewed-then-left",
+            &shell,
+            false,
+            ("Fresh", None),
+            25,
+            &config(),
+        ))
+        .unwrap()
+        .identifier
+        .clone();
+
+        // Suppose herdr-core hasn't processed the close yet, so all three are in `alive`.
+        let alive = HashSet::from([
+            "viewed-then-left".to_owned(),
+            "closed-in-flight".to_owned(),
+            "other".to_owned(),
+        ]);
+        let effects = attention.reconcile_delivered(
+            [
+                DeliveredBanner::new("tempest-osc-viewed-then-left-1-1", None),
+                DeliveredBanner::new(fresh.as_str(), None),
+                DeliveredBanner::new("tempest-osc-closed-in-flight-2-1", None),
+            ],
+            &alive,
+        );
+        assert_eq!(
+            effects,
+            [
+                Effect::Withdraw("tempest-osc-viewed-then-left-1-1".into()),
+                Effect::Withdraw("tempest-osc-closed-in-flight-2-1".into()),
+            ]
+        );
+        // The fresh banner from this run is still tracked and withdraws when seen.
+        assert_eq!(
+            attention.set_visibility(true, ["viewed-then-left".to_owned()], 30, &config()),
+            [Effect::Withdraw(fresh)]
+        );
+    }
+
+    #[test]
+    fn mismatched_leftover_wait_banners_are_replaced_or_withdrawn() {
+        let mut attention = Attention::new();
+        attention.set_visibility(false, [], 0, &config());
+        attention.observe("prompt-now", subject(), Some(NeedsInput), 0, &config());
+        attention.observe("done-now", subject(), Some(DoneUnseen), 0, &config());
+        let alive = HashSet::from(["prompt-now".to_owned(), "done-now".to_owned()]);
+
+        let effects = attention.reconcile_delivered(
+            [
+                // Old "Finished its turn" banner, but now the agent needs input:
+                // keep startup debounce so tick replaces it with "Waiting for your input".
+                DeliveredBanner::new(
+                    "tempest-attention-prompt-now",
+                    Some(BODY_TURN_FINISHED.into()),
+                ),
+                // Old "Waiting for your input" banner, but the turn already finished:
+                // withdraw the stale prompt banner immediately.
+                DeliveredBanner::new("tempest-attention-done-now", Some(BODY_NEEDS_INPUT.into())),
+            ],
+            &alive,
+        );
+        assert_eq!(effects, [Effect::Withdraw("tempest-attention-done-now".into())]);
+        assert_eq!(attention.next_due(), Some(NEEDS_INPUT_DEBOUNCE_MS));
+        let ticked = attention.tick(NEEDS_INPUT_DEBOUNCE_MS, &config());
+        let posted = notification(&ticked).unwrap();
+        assert_eq!(posted.identifier, "tempest-attention-prompt-now");
+        assert_eq!(posted.body, BODY_NEEDS_INPUT);
+    }
+
+    #[test]
+    fn osc_banner_tracking_is_bounded_and_evicts_oldest() {
+        let mut attention = Attention::new();
+        let shell = Subject { kind: "shell".into(), ..subject() };
+        attention.set_visibility(false, ["spam".to_owned()], 0, &config());
+
+        let mut posted: Vec<String> = Vec::new();
+        for i in 0..=MAX_OSC_DELIVERED_PER_TERMINAL {
+            let effects = attention.terminal_notification(
+                "spam",
+                &shell,
+                false,
+                ("Ping", None),
+                i as u64,
+                &config(),
+            );
+            let id = notification(&effects).unwrap().identifier.clone();
+            if i < MAX_OSC_DELIVERED_PER_TERMINAL {
+                assert!(!effects.iter().any(|e| matches!(e, Effect::Withdraw(_))));
+            } else {
+                assert_eq!(effects[0], Effect::Withdraw(posted[0].clone()));
+            }
+            posted.push(id);
+        }
+
+        // Viewing the tab withdraws the remaining capped set, newest MAX entries.
+        let withdrawn: Vec<String> = attention
+            .set_visibility(true, ["spam".to_owned()], 1000, &config())
+            .into_iter()
+            .filter_map(|e| match e {
+                Effect::Withdraw(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(withdrawn, &posted[1..]);
     }
 
     #[test]

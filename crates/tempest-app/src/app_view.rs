@@ -220,7 +220,10 @@ struct Loaded {
     /// Saved terminal contents by the terminal id they were saved under.
     scrollback: HashMap<String, ScrollbackRecord>,
     host: Option<SessionHost>,
-    running: BTreeMap<String, HcTerminal>,
+    /// `Some` when the initial `host.hosted()` listing succeeded, `None` when
+    /// there is no host or that listing failed (so startup banner
+    /// reconciliation waits for `watch_session_host`'s snapshot).
+    running: Option<BTreeMap<String, HcTerminal>>,
     layout: layout::Layout,
     host_folders: tempest_core::hosts::HostFolders,
     /// Sessions an earlier Tempest's daemon still keeps.
@@ -273,7 +276,8 @@ fn load(paths: Paths, live: bool) -> Loaded {
     let core_missing =
         live && host.is_none() && PathResolver::default().resolve("hc", None).is_err();
     // What is still running from last time, by the terminal id its tab uses.
-    let running = host.as_ref().and_then(|host| host.hosted().ok()).unwrap_or_default();
+    // Keep `None` on error so startup knows the listing was not authoritative.
+    let running = host.as_ref().and_then(|host| host.hosted().ok());
     // Programs that ended and whose tabs are gone leave nothing worth keeping.
     if let Some(host) = &host {
         let referenced = session.terminal_ids();
@@ -356,6 +360,13 @@ pub struct AppView {
     tab_errors: HashMap<String, String>,
     /// Decides what to announce about the agents.
     attention: Attention,
+    /// True once `hosted` reflects an authoritative listing (or there is no
+    /// session host), so startup banner reconciliation will not treat a failed
+    /// initial listing as proof that every terminal died.
+    hosted_snapshot_ready: bool,
+    /// Startup banners waiting for an authoritative hosted snapshot before
+    /// reconciliation can run.
+    pending_delivered_reconcile: Option<Vec<tempest_core::attention::DeliveredBanner>>,
     #[cfg(test)]
     performed_effects: Vec<tempest_core::attention::Effect>,
     /// When the attention system is next due a wake-up, if one is set.
@@ -608,6 +619,8 @@ impl AppView {
                 .filter(|hook| hook.is_file()),
             tab_errors: HashMap::new(),
             attention: Attention::new(),
+            hosted_snapshot_ready: false,
+            pending_delivered_reconcile: None,
             #[cfg(test)]
             performed_effects: Vec::new(),
             attention_tick_at: None,
@@ -731,9 +744,24 @@ impl AppView {
         self.apply_layout(layout);
         self.host = host;
         // Known before anything is drawn, so a tab whose terminal is still
-        // running attaches to it rather than preparing to start it.
-        self.apply_hosted_snapshot(running.values().cloned().collect(), cx);
-        self.running = running;
+        // running attaches to it rather than preparing to start it. When the
+        // initial listing failed, keep `hosted_snapshot_ready = false` until
+        // `watch_session_host` delivers a real snapshot.
+        match (&self.host, running) {
+            (None, _) => {
+                self.hosted_snapshot_ready = true;
+                self.running = BTreeMap::new();
+            }
+            (Some(_), Some(running)) => {
+                self.hosted_snapshot_ready = true;
+                self.apply_hosted_snapshot(running.values().cloned().collect(), cx);
+                self.running = running;
+            }
+            (Some(_), None) => {
+                self.hosted_snapshot_ready = false;
+                self.running = BTreeMap::new();
+            }
+        }
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
         // The settings as loaded have the last word on the theme: on a
@@ -816,12 +844,10 @@ impl AppView {
         if self.live {
             // Reconcile any banners macOS Notification Center kept from before
             // a restart: withdraw dead or already-seen ones, and adopt the
-            // rest so viewing their tab withdraws them later.
+            // rest so viewing their tab withdraws them later. Always run even
+            // when empty so `Attention` drops its pre-reconcile tracking.
             cx.spawn(async move |this, cx| {
                 let delivered = crate::native::delivered_notifications().await;
-                if delivered.is_empty() {
-                    return;
-                }
                 let _ = this.update(cx, |this, cx| {
                     this.reconcile_delivered_notifications(delivered, cx);
                 });

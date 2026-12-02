@@ -32,6 +32,11 @@ pub struct SessionSummary {
     pub modified_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_branch: Option<String>,
+    /// The folder the agent ran in, when it is known: what the paths its
+    /// tools were given are relative to. Not part of what is said of a
+    /// session elsewhere.
+    #[serde(skip)]
+    pub cwd: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

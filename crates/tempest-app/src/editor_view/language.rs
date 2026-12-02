@@ -386,7 +386,17 @@ async fn make_workspace_edit(
     });
     let files = (open.len() + written.len(), written.len());
     match done {
-        Ok(Ok(())) => Ok((places, files.0, files.1)),
+        Ok(Ok(())) => {
+            // The server hears of the files changed on disk, which it may
+            // otherwise see only when it next reads them.
+            let paths: Vec<PathBuf> = written.into_iter().map(|change| change.path).collect();
+            let _ = cx.update(|_, cx| {
+                if let Some(sync) = own.upgrade().and_then(|own| own.read(cx).sync.clone()) {
+                    sync.files_changed(&paths);
+                }
+            });
+            Ok((places, files.0, files.1))
+        }
         failed => {
             let why = failed.map_or_else(|_| gone(), |inner| inner.unwrap_err());
             // Any that cannot be put back is said, not passed over.

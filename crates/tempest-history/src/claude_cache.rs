@@ -39,6 +39,9 @@ pub struct CachedSession {
     pub modified_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_branch: Option<String>,
+    /// The folder Claude ran in, from the session's first lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 impl CachedSession {
@@ -49,6 +52,7 @@ impl CachedSession {
             created_at: self.created_at.clone(),
             modified_at: self.modified_at.clone(),
             git_branch: self.git_branch.clone(),
+            cwd: self.cwd.clone(),
         }
     }
 }
@@ -164,6 +168,7 @@ impl MetadataCache {
                             created_at: head.created_at,
                             modified_at: Some(iso8601(mtime)),
                             git_branch: head.git_branch,
+                            cwd: head.cwd,
                         }
                     }
                 };
@@ -208,6 +213,7 @@ struct HeadMetadata {
     first_prompt: Option<String>,
     created_at: Option<String>,
     git_branch: Option<String>,
+    cwd: Option<String>,
 }
 
 /// What the first lines of a session say about it.
@@ -216,7 +222,15 @@ fn head_metadata(path: &Path) -> HeadMetadata {
     let Some(text) = read_head(path, HEAD_BYTES) else {
         return found;
     };
-    for message in text.split('\n').take(HEAD_LINES).filter_map(parse_line) {
+    for line in text.split('\n').take(HEAD_LINES) {
+        if found.cwd.is_none() && line.contains("\"cwd\"") {
+            found.cwd = serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|record| record.get("cwd")?.as_str().map(str::to_owned));
+        }
+        let Some(message) = parse_line(line) else {
+            continue;
+        };
         if found.created_at.is_none() {
             found.created_at = message.timestamp.clone();
         }
@@ -233,7 +247,10 @@ fn head_metadata(path: &Path) -> HeadMetadata {
         {
             found.first_prompt = Some(text.to_owned());
         }
-        if found.first_prompt.is_some() && found.created_at.is_some() && found.git_branch.is_some()
+        if found.first_prompt.is_some()
+            && found.created_at.is_some()
+            && found.git_branch.is_some()
+            && found.cwd.is_some()
         {
             break;
         }

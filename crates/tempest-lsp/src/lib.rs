@@ -12,6 +12,7 @@ pub mod memory;
 pub mod recipes;
 pub mod registry;
 pub mod server;
+pub mod watched;
 
 /// A path as a `file://` URI, with whatever a URI cannot hold as it is
 /// (a space, `#`, `%`, anything not ASCII) percent-encoded.
@@ -26,4 +27,24 @@ pub fn file_uri(path: &str) -> String {
         }
     }
     uri
+}
+
+/// The path a `file://` URI names, if it is one.
+pub fn uri_path(uri: &str) -> Option<String> {
+    let encoded = uri.strip_prefix("file://")?;
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let mut rest = encoded.as_bytes();
+    while let [first, tail @ ..] = rest {
+        if *first == b'%'
+            && let Some(hex) = tail.get(..2).and_then(|hex| std::str::from_utf8(hex).ok())
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            bytes.push(byte);
+            rest = &tail[2..];
+        } else {
+            bytes.push(*first);
+            rest = tail;
+        }
+    }
+    String::from_utf8(bytes).ok()
 }

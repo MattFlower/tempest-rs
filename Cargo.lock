@@ -7488,6 +7488,7 @@ dependencies = [
 name = "tempest-lsp"
 version = "0.29.0"
 dependencies = [
+ "globset",
  "libc",
  "serde_json",
  "tempfile",

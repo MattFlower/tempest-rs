@@ -82,11 +82,70 @@ pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 /// How many files are offered at once.
 const MAX_FILE_MATCHES: usize = 50;
 
+/// One file offered, with the characters of it the query matched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileMatch {
+    pub file: String,
+    pub matched: Vec<usize>,
+}
+
+/// The files that matched a query, best first: what the list shows and
+/// the keys choose from, until the query or the files change.
+pub struct FileMatches {
+    pub query: String,
+    /// The list they were found in, to tell when it has been replaced.
+    files: Arc<Vec<String>>,
+    pub found: Vec<FileMatch>,
+}
+
+/// The files matching a query, best first, as Tempest 2 ranks them. With
+/// no query, the first few. Run off the main thread: the list can be long.
+pub fn match_files(query: &str, files: &[String], recent: bool) -> Vec<FileMatch> {
+    let query = query.trim();
+    if query.is_empty() {
+        let first = files.iter().take(MAX_FILE_MATCHES);
+        return first.map(|file| FileMatch { file: file.clone(), matched: Vec::new() }).collect();
+    }
+    let mut scored: Vec<(i32, &String, Vec<usize>)> = files
+        .iter()
+        .filter_map(|file| {
+            let found = fuzzy_match(query, file)?;
+            Some((found.score, file, found.indices))
+        })
+        .collect();
+    // Recent files stay newest first: that order is their point.
+    if !recent {
+        // Among equals, the shorter path is the likelier target.
+        scored.sort_by_key(|(score, file, _)| (std::cmp::Reverse(*score), file.len()));
+    }
+    scored
+        .into_iter()
+        .take(MAX_FILE_MATCHES)
+        .map(|(_, file, matched)| FileMatch { file: file.clone(), matched })
+        .collect()
+}
+
 pub struct Palette {
     pub input: Entity<InputState>,
     pub selected: usize,
     /// Set when the palette is choosing a file rather than a command.
     pub files: Option<FileList>,
+    /// The files that matched the query last looked for.
+    pub file_matches: Option<FileMatches>,
+    /// The query and list being looked in, and the looking, dropped (and
+    /// so stopped) when another begins.
+    pub matching: Option<(String, Arc<Vec<String>>, gpui_kit::Task<()>)>,
+    /// What to do once the files matching the query as it is are found.
+    pub pending: Option<PaletteAction>,
+}
+
+/// What was asked of a file palette before its matches were found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteAction {
+    /// Open the file selected (Enter).
+    Choose,
+    /// Open it in a pane to one side.
+    Beside { left: bool },
 }
 
 impl Palette {
@@ -101,39 +160,51 @@ impl Palette {
             None => "Type a command…",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        Self { input, selected: 0, files }
+        Self { input, selected: 0, files, file_matches: None, matching: None, pending: None }
     }
 
-    /// Files matching the query, best first. With no query, the first few.
-    pub fn file_matches(&self, cx: &App) -> Vec<String> {
-        let Some(list) = &self.files else {
-            return Vec::new();
-        };
-        let query = self.input.read(cx).value();
-        let query = query.trim();
-        if query.is_empty() {
-            return list.files.iter().take(MAX_FILE_MATCHES).cloned().collect();
+    /// The query as typed, without the spaces around it.
+    pub fn query(&self, cx: &App) -> String {
+        self.input.read(cx).value().trim().to_owned()
+    }
+
+    /// The files matching the query, best first, as last found: those of
+    /// an earlier query while a newer one is still being looked for.
+    pub fn file_matches(&self) -> &[FileMatch] {
+        self.file_matches.as_ref().map_or(&[], |matches| matches.found.as_slice())
+    }
+
+    /// The query and list to look for files in, when what was found is
+    /// not of them: `None` when it is, or the palette is not of files.
+    pub fn file_matches_wanted(&self, cx: &App) -> Option<(String, Arc<Vec<String>>, bool)> {
+        let list = self.files.as_ref()?;
+        let query = self.query(cx);
+        let current = self.file_matches.as_ref().is_some_and(|matches| {
+            matches.query == query && Arc::ptr_eq(&matches.files, &list.files)
+        });
+        (!current).then(|| (query, list.files.clone(), list.recent))
+    }
+
+    /// Keep what was found for a query in a list, if they are still the
+    /// palette's. Returns whether they were.
+    pub fn found_files(
+        &mut self,
+        query: String,
+        files: Arc<Vec<String>>,
+        found: Vec<FileMatch>,
+        cx: &App,
+    ) -> bool {
+        let still = self.query(cx) == query
+            && self.files.as_ref().is_some_and(|list| Arc::ptr_eq(&list.files, &files));
+        if still {
+            self.file_matches = Some(FileMatches { query, files, found });
         }
-        let mut scored: Vec<(i32, &String)> = list
-            .files
-            .iter()
-            .filter_map(|file| Some((fuzzy_match(query, file)?.score, file)))
-            .collect();
-        // Recent files stay newest first: that order is their point.
-        if list.recent {
-            return scored
-                .into_iter()
-                .take(MAX_FILE_MATCHES)
-                .map(|(_, file)| file.clone())
-                .collect();
-        }
-        // Among equals, the shorter path is the likelier target.
-        scored.sort_by_key(|(score, file)| (std::cmp::Reverse(*score), file.len()));
-        scored.into_iter().take(MAX_FILE_MATCHES).map(|(_, file)| file.clone()).collect()
+        still
     }
 
     /// The list of files, for the palette in its file mode.
-    pub fn render_files(&self, matches: &[String], query: &str, pick: Pick) -> impl IntoElement {
+    pub fn render_files(&self, pick: Pick) -> impl IntoElement {
+        let matches = self.file_matches();
         let mut list = div().id("palette-files").max_h(px(360.)).overflow_y_scroll().py_1();
         let scripts = self.files.as_ref().is_some_and(|list| list.scripts.is_some());
         if matches.is_empty() {
@@ -148,7 +219,7 @@ impl Palette {
                 "No matching files"
             }));
         }
-        for (index, file) in matches.iter().enumerate() {
+        for (index, FileMatch { file, matched }) in matches.iter().enumerate() {
             // A script's name may hold a slash; its source does not.
             let split = if scripts { file.split_once('/') } else { file.rsplit_once('/') };
             let (folder, name) = match split {
@@ -156,8 +227,6 @@ impl Palette {
                 None => (String::new(), file.clone()),
             };
             // The characters that matched, in the name and in the folder.
-            let matched =
-                fuzzy_match(query.trim(), file).map(|found| found.indices).unwrap_or_default();
             let name_starts = file.chars().count() - name.chars().count();
             let in_name: Vec<usize> =
                 matched.iter().filter_map(|index| index.checked_sub(name_starts)).collect();
@@ -294,5 +363,43 @@ mod tests {
         // Positions count characters; ranges count bytes.
         assert_eq!(marked_ranges("été.rs", &[1, 2, 5]), [2..5, 7..8]);
         assert!(marked_ranges("abc", &[9]).is_empty());
+    }
+
+    #[test]
+    fn files_are_ranked_by_score_then_length_and_recent_ones_keep_their_order() {
+        let files: Vec<String> =
+            ["src/lib/main.rs", "src/main.rs", "main.rs", "docs/notes.md", "src/mainly.rs"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        let shown = |found: Vec<FileMatch>| -> Vec<String> {
+            found.into_iter().map(|found| found.file).collect()
+        };
+        // What the list showed before matching moved off the main thread.
+        let mut expected: Vec<(i32, &String)> = files
+            .iter()
+            .filter_map(|file| Some((fuzzy_match("main", file)?.score, file)))
+            .collect();
+        expected.sort_by_key(|(score, file)| (std::cmp::Reverse(*score), file.len()));
+        let expected: Vec<String> = expected.into_iter().map(|(_, file)| file.clone()).collect();
+        assert_eq!(shown(match_files(" main ", &files, false)), expected);
+        assert!(!expected.contains(&"docs/notes.md".to_owned()));
+        // Recent files are filtered, not reordered.
+        assert_eq!(
+            shown(match_files("main", &files, true)),
+            ["src/lib/main.rs", "src/main.rs", "main.rs", "src/mainly.rs"]
+        );
+        // The characters matched come with each, for the highlight.
+        let found = match_files("main", &files, false);
+        for found in &found {
+            assert_eq!(
+                Some(&found.matched),
+                fuzzy_match("main", &found.file).map(|f| f.indices).as_ref()
+            );
+        }
+        // No query: the first few, as listed.
+        let many: Vec<String> = (0..80).map(|n| format!("f{n}")).collect();
+        let first = shown(match_files("", &many, false));
+        assert_eq!(first, many[..MAX_FILE_MATCHES]);
     }
 }

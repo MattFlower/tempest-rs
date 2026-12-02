@@ -1000,6 +1000,7 @@ pub(crate) mod tests {
                 SessionContext {
                     id: "s1".into(),
                     session_summary: "First".into(),
+                    cwd: None,
                     messages: vec![
                         message("user", "Fix it", 0),
                         // Says nothing, and changes the file twice.
@@ -1011,6 +1012,7 @@ pub(crate) mod tests {
                 SessionContext {
                     id: "s2".into(),
                     session_summary: "Second".into(),
+                    cwd: None,
                     messages: vec![message("user", "More", 0), message("assistant", "Sure", 1)],
                     file_changes: vec![event("s2", 1, 0)],
                 },

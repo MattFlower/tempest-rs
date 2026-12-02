@@ -127,22 +127,7 @@ pub fn file_uri(path: &str) -> String {
 
 /// The path a `file://` URI names, if it is one.
 pub fn uri_path(uri: &str) -> Option<String> {
-    let encoded = uri.strip_prefix("file://")?;
-    let mut bytes = Vec::with_capacity(encoded.len());
-    let mut rest = encoded.as_bytes();
-    while let [first, tail @ ..] = rest {
-        if *first == b'%'
-            && let Some(hex) = tail.get(..2).and_then(|hex| std::str::from_utf8(hex).ok())
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
-            bytes.push(byte);
-            rest = &tail[2..];
-        } else {
-            bytes.push(*first);
-            rest = tail;
-        }
-    }
-    String::from_utf8(bytes).ok()
+    tempest_lsp::uri_path(uri)
 }
 
 impl DocumentSync {
@@ -319,6 +304,18 @@ impl DocumentSync {
     /// The workspace the file's server works in.
     pub fn workspace_path(&self) -> &str {
         &self.workspace_path
+    }
+
+    /// Files Tempest changed on disk for this document's server (those a
+    /// rename reached that no editor had open): servers are told, since
+    /// they may not be watching for themselves.
+    pub fn files_changed(&self, paths: &[std::path::PathBuf]) {
+        let changes: Vec<_> = paths
+            .iter()
+            .filter_map(|path| path.to_str())
+            .map(|path| (path.to_owned(), tempest_lsp::watched::FileChange::Changed))
+            .collect();
+        self.registry.files_changed(&self.workspace_path, &self.language_id, &changes);
     }
 
     /// Ask the server about a place in the text (a byte of it), on a

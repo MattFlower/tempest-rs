@@ -581,6 +581,34 @@ impl Attention {
         effects
     }
 
+    /// Reconcile banners for process-local terminals (such as Run pane tabs,
+    /// whose UUIDs cannot survive an app restart) without completing the full
+    /// herdr-core startup reconciliation.
+    ///
+    /// Banners already tracked by this run or belonging to a live terminal in
+    /// `alive` are kept; all other OSC banners passed in are withdrawn.
+    pub fn reconcile_ephemeral_osc<I>(&mut self, banners: I, alive: &HashSet<String>) -> Vec<Effect>
+    where
+        I: IntoIterator<Item = DeliveredBanner>,
+    {
+        let mut effects = Vec::new();
+        for DeliveredBanner { identifier, .. } in banners {
+            if let Some(NotificationKind::Osc(terminal_id)) = parse_notification(&identifier) {
+                if self
+                    .osc_delivered
+                    .get(terminal_id)
+                    .is_some_and(|queue| queue.contains(&identifier))
+                {
+                    continue;
+                }
+                if !alive.contains(terminal_id) {
+                    effects.push(Effect::Withdraw(identifier));
+                }
+            }
+        }
+        effects
+    }
+
     /// The settings changed: drop what is now silenced or muted, and
     /// recount the badge.
     pub fn config_changed(&mut self, config: &ResolvedNotificationsConfig) -> Vec<Effect> {

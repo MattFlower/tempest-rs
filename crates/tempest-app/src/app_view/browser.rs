@@ -1631,12 +1631,18 @@ mod tests {
         });
         assert_eq!(tab_kind, PaneTabKind::MarkdownViewer);
 
-        // Point claude_path at a stand-in script that records its arguments and exits.
+        // Point claude_path at a stand-in script that atomically records its arguments and exits.
         let args_file = scratch.config.join("claude-args.txt");
+        let args_tmp = scratch.config.join("claude-args.txt.tmp");
         let fake_claude = scratch.config.join("fake-claude");
         std::fs::write(
             &fake_claude,
-            format!("#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}'\n", args_file.display()),
+            format!(
+                "#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}' && mv '{}' '{}'\n",
+                args_tmp.display(),
+                args_tmp.display(),
+                args_file.display(),
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1655,7 +1661,32 @@ mod tests {
         });
         assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
 
-        eventually(cx, "fake claude recorded its arguments", |_| args_file.is_file());
+        let (claude_tab_id, claude_terminal_id) = view.read_with(cx, |app, _| {
+            let tab = app.current_pane().and_then(|p| p.selected_tab()).unwrap();
+            (tab.id.clone(), tab.terminal_id.clone().expect("claude terminal id"))
+        });
+        eventually(cx, "fake claude recorded its arguments", |cx| {
+            if args_file.is_file() {
+                return true;
+            }
+            view.read_with(cx, |app, cx| {
+                if let Some(error) = app.tab_errors.get(&claude_tab_id) {
+                    panic!("failed to start stand-in claude: {error}");
+                }
+                if let Some(term_view) = app.terminals.get(&claude_terminal_id)
+                    && let Some(exit) = term_view.read(cx).exit_code()
+                    && !args_file.is_file()
+                {
+                    let snapshot = term_view.read(cx).terminal().snapshot();
+                    let text: String =
+                        snapshot.runs.iter().map(|run| run.text.as_str()).collect();
+                    panic!(
+                        "stand-in claude exited ({exit:?}) without publishing args file; terminal output: {text:?}"
+                    );
+                }
+            });
+            false
+        });
         let raw = std::fs::read(&args_file).unwrap();
         let args: Vec<String> = raw
             .split(|&b| b == 0)
@@ -1669,6 +1700,87 @@ mod tests {
                 "Regarding this excerpt from `plan.md` (line 3):\n\n\"\"\"\nStep one.\n\"\"\"\n\n"
             )
         );
+    }
+
+    #[gpui_kit::test]
+    fn markdown_ask_claude_launch_runs_through_login_interactive_shell(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let zdotdir = scratch.config.join("zdotdir");
+        std::fs::create_dir_all(&zdotdir).unwrap();
+        std::fs::write(zdotdir.join(".zprofile"), "export TEMPEST_ZPROFILE_OK=from-zprofile\n")
+            .unwrap();
+        std::fs::write(zdotdir.join(".zshrc"), "export TEMPEST_ZSHRC_OK=from-zshrc\n").unwrap();
+
+        let out_file = scratch.config.join("login-claude-out.txt");
+        let out_tmp = scratch.config.join("login-claude-out.txt.tmp");
+        let fake_claude = scratch.config.join("fake-login-claude");
+        std::fs::write(
+            &fake_claude,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|' \"$TEMPEST_ZPROFILE_OK\" \"$TEMPEST_ZSHRC_OK\" > '{}' && printf '%s\\0' \"$@\" >> '{}' && mv '{}' '{}'\n",
+                out_tmp.display(),
+                out_tmp.display(),
+                out_tmp.display(),
+                out_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        view.update(cx, |app, _| {
+            app.test_zdotdir = Some(zdotdir);
+            app.config.claude_path = Some(fake_claude.to_string_lossy().into_owned());
+        });
+
+        let browser = markdown_tab(&scratch, &view, cx, "guide.md", "# Guide\n\nCheck login.\n");
+        browser.update_in(cx, |b, w, cx| {
+            let ev = md_selected(b, "Check login.", Some(3));
+            b.page_event(ev, w, cx);
+        });
+        browser.update(cx, |b, cx| b.trigger_markdown_ask(true, cx));
+
+        eventually(cx, "claude tab is created", |cx| {
+            view.read_with(cx, |app, _| {
+                app.current_pane()
+                    .and_then(|p| p.selected_tab())
+                    .is_some_and(|t| t.kind == PaneTabKind::Claude && t.resume)
+            })
+        });
+        let (claude_tab_id, claude_terminal_id) = view.read_with(cx, |app, _| {
+            let tab = app.current_pane().and_then(|p| p.selected_tab()).unwrap();
+            (tab.id.clone(), tab.terminal_id.clone().expect("claude terminal id"))
+        });
+        eventually(cx, "real zsh -lic launched stand-in claude", |cx| {
+            if out_file.is_file() {
+                return true;
+            }
+            view.read_with(cx, |app, cx| {
+                if let Some(error) = app.tab_errors.get(&claude_tab_id) {
+                    panic!("failed to start stand-in claude: {error}");
+                }
+                if let Some(term_view) = app.terminals.get(&claude_terminal_id)
+                    && let Some(exit) = term_view.read(cx).exit_code()
+                    && !out_file.is_file()
+                {
+                    let snapshot = term_view.read(cx).terminal().snapshot();
+                    let text: String =
+                        snapshot.runs.iter().map(|run| run.text.as_str()).collect();
+                    panic!(
+                        "stand-in claude exited ({exit:?}) without publishing output; terminal: {text:?}"
+                    );
+                }
+            });
+            false
+        });
+        let raw = std::fs::read(&out_file).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("from-zprofile|from-zshrc|"),
+            "expected real zsh -lic to source .zprofile and .zshrc, got {text:?}"
+        );
+        assert!(text.contains("-c\0"), "expected -c flag in {text:?}");
     }
 
     #[gpui_kit::test]

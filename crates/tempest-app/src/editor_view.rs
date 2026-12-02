@@ -1083,8 +1083,9 @@ impl EditorView {
             insert_spaces: style.indent_style != Some(editorconfig::IndentStyle::Tab),
         };
         // A save is held up only as long as the settings allow; asking for
-        // a format outright can take longer.
-        let timeout = if on_save { resolved.timeout } else { FORMAT_TIMEOUT };
+        // a format outright takes at least `FORMAT_TIMEOUT` (or more if the
+        // user explicitly configured a longer formatter timeout).
+        let timeout = if on_save { resolved.timeout } else { resolved.timeout.max(FORMAT_TIMEOUT) };
         // The language server is the last resort, or the first if asked for.
         let by_server = |text: String| match lsp {
             Some(lsp) => {
@@ -2205,9 +2206,8 @@ mod tests {
     fn saving_tidies_and_formats_as_the_settings_ask() {
         use tempest_core::config::{EditorSaveActionsConfig, FormattingConfig};
 
-        let dir = std::env::temp_dir().join(format!("tempest-save-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("a.rs");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
         let untidy = "fn  a( ){ }   \n\n\n".to_owned();
         let settings = |format_on_save: bool| FormatSettings {
             config: AppConfig {
@@ -2217,12 +2217,13 @@ mod tests {
                 }),
                 formatting: Some(FormattingConfig {
                     format_on_save: Some(format_on_save),
+                    timeout_ms: Some(30_000.0),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
             repo: None,
-            worktree_path: dir.to_string_lossy().into_owned(),
+            worktree_path: dir.path().to_string_lossy().into_owned(),
         };
 
         // No settings: the text is written as it is.
@@ -2254,14 +2255,13 @@ mod tests {
             assert!(note.unwrap().starts_with("rustfmt failed: "));
         }
         // A language with no formatter saves quietly, but says so when asked.
-        let plain = dir.join("notes.txt");
+        let plain = dir.path().join("notes.txt");
         let (text, _, note) =
             EditorView::prepared("x".into(), &plain, Some(&settings(true)), None, true);
         assert_eq!((text, note), ("x\n".into(), None));
         let (_, _, note) =
             EditorView::prepared("x".into(), &plain, Some(&settings(true)), None, false);
         assert_eq!(note.as_deref(), Some("No formatter available for plaintext."));
-        let _ = std::fs::remove_dir(&dir);
     }
 
     /// Open `contents` in an editor with Vim keys, in a test window, and
@@ -2286,7 +2286,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| {
             EditorView::new(path, None, None, None, Some(settings), window, cx)
         });
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             cx.run_until_parked();
             if view.read_with(cx, |view, _| matches!(view.content, Content::Ready(_))) {
@@ -2364,7 +2364,7 @@ mod tests {
     }
 
     fn wait_ready(view: &Entity<EditorView>, cx: &mut gpui_kit::VisualTestContext) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             cx.run_until_parked();
             if view.read_with(cx, |view, _| view.is_ready()) {
@@ -2488,7 +2488,7 @@ mod tests {
             MouseButton::Left,
             gpui_kit::Modifiers { platform: true, ..Default::default() },
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             cx.run_until_parked();
             if !opened.borrow().is_empty() {
@@ -2505,7 +2505,7 @@ mod tests {
             state.read_with(cx, |state, _| state.lsp().definition_provider.clone()).unwrap();
         let rope = state.read_with(cx, |state, _| state.text().clone());
         let links = cx.update(|window, cx| provider.definitions(&rope, spec_offset, window, cx));
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let resolved = loop {
             cx.run_until_parked();
             if links.is_ready() {

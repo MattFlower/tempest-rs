@@ -480,8 +480,15 @@ pub struct AppView {
     session_panel_visible: bool,
     /// Each worktree's Run pane, once it has been used.
     run_panes: HashMap<String, run::RunPane>,
+    /// Bumped whenever a worktree's Run pane is forgotten so in-flight
+    /// `start_script` continuations cannot recreate it after archive/removal.
+    run_generations: HashMap<String, u64>,
     run_counter: u64,
     cancelled_runs: HashSet<String>,
+    /// Test-only: when set, non-live local PTYs run the unchanged production
+    /// `/bin/zsh -l`/`-lic` command with `ZDOTDIR` pointed at this scratch dir.
+    #[cfg(test)]
+    pub(super) test_zdotdir: Option<PathBuf>,
     /// The scripts each worktree offers, for the toolbar's menu, and the
     /// worktrees being searched for theirs.
     scripts: HashMap<String, Arc<Vec<crate::palette::ScriptChoice>>>,
@@ -723,8 +730,11 @@ impl AppView {
             session_panel: None,
             session_panel_visible: false,
             run_panes: HashMap::new(),
+            run_generations: HashMap::new(),
             run_counter: 0,
             cancelled_runs: HashSet::new(),
+            #[cfg(test)]
+            test_zdotdir: None,
             scripts: HashMap::new(),
             scripts_loading: HashSet::new(),
             run_pane_drag: None,
@@ -938,9 +948,7 @@ impl AppView {
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
-                    for (repo_id, worktrees) in changes {
-                        this.worktrees.insert(repo_id, worktrees);
-                    }
+                    this.apply_worktree_changes(changes, cx);
                     this.sidebar_info.extend(infos);
                     cx.notify();
                 });
@@ -1543,6 +1551,34 @@ impl AppView {
         .detach();
     }
 
+    /// Apply refreshed worktree lists and forget Run panes belonging to
+    /// worktrees that disappeared outside Tempest.
+    pub(super) fn apply_worktree_changes(
+        &mut self,
+        changes: Vec<(String, Vec<Worktree>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        for (repo_id, worktrees) in changes {
+            self.worktrees.insert(repo_id, worktrees);
+        }
+        let known: HashSet<String> =
+            self.worktrees.values().flatten().map(|worktree| worktree.path.clone()).collect();
+        let gone: Vec<String> =
+            self.run_panes.keys().filter(|path| !known.contains(*path)).cloned().collect();
+        for path in gone {
+            self.forget_run_pane(&path, cx);
+        }
+    }
+
+    /// Whether a full-window modal (Settings, a dialog, or About) currently
+    /// covers the workspace panes and Run pane.
+    pub(super) fn has_blocking_overlay(&self) -> bool {
+        self.settings_open || self.dialog.is_some() || self.about.is_some()
+    }
+
     /// Hosted terminals that are not on screen need no emulator here: the
     /// core keeps their screens and repaints on attach. Let their views go,
     /// and tell the attention system which terminals are on screen.
@@ -1563,6 +1599,9 @@ impl AppView {
             None => HashSet::new(),
         };
         let mut visible: Vec<String> = visible.into_iter().map(str::to_owned).collect();
+        if let Some(run_terminal) = self.visible_run_terminal() {
+            visible.push(run_terminal.to_owned());
+        }
         if self.host.is_some() {
             self.terminals.retain(|id, _| visible.contains(id));
             if window_active {
@@ -1570,6 +1609,7 @@ impl AppView {
             }
         }
         visible.sort();
+        visible.dedup();
         self.attention_visibility(window_active, &visible, cx);
     }
 
@@ -1703,8 +1743,20 @@ impl AppView {
                 host.open(spec, size)
             }
             None => {
+                #[cfg(test)]
+                let command = if self.live || self.test_zdotdir.is_some() {
+                    launch.command
+                } else {
+                    test_shell_command(launch.command)
+                };
+                #[cfg(not(test))]
+                let command = launch.command;
+                #[cfg(test)]
+                if let Some(zdotdir) = &self.test_zdotdir {
+                    launch.env.insert("ZDOTDIR".to_owned(), zdotdir.to_string_lossy().into_owned());
+                }
                 let options = SpawnOptions {
-                    command: launch.command,
+                    command,
                     env: launch.env.into_iter().collect(),
                     cwd: Some(PathBuf::from(cwd)),
                     restored_scrollback: tab.scrollback_content.clone(),
@@ -4421,6 +4473,22 @@ impl AppView {
     pub(crate) fn is_about_open(&self) -> bool {
         self.about.is_some()
     }
+}
+
+/// Avoid sourcing the user's login/interactive startup files (`~/.zprofile`,
+/// `~/.zshrc`, etc.) when non-live harness tests spawn local shells, scripts,
+/// or stand-in agent binaries. Production runs (and `tempest-core` command
+/// builder tests) still use the real `-l` / `-lic` login shells.
+#[cfg(test)]
+pub(super) fn test_shell_command(mut command: Vec<String>) -> Vec<String> {
+    if command.first().map(String::as_str) == Some("/bin/zsh") {
+        match command.get(1).map(String::as_str) {
+            Some("-lic") => command[1] = "-fc".to_owned(),
+            Some("-l") => command[1] = "-f".to_owned(),
+            _ => {}
+        }
+    }
+    command
 }
 
 #[cfg(test)]

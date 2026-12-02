@@ -3,13 +3,15 @@
 //! with every change marked where it was made; Prev and Next go from
 //! one change to the next. Also which files in a list have any.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, DispatchPhase, ListAlignment, ListOffset, ListState,
+    AnyElement, App, Bounds, Context, DispatchPhase, Entity, ListAlignment, ListOffset, ListState,
     MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, WeakEntity, canvas, div, list,
     px,
 };
@@ -82,9 +84,9 @@ enum Item {
     Message {
         is_user: bool,
         when: String,
-        text: String,
-        /// What is shown until the message is opened, if it is long.
-        folded: Option<String>,
+        text: SharedString,
+        /// Whether the message is long enough to fold until it is asked for.
+        long: bool,
     },
     /// A change to the file, by its place in the timeline.
     Change {
@@ -149,18 +151,9 @@ fn shown_message(text: &str) -> String {
     shown
 }
 
-/// The start of a long message, or `None` if it is short enough to be
-/// shown whole.
-fn folded(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().take(FOLDED_LINES + 1).collect();
-    if lines.len() <= FOLDED_LINES && text.chars().count() <= FOLDED_CHARS {
-        return None;
-    }
-    let start = lines[..lines.len().min(FOLDED_LINES)].join("\n");
-    let mut start: String = start.chars().take(FOLDED_CHARS).collect();
-    start.truncate(start.trim_end().len());
-    start.push('…');
-    Some(start)
+/// Whether a message is long enough to fold until it is asked for.
+fn is_long(text: &str) -> bool {
+    text.lines().nth(FOLDED_LINES).is_some() || text.chars().count() > FOLDED_CHARS
 }
 
 /// Lay the sessions out as one conversation: every message that says
@@ -186,11 +179,12 @@ fn conversation(context: &FileContext, timeline: &Timeline, now: u64) -> Convers
         for (index, message) in session.messages.iter().enumerate() {
             let text = shown_message(&message.text);
             if !text.is_empty() {
+                let long = is_long(&text);
                 laid.items.push(Item::Message {
                     is_user: message.kind == "user",
                     when: ago(message.timestamp.as_deref(), now),
-                    folded: folded(&text),
-                    text,
+                    text: SharedString::from(text),
+                    long,
                 });
             }
             while let Some(event) = events.next_if(|event| event.message_index <= index) {
@@ -232,6 +226,12 @@ fn ratio_at(top: f32, height: f32, y: f32) -> f32 {
     ((top + height - y) / height).clamp(RATIO_RANGE.0, RATIO_RANGE.1)
 }
 
+/// Most cached `TextViewState` rows kept per loaded file so scrolling
+/// never re-parses visible markdown while memory stays bounded.
+const MAX_CACHED_MARKDOWN: usize = 256;
+
+type MarkdownStates = Rc<RefCell<HashMap<usize, Entity<TextViewState>>>>;
+
 /// A view's AI Context: what is loaded for the file it shows, which
 /// change is in front, and which of the files it lists have any.
 pub(crate) struct AiContext {
@@ -240,9 +240,13 @@ pub(crate) struct AiContext {
     index: usize,
     /// The file being asked about, so an answer for another is ignored.
     wanted: Option<String>,
+    /// Monotonic load generation so stale completions never overwrite newer loads.
+    load_request: u64,
     list: ListState,
     /// The long messages that are opened, by their place.
     opened: Rc<HashSet<usize>>,
+    /// Cached markdown states by item index, cleared when `loaded` changes.
+    markdown_states: MarkdownStates,
     /// The listed files (full paths) agents changed, and the list that
     /// was asked about.
     marked: HashSet<String>,
@@ -260,8 +264,10 @@ impl AiContext {
             loaded: None,
             index: 0,
             wanted: None,
+            load_request: 0,
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             opened: Rc::default(),
+            markdown_states: Rc::default(),
             marked: HashSet::new(),
             marks_wanted: None,
             marks_request: 0,
@@ -324,18 +330,37 @@ pub(crate) fn load<V: 'static>(
     worktree: String,
 ) {
     let state = get(view);
-    if state.wanted == file_path {
+    // Always honour an explicit clear, even after `stale()` cleared `wanted`.
+    let Some(file_path) = file_path else {
+        state.load_request += 1;
+        state.wanted = None;
+        if state.loaded.take().is_some() {
+            state.index = 0;
+            state.opened = Rc::default();
+            state.markdown_states.borrow_mut().clear();
+            state.list.reset(0);
+            cx.notify();
+        }
+        return;
+    };
+    if state.wanted.as_deref() == Some(file_path.as_str()) {
         return;
     }
+    state.load_request += 1;
+    let request = state.load_request;
     // The same file asked about again keeps what is shown until the
     // answer comes, so that a refresh does not make the panel blink.
-    let same = state.loaded.as_ref().map(|loaded| &loaded.file_path) == file_path.as_ref();
-    state.wanted = file_path.clone();
+    let same =
+        state.loaded.as_ref().map(|loaded| loaded.file_path.as_str()) == Some(file_path.as_str());
+    state.wanted = Some(file_path.clone());
     if !same {
         state.loaded = None;
         state.index = 0;
+        state.opened = Rc::default();
+        state.markdown_states.borrow_mut().clear();
+        state.list.reset(0);
     }
-    let (Some(history), Some(file_path)) = (state.history.clone(), file_path) else {
+    let Some(history) = state.history.clone() else {
         state.loaded = None;
         return;
     };
@@ -347,7 +372,7 @@ pub(crate) fn load<V: 'static>(
             .await;
         let _ = this.update(cx, |view, cx| {
             let state = get(view);
-            if state.wanted.as_deref() != Some(file_path.as_str()) {
+            if state.load_request != request {
                 return;
             }
             let unchanged = match (&state.loaded, &gathered) {
@@ -367,6 +392,7 @@ pub(crate) fn load<V: 'static>(
                 summaries: gathered.summaries,
             });
             state.opened = Rc::default();
+            state.markdown_states.borrow_mut().clear();
             let (items, changes) = state
                 .loaded
                 .as_ref()
@@ -447,13 +473,16 @@ fn when_label(when: &str) -> Option<gpui_kit::Div> {
 }
 
 /// One row of the conversation, as it is drawn.
+#[allow(clippy::too_many_arguments)]
 fn item_row<V: 'static>(
     item: &Item,
     index: usize,
     current: bool,
     opened: bool,
+    markdown_states: &MarkdownStates,
     view: &WeakEntity<V>,
     get: fn(&mut V) -> &mut AiContext,
+    cx: &mut App,
 ) -> AnyElement {
     match item {
         Item::Session { summary } => div()
@@ -467,11 +496,21 @@ fn item_row<V: 'static>(
             .child(div().flex_none().child("SESSION"))
             .child(div().flex_1().truncate().child(summary.clone()))
             .into_any_element(),
-        Item::Message { is_user, when, text, folded } => {
-            let shown = match folded {
-                Some(start) if !opened => start.clone(),
-                _ => text.clone(),
+        Item::Message { is_user, when, text, long } => {
+            let clamped = *long && !opened;
+            let md_state = {
+                let mut states = markdown_states.borrow_mut();
+                if !states.contains_key(&index) && states.len() >= MAX_CACHED_MARKDOWN {
+                    states.clear();
+                }
+                states
+                    .entry(index)
+                    .or_insert_with(|| cx.new(|cx| TextViewState::markdown(text.as_ref(), cx)))
+                    .clone()
             };
+            let body = TextView::new(&md_state)
+                .selectable(true)
+                .when(clamped, |md| md.max_lines(FOLDED_LINES));
             let view = view.clone();
             div()
                 .pb_1p5()
@@ -493,6 +532,7 @@ fn item_row<V: 'static>(
                 )
                 .child(
                     div()
+                        .debug_selector(move || format!("ai-message-bubble-{index}"))
                         .px_2()
                         .py_1()
                         .rounded_md()
@@ -503,11 +543,12 @@ fn item_row<V: 'static>(
                                 .border_color(theme::teal().opacity(0.3))
                                 .bg(theme::teal().opacity(0.1))
                         })
-                        .child(shown)
-                        .when(folded.is_some(), |bubble| {
+                        .child(body)
+                        .when(*long, |bubble| {
                             bubble.child(
                                 div()
                                     .id(SharedString::from(format!("ai-more-{index}")))
+                                    .debug_selector(move || format!("ai-more-{index}"))
                                     .mt_1()
                                     .cursor_pointer()
                                     .text_size(px(11.))
@@ -635,10 +676,24 @@ pub(crate) fn render<V: 'static>(
         .child(step("ai-prev", "Prev", -1, index > 0))
         .child(step("ai-next", "Next", 1, index + 1 < count));
 
-    let (items, opened, view) = (loaded.items.clone(), state.opened.clone(), cx.weak_entity());
+    let (items, opened, markdown_states, view) = (
+        loaded.items.clone(),
+        state.opened.clone(),
+        state.markdown_states.clone(),
+        cx.weak_entity(),
+    );
     let current = loaded.item_of_change[index];
-    let rows = list(state.list.clone(), move |at, _, _| {
-        item_row(&items[at], at, at == current, opened.contains(&at), &view, get)
+    let rows = list(state.list.clone(), move |at, _, cx| {
+        item_row(
+            &items[at],
+            at,
+            at == current,
+            opened.contains(&at),
+            &markdown_states,
+            &view,
+            get,
+            cx,
+        )
     })
     .size_full();
     Some(
@@ -839,16 +894,11 @@ pub(crate) mod tests {
 
     #[test]
     fn long_messages_are_folded() {
-        assert_eq!(folded("short"), None);
-        assert_eq!(folded("one\ntwo\nthree\nfour"), None);
-        assert_eq!(
-            folded("one\ntwo\nthree\nfour\nfive").as_deref(),
-            Some("one\ntwo\nthree\nfour…")
-        );
-        let long = "é".repeat(FOLDED_CHARS + 1);
-        let start = folded(&long).unwrap();
-        assert_eq!(start.chars().count(), FOLDED_CHARS + 1);
-        assert_eq!(folded(&"é".repeat(FOLDED_CHARS)), None);
+        assert!(!is_long("short"));
+        assert!(!is_long("one\ntwo\nthree\nfour"));
+        assert!(is_long("one\ntwo\nthree\nfour\nfive"));
+        assert!(is_long(&"é".repeat(FOLDED_CHARS + 1)));
+        assert!(!is_long(&"é".repeat(FOLDED_CHARS)));
     }
 
     #[test]
@@ -943,5 +993,66 @@ pub(crate) mod tests {
             panic!("a change");
         };
         assert_eq!(rows.len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn messages_render_as_markdown_and_long_ones_fold(cx: &mut gpui_kit::TestAppContext) {
+        struct PanelHost {
+            ai: AiContext,
+        }
+        impl Render for PanelHost {
+            fn render(
+                &mut self,
+                _: &mut gpui_kit::Window,
+                cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().w(px(600.)).h(px(400.)).children(render(&self.ai, cx, |host| &mut host.ai))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("ws");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let history = history_with_a_session(dir.path(), &worktree, "a.txt", "b.txt");
+        let file = worktree.join("a.txt").to_string_lossy().into_owned();
+        let wt = worktree.to_string_lossy().into_owned();
+
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let mut host = PanelHost { ai: AiContext::new(Some(history)) };
+            load(&mut host, cx, |host| &mut host.ai, Some(file), wt);
+            host
+        });
+        cx.run_until_parked();
+
+        // The first message in history_with_a_session is long (> FOLDED_CHARS);
+        // bring it into view, measure its folded height, then click Show more
+        // and verify the bubble grows.
+        host.update(cx, |host, cx| {
+            host.ai.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        host.read_with(cx, |host, _| {
+            let loaded = host.ai.loaded.as_ref().expect("context loaded");
+            assert!(matches!(loaded.items[0], Item::Message { long: true, .. }));
+            assert!(!host.ai.opened.contains(&0));
+        });
+        let folded_h = cx.debug_bounds("ai-message-bubble-0").expect("bubble drawn").size.height;
+        let more_btn = cx.debug_bounds("ai-more-0").expect("Show more drawn").center();
+        cx.simulate_click(more_btn, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(host.read_with(cx, |host, _| host.ai.opened.contains(&0)));
+        let expanded_h = cx.debug_bounds("ai-message-bubble-0").expect("bubble drawn").size.height;
+        assert!(expanded_h > folded_h, "expanding must grow bubble: {expanded_h:?} > {folded_h:?}");
+
+        // Calling stale() followed by load(None) must clear the panel rather
+        // than short-circuiting on wanted == None.
+        host.update(cx, |host, cx| {
+            host.ai.stale();
+            load(host, cx, |host| &mut host.ai, None, worktree.to_string_lossy().into_owned());
+        });
+        cx.run_until_parked();
+        assert!(host.read_with(cx, |host, _| host.ai.loaded.is_none()));
     }
 }

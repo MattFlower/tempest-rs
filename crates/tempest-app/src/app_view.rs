@@ -427,6 +427,10 @@ pub struct AppView {
     lsp_states: BTreeMap<String, tempest_lsp::registry::ServerState>,
     /// The built-in editors of open editor tabs, by tab id.
     editors: HashMap<String, Entity<EditorView>>,
+    /// Saved cursor, selection and scroll state per file path, kept in `layout.json`.
+    editor_view_states: BTreeMap<String, layout::EditorViewState>,
+    /// Most-recently-used order for `editor_view_states` (oldest first), used for eviction.
+    editor_view_order: Vec<String>,
     /// Each worktree's files as last listed, for "Go to File".
     file_lists: HashMap<String, Arc<Vec<String>>>,
     /// A quit is being confirmed, so a second request changes nothing.
@@ -477,9 +481,14 @@ pub struct AppView {
     sidebar_width: f32,
     session_panel_width: f32,
     edge_drag: Option<(Edge, Pixels)>,
-    /// The layout as last written to disk.
+    /// The layout as last committed to disk.
     saved_layout: layout::Layout,
     layout_save_scheduled: bool,
+    /// Monotonic counter and commit tracker so an older in-flight debounced
+    /// layout write can never overwrite a newer write (such as on quit).
+    layout_snapshot: u64,
+    layout_written: Arc<parking_lot::Mutex<u64>>,
+    layout_unwritten: Option<(u64, layout::Layout, Arc<Vec<u8>>)>,
     /// What agents about to be started are to be told first, by terminal.
     first_prompts: HashMap<String, String>,
     /// Each repository's settings, as last read or saved.
@@ -679,6 +688,8 @@ impl AppView {
             lsp: None,
             lsp_states: BTreeMap::new(),
             editors: HashMap::new(),
+            editor_view_states: BTreeMap::new(),
+            editor_view_order: Vec::new(),
             file_lists: HashMap::new(),
             quitting: false,
             installed_apps: Vec::new(),
@@ -707,6 +718,9 @@ impl AppView {
             edge_drag: None,
             saved_layout: layout::Layout::default(),
             layout_save_scheduled: false,
+            layout_snapshot: 0,
+            layout_written: Arc::new(parking_lot::Mutex::new(0)),
+            layout_unwritten: None,
             repo_settings: HashMap::new(),
             saving_config: false,
             config_changed_while_saving: false,
@@ -949,6 +963,7 @@ impl AppView {
                 }),
             };
             let scrollback = this.scrollback_job(cx);
+            let layout_save = this.layout_for_quit(cx);
             // With "keep", hosted terminals simply run on in herdr-core.
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
             // An update agreed to is put in place once this process has
@@ -970,6 +985,9 @@ impl AppView {
                 // at once and whatever else is slow.
                 let servers = lsp.map(|_| std::thread::spawn(tempest_lsp::server::kill_all));
                 if let Some(write) = session {
+                    let _ = write();
+                }
+                if let Some(write) = layout_save {
                     let _ = write();
                 }
                 if let Some(job) = scrollback {
@@ -1291,6 +1309,7 @@ impl AppView {
             session.set_selected_worktree_path(path);
         }
         self.schedule_save(cx);
+        self.save_layout(cx);
         // The file tree follows the worktree. A folder on a host has no
         // files here to show or to search.
         if tempest_core::hosts::is_host_path(path) {
@@ -1819,6 +1838,7 @@ impl AppView {
             ..pane.clone()
         });
         self.focused_panes.insert(path, pane_id.to_owned());
+        self.save_layout(cx);
         self.set_tree(tree, window, cx);
     }
 
@@ -1840,6 +1860,7 @@ impl AppView {
             pane
         });
         self.focused_panes.insert(path, pane_id.to_owned());
+        self.save_layout(cx);
         self.set_tree(tree, window, cx);
     }
 
@@ -2855,7 +2876,16 @@ impl AppView {
             .filter(|tab| self.is_builtin_editor(tab))
             .map(|tab| tab.id.clone())
             .collect();
-        self.editors.retain(|tab_id, _| open.contains(tab_id));
+        let closing: Vec<String> =
+            self.editors.keys().filter(|tab_id| !open.contains(*tab_id)).cloned().collect();
+        if !closing.is_empty() {
+            for tab_id in &closing {
+                self.record_editor_tab_view_state(tab_id, cx);
+            }
+            self.editors.retain(|tab_id, _| open.contains(tab_id));
+            // Any remaining active editor on the same path keeps precedence.
+            self.save_layout(cx);
+        }
         let visible: Vec<PaneTab> = match self.current_tree() {
             Some((_, tree)) => tree
                 .all_panes()
@@ -2870,7 +2900,19 @@ impl AppView {
             let Some(path) = tab.editor_file_path.clone() else {
                 continue;
             };
-            let line = tab.editor_line_number;
+            let saved_view_state = self.editor_view_states.get(&path).cloned();
+            let (line, view_state) = if tab.restored_from_session {
+                // Restored tabs prefer their persisted view state, falling back
+                // to `editor_line_number` (e.g. from tempest2) when none is saved.
+                match saved_view_state {
+                    Some(saved) => (None, Some(saved)),
+                    None => (tab.editor_line_number, None),
+                }
+            } else if tab.editor_line_number.is_some_and(|l| l > 0) {
+                (tab.editor_line_number, None)
+            } else {
+                (None, saved_view_state)
+            };
             let lsp = self.lsp_context();
             let format = self.format_settings();
             let session_baseline = tab.session_changes.as_ref().and_then(|sc| {
@@ -2896,6 +2938,7 @@ impl AppView {
                 EditorView::open(
                     PathBuf::from(path),
                     line,
+                    view_state,
                     lsp,
                     format,
                     session_baseline,
@@ -2903,19 +2946,39 @@ impl AppView {
                     cx,
                 )
             });
-            cx.subscribe_in(&editor, window, |this, _, event: &EditorViewEvent, window, cx| {
-                match event {
-                    // The tab's label shows whether there are unsaved changes.
-                    EditorViewEvent::DirtyChanged => cx.notify(),
-                    EditorViewEvent::OpenFile { path, line } => this.open_file(
-                        &path.clone(),
-                        Some(*line),
-                        Some(EditorType::BuiltIn),
-                        window,
-                        cx,
-                    ),
-                }
-            })
+            let tab_id = tab.id.clone();
+            cx.subscribe_in(
+                &editor,
+                window,
+                move |this, _, event: &EditorViewEvent, window, cx| {
+                    match event {
+                        // The tab's label shows whether there are unsaved changes.
+                        EditorViewEvent::DirtyChanged => cx.notify(),
+                        EditorViewEvent::ViewStateChanged => {
+                            this.record_editor_tab_view_state(&tab_id, cx);
+                            this.schedule_layout_write(cx);
+                        }
+                        EditorViewEvent::OpenFile { path, line } => {
+                            // Guard against delayed async import/LSP results arriving
+                            // after the user switched tabs or worktrees.
+                            let still_visible = this.current_tree().is_some_and(|(_, tree)| {
+                                tree.all_panes()
+                                    .into_iter()
+                                    .any(|pane| pane.selected_tab().is_some_and(|t| t.id == tab_id))
+                            });
+                            if still_visible {
+                                this.open_file(
+                                    &path.clone(),
+                                    *line,
+                                    Some(EditorType::BuiltIn),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                },
+            )
             .detach();
             self.editors.insert(tab.id, editor);
             self.refocus = true;

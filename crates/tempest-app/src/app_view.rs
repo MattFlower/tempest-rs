@@ -439,6 +439,9 @@ pub struct AppView {
     jj_views: HashMap<String, Entity<crate::jj_view::JjView>>,
     /// Every agent's past sessions, for AI Context and the history viewer.
     history: crate::ai_context_view::History,
+    /// Shared session-insights transcript cache, used by the Session panel and
+    /// editor tabs showing a session's change markers.
+    insights_service: Arc<parking_lot::Mutex<tempest_history::insights::service::Service>>,
     /// Pages agents asked to have shown, waiting for the next paint: the
     /// worktree, the terminal that asked, and the address.
     pages_to_show: Vec<(String, String, String)>,
@@ -595,6 +598,13 @@ impl AppView {
         });
         let load_paths = paths.clone();
         let history = crate::ai_context_view::open_history(&paths);
+        let home = tempest_core::config::home_dir();
+        let insights_service =
+            Arc::new(parking_lot::Mutex::new(tempest_history::insights::service::Service::new(
+                home.join(".claude"),
+                home.join(".codex"),
+                home.join(".gemini/antigravity-cli/brain"),
+            )));
 
         let load_task = cx.spawn_in(window, async move |this, cx| {
             let loaded =
@@ -672,6 +682,7 @@ impl AppView {
             git_views: HashMap::new(),
             jj_views: HashMap::new(),
             history,
+            insights_service,
             pages_to_show: Vec::new(),
             browsers: HashMap::new(),
             history_view: None,
@@ -2523,6 +2534,104 @@ impl AppView {
         self.add_tab(&pane_id, tab, window, cx);
     }
 
+    /// Open a file a coding-agent session changed, always in the built-in editor
+    /// with that session's baseline marked. Reuses an editor tab already showing
+    /// this file's session changes (matching tempest2's `openChangedFile`).
+    pub(crate) fn open_changed_file(
+        &mut self,
+        path: &str,
+        request: tempest_history::insights::service::Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use tempest_core::pane::SessionChangesRef;
+        use tempest_history::insights::service::AgentKind;
+
+        let Some(agent_kind) = request.agent_kind else {
+            return self.open_file(path, None, Some(EditorType::BuiltIn), window, cx);
+        };
+        let tab_kind = match agent_kind {
+            AgentKind::Claude => PaneTabKind::Claude,
+            AgentKind::Codex => PaneTabKind::Codex,
+            AgentKind::Pi => PaneTabKind::Pi,
+            AgentKind::Antigravity => PaneTabKind::Antigravity,
+        };
+        let session_changes = SessionChangesRef {
+            agent_kind: tab_kind,
+            session_id: request.session_id.clone(),
+            worktree_path: request.workspace_path.clone(),
+        };
+
+        self.set_code_review_open(false, window, cx);
+        self.worktree_manager = None;
+        if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
+            session.record_recent_file(&worktree, path);
+            self.schedule_save(cx);
+        }
+        let Some((worktree_path, tree)) = self.current_tree() else {
+            return;
+        };
+        let worktree_path = worktree_path.to_owned();
+        // Reuse an existing built-in editor tab for this file (preferring one
+        // already marking session changes) so we never have two independent
+        // editors/save-locks/LSP writers for the same path.
+        let existing = tree
+            .all_panes()
+            .into_iter()
+            .find_map(|pane| {
+                let tab = pane.tabs.iter().find(|tab| {
+                    tab.kind == PaneTabKind::Editor
+                        && self.is_builtin_editor(tab)
+                        && tab.editor_file_path.as_deref() == Some(path)
+                        && tab.session_changes.is_some()
+                })?;
+                Some((pane.id.clone(), tab.id.clone()))
+            })
+            .or_else(|| {
+                tree.all_panes().into_iter().find_map(|pane| {
+                    let tab = pane.tabs.iter().find(|tab| {
+                        tab.kind == PaneTabKind::Editor
+                            && self.is_builtin_editor(tab)
+                            && tab.editor_file_path.as_deref() == Some(path)
+                    })?;
+                    Some((pane.id.clone(), tab.id.clone()))
+                })
+            });
+        if let Some((pane_id, tab_id)) = existing {
+            if let Some(tree) = self.trees.get(&worktree_path).cloned() {
+                let updated_ref = session_changes.clone();
+                let target_tab_id = tab_id.clone();
+                let next = tree.updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    if let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == target_tab_id) {
+                        tab.session_changes = Some(updated_ref.clone());
+                    }
+                    pane
+                });
+                self.trees.insert(worktree_path, next);
+            }
+            self.select_tab(&pane_id, &tab_id, window, cx);
+            if let Some(editor) = self.editors.get(&tab_id).cloned() {
+                let baseline = crate::editor_view::SessionBaselineContext {
+                    request,
+                    history: self.history.clone(),
+                    service: self.insights_service.clone(),
+                };
+                editor.update(cx, |editor, cx| editor.set_session_baseline(baseline, cx));
+            }
+            return;
+        }
+        let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
+            return;
+        };
+        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+        let mut tab = PaneTab::new(PaneTabKind::Editor, name);
+        tab.editor_file_path = Some(path.to_owned());
+        tab.editor_type = Some(EditorType::BuiltIn);
+        tab.session_changes = Some(session_changes);
+        self.add_tab(&pane_id, tab, window, cx);
+    }
+
     /// The keymap reference: every command and the keys that run it, with
     /// the user's own bindings applied.
     fn render_keymap_help(&self) -> AnyElement {
@@ -2758,8 +2867,36 @@ impl AppView {
             let line = tab.editor_line_number;
             let lsp = self.lsp_context();
             let format = self.format_settings();
-            let editor =
-                cx.new(|cx| EditorView::new(PathBuf::from(path), line, lsp, format, window, cx));
+            let session_baseline = tab.session_changes.as_ref().and_then(|sc| {
+                use tempest_history::insights::service::{AgentKind, Request};
+                let agent_kind = match sc.agent_kind {
+                    PaneTabKind::Claude => AgentKind::Claude,
+                    PaneTabKind::Codex => AgentKind::Codex,
+                    PaneTabKind::Pi => AgentKind::Pi,
+                    PaneTabKind::Antigravity => AgentKind::Antigravity,
+                    _ => return None,
+                };
+                Some(crate::editor_view::SessionBaselineContext {
+                    request: Request {
+                        workspace_path: sc.worktree_path.clone(),
+                        agent_kind: Some(agent_kind),
+                        session_id: sc.session_id.clone(),
+                    },
+                    history: self.history.clone(),
+                    service: self.insights_service.clone(),
+                })
+            });
+            let editor = cx.new(|cx| {
+                EditorView::open(
+                    PathBuf::from(path),
+                    line,
+                    lsp,
+                    format,
+                    session_baseline,
+                    window,
+                    cx,
+                )
+            });
             cx.subscribe_in(&editor, window, |this, _, event: &EditorViewEvent, window, cx| {
                 match event {
                     // The tab's label shows whether there are unsaved changes.

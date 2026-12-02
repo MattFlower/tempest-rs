@@ -9,7 +9,7 @@ use tempest_history::ProviderId;
 use super::AppView;
 use crate::history_view::{HistoryView, HistoryViewEvent};
 use crate::session_panel::{SessionPanel, SessionPanelEvent, Target};
-use tempest_history::insights::service::{AgentKind, Request, Service};
+use tempest_history::insights::service::{AgentKind, Request};
 
 impl AppView {
     /// Show the worktree's tab of this kind, opening one if there is none.
@@ -169,19 +169,16 @@ impl AppView {
         let panel = match &self.session_panel {
             Some(panel) => panel.clone(),
             None => {
-                let home = tempest_core::config::home_dir();
-                let service = Service::new(
-                    home.join(".claude"),
-                    home.join(".codex"),
-                    home.join(".gemini/antigravity-cli/brain"),
-                );
                 let history = self.history.clone();
-                let service = std::sync::Arc::new(parking_lot::Mutex::new(service));
+                let service = self.insights_service.clone();
                 let panel = cx.new(|cx| SessionPanel::new(history, service, cx));
                 cx.subscribe_in(
                     &panel,
                     window,
                     |this, _, event: &SessionPanelEvent, window, cx| match event {
+                        SessionPanelEvent::OpenChangedFile { path, request } => {
+                            this.open_changed_file(&path.clone(), request.clone(), window, cx)
+                        }
                         SessionPanelEvent::OpenUrl(url) => {
                             this.open_in_browser_tab(&url.clone(), window, cx)
                         }
@@ -212,5 +209,214 @@ impl AppView {
             }
         };
         panel.update(cx, |panel, cx| panel.set_target(target, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_view::test_support::{app_on_repo, eventually};
+    use gpui_kit::TestAppContext;
+    use serde_json::json;
+    use tempest_core::agents::claude_project_dir_name;
+    use tempest_core::line_changes::BaselineSource;
+    use tempest_core::pane::EditorType;
+    use tempest_history::insights::service::Service;
+
+    #[gpui_kit::test]
+    fn opening_a_changed_file_uses_builtin_editor_marks_session_changes_and_reuses_tab(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let session_id = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb";
+        // Use a .md file AND set default editor to neovim to verify session-changed
+        // files always open in the built-in editor (never viewer or terminal editor).
+        let md_path = scratch.repo.join("README.md");
+        std::fs::write(&md_path, "# Title\nupdated line\n").unwrap();
+
+        let claude = scratch._dir.path().join("claude");
+        let backup_dir = claude.join("file-history").join(session_id);
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(backup_dir.join("readme@v1"), "# Title\noriginal line\n").unwrap();
+        let project_dir = claude.join("projects").join(claude_project_dir_name(&scratch.worktree));
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let snapshot = json!({
+            "type": "file-history-snapshot",
+            "snapshot": {
+                "trackedFileBackups": {
+                    "README.md": {
+                        "version": 1,
+                        "backupFileName": "readme@v1",
+                        "realParentDir": scratch.worktree,
+                    }
+                }
+            }
+        });
+        std::fs::write(project_dir.join(format!("{session_id}.jsonl")), format!("{snapshot}\n"))
+            .unwrap();
+
+        let scratch_service = Service::new(
+            claude,
+            scratch._dir.path().join("codex"),
+            scratch._dir.path().join("brain"),
+        );
+        view.update(cx, |app, _| {
+            app.config.editor = Some("nvim".to_owned());
+            app.insights_service = std::sync::Arc::new(parking_lot::Mutex::new(scratch_service));
+        });
+
+        let request = Request {
+            workspace_path: scratch.worktree.clone(),
+            agent_kind: Some(AgentKind::Claude),
+            session_id: Some(session_id.to_owned()),
+        };
+        let path_str = md_path.to_string_lossy().into_owned();
+        view.update_in(cx, |app, window, cx| {
+            app.open_changed_file(&path_str, request.clone(), window, cx);
+        });
+        cx.run_until_parked();
+
+        // Tab was opened as a built-in editor with session_changes attached.
+        let tab_id = view.read_with(cx, |app, _| {
+            let (_, tree) = app.current_tree().unwrap();
+            let tabs: Vec<_> = tree
+                .all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .filter(|t| t.editor_file_path.as_deref() == Some(path_str.as_str()))
+                .collect();
+            assert_eq!(tabs.len(), 1);
+            assert_eq!(tabs[0].editor_type, Some(EditorType::BuiltIn));
+            assert!(tabs[0].session_changes.is_some());
+            tabs[0].id.clone()
+        });
+
+        eventually(cx, "editor computes session-start baseline", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.editors.get(&tab_id).is_some_and(|ed| {
+                    let ed = ed.read(cx);
+                    ed.baseline_source() == Some(BaselineSource::SessionStart)
+                        && ed.change_summary() == (1, 1)
+                })
+            })
+        });
+
+        // Opening the same changed file again reuses the existing session-changes tab.
+        view.update_in(cx, |app, window, cx| {
+            app.open_changed_file(&path_str, request, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            let (_, tree) = app.current_tree().unwrap();
+            let count = tree
+                .all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .filter(|t| t.editor_file_path.as_deref() == Some(path_str.as_str()))
+                .count();
+            assert_eq!(count, 1, "existing session-changes tab is reused");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_session_file_reuses_an_already_open_ordinary_builtin_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let session_id = "bbbbbbbb-1111-2222-3333-cccccccccccc";
+        let notes = scratch.repo.join("notes.txt");
+        let path_str = notes.to_string_lossy().into_owned();
+
+        let claude = scratch._dir.path().join("claude");
+        let backup_dir = claude.join("file-history").join(session_id);
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(backup_dir.join("notes@v1"), "one\ntwo\n").unwrap();
+        let project_dir = claude.join("projects").join(claude_project_dir_name(&scratch.worktree));
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let snapshot = json!({
+            "type": "file-history-snapshot",
+            "snapshot": {
+                "trackedFileBackups": {
+                    "notes.txt": {
+                        "version": 1,
+                        "backupFileName": "notes@v1",
+                        "realParentDir": scratch.worktree,
+                    }
+                }
+            }
+        });
+        std::fs::write(project_dir.join(format!("{session_id}.jsonl")), format!("{snapshot}\n"))
+            .unwrap();
+
+        let scratch_service = Service::new(
+            claude,
+            scratch._dir.path().join("codex"),
+            scratch._dir.path().join("brain"),
+        );
+        view.update(cx, |app, _| {
+            app.insights_service = std::sync::Arc::new(parking_lot::Mutex::new(scratch_service));
+        });
+
+        // First open the file as an ordinary built-in editor tab and wait for it to load.
+        view.update_in(cx, |app, window, cx| {
+            app.open_file(&path_str, None, Some(EditorType::BuiltIn), window, cx);
+        });
+        let tab_id = view.read_with(cx, |app, _| {
+            let (_, tree) = app.current_tree().unwrap();
+            tree.all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .find(|t| t.editor_file_path.as_deref() == Some(path_str.as_str()))
+                .unwrap()
+                .id
+                .clone()
+        });
+        eventually(cx, "ordinary editor loaded", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.editors.get(&tab_id).is_some_and(|ed| !ed.read(cx).text(cx).is_empty())
+            })
+        });
+
+        // Make an unsaved edit in that ordinary buffer.
+        let editor = view.read_with(cx, |app, _| app.editors.get(&tab_id).unwrap().clone());
+        editor.update_in(cx, |ed, window, cx| ed.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("unsaved ");
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |ed, _| ed.is_dirty()));
+        let edited_text = editor.read_with(cx, |ed, cx| ed.text(cx));
+
+        // Now open the same file from the Session panel: must reuse the same tab and buffer!
+        let request = Request {
+            workspace_path: scratch.worktree.clone(),
+            agent_kind: Some(AgentKind::Claude),
+            session_id: Some(session_id.to_owned()),
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.open_changed_file(&path_str, request, window, cx);
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |app, _| {
+            let (_, tree) = app.current_tree().unwrap();
+            let tabs: Vec<_> = tree
+                .all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .filter(|t| t.editor_file_path.as_deref() == Some(path_str.as_str()))
+                .collect();
+            assert_eq!(tabs.len(), 1, "must not open a second editor for the same file");
+            assert_eq!(tabs[0].id, tab_id);
+            assert!(tabs[0].session_changes.is_some());
+        });
+
+        eventually(cx, "reused editor switched to session-start baseline", |cx| {
+            editor.read_with(cx, |ed, cx| {
+                ed.baseline_source() == Some(BaselineSource::SessionStart)
+                    && ed.text(cx) == edited_text
+                    && ed.is_dirty()
+                    && ed.change_summary() == (1, 1)
+            })
+        });
     }
 }

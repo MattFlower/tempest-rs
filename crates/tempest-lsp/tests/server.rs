@@ -21,7 +21,7 @@ impl Events for Recorder {
     fn status(&self, status: Status, error: Option<String>) {
         self.0.lock().unwrap().statuses.push((status, error));
     }
-    fn diagnostics(&self, uri: String, diagnostics: Value) {
+    fn diagnostics(&self, uri: String, _version: Option<i64>, diagnostics: Value) {
         self.0.lock().unwrap().diagnostics.push((uri, diagnostics));
     }
     fn log(&self, line: &str) {

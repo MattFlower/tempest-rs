@@ -399,6 +399,30 @@ async fn make_workspace_edit(
     }
 }
 
+/// Parse and validate `TEMPEST_EDITOR_SHOW` (`<mode>[@<col>][+<secs>]`).
+/// Rejects unknown modes or malformed column/delay suffixes so a typo never
+/// moves the cursor or applies an unintended edit.
+fn parse_editor_show(raw: &str) -> Option<(&'static str, Option<u32>, u64)> {
+    let (rest, wait) = match raw.split_once('+') {
+        Some((rest, wait)) => (rest, wait.parse::<u64>().ok()?),
+        None => (raw, 0),
+    };
+    let (mode, column) = match rest.split_once('@') {
+        Some((mode, col)) => (mode, Some(col.parse::<u32>().ok()?)),
+        None => (rest, None),
+    };
+    let what = match mode {
+        "references" => "references",
+        "rename" => "rename",
+        "symbols" => "symbols",
+        "signature" => "signature",
+        "code-actions" => "code-actions",
+        "code-action-apply" => "code-action-apply",
+        _ => return None,
+    };
+    Some((what, column, wait))
+}
+
 impl EditorView {
     /// Say something that is not a failure, under the text.
     fn say(&mut self, said: impl Into<String>, cx: &mut Context<Self>) {
@@ -463,7 +487,7 @@ impl EditorView {
     }
 
     /// A development aid, for smoke runs, which cannot press keys: with
-    /// `TEMPEST_EDITOR_SHOW=references|rename|symbols|signature|code-actions`,
+    /// `TEMPEST_EDITOR_SHOW=references|rename|symbols|signature|code-actions|code-action-apply`,
     /// do that once the file's server is ready. `@7` after the word puts the
     /// cursor at that column of its line first; `+5` waits that many
     /// seconds more, for a server that is slow to read its project.
@@ -471,14 +495,16 @@ impl EditorView {
         let Ok(wanted) = std::env::var("TEMPEST_EDITOR_SHOW") else {
             return;
         };
-        let (wanted, wait) = match wanted.split_once('+') {
-            Some((wanted, wait)) => (wanted.to_owned(), wait.parse().unwrap_or(0)),
-            None => (wanted, 0),
+        let Some((what, column, wait)) = parse_editor_show(&wanted) else {
+            return;
         };
-        let (what, column) = match wanted.split_once('@') {
-            Some((what, column)) => (what.to_owned(), column.parse::<u32>().ok()),
-            None => (wanted, None),
-        };
+        if what == "code-action-apply" {
+            static APPLIED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if APPLIED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+        }
         cx.spawn_in(window, async move |this, cx| {
             for _ in 0..240 {
                 let ready = this
@@ -500,7 +526,7 @@ impl EditorView {
                         state.set_cursor_position(position, window, cx);
                     });
                 }
-                match what.as_str() {
+                match what {
                     "references" => this.find_references(window, cx),
                     "rename" => this.start_rename(window, cx),
                     "symbols" => this.show_symbols(window, cx),
@@ -1346,5 +1372,19 @@ mod tests {
         assert_eq!(rows[1].detail, "method  (): number");
         assert_eq!(rows[1].depth, 1);
         assert_eq!(rows[1].target, Target::Here { line: 3, character: 7 });
+    }
+
+    #[test]
+    fn parse_editor_show_rejects_malformed_or_unknown_values() {
+        assert_eq!(parse_editor_show("code-actions@8+6"), Some(("code-actions", Some(8), 6)));
+        assert_eq!(parse_editor_show("symbols"), Some(("symbols", None, 0)));
+        assert_eq!(
+            parse_editor_show("code-action-apply@2+2"),
+            Some(("code-action-apply", Some(2), 2))
+        );
+        assert_eq!(parse_editor_show("code-action-apply@oops+2"), None);
+        assert_eq!(parse_editor_show("code-action-apply@2+bad"), None);
+        assert_eq!(parse_editor_show("unknown@5"), None);
+        assert_eq!(parse_editor_show(""), None);
     }
 }

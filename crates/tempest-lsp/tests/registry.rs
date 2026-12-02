@@ -36,7 +36,13 @@ impl RegistryEvents for Recorder {
     fn state(&self, state: ServerState) {
         self.states.lock().unwrap().push(state);
     }
-    fn diagnostics(&self, uri: String, diagnostics: Value) {
+    fn diagnostics(
+        &self,
+        _server_id: String,
+        uri: String,
+        _version: Option<i64>,
+        diagnostics: Value,
+    ) {
         self.diagnostics.lock().unwrap().push((uri, diagnostics));
     }
 }

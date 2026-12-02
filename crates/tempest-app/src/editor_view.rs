@@ -983,21 +983,56 @@ impl EditorView {
         self.sync.as_ref().map(|sync| sync.uri.as_str())
     }
 
+    /// The id of the language server currently attached to this file.
+    pub fn server_id(&self) -> Option<&str> {
+        self.sync.as_ref().and_then(|sync| sync.stable_server_id())
+    }
+
     /// Language servers were turned off: stop telling one about this file,
-    /// and take down what it had said of it.
+    /// uninstall LSP providers (keeping local import links), dismiss any open
+    /// code-action menu, and take down what it had said of it.
     pub fn detach_lsp(&mut self, cx: &mut Context<Self>) {
         self.lsp = None;
         self.signature_triggers = None;
         self.on_type_triggers = None;
-        if self.sync.take().is_some() {
-            self.set_diagnostics(&Value::Array(Vec::new()), cx);
+        if let Some(sync) = self.sync.take() {
+            sync.detach();
+            if let Content::Ready(state) = &self.content {
+                let path = self.path.clone();
+                let has_imports = !self.store.is_remote()
+                    && import_links::supports_import_links(&path.to_string_lossy());
+                let edit_revision = self.edit_revision.clone();
+                state.update(cx, |state, cx| {
+                    state.dismiss_code_action_overlay(cx);
+                    let lsp = state.lsp_mut();
+                    lsp.hover_provider = None;
+                    lsp.code_action_providers.clear();
+                    lsp.completion_provider = None;
+                    lsp.definition_provider = has_imports.then(|| {
+                        Rc::new(ImportDefinitionProvider {
+                            file_path: path,
+                            inner: None,
+                            edit_revision,
+                            last_import_uri: Rc::new(RefCell::new(None)),
+                        }) as Rc<dyn DefinitionProvider>
+                    });
+                });
+            }
+            self.set_diagnostics(None, &Value::Array(Vec::new()), cx);
         }
     }
 
     /// Show what the language server found wrong with the file.
-    pub fn set_diagnostics(&mut self, diagnostics: &Value, cx: &mut Context<Self>) {
-        if let Some(sync) = &self.sync {
-            sync.set_diagnostics(diagnostics);
+    pub fn set_diagnostics(
+        &mut self,
+        version: Option<i64>,
+        diagnostics: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sync) = &self.sync
+            && !sync.set_diagnostics(version, diagnostics)
+        {
+            return;
         }
         let Content::Ready(state) = &self.content else {
             return;

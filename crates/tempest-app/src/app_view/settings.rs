@@ -1502,9 +1502,10 @@ impl AppView {
             },
             cx,
         );
+        let keychain = self.env_keychain();
         cx.spawn(async move |this, cx| {
             let stored = name.clone();
-            let kept = in_keychain_order(move |keychain| keychain.set(&stored, &value))
+            let kept = in_keychain_order(keychain, move |keychain| keychain.set(&stored, &value))
                 .await
                 .unwrap_or(Err(tempest_core::secrets::SecretError::Unsupported));
             let _ = this.update(cx, |this, cx| {
@@ -1553,7 +1554,8 @@ impl AppView {
             .iter()
             .any(|agent| agent.names(&self.config).iter().flatten().any(|n| *n == name));
         if !still_used {
-            let forgotten = in_keychain_order(move |keychain| keychain.delete(&name));
+            let keychain = self.env_keychain();
+            let forgotten = in_keychain_order(keychain, move |keychain| keychain.delete(&name));
             cx.spawn(async move |this, cx| {
                 if let Ok(Err(error)) = forgotten.await {
                     let _ = this.update(cx, |this, cx| {
@@ -1565,29 +1567,38 @@ impl AppView {
             .detach();
         }
     }
+
+    fn env_keychain(&self) -> Result<MacKeychain, tempest_core::secrets::SecretError> {
+        #[cfg(test)]
+        if let Some(service) = &self.keychain_service {
+            return Ok(MacKeychain::new(service.clone()));
+        }
+        MacKeychain::from_env()
+    }
 }
 
 /// Do something to the agents' Keychain items after everything asked
 /// before it: a value removed and then added again must end up there,
 /// whichever of the two the machine would have got to first.
 fn in_keychain_order<T: Send + 'static>(
-    work: impl FnOnce(&MacKeychain) -> T + Send + 'static,
-) -> futures::channel::oneshot::Receiver<T> {
-    type Job = Box<dyn FnOnce(&MacKeychain) + Send>;
+    keychain: Result<MacKeychain, tempest_core::secrets::SecretError>,
+    work: impl FnOnce(&MacKeychain) -> Result<T, tempest_core::secrets::SecretError> + Send + 'static,
+) -> futures::channel::oneshot::Receiver<Result<T, tempest_core::secrets::SecretError>> {
+    type Job = Box<dyn FnOnce() + Send>;
     static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
         let (sender, jobs) = std::sync::mpsc::channel::<Job>();
         let _ = std::thread::Builder::new().name("keychain".into()).spawn(move || {
             for job in jobs {
-                let keychain = MacKeychain::new(tempest_core::secrets::env_var_service());
-                job(&keychain);
+                job();
             }
         });
         sender
     });
     let (done, result) = futures::channel::oneshot::channel();
-    let _ = queue.send(Box::new(move |keychain| {
-        let _ = done.send(work(keychain));
+    let _ = queue.send(Box::new(move || {
+        let outcome = keychain.and_then(|keychain| work(&keychain));
+        let _ = done.send(outcome);
     }));
     result
 }
@@ -2035,22 +2046,34 @@ mod tests {
     /// service name (`TEMPEST_TEST_KEYCHAIN=1`). Always deletes the scratch item.
     #[gpui_kit::test]
     fn environment_page_keychain_round_trip(cx: &mut TestAppContext) {
-        if std::env::var_os("TEMPEST_TEST_KEYCHAIN").is_none() {
+        if std::env::var("TEMPEST_TEST_KEYCHAIN").as_deref() != Ok("1") {
             return;
         }
         use super::{EnvAgent, MacKeychain, SecretStore};
 
+        struct Cleanup {
+            keychain: MacKeychain,
+            var: &'static str,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.keychain.delete(self.var);
+            }
+        }
+
         let service = format!("tempest3-test-settings-env-{}", std::process::id());
-        // SAFETY: test-only env var override, opted in via TEMPEST_TEST_KEYCHAIN=1.
-        unsafe { std::env::set_var("TEMPEST_KEYCHAIN_SERVICE", &service) };
         let keychain = MacKeychain::new(&service);
         let var = "TEMPEST_TEST_ENV_VAR";
         let secret = "fake-smoke-secret-value";
+        let _cleanup = Cleanup { keychain: keychain.clone(), var };
         let _ = keychain.delete(var);
 
         let (scratch, view, cx) = app_on_repo(cx);
         let config_path = scratch.config.join("config.json");
-        view.update_in(cx, |app, window, cx| app.run_command("open-settings", window, cx));
+        view.update_in(cx, |app, window, cx| {
+            app.keychain_service = Some(service.clone());
+            app.run_command("open-settings", window, cx);
+        });
         let (name_input, value_input) = view
             .read_with(cx, |app, _| app.env_inputs.as_ref().unwrap().of(EnvAgent::Codex).unwrap());
         name_input.update_in(cx, |input, window, cx| input.set_value(var, window, cx));
@@ -2062,7 +2085,7 @@ mod tests {
                 .is_ok_and(|text| text.contains(var) && !text.contains(secret))
         });
         eventually(cx, "variable value written to scratch Keychain service", |_| {
-            keychain.get(var).ok().flatten().as_deref() == Some(secret)
+            keychain.get(var) == Ok(Some(secret.to_owned()))
         });
 
         view.update(cx, |app, cx| app.remove_env_var(EnvAgent::Codex, var.to_owned(), cx));
@@ -2070,8 +2093,7 @@ mod tests {
             std::fs::read_to_string(&config_path).is_ok_and(|text| !text.contains(var))
         });
         eventually(cx, "variable value deleted from scratch Keychain service", |_| {
-            keychain.get(var).ok().flatten().is_none()
+            keychain.get(var) == Ok(None)
         });
-        let _ = keychain.delete(var);
     }
 }

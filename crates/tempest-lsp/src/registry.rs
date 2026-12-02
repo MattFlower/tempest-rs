@@ -37,7 +37,7 @@ pub struct ServerState {
 /// What the registry tells its owner. Called from background threads.
 pub trait RegistryEvents: Send + Sync + 'static {
     fn state(&self, state: ServerState);
-    fn diagnostics(&self, uri: String, diagnostics: Value);
+    fn diagnostics(&self, server_id: String, uri: String, version: Option<i64>, diagnostics: Value);
 }
 
 struct Entry {
@@ -129,8 +129,15 @@ impl Events for Forward {
         self.inner.announce(state);
     }
 
-    fn diagnostics(&self, uri: String, diagnostics: Value) {
-        self.inner.events.diagnostics(uri, diagnostics);
+    fn diagnostics(&self, uri: String, version: Option<i64>, diagnostics: Value) {
+        let current = {
+            let servers = self.inner.servers.lock().unwrap();
+            servers.get(&self.id).is_some_and(|entry| entry.generation == self.generation)
+        };
+        if !current {
+            return;
+        }
+        self.inner.events.diagnostics(self.id.clone(), uri, version, diagnostics);
     }
 }
 
@@ -296,6 +303,19 @@ impl Registry {
     /// Every server's state, for the status popover.
     pub fn states(&self) -> Vec<ServerState> {
         self.inner.servers.lock().unwrap().iter().map(|(id, entry)| state_of(id, entry)).collect()
+    }
+
+    /// The stable id of the server for a language in a workspace, whether or
+    /// not it is currently running.
+    pub fn server_id(&self, workspace_path: &str, language_id: &str) -> Option<String> {
+        Some(entry_id(workspace_path, self.recipe(language_id)?))
+    }
+
+    /// The current process generation of the server for a language in a
+    /// workspace, incremented on every restart.
+    pub fn generation(&self, workspace_path: &str, language_id: &str) -> Option<u64> {
+        let id = entry_id(workspace_path, self.recipe(language_id)?);
+        self.inner.servers.lock().unwrap().get(&id).map(|entry| entry.generation)
     }
 
     /// The server for a language in a workspace, if one has been asked for.
@@ -554,7 +574,12 @@ impl Registry {
             }
             // Its diagnostics describe nothing any more.
             for document in entry.documents.all() {
-                self.inner.events.diagnostics(document.uri.clone(), Value::Array(Vec::new()));
+                self.inner.events.diagnostics(
+                    id.clone(),
+                    document.uri.clone(),
+                    None,
+                    Value::Array(Vec::new()),
+                );
             }
             entry.status = Status::Stopped;
             self.inner.announce(state_of(&id, &entry));

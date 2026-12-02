@@ -1126,7 +1126,8 @@ fn build_command(
     params: &LaunchParams,
 ) -> Result<AgentCommand, String> {
     let resolver = PathResolver::default();
-    let keychain = MacKeychain::new(tempest_core::secrets::env_var_service());
+    let keychain = MacKeychain::from_env()
+        .map_err(|error| format!("Invalid Keychain configuration: {error}"))?;
     let probe = |codex: &Path, hooks: &str, cwd: &str| {
         probe_codex_hook_trust(codex, hooks, cwd, resolver.search_path())
     };

@@ -70,7 +70,7 @@ pub trait Events: Send + Sync + 'static {
     fn status(&self, status: Status, error: Option<String>);
     /// `textDocument/publishDiagnostics`: the document and its diagnostics,
     /// as the server sent them.
-    fn diagnostics(&self, uri: String, diagnostics: Value);
+    fn diagnostics(&self, uri: String, version: Option<i64>, diagnostics: Value);
     /// A line the server logged.
     fn log(&self, _line: &str) {}
 }
@@ -248,11 +248,12 @@ impl Inner {
         match message["method"].as_str().unwrap_or_default() {
             "textDocument/publishDiagnostics" => {
                 if let Some(uri) = params["uri"].as_str() {
+                    let version = params["version"].as_i64();
                     let diagnostics = match &params["diagnostics"] {
                         Value::Array(list) => Value::Array(list.clone()),
                         _ => Value::Array(Vec::new()),
                     };
-                    self.events.diagnostics(uri.to_owned(), diagnostics);
+                    self.events.diagnostics(uri.to_owned(), version, diagnostics);
                 }
             }
             method @ ("window/logMessage" | "window/showMessage") => {
@@ -576,7 +577,11 @@ fn client_capabilities() -> Value {
             },
             "hover": { "dynamicRegistration": false, "contentFormat": ["markdown", "plaintext"] },
             "definition": { "dynamicRegistration": false, "linkSupport": false },
-            "publishDiagnostics": { "relatedInformation": true, "versionSupport": false },
+            "publishDiagnostics": {
+                "relatedInformation": true,
+                "versionSupport": true,
+                "dataSupport": true,
+            },
             "completion": {
                 "dynamicRegistration": false,
                 "contextSupport": true,

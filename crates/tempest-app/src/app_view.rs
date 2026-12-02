@@ -425,6 +425,8 @@ pub struct AppView {
     lsp_states: BTreeMap<String, tempest_lsp::registry::ServerState>,
     /// The built-in editors of open editor tabs, by tab id.
     editors: HashMap<String, Entity<EditorView>>,
+    /// Saved cursor, selection and scroll state per file path, kept in `layout.json`.
+    editor_view_states: BTreeMap<String, layout::EditorViewState>,
     /// Each worktree's files as last listed, for "Go to File".
     file_lists: HashMap<String, Arc<Vec<String>>>,
     /// A quit is being confirmed, so a second request changes nothing.
@@ -674,6 +676,7 @@ impl AppView {
             lsp: None,
             lsp_states: BTreeMap::new(),
             editors: HashMap::new(),
+            editor_view_states: BTreeMap::new(),
             file_lists: HashMap::new(),
             quitting: false,
             installed_apps: Vec::new(),
@@ -943,6 +946,7 @@ impl AppView {
                 }),
             };
             let scrollback = this.scrollback_job(cx);
+            let layout_save = this.layout_for_quit(cx);
             // With "keep", hosted terminals simply run on in herdr-core.
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
             // An update agreed to is put in place once this process has
@@ -965,6 +969,9 @@ impl AppView {
                 let servers = lsp.map(|_| std::thread::spawn(tempest_lsp::server::kill_all));
                 if let Some(write) = session {
                     let _ = write();
+                }
+                if let Some((layout, paths)) = layout_save {
+                    let _ = layout.save(&paths);
                 }
                 if let Some(job) = scrollback {
                     job();
@@ -1285,6 +1292,7 @@ impl AppView {
             session.set_selected_worktree_path(path);
         }
         self.schedule_save(cx);
+        self.save_layout(cx);
         // The file tree follows the worktree. A folder on a host has no
         // files here to show or to search.
         if tempest_core::hosts::is_host_path(path) {
@@ -1813,6 +1821,7 @@ impl AppView {
             ..pane.clone()
         });
         self.focused_panes.insert(path, pane_id.to_owned());
+        self.save_layout(cx);
         self.set_tree(tree, window, cx);
     }
 
@@ -1834,6 +1843,7 @@ impl AppView {
             pane
         });
         self.focused_panes.insert(path, pane_id.to_owned());
+        self.save_layout(cx);
         self.set_tree(tree, window, cx);
     }
 
@@ -2849,6 +2859,10 @@ impl AppView {
             .filter(|tab| self.is_builtin_editor(tab))
             .map(|tab| tab.id.clone())
             .collect();
+        let closing = self.editors.keys().any(|tab_id| !open.contains(tab_id));
+        if closing {
+            self.save_layout(cx);
+        }
         self.editors.retain(|tab_id, _| open.contains(tab_id));
         let visible: Vec<PaneTab> = match self.current_tree() {
             Some((_, tree)) => tree
@@ -2864,7 +2878,19 @@ impl AppView {
             let Some(path) = tab.editor_file_path.clone() else {
                 continue;
             };
-            let line = tab.editor_line_number;
+            let saved_view_state = self.editor_view_states.get(&path).cloned();
+            let (line, view_state) = if tab.restored_from_session {
+                // Restored tabs prefer their persisted view state, falling back
+                // to `editor_line_number` (e.g. from tempest2) when none is saved.
+                match saved_view_state {
+                    Some(saved) => (None, Some(saved)),
+                    None => (tab.editor_line_number, None),
+                }
+            } else if tab.editor_line_number.is_some_and(|l| l > 0) {
+                (tab.editor_line_number, None)
+            } else {
+                (None, saved_view_state)
+            };
             let lsp = self.lsp_context();
             let format = self.format_settings();
             let session_baseline = tab.session_changes.as_ref().and_then(|sc| {
@@ -2890,6 +2916,7 @@ impl AppView {
                 EditorView::open(
                     PathBuf::from(path),
                     line,
+                    view_state,
                     lsp,
                     format,
                     session_baseline,
@@ -2901,13 +2928,10 @@ impl AppView {
                 match event {
                     // The tab's label shows whether there are unsaved changes.
                     EditorViewEvent::DirtyChanged => cx.notify(),
-                    EditorViewEvent::OpenFile { path, line } => this.open_file(
-                        &path.clone(),
-                        Some(*line),
-                        Some(EditorType::BuiltIn),
-                        window,
-                        cx,
-                    ),
+                    EditorViewEvent::ViewStateChanged => this.save_layout(cx),
+                    EditorViewEvent::OpenFile { path, line } => {
+                        this.open_file(&path.clone(), *line, Some(EditorType::BuiltIn), window, cx)
+                    }
                 }
             })
             .detach();

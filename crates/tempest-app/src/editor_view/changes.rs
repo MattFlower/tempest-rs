@@ -922,7 +922,7 @@ mod tests {
 
         let (view, cx): (Entity<EditorView>, &mut VisualTestContext) =
             cx.add_window_view(|window, cx| {
-                EditorView::open(file, None, None, None, Some(session), window, cx)
+                EditorView::open(file, None, None, None, None, Some(session), window, cx)
             });
 
         wait_until(cx, "session baseline and markers computed", |cx| {
@@ -1001,7 +1001,7 @@ mod tests {
 
         let (view, cx): (Entity<EditorView>, &mut VisualTestContext) =
             cx.add_window_view(|window, cx| {
-                EditorView::open(file, Some(1), None, None, Some(session), window, cx)
+                EditorView::open(file, Some(1), None, None, None, Some(session), window, cx)
             });
 
         wait_until(cx, "markers ready", |cx| {
@@ -1064,7 +1064,7 @@ mod tests {
 
         let (view, cx): (Entity<EditorView>, &mut VisualTestContext) =
             cx.add_window_view(|window, cx| {
-                EditorView::open(file, None, None, None, Some(session), window, cx)
+                EditorView::open(file, None, None, None, None, Some(session), window, cx)
             });
 
         wait_until(cx, "baseline marked unavailable", |cx| {
@@ -1109,7 +1109,7 @@ mod tests {
 
         let (view, cx): (Entity<EditorView>, &mut VisualTestContext) =
             cx.add_window_view(|window, cx| {
-                EditorView::open(file, Some(1), None, None, Some(session), window, cx)
+                EditorView::open(file, Some(1), None, None, None, Some(session), window, cx)
             });
 
         wait_until(cx, "commit fallback baseline computed", |cx| {
@@ -1148,7 +1148,7 @@ mod tests {
         let (view, cx): (Entity<EditorView>, &mut VisualTestContext) =
             cx.add_window_view(|window, cx| {
                 other_focus.focus(window, cx);
-                EditorView::open(file, None, None, None, Some(session_a), window, cx)
+                EditorView::open(file, None, None, None, None, Some(session_a), window, cx)
             });
 
         wait_until(cx, "session A markers ready", |cx| {

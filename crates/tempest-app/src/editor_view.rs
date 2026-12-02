@@ -6,24 +6,27 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{
-    Editor, EditorState, GutterDecorationCollection, InputEvent, LineDecorationCollection,
-    OverviewRulerDecorationCollection, Position, RopeExt,
+    DefinitionProvider, Editor, EditorState, GutterDecorationCollection, InputEvent, InputHit,
+    InputHitArea, LineDecorationCollection, OverviewRulerDecorationCollection, Position, Rope,
+    RopeExt,
 };
 use gpui_kit::component::input::{GoToDefinition, Redo, Search, Undo};
 use gpui_kit::{
-    Context, Entity, EventEmitter, FocusHandle, IntoElement, KeyDownEvent, Render, Subscription,
-    Task, Window, div, prelude::*, px,
+    App, Context, Entity, EventEmitter, FocusHandle, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, Render, Subscription, Task, Window, div, point, prelude::*, px,
 };
 use tempest_core::config::{AppConfig, PathResolver, RepoSettings, write_atomic};
 use tempest_core::editorconfig;
 use tempest_core::files::{infer_language, is_text};
 use tempest_core::formatters::{self, FormatContext, FormatResult, Formatters};
+use tempest_core::import_links;
+use tempest_core::layout::EditorViewState;
 use tempest_core::line_changes::LineChange;
 use tempest_core::vim;
 
 use serde_json::Value;
 
-use crate::lsp::{DocumentSync, LspContext, LspFormat, Provider, uri_path};
+use crate::lsp::{DocumentSync, LspContext, LspFormat, Provider, file_uri, uri_path};
 use crate::theme;
 
 mod changes;
@@ -49,8 +52,118 @@ const FORMAT_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum EditorViewEvent {
     /// The file gained or lost unsaved changes.
     DirtyChanged,
-    /// Go to Definition led to another file.
-    OpenFile { path: String, line: u32 },
+    /// Cursor, selection or scroll position moved.
+    ViewStateChanged,
+    /// Go to Definition or an import link led to another file.
+    OpenFile { path: String, line: Option<u32> },
+}
+
+/// Resolves TypeScript/JavaScript import specifiers on Cmd+hover and
+/// Go to Definition, falling back to the language server when not on an
+/// import or when the specifier cannot be resolved on disk.
+struct ImportDefinitionProvider {
+    file_path: PathBuf,
+    inner: Option<Rc<Provider>>,
+}
+
+impl DefinitionProvider for ImportDefinitionProvider {
+    fn definitions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<lsp_types::LocationLink>>> {
+        let text_str = text.to_string();
+        if let Some(hit) = import_links::import_at_offset(&text_str, offset) {
+            let file_path = self.file_path.clone();
+            let inner = self.inner.clone();
+            let rope = text.clone();
+            return window.spawn(cx, async move |cx| {
+                let resolved =
+                    cx.background_executor()
+                        .spawn(async move {
+                            import_links::resolve_module_path(&hit.specifier, &file_path)
+                        })
+                        .await;
+                if let Some(resolved) = resolved {
+                    let uri_str = file_uri(&resolved.to_string_lossy());
+                    if let Ok(target_uri) = uri_str.parse() {
+                        let origin = lsp_types::Range::new(
+                            lsp_types::Position::new(hit.line, hit.start_char),
+                            lsp_types::Position::new(hit.line, hit.end_char),
+                        );
+                        let start = lsp_types::Range::default();
+                        return Ok(vec![lsp_types::LocationLink {
+                            origin_selection_range: Some(origin),
+                            target_uri,
+                            target_range: start,
+                            target_selection_range: start,
+                        }]);
+                    }
+                }
+                let Some(inner) = inner else {
+                    return Ok(Vec::new());
+                };
+                let task = cx.update(|window, cx| inner.definitions(&rope, offset, window, cx))?;
+                task.await
+            });
+        }
+        match &self.inner {
+            Some(inner) => inner.definitions(text, offset, window, cx),
+            None => Task::ready(Ok(Vec::new())),
+        }
+    }
+}
+
+fn capture_view_state(state: &EditorState) -> EditorViewState {
+    let text = state.text();
+    let range = state.selected_range();
+    let reversed = state.is_selection_reversed();
+    let (anchor_offset, head_offset) =
+        if reversed { (range.end, range.start) } else { (range.start, range.end) };
+    let cursor = text.offset_to_position(head_offset);
+    let (anchor_line, anchor_column) = if anchor_offset != head_offset {
+        let anchor = text.offset_to_position(anchor_offset);
+        (Some(anchor.line), Some(anchor.character))
+    } else {
+        (None, None)
+    };
+    let scroll = state.scroll_offset();
+    let scroll_left = -f64::from(f32::from(scroll.x));
+    let scroll_top = -state.scroll_y_f64();
+    EditorViewState {
+        cursor_line: cursor.line,
+        cursor_column: cursor.character,
+        anchor_line,
+        anchor_column,
+        scroll_left,
+        scroll_top,
+    }
+    .sanitized()
+}
+
+fn apply_view_state(
+    state: &mut EditorState,
+    view_state: &EditorViewState,
+    cx: &mut Context<EditorState>,
+) {
+    let view_state = view_state.clone().sanitized();
+    let text = state.text().clone();
+    let head =
+        text.position_to_offset(&Position::new(view_state.cursor_line, view_state.cursor_column));
+    if let Some((anchor_line, anchor_col)) = view_state.anchor() {
+        let anchor = text.position_to_offset(&Position::new(anchor_line, anchor_col));
+        let range = anchor.min(head)..anchor.max(head);
+        state.set_selected_range_with_direction(range, head < anchor, cx);
+    } else {
+        state.set_selected_range(head..head, cx);
+    }
+    state.set_scroll_offset(
+        point(px(-(view_state.scroll_left as f32)), px(-(view_state.scroll_top as f32))),
+        cx,
+    );
+    state.set_scroll_y_f64(-view_state.scroll_top, cx);
 }
 
 enum Content {
@@ -132,6 +245,9 @@ pub struct EditorView {
     signature_triggers: Option<Vec<char>>,
     /// Something to tell the user that is not a failure, until the next change.
     said: Option<String>,
+    /// Last known cursor, selection and scroll position; also holds the
+    /// initial restored state until the editor has painted once.
+    last_view_state: Option<EditorViewState>,
     focus: FocusHandle,
     _changes: Option<Subscription>,
     _moves: Option<Subscription>,
@@ -279,24 +395,28 @@ pub(crate) fn read(path: &PathBuf) -> Result<String, String> {
 }
 
 impl EditorView {
-    /// Open `path`, with the cursor on `line` (1-based) if given.
+    /// Open `path`, jumping to `line` (1-based) if given, else restoring
+    /// `view_state` (cursor, selection and scroll position) if given.
     #[cfg(test)]
     pub fn new(
         path: PathBuf,
         line: Option<u32>,
+        view_state: Option<EditorViewState>,
         lsp: Option<LspContext>,
         format: Option<FormatSettings>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::open(path, line, lsp, format, None, window, cx)
+        Self::open(path, line, view_state, lsp, format, None, window, cx)
     }
 
-    /// Open `path`, optionally marking changes against a coding-agent session's
-    /// pre-session baseline.
+    /// Open `path`, optionally restoring `view_state` or marking changes
+    /// against a coding-agent session's pre-session baseline.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         path: PathBuf,
         line: Option<u32>,
+        view_state: Option<EditorViewState>,
         lsp: Option<LspContext>,
         format: Option<FormatSettings>,
         session_baseline: Option<SessionBaselineContext>,
@@ -309,7 +429,10 @@ impl EditorView {
         } else {
             changes::BaselineState::None
         };
+        let initial_view_state =
+            if reveal_first { None } else { view_state.map(EditorViewState::sanitized) };
         let file = path.clone();
+        let restored = initial_view_state.clone();
         cx.spawn_in(window, async move |this, cx| {
             let reading = file.clone();
             let (text, written, canonical) = cx
@@ -321,7 +444,7 @@ impl EditorView {
             let opened = this.update_in(cx, |this, window, cx| {
                 this.disk = written;
                 this.canonical = canonical;
-                this.loaded(text, line, window, cx)
+                this.loaded(text, line, restored, window, cx)
             });
             if opened.is_err() {
                 return;
@@ -382,6 +505,7 @@ impl EditorView {
             signature_at: (0, 0),
             signature_triggers: None,
             said: None,
+            last_view_state: if line.is_some_and(|l| l > 0) { None } else { initial_view_state },
             focus: cx.focus_handle(),
             _changes: None,
             _moves: None,
@@ -392,6 +516,7 @@ impl EditorView {
         &mut self,
         text: Result<String, String>,
         line: Option<u32>,
+        view_state: Option<EditorViewState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -443,21 +568,40 @@ impl EditorView {
                 cx.notify();
             }
         }));
-        // The cursor moving says nothing of itself, but the editor is redrawn.
-        self._moves = Some(cx.observe(&state, |this, _, cx| this.signature_after_move(cx)));
-        if let Some(sync) = &self.sync {
-            let provider = Rc::new(Provider(sync.clone()));
-            let own_uri = sync.uri.clone();
+        // The cursor moving or viewport scrolling notifies the editor state.
+        self._moves = Some(cx.observe(&state, |this, state, cx| {
+            this.signature_after_move(cx);
+            if state.read(cx).line_height().is_some() {
+                let current = capture_view_state(state.read(cx));
+                if this.last_view_state.as_ref() != Some(&current) {
+                    this.last_view_state = Some(current);
+                    cx.emit(EditorViewEvent::ViewStateChanged);
+                }
+            }
+        }));
+        let lsp_provider = self.sync.as_ref().map(|sync| Rc::new(Provider(sync.clone())));
+        let has_imports = import_links::supports_import_links(&path);
+        if lsp_provider.is_some() || has_imports {
+            let own_uri =
+                self.sync.as_ref().map(|sync| sync.uri.clone()).unwrap_or_else(|| file_uri(&path));
             let view = cx.weak_entity();
+            let file_path = self.path.clone();
             state.update(cx, |state, _| {
                 let lsp = state.lsp_mut();
-                lsp.hover_provider = Some(provider.clone());
-                // ⌘. offers what the server can change at the cursor.
-                lsp.code_action_providers = vec![provider.clone()];
-                lsp.definition_provider = Some(provider.clone());
-                lsp.completion_provider = Some(provider);
-                // A definition in another file opens that file; one in this
-                // file is left to the editor, which jumps to it.
+                if let Some(provider) = &lsp_provider {
+                    lsp.hover_provider = Some(provider.clone());
+                    // ⌘. offers what the server can change at the cursor.
+                    lsp.code_action_providers = vec![provider.clone()];
+                    lsp.completion_provider = Some(provider.clone());
+                }
+                if has_imports {
+                    lsp.definition_provider =
+                        Some(Rc::new(ImportDefinitionProvider { file_path, inner: lsp_provider }));
+                } else if let Some(provider) = lsp_provider {
+                    lsp.definition_provider = Some(provider);
+                }
+                // A definition or import link in another file opens that file;
+                // one in this file is left to the editor, which jumps to it.
                 lsp.show_document = Some(Rc::new(move |params, _, cx| {
                     let uri = params.uri.as_str();
                     if uri == own_uri {
@@ -466,7 +610,10 @@ impl EditorView {
                     let Some(path) = uri_path(uri) else {
                         return false;
                     };
-                    let line = params.selection.map_or(1, |range| range.start.line + 1);
+                    let line = params
+                        .selection
+                        .filter(|range| *range != lsp_types::Range::default())
+                        .map(|range| range.start.line + 1);
                     view.update(cx, |_, cx| cx.emit(EditorViewEvent::OpenFile { path, line }))
                         .is_ok()
                 }));
@@ -475,6 +622,11 @@ impl EditorView {
         state.update(cx, |state, cx| {
             if let Some(line) = line.filter(|line| *line > 0) {
                 state.set_cursor_position(Position::new(line - 1, 0), window, cx);
+            } else if let Some(saved) = &view_state {
+                apply_view_state(state, saved, cx);
+                if had_focus {
+                    state.focus(window, cx);
+                }
             } else if had_focus {
                 state.focus(window, cx);
             }
@@ -634,15 +786,15 @@ impl EditorView {
                         return;
                     }
                     replaced = true;
-                    let cursor = state.cursor_position();
+                    let saved = capture_view_state(state);
                     let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
                     if let Some(sync) = &this.sync {
                         sync.replaced(&text);
                     }
                     state.set_value(text, window, cx);
-                    // Restoring the cursor takes focus; only keep it if it was here.
+                    apply_view_state(state, &saved, cx);
                     if focused {
-                        state.set_cursor_position(cursor, window, cx);
+                        state.focus(window, cx);
                     }
                 });
                 if replaced {
@@ -659,6 +811,40 @@ impl EditorView {
         .detach();
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_ready(&self) -> bool {
+        matches!(self.content, Content::Ready(_))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_test_view_state(&self, view_state: &EditorViewState, cx: &mut App) {
+        if let Content::Ready(state) = &self.content {
+            state.update(cx, |state, cx| apply_view_state(state, view_state, cx));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn point_for_offset(
+        &self,
+        offset: usize,
+        cx: &App,
+    ) -> Option<gpui_kit::Point<gpui_kit::Pixels>> {
+        let Content::Ready(state) = &self.content else {
+            return None;
+        };
+        let state = state.read(cx);
+        let bounds = state.range_to_bounds(&(offset..offset + 1))?;
+        Some(bounds.center())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_entity(&self) -> Option<Entity<EditorState>> {
+        match &self.content {
+            Content::Ready(state) => Some(state.clone()),
+            _ => None,
+        }
+    }
+
     /// Put the cursor at the start of a line (from 1), and the keyboard
     /// in the text.
     pub fn go_to_line(&mut self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
@@ -671,6 +857,25 @@ impl EditorView {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// The path of the file shown in this editor.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Current cursor, selection and scroll position, for saving across tab
+    /// reopens and app restarts. While still loading or before the first
+    /// paint, returns the restored state passed at construction so a quick
+    /// switch or quit does not overwrite it with `(0, 0)`.
+    pub fn view_state(&self, cx: &App) -> Option<EditorViewState> {
+        if let Content::Ready(state) = &self.content {
+            let state = state.read(cx);
+            if state.line_height().is_some() {
+                return Some(capture_view_state(state));
+            }
+        }
+        self.last_view_state.clone()
     }
 
     /// Where keyboard focus goes for this tab.
@@ -781,11 +986,12 @@ impl EditorView {
                 return;
             }
             changed = true;
-            let cursor = state.cursor_position();
+            let saved = capture_view_state(state);
             let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
             state.set_value(text.to_owned(), window, cx);
+            apply_view_state(state, &saved, cx);
             if focused {
-                state.set_cursor_position(cursor, window, cx);
+                state.focus(window, cx);
             }
         });
         if changed {
@@ -946,6 +1152,64 @@ impl EditorView {
         self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
+    /// Cmd+click on a TypeScript/JavaScript import specifier resolves the
+    /// module off the main thread and opens the target file in a tab.
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.button != MouseButton::Left || !event.modifiers.platform || event.modifiers.alt {
+            return;
+        }
+        if !import_links::supports_import_links(&self.path.to_string_lossy()) {
+            return;
+        }
+        let Content::Ready(state) = &self.content else {
+            return;
+        };
+        let Some(InputHit { area: InputHitArea::Text { offset, .. }, .. }) =
+            state.read(cx).hit_test(event.position)
+        else {
+            return;
+        };
+        let text = state.read(cx).value().to_string();
+        let Some(hit) = import_links::import_at_offset(&text, offset) else {
+            return;
+        };
+        cx.stop_propagation();
+        let file_path = self.path.clone();
+        let fallback_sync = self.sync.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let resolved = cx
+                .background_executor()
+                .spawn(async move { import_links::resolve_module_path(&hit.specifier, &file_path) })
+                .await;
+            if let Some(resolved) = resolved {
+                let path = resolved.to_string_lossy().into_owned();
+                let _ = this.update(cx, |_, cx| {
+                    cx.emit(EditorViewEvent::OpenFile { path, line: None });
+                });
+                return;
+            }
+            let Some(sync) = fallback_sync else {
+                return;
+            };
+            let rope = Rope::from(text);
+            let Ok(task) =
+                cx.update(|window, cx| Provider(sync).definitions(&rope, offset, window, cx))
+            else {
+                return;
+            };
+            if let Ok(links) = task.await
+                && let Some(link) = links.first()
+                && let Some(path) = uri_path(link.target_uri.as_str())
+            {
+                let line = link.target_selection_range.start.line + 1;
+                let _ = this.update(cx, |_, cx| {
+                    cx.emit(EditorViewEvent::OpenFile { path, line: Some(line) });
+                });
+            }
+        })
+        .detach();
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
@@ -1101,6 +1365,7 @@ impl Render for EditorView {
             .flex()
             .flex_col()
             .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(Self::mouse_down))
             .capture_key_down(cx.listener(Self::key_down))
             .bg(theme::pane_background(false))
             .children(session_header)
@@ -1339,7 +1604,7 @@ mod tests {
         };
         let path = file.clone();
         let (view, cx) = cx.add_window_view(|window, cx| {
-            EditorView::new(path, None, None, Some(settings), window, cx)
+            EditorView::new(path, None, None, None, Some(settings), window, cx)
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -1416,5 +1681,166 @@ mod tests {
         let _ = std::fs::remove_file(&text);
         let _ = std::fs::remove_file(&binary);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    fn wait_ready(view: &Entity<EditorView>, cx: &mut gpui_kit::VisualTestContext) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| view.is_ready()) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the file did not load");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn editor_restores_view_state_and_preserves_scroll_on_replace(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tall.ts");
+        let lines: String =
+            (0..200).map(|i| format!("export const line_{i:03} = {i};\n")).collect();
+        std::fs::write(&file, &lines).unwrap();
+
+        let saved = EditorViewState {
+            cursor_line: 120,
+            cursor_column: 18,
+            anchor_line: Some(120),
+            anchor_column: Some(13),
+            scroll_left: 0.0,
+            scroll_top: 900.0,
+        };
+        let path = file.clone();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(path, None, Some(saved.clone()), None, None, window, cx)
+        });
+        wait_ready(&view, cx);
+
+        let restored = view.read_with(cx, |view, cx| view.view_state(cx)).unwrap();
+        assert_eq!(restored.cursor_line, 120);
+        assert_eq!(restored.cursor_column, 18);
+        assert_eq!(restored.anchor(), Some((120, 13)));
+        assert!(
+            (restored.scroll_top - 900.0).abs() < 2.0,
+            "expected scroll_top ~900, got {}",
+            restored.scroll_top
+        );
+
+        // Replacing the text (as format-on-save or disk reload does) keeps cursor and scroll.
+        let updated = format!("{lines}// trailing\n");
+        view.update_in(cx, |view, window, cx| view.replace_text(&updated, window, cx));
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        let after_replace = view.read_with(cx, |view, cx| view.view_state(cx)).unwrap();
+        assert_eq!(after_replace.cursor_line, 120);
+        assert_eq!(after_replace.cursor_column, 18);
+        assert!(
+            (after_replace.scroll_top - 900.0).abs() < 2.0,
+            "replace_text should preserve scroll_top, got {}",
+            after_replace.scroll_top
+        );
+
+        // Restoring into a shorter file clamps cleanly without panicking.
+        let short_file = dir.path().join("short.ts");
+        std::fs::write(&short_file, "one\ntwo\n").unwrap();
+        let (short_view, cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(short_file, None, Some(saved), None, None, window, cx)
+        });
+        wait_ready(&short_view, cx);
+        let clamped = short_view.read_with(cx, |view, cx| view.view_state(cx)).unwrap();
+        assert!(clamped.cursor_line <= 2);
+        assert_eq!(clamped.scroll_top, 0.0);
+    }
+
+    #[gpui_kit::test]
+    fn import_links_resolve_on_cmd_click_and_definition_without_lsp(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        use futures::FutureExt as _;
+
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper.ts");
+        let main = dir.path().join("main.ts");
+        std::fs::write(&helper, "export const answer = 42;\n").unwrap();
+        let source = "import { answer } from \"./helper\";\nconsole.log(answer);\n";
+        std::fs::write(&main, source).unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(main.clone(), None, None, None, None, window, cx)
+        });
+        wait_ready(&view, cx);
+
+        let opened = Rc::new(RefCell::new(Vec::<(String, Option<u32>)>::new()));
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &EditorViewEvent, _| {
+                if let EditorViewEvent::OpenFile { path, line } = event {
+                    seen.borrow_mut().push((path.clone(), *line));
+                }
+            })
+            .detach();
+        });
+
+        let spec_offset = source.find("./helper").unwrap() + 3;
+        let click_point =
+            view.read_with(cx, |view, cx| view.point_for_offset(spec_offset, cx)).unwrap();
+
+        // Cmd+click opens the resolved file without forcing line 1.
+        cx.simulate_mouse_down(
+            click_point,
+            MouseButton::Left,
+            gpui_kit::Modifiers { platform: true, ..Default::default() },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if !opened.borrow().is_empty() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "import link did not open");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*opened.borrow(), vec![(helper.to_string_lossy().into_owned(), None)]);
+
+        // Definition provider (used by Cmd+hover underline & `gd`) also resolves the import.
+        let state = view.read_with(cx, |view, _| view.state_entity().unwrap());
+        let provider =
+            state.read_with(cx, |state, _| state.lsp().definition_provider.clone()).unwrap();
+        let rope = state.read_with(cx, |state, _| state.text().clone());
+        let links = cx.update(|window, cx| provider.definitions(&rope, spec_offset, window, cx));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let resolved = loop {
+            cx.run_until_parked();
+            if links.is_ready() {
+                break links.now_or_never().unwrap().unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline, "definition task did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(
+            uri_path(resolved[0].target_uri.as_str()).as_deref(),
+            Some(helper.to_str().unwrap())
+        );
+        let origin = resolved[0].origin_selection_range.unwrap();
+        assert_eq!(origin.start, Position::new(0, 24));
+        assert_eq!(origin.end, Position::new(0, 32));
     }
 }

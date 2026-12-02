@@ -79,8 +79,8 @@ impl Served {
         cx.executor().allow_parking();
         cx.update(gpui_kit::init);
         let (path, lsp) = (self.file(name, contents), self.lsp());
-        let (view, cx) =
-            cx.add_window_view(|window, cx| EditorView::new(path, None, lsp, None, window, cx));
+        let (view, cx) = cx
+            .add_window_view(|window, cx| EditorView::new(path, None, None, lsp, None, window, cx));
         ready(&view, true, cx);
         view.update_in(cx, |view, window, cx| view.focus(window, cx));
         cx.run_until_parked();
@@ -96,8 +96,9 @@ impl Served {
     ) -> Entity<EditorView> {
         let lsp = self.lsp().filter(|_| with_server);
         let path = path.to_path_buf();
-        let view =
-            cx.update(|window, cx| cx.new(|cx| EditorView::new(path, None, lsp, None, window, cx)));
+        let view = cx.update(|window, cx| {
+            cx.new(|cx| EditorView::new(path, None, None, lsp, None, window, cx))
+        });
         ready(&view, with_server, cx);
         view
     }
@@ -193,7 +194,7 @@ fn references_are_listed_and_lead_to_their_places(cx: &mut TestAppContext) {
     cx.simulate_input("b.t");
     assert_eq!(labels(&view, cx), ["b.txt:1"]);
     cx.simulate_keystrokes("enter");
-    assert_eq!(*opened.borrow(), [(other.to_string_lossy().into_owned(), 1)]);
+    assert_eq!(*opened.borrow(), [(other.to_string_lossy().into_owned(), Some(1))]);
 
     // Escape puts the list away and changes nothing.
     cx.simulate_keystrokes("shift-f12");

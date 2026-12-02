@@ -74,6 +74,9 @@ pub struct PaneTab {
     /// Transient: editor tab opened from the Session panel marks the lines
     /// this coding-agent session changed.
     pub session_changes: Option<SessionChangesRef>,
+    /// Transient: this tab came from `session-state.json` on startup, so an
+    /// editor tab prefers its saved view state over a stale `editor_line_number`.
+    pub restored_from_session: bool,
 }
 
 impl PaneTab {
@@ -99,6 +102,7 @@ impl PaneTab {
             prestarted: false,
             reattach: false,
             session_changes: None,
+            restored_from_session: false,
         }
     }
 
@@ -634,6 +638,7 @@ impl PaneNode {
                         tab.shell_cwd = saved.shell_cwd.clone();
                         tab.scrollback_content = saved.scrollback_content.clone();
                         tab.unseen_done = saved.unseen_done == Some(true);
+                        tab.restored_from_session = true;
                         if tab.needs_terminal() {
                             let live = saved.live == Some(true) && saved.terminal_id.is_some();
                             tab.reattach = live;

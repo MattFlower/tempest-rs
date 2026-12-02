@@ -649,7 +649,7 @@ impl EditorView {
                 }
             }
             Target::File { path, line } => {
-                cx.emit(EditorViewEvent::OpenFile { path: path.clone(), line: *line })
+                cx.emit(EditorViewEvent::OpenFile { path: path.clone(), line: Some(*line) })
             }
         }
     }

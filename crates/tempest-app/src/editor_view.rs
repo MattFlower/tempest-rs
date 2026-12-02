@@ -641,6 +641,17 @@ impl EditorView {
                 }
             }
         }));
+        if let Some(sync) = &self.sync {
+            // A code action refused is said under the text, as a rename is.
+            let view = cx.weak_entity();
+            sync.on_refused(Box::new(move |why, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.said = None;
+                    this.notice = Some(why);
+                    cx.notify();
+                });
+            }));
+        }
         let lsp_provider = self.sync.as_ref().map(|sync| Rc::new(Provider(sync.clone())));
         let has_imports = import_links::supports_import_links(&path);
         if lsp_provider.is_some() || has_imports {

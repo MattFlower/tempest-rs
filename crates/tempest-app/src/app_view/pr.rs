@@ -254,12 +254,21 @@ impl AppView {
             let detail = cx
                 .background_executor()
                 .spawn(async move {
-                    let head = pr::current_head(&tools, &path, vcs)?;
-                    let detail = pr::detail::fetch(&tools, &repo, &head)?;
-                    Some((detail, head))
+                    for_head_still_there(
+                        || pr::current_head(&tools, &path, vcs),
+                        |head| pr::detail::fetch(&tools, &repo, head),
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                // The branch changed while GitHub was asked: what it said
+                // is about another branch, so it is neither linked nor
+                // shown, and the next paint asks again.
+                let Ok(detail) = detail else {
+                    this.pr_details.remove(&worktree.path);
+                    cx.notify();
+                    return;
+                };
                 // A pull request found this way is the worktree's from now
                 // on, so that Update PR pushes to it.
                 let known = this
@@ -593,12 +602,56 @@ fn prepare_question(prepare: &str) -> Option<String> {
     ))
 }
 
+/// The head moved while it was being asked about.
+#[derive(Debug, PartialEq)]
+struct HeadMoved;
+
+/// What `fetch` finds for the head a worktree is on, with that head; but
+/// only if the head is still that once `fetch` has answered.
+fn for_head_still_there<T>(
+    head: impl Fn() -> Option<String>,
+    fetch: impl FnOnce(&str) -> Option<T>,
+) -> Result<Option<(T, String)>, HeadMoved> {
+    let Some(before) = head() else {
+        return Ok(None);
+    };
+    let Some(found) = fetch(&before) else {
+        return Ok(None);
+    };
+    if head().as_deref() != Some(before.as_str()) {
+        return Err(HeadMoved);
+    }
+    Ok(Some((found, before)))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use gpui_kit::TestAppContext;
 
     use super::super::test_support::{app_on_repo, eventually};
     use super::*;
+
+    #[test]
+    fn a_pull_request_found_for_a_branch_left_meanwhile_is_dropped() {
+        // Still on the branch: what was found is kept, with the branch.
+        let found = for_head_still_there(|| Some("topic".to_owned()), |head| Some(head.len()));
+        assert_eq!(found, Ok(Some((5, "topic".to_owned()))));
+        // Moved to another while GitHub was asked: dropped.
+        let head = RefCell::new("topic");
+        let found = for_head_still_there(
+            || Some(head.borrow().to_string()),
+            |_| {
+                *head.borrow_mut() = "other";
+                Some(1)
+            },
+        );
+        assert_eq!(found, Err(HeadMoved));
+        // On no branch, or nothing found: nothing, and no second look.
+        assert_eq!(for_head_still_there(|| None, |_| Some(1)), Ok(None));
+        assert_eq!(for_head_still_there(|| Some("x".into()), |_| None::<u8>), Ok(None));
+    }
 
     #[gpui_kit::test]
     fn the_palette_asks_which_pull_request_to_review(cx: &mut TestAppContext) {

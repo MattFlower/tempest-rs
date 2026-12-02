@@ -76,6 +76,9 @@ pub struct LspContext {
 /// How long a hover or definition may take before it is given up on.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Says why something asked of the server was not done.
+pub type Refused = Box<dyn Fn(String, &mut App)>;
+
 /// One open file's link to its language server.
 pub struct DocumentSync {
     registry: Registry,
@@ -85,6 +88,8 @@ pub struct DocumentSync {
     version: Cell<i64>,
     /// The text the code actions last offered were about.
     actions_for: std::cell::RefCell<String>,
+    /// Told why a code action chosen was not made.
+    refused: Rc<std::cell::RefCell<Option<Refused>>>,
     /// The editor's text has changed since the server was last told.
     stale: Cell<bool>,
 }
@@ -136,7 +141,13 @@ impl DocumentSync {
             version: Cell::new(1),
             stale: Cell::new(false),
             actions_for: Default::default(),
+            refused: Default::default(),
         }))
+    }
+
+    /// Who is told why a code action chosen was not made.
+    pub fn on_refused(&self, refused: Refused) {
+        *self.refused.borrow_mut() = Some(refused);
     }
 
     /// The text changed; the server is told at the next [`Self::flush`].
@@ -301,53 +312,14 @@ pub fn position_at(text: &str, offset: usize) -> lsp_types::Position {
     )
 }
 
-/// The byte a server's position names. One past a line's end is its end;
-/// a line past the text's is the text's end.
-pub fn offset_of(text: &str, position: lsp_types::Position) -> usize {
-    let mut line_start = 0;
-    for _ in 0..position.line {
-        match text[line_start..].find('\n') {
-            Some(newline) => line_start += newline + 1,
-            None => return text.len(),
-        }
-    }
-    let line = text[line_start..].split('\n').next().unwrap_or_default();
-    let mut units = 0;
-    for (at, c) in line.char_indices() {
-        if units >= position.character {
-            return line_start + at;
-        }
-        units += c.len_utf16() as u32;
-    }
-    line_start + line.len()
-}
-
-/// The text with a server's edits made to it. They name places in the
-/// text as it was, so they are made from the last to the first; one that
-/// overlaps another already made is left out.
-pub fn with_edits(text: &str, edits: &[lsp_types::TextEdit]) -> String {
-    let places: Vec<(usize, usize, &str)> = edits
-        .iter()
-        .map(|edit| {
-            let (start, end) = (offset_of(text, edit.range.start), offset_of(text, edit.range.end));
-            (start.min(end), start.max(end), edit.new_text.as_str())
-        })
-        .collect();
-    // From the end of the text back; of several at one place, the later
-    // in the list first, so that they come out in the order given.
-    let mut order: Vec<usize> = (0..places.len()).collect();
-    order.sort_by_key(|index| std::cmp::Reverse((places[*index].0, places[*index].1, *index)));
-    let mut result = text.to_owned();
-    let mut limit = text.len();
-    for index in order {
-        let (start, end, new_text) = places[index];
-        if end > limit {
-            continue;
-        }
-        result.replace_range(start..end, new_text);
-        limit = start;
-    }
-    result
+/// The text with a code action's edits made to it, or why they cannot be.
+/// As for a rename, edits that overlap, or that start or end inside a
+/// character, are refused whole: made in part, or moved to the next
+/// character, they would change the text in a way the server did not mean.
+pub fn with_edits(text: &str, edits: &[lsp_types::TextEdit]) -> Result<String, String> {
+    let edits = serde_json::to_value(edits).unwrap_or(Value::Null);
+    tempest_lsp::edits::apply_text_edits(text, &edits)
+        .ok_or_else(|| "Not changed: the language server's edits could not be applied.".to_owned())
 }
 
 /// The edits a workspace edit makes to one document.
@@ -470,6 +442,7 @@ impl CodeActionProvider for Provider {
         });
         let own = self.0.uri.clone();
         let asked_about = self.0.actions_for.borrow().clone();
+        let refused_to = self.0.refused.clone();
         window.spawn(cx, async move |cx| {
             let action = match resolved {
                 Some(answer) => serde_json::from_value(answer.await?).unwrap_or(action),
@@ -483,14 +456,14 @@ impl CodeActionProvider for Provider {
                 return Ok(());
             }
             let edits = edits_for(&edit, &own);
-            state.update_in(cx, |state, window, cx| {
+            let refused = state.update_in(cx, |state, window, cx| {
                 let text = state.text().to_string();
                 // The places it names are in the text it was asked about:
                 // typed in since, the text is another, and is left alone.
                 if text != asked_about {
-                    return;
+                    return Err("Not changed: the text was changed meanwhile.".to_owned());
                 }
-                let changed = with_edits(&text, &edits);
+                let changed = with_edits(&text, &edits)?;
                 if changed != text {
                     let cursor = state.cursor_position();
                     state.set_value(changed, window, cx);
@@ -499,7 +472,14 @@ impl CodeActionProvider for Provider {
                     // the file is marked unsaved and the server is told.
                     cx.emit(gpui_kit::component::input::InputEvent::Change);
                 }
+                Ok(())
             })?;
+            if let Err(why) = refused {
+                if let Some(refused) = refused_to.borrow().as_ref() {
+                    cx.update(|_, cx| refused(why.clone(), cx))?;
+                }
+                return Err(anyhow!(why));
+            }
             Ok(())
         })
     }
@@ -853,12 +833,9 @@ mod tests {
     fn a_servers_edits_are_made_to_the_text() {
         let text = "let 😀 = 1;\nsecond line\n";
         let at = |line, character| lsp_types::Position::new(line, character);
-        // Bytes to positions and back, across a character of two units.
+        // Bytes to positions, across a character of two units.
         let one = text.find('1').unwrap();
         assert_eq!(position_at(text, one), at(0, 9));
-        assert_eq!(offset_of(text, at(0, 9)), one);
-        assert_eq!(offset_of(text, at(0, 99)), text.find('\n').unwrap());
-        assert_eq!(offset_of(text, at(9, 0)), text.len());
         let edit = |from, to, new: &str| lsp_types::TextEdit {
             range: lsp_types::Range::new(from, to),
             new_text: new.to_owned(),
@@ -866,12 +843,19 @@ mod tests {
         // Given in any order, made from the end, each where it was meant.
         // Two put in at one place come out in the order given.
         let together = [edit(at(1, 0), at(1, 0), "a"), edit(at(1, 0), at(1, 0), "b")];
-        assert_eq!(with_edits(text, &together), "let 😀 = 1;\nabsecond line\n");
+        assert_eq!(with_edits(text, &together).unwrap(), "let 😀 = 1;\nabsecond line\n");
         let edits = [edit(at(0, 9), at(0, 10), "2"), edit(at(1, 0), at(1, 6), "third")];
-        assert_eq!(with_edits(text, &edits), "let 😀 = 2;\nthird line\n");
-        // One that overlaps another is left out, not made on top of it.
+        assert_eq!(with_edits(text, &edits).unwrap(), "let 😀 = 2;\nthird line\n");
+        // One that overlaps another refuses the whole action, as a rename
+        // does: nothing is made on top of anything, nor left out.
         let clash = [edit(at(1, 0), at(1, 6), "A"), edit(at(1, 3), at(1, 8), "B")];
-        assert_eq!(with_edits(text, &clash), "let 😀 = 1;\nsecBine\n");
+        assert!(with_edits(text, &clash).is_err());
+        // So does one that starts inside the emoji (between its two units),
+        // where before it was moved forward to the character's end.
+        let inside = [edit(at(0, 5), at(0, 6), "x")];
+        assert!(with_edits(text, &inside).is_err());
+        let after = [edit(at(0, 6), at(0, 6), "x")];
+        assert_eq!(with_edits(text, &after).unwrap(), "let 😀x = 1;\nsecond line\n");
     }
 
     #[test]

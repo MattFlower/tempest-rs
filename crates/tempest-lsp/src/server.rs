@@ -149,20 +149,33 @@ impl Inner {
     }
 
     fn write(&self, message: &Value) -> Result<(), RequestError> {
-        let outbox = self.outbox.lock().unwrap();
-        let Some(outbox) = outbox.as_ref() else {
+        let mut outbox = self.outbox.lock().unwrap();
+        let Some(sender) = outbox.as_ref() else {
             return Err(RequestError::NotRunning("Server not started".into()));
         };
         // The queue has an end: a server that has stopped reading would
         // otherwise have every edit of every document kept for it.
-        outbox.try_send(jsonrpc::encode(message)).map_err(|error| match error {
-            mpsc::TrySendError::Full(_) => {
-                RequestError::NotRunning(format!("{} is not taking messages", self.name))
+        match sender.try_send(jsonrpc::encode(message)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => {
+                // Told nothing more, its documents would go stale while it
+                // looked ready. It is ended and marked failed instead, so
+                // that the strip offers to restart it, which tells it of
+                // every open document afresh.
+                *outbox = None;
+                drop(outbox);
+                let why = format!("{} stopped reading its messages and was ended", self.name);
+                self.append_log(&why);
+                self.set_status(Status::Error, Some(why.clone()));
+                if let Some(child) = self.child.lock().unwrap().as_mut() {
+                    let _ = child.kill();
+                }
+                Err(RequestError::NotRunning(why))
             }
-            mpsc::TrySendError::Disconnected(_) => {
-                RequestError::NotRunning(format!("{} is not running", self.name))
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                Err(RequestError::NotRunning(format!("{} is not running", self.name)))
             }
-        })
+        }
     }
 
     fn dispatch(&self, message: Value) {

@@ -10,6 +10,9 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use crate::config::{CustomScript, ScriptParameter};
+use crate::secrets::is_valid_env_var_name;
+
 /// Something that can be run in the worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Script {
@@ -302,6 +305,112 @@ pub fn ensure_script_file(file: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Unsaved inputs for a custom script being added or edited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomScriptDraft<'a> {
+    pub name: &'a str,
+    pub from_file: bool,
+    pub command: &'a str,
+    pub file_path: &'a str,
+    /// `(display_name, env_var_name)` pairs as typed in the form.
+    pub parameters: &'a [(String, String)],
+}
+
+/// Whether the draft has a script or file path to run.
+pub fn draft_has_script(draft: &CustomScriptDraft<'_>) -> bool {
+    if draft.from_file {
+        !draft.file_path.trim().is_empty()
+    } else {
+        !draft.command.trim().is_empty()
+    }
+}
+
+/// Whether the draft has anything filled in (used when deciding if an open
+/// new-script form should be validated on dialog Save).
+pub fn draft_is_empty(draft: &CustomScriptDraft<'_>) -> bool {
+    draft.name.trim().is_empty() && !draft_has_script(draft) && draft.parameters.is_empty()
+}
+
+/// Validate a script's parameters as `(display_name, env_var_name)` pairs.
+pub fn validate_parameters(raw: &[(String, String)]) -> Result<Vec<ScriptParameter>, String> {
+    let mut parameters = Vec::with_capacity(raw.len());
+    for (raw_display, raw_name) in raw {
+        let display_name = raw_display.trim();
+        let name = raw_name.trim();
+        if display_name.is_empty() {
+            return Err("Every parameter needs a display name".to_owned());
+        }
+        if name.is_empty() {
+            return Err("Every parameter needs an environment variable name".to_owned());
+        }
+        if !is_valid_env_var_name(name) {
+            return Err(format!("“{name}” cannot be the name of a parameter"));
+        }
+        if parameters.iter().any(|known: &ScriptParameter| known.name == name) {
+            return Err(format!("{name} is asked for twice"));
+        }
+        parameters
+            .push(ScriptParameter { name: name.to_owned(), display_name: display_name.to_owned() });
+    }
+    Ok(parameters)
+}
+
+/// Validate a custom script draft and build its `CustomScript` entry.
+/// When editing an existing script, pass `existing` so its `id`,
+/// `show_output` and `run_mode` are preserved; otherwise `new_id` is used.
+pub fn build_custom_script(
+    draft: &CustomScriptDraft<'_>,
+    existing: Option<&CustomScript>,
+    new_id: String,
+    home: &Path,
+) -> Result<CustomScript, String> {
+    let name = draft.name.trim().to_owned();
+    let runs = if draft.from_file {
+        kept_script_path(draft.file_path, home)
+    } else {
+        draft.command.to_owned()
+    };
+    let has_runs = if draft.from_file { !runs.is_empty() } else { !runs.trim().is_empty() };
+    if name.is_empty() || !has_runs {
+        return Err(if draft.from_file {
+            "A script needs both a name and a file".to_owned()
+        } else {
+            "A script needs both a name and a command".to_owned()
+        });
+    }
+    let parameters = validate_parameters(draft.parameters)?;
+    Ok(CustomScript {
+        id: existing.map(|script| script.id.clone()).unwrap_or(new_id),
+        name,
+        script: if draft.from_file { String::new() } else { runs.clone() },
+        script_path: draft.from_file.then_some(runs),
+        parameters: (!parameters.is_empty()).then_some(parameters),
+        show_output: existing.and_then(|script| script.show_output),
+        run_mode: existing.and_then(|script| script.run_mode),
+    })
+}
+
+/// Insert a new custom script or replace the one with `editing_id` in place,
+/// preserving its position, `id`, `show_output` and `run_mode`.
+pub fn upsert_custom_script(
+    scripts: &mut Option<Vec<CustomScript>>,
+    editing_id: Option<&str>,
+    draft: &CustomScriptDraft<'_>,
+    new_id: String,
+    home: &Path,
+) -> Result<(), String> {
+    let existing_index =
+        editing_id.and_then(|id| scripts.as_ref()?.iter().position(|script| script.id == id));
+    let existing = existing_index.and_then(|index| scripts.as_ref()?.get(index));
+    let built = build_custom_script(draft, existing, new_id, home)?;
+    let list = scripts.get_or_insert_with(Vec::new);
+    match existing_index {
+        Some(index) => list[index] = built,
+        None => list.push(built),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,5 +625,121 @@ mod tests {
         let path = file.to_string_lossy();
         let launched = launch("/ws/app", "x", &[], Some(""), Some(&path), &BTreeMap::new(), home);
         assert_eq!(launched.unwrap().command, ["/bin/zsh", "-l", path.as_ref()]);
+    }
+
+    #[test]
+    fn custom_script_parameters_are_validated() {
+        let pair = |display: &str, name: &str| (display.to_owned(), name.to_owned());
+        assert_eq!(validate_parameters(&[]), Ok(vec![]));
+        assert_eq!(
+            validate_parameters(&[
+                pair(" Branch name ", " BRANCH_NAME "),
+                pair("Ticket", "TICKET"),
+            ]),
+            Ok(vec![
+                ScriptParameter {
+                    name: "BRANCH_NAME".to_owned(),
+                    display_name: "Branch name".to_owned(),
+                },
+                ScriptParameter { name: "TICKET".to_owned(), display_name: "Ticket".to_owned() },
+            ])
+        );
+        assert!(validate_parameters(&[pair("", "TICKET")]).is_err());
+        assert!(validate_parameters(&[pair("Ticket", "")]).is_err());
+        assert!(validate_parameters(&[pair("Bad", "two words")]).is_err());
+        assert!(validate_parameters(&[pair("First", "DUP"), pair("Second", "DUP")]).is_err());
+    }
+
+    #[test]
+    fn custom_scripts_can_be_added_and_edited_in_place() {
+        use crate::types::ScriptRunMode;
+
+        let home = Path::new("/Users/me");
+        let mut scripts: Option<Vec<CustomScript>> = None;
+
+        // Add an inline multiline script with a parameter.
+        let params = vec![("Target env".to_owned(), "TARGET_ENV".to_owned())];
+        let draft = CustomScriptDraft {
+            name: " Deploy ",
+            from_file: false,
+            command: "echo deploying\n./deploy.sh $TARGET_ENV",
+            file_path: "",
+            parameters: &params,
+        };
+        assert!(draft_has_script(&draft));
+        assert!(!draft_is_empty(&draft));
+        upsert_custom_script(&mut scripts, None, &draft, "id-1".to_owned(), home).unwrap();
+
+        // Add a second script so we can verify in-place replacement keeps order.
+        let second = CustomScriptDraft {
+            name: "Lint",
+            from_file: false,
+            command: "npm run lint",
+            file_path: "",
+            parameters: &[],
+        };
+        upsert_custom_script(&mut scripts, None, &second, "id-2".to_owned(), home).unwrap();
+
+        // Simulate tempest2 metadata on the first script.
+        scripts.as_mut().unwrap()[0].show_output = Some(true);
+        scripts.as_mut().unwrap()[0].run_mode = Some(ScriptRunMode::BottomPane);
+
+        // Edit the first script in place: switch to a file script with ~ expansion and drop params.
+        let edited = CustomScriptDraft {
+            name: "Deploy (file)",
+            from_file: true,
+            command: "ignored inline",
+            file_path: " ~/bin/deploy.sh ",
+            parameters: &[],
+        };
+        upsert_custom_script(&mut scripts, Some("id-1"), &edited, "unused".to_owned(), home)
+            .unwrap();
+
+        let list = scripts.as_ref().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "id-1");
+        assert_eq!(list[0].name, "Deploy (file)");
+        assert_eq!(list[0].script, "");
+        assert_eq!(list[0].script_path.as_deref(), Some("/Users/me/bin/deploy.sh"));
+        assert_eq!(list[0].parameters, None);
+        assert_eq!(list[0].show_output, Some(true));
+        assert_eq!(list[0].run_mode, Some(ScriptRunMode::BottomPane));
+        assert_eq!(list[1].id, "id-2");
+
+        // Missing name or script is refused with a mode-specific message.
+        let missing_cmd = CustomScriptDraft {
+            name: "Empty",
+            from_file: false,
+            command: "   \n ",
+            file_path: "",
+            parameters: &[],
+        };
+        assert!(!draft_has_script(&missing_cmd));
+        assert_eq!(
+            upsert_custom_script(&mut scripts, None, &missing_cmd, "id-3".to_owned(), home),
+            Err("A script needs both a name and a command".to_owned())
+        );
+
+        let missing_file = CustomScriptDraft {
+            name: "Empty file",
+            from_file: true,
+            command: "echo ignored",
+            file_path: "  ",
+            parameters: &[],
+        };
+        assert!(!draft_has_script(&missing_file));
+        assert_eq!(
+            upsert_custom_script(&mut scripts, None, &missing_file, "id-4".to_owned(), home),
+            Err("A script needs both a name and a file".to_owned())
+        );
+
+        let blank = CustomScriptDraft {
+            name: " ",
+            from_file: false,
+            command: " ",
+            file_path: "",
+            parameters: &[],
+        };
+        assert!(draft_is_empty(&blank));
     }
 }

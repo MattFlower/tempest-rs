@@ -49,8 +49,10 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(90);
 pub struct Caller {
     /// `TEMPEST_AGENT_ID`: set in agent tabs.
     pub agent_id: Option<String>,
-    /// `TEMPEST_WORKTREE_PATH`, or `TEMPEST_WORKSPACE_PATH` in a terminal
-    /// started before worktrees were called that.
+    /// `TEMPEST_WORKSPACE_PATH`, or failing that `TEMPEST_WORKTREE_PATH`. Every
+    /// build sets the old name, but builds from before worktrees were called
+    /// that do not set or clear the new one, so in their terminals it can be a
+    /// stale value inherited from a Tempest that started them.
     pub worktree_path: Option<String>,
     pub cwd: String,
     /// `HC_TERMINAL_ID`: the caller's own terminal in herdr-core.
@@ -63,7 +65,7 @@ impl Caller {
             |name: &str| env(name).map(|value| value.trim().to_owned()).filter(|v| !v.is_empty());
         Caller {
             agent_id: var("TEMPEST_AGENT_ID"),
-            worktree_path: var("TEMPEST_WORKTREE_PATH").or_else(|| var("TEMPEST_WORKSPACE_PATH")),
+            worktree_path: var("TEMPEST_WORKSPACE_PATH").or_else(|| var("TEMPEST_WORKTREE_PATH")),
             cwd,
             hc_terminal: var("HC_TERMINAL_ID"),
         }
@@ -1132,8 +1134,9 @@ mod tests {
         };
         assert_eq!(caller(&[("TEMPEST_WORKTREE_PATH", "/new")]).as_deref(), Some("/new"));
         assert_eq!(caller(&[("TEMPEST_WORKSPACE_PATH", "/old")]).as_deref(), Some("/old"));
-        let both = [("TEMPEST_WORKSPACE_PATH", "/old"), ("TEMPEST_WORKTREE_PATH", "/new")];
-        assert_eq!(caller(&both).as_deref(), Some("/new"));
+        // An older build set only the old name; the new one was inherited.
+        let both = [("TEMPEST_WORKSPACE_PATH", "/mine"), ("TEMPEST_WORKTREE_PATH", "/inherited")];
+        assert_eq!(caller(&both).as_deref(), Some("/mine"));
         assert_eq!(caller(&[]), None);
     }
 

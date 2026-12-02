@@ -5,26 +5,37 @@
 
 use serde_json::{Map, Value};
 
+/// The keys Tempest renamed, and their old names. Only these: a key made
+/// from data, such as a name or a path, is never one.
+const RENAMED: &[(&str, &str)] = &[
+    ("worktree", "workspace"),
+    ("worktrees", "workspaces"),
+    ("worktreePath", "workspacePath"),
+    ("worktreeId", "workspaceId"),
+    ("worktreeName", "workspaceName"),
+    ("fromWorktreeName", "fromWorkspaceName"),
+    ("callerWorktree", "callerWorkspace"),
+];
+
 /// A key's old name, if it has one: `worktreePath` is `workspacePath`.
-/// Only names, never paths or other text that happens to be a key.
-fn old_key(key: &str) -> Option<String> {
-    let is_name = key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    let old = key.replace("worktree", "workspace").replace("Worktree", "Workspace");
-    (is_name && old != key).then_some(old)
+fn old_key(key: &str) -> Option<&'static str> {
+    RENAMED.iter().find(|(new, _)| *new == key).map(|(_, old)| *old)
 }
 
-/// `value` with every `worktree` key also under its old name.
+/// `value` with every renamed key also under its old name, unless that
+/// name is already taken.
 pub fn add(value: Value) -> Value {
     match value {
         Value::Object(object) => {
-            let mut out = Map::new();
-            for (key, value) in object {
-                let value = add(value);
-                if let Some(old) = old_key(&key) {
-                    out.insert(old, value.clone());
-                }
-                out.insert(key, value);
-            }
+            let copies: Vec<(&str, Value)> = object
+                .iter()
+                .filter_map(|(key, value)| Some((old_key(key)?, value)))
+                .filter(|(old, _)| !object.contains_key(*old))
+                .map(|(old, value)| (old, add(value.clone())))
+                .collect();
+            let mut out: Map<String, Value> =
+                object.into_iter().map(|(key, value)| (key, add(value))).collect();
+            out.extend(copies.into_iter().map(|(old, value)| (old.to_owned(), value)));
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(items.into_iter().map(add).collect()),
@@ -38,11 +49,11 @@ pub fn add(value: Value) -> Value {
 pub fn drop(value: Value) -> Value {
     match value {
         Value::Object(object) => {
-            let olds: Vec<String> = object.keys().filter_map(|key| old_key(key)).collect();
+            let olds: Vec<&str> = object.keys().filter_map(|key| old_key(key)).collect();
             Value::Object(
                 object
                     .into_iter()
-                    .filter(|(key, _)| !olds.contains(key))
+                    .filter(|(key, _)| !olds.contains(&key.as_str()))
                     .map(|(key, value)| (key, drop(value)))
                     .collect(),
             )
@@ -75,5 +86,9 @@ mod tests {
         assert_eq!(drop(both), new);
         let old_only = json!({ "fromWorkspaceName": "x" });
         assert_eq!(drop(old_only.clone()), old_only);
+        // A name that is taken is not overwritten, and a key made from data is
+        // not copied.
+        let taken = add(json!({ "worktree": "new", "workspace": "own", "worktree1": 1 }));
+        assert_eq!(taken, json!({ "worktree": "new", "workspace": "own", "worktree1": 1 }));
     }
 }

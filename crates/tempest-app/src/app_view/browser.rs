@@ -65,7 +65,7 @@ impl AgentPost for HerdrPost {
     }
 }
 
-/// The agents in a workspace a pick from `browser_tab` could go to, with
+/// The agents in a worktree a pick from `browser_tab` could go to, with
 /// what the default is chosen by: live agents only, and for each one on
 /// screen in another pane, how far that pane is from the browser's.
 pub(super) fn pick_candidates(
@@ -780,7 +780,7 @@ mod tests {
             browser.navigate("http://127.0.0.1:1/settings", window, cx);
             browser.page_event(element_picked("<button class=\"save\">Save</button>"), window, cx);
         });
-        // The bar is open with the workspace's agents, the note has the
+        // The bar is open with the worktree's agents, the note has the
         // keyboard, and with none on screen the first is chosen.
         assert_eq!(
             agents_offered(&browser, cx),

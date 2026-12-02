@@ -8,7 +8,7 @@
 //! - Codex: `-c hooks=…` overrides, with the trust hashes Codex itself
 //!   reports for them.
 //! - Antigravity: `.agents/hooks.json` in a private directory passed with
-//!   `--add-dir`, and `--settings` for session-only worktree trust.
+//!   `--add-dir`, and `--settings` for session-only workspace trust.
 //! - Pi: an extension loaded with `-e`.
 //!
 //! Building a command can run a subprocess (the Codex probe) and read the
@@ -411,7 +411,7 @@ pub fn antigravity_hooks_json(hook_binary: &Path) -> String {
 
 /// True when every spelling of `injection_dir` (as given and with links
 /// resolved) sorts after every spelling of `worktree_path`. agy sorts its
-/// worktree directories by path and works in the first, so the injected
+/// workspace directories by path and works in the first, so the injected
 /// directory must come after the real worktree.
 pub fn injection_sorts_after_worktree(injection_dir: &Path, worktree_path: &Path) -> bool {
     let variants = |path: &Path| {
@@ -433,7 +433,7 @@ pub fn injection_sorts_after_worktree(injection_dir: &Path, worktree_path: &Path
 
 /// True when the user's own Antigravity arguments pass `--settings`.
 /// `agy` keeps only the last `--settings` flag, so Tempest omits its own
-/// worktree-trust override when the user supplied one.
+/// workspace-trust override when the user supplied one.
 pub fn antigravity_args_override_settings(args: &[String]) -> bool {
     for arg in args {
         if arg == "--" {
@@ -820,7 +820,7 @@ impl<'a> AgentLauncher<'a> {
         let mut hooks_disabled_reason = None;
         let mut mcp_active = false;
         if let Some(hook) = self.hook_binary {
-            // agy takes hooks from `.agents/hooks.json` in any worktree
+            // agy takes hooks from `.agents/hooks.json` in any workspace
             // directory, including one added with `--add-dir`.
             let root = self.antigravity_root.map(Path::to_owned).unwrap_or_else(std::env::temp_dir);
             let mut injection = root.join("tempest-agy").join(short_hash(&params.worktree_path));

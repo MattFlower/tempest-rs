@@ -970,7 +970,7 @@ impl BrowserView {
         let Some(agent) = agent.cloned() else {
             let bar = self.pick_bar.as_mut().unwrap();
             bar.notice =
-                Some("No agent is running in this workspace. Copy the pick instead.".into());
+                Some("No agent is running in this worktree. Copy the pick instead.".into());
             cx.notify();
             return;
         };

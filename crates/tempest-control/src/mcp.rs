@@ -159,6 +159,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "agent": agent_choice("Coding agent to launch."),
                 "prompt": text("Optional initial prompt to send to the agent on startup."),
                 "worktree": text("Optional target worktree ID, name, repo/name, or path. Defaults to your current worktree."),
+                "workspace": text("Old name of worktree; use worktree."),
                 "model": text("Optional model flag passed to the agent CLI."),
                 "effort": text("Optional reasoning/thinking effort level."),
                 "plan_mode": flag("Start Claude in plan mode (claude only)."),
@@ -174,6 +175,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
             true,
             json!({
                 "worktree": text("Optional worktree ID, name, or path to filter by."),
+                "workspace": text("Old name of worktree; use worktree."),
                 "all": flag("When true, list agent tabs across all worktrees."),
             }),
             &[],

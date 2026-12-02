@@ -98,7 +98,7 @@ page would send; see the tests in `app_view/browser.rs`. A pick is
 a `Hosted` entry in `app.hosted` plus an agent tab *behind* another tab:
 a selected agent tab gets a terminal, which would launch the agent.
 
-To see the picker in a smoke run, the browser tab needs a workspace: a
+To see the picker in a smoke run, the browser tab needs a worktree: a
 scratch git repository listed in the scratch config's `repos.json` (a JSON
 array of paths). `TEMPEST_BROWSER_KEYS=cmd-shift-e` starts picking, and a
 `TEMPEST_BROWSER_SCRIPT` that waits a few seconds and then dispatches

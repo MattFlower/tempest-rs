@@ -423,19 +423,18 @@ fn normalize_performance_logging(raw: &Map<String, Value>) -> Option<Performance
 }
 
 fn normalize_notifications(raw: &Map<String, Value>) -> Option<NotificationsConfig> {
-    let muted = raw
-        .get("mutedWorktreePaths")
-        .or_else(|| raw.get("mutedWorkspacePaths"))
-        .and_then(Value::as_array)
-        .map(|paths| {
-            let mut unique: Vec<String> = Vec::new();
-            for path in paths.iter().filter_map(Value::as_str) {
-                if !path.trim().is_empty() && !unique.iter().any(|seen| seen == path) {
-                    unique.push(path.to_owned());
-                }
+    // The old name first: Tempest saves both alike, so where they differ an
+    // older build, which knows only the old one, changed it since.
+    let list = |key| raw.get(key).and_then(Value::as_array);
+    let muted = list("mutedWorkspacePaths").or_else(|| list("mutedWorktreePaths")).map(|paths| {
+        let mut unique: Vec<String> = Vec::new();
+        for path in paths.iter().filter_map(Value::as_str) {
+            if !path.trim().is_empty() && !unique.iter().any(|seen| seen == path) {
+                unique.push(path.to_owned());
             }
-            unique
-        });
+        }
+        unique
+    });
     unless_empty(NotificationsConfig {
         silenced: boolean(raw, "silenced"),
         notify_on_needs_input: boolean(raw, "notifyOnNeedsInput"),
@@ -458,8 +457,10 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     };
 
     // `workspaceRoot` is what the setting was called before worktrees were.
+    // It comes first: Tempest saves both alike, so where they differ an older
+    // build, which knows only the old name, changed it since.
     let root = |key| string(raw, key).filter(|root: &String| !root.trim().is_empty());
-    if let Some(root) = root("worktreeRoot").or_else(|| root("workspaceRoot")) {
+    if let Some(root) = root("workspaceRoot").or_else(|| root("worktreeRoot")) {
         config.worktree_root = root;
     }
     if let Some(args) = string_array(raw, "claudeArgs") {
@@ -530,10 +531,16 @@ pub fn normalize_repo_paths(raw: &Value) -> Vec<String> {
 impl AppConfig {
     /// Load from a file. Missing or unparseable means defaults.
     pub fn load_from(path: &Path) -> AppConfig {
-        let mut config = read_json(path).map(|raw| normalize_config(&raw)).unwrap_or_default();
-        // Checked here, where the disk is already being read, and not in
-        // `Default`, which the main thread uses.
-        if config.worktree_root == AppConfig::default().worktree_root {
+        let raw = read_json(path);
+        let mut config = raw.as_ref().map(normalize_config).unwrap_or_default();
+        // Where the file names no folder. Checked here, where the disk is
+        // already being read, and not in `Default`, which the main thread uses.
+        let names_root = |raw: &Value| {
+            ["worktreeRoot", "workspaceRoot"].iter().any(|key| {
+                raw.get(key).and_then(Value::as_str).is_some_and(|root| !root.trim().is_empty())
+            })
+        };
+        if !raw.as_ref().is_some_and(names_root) {
             config.worktree_root = default_worktree_root(&home_dir());
         }
         config
@@ -603,8 +610,22 @@ mod tests {
         assert_eq!(saved["notifications"]["mutedWorkspacePaths"], json!(["/ws/a"]));
         assert_eq!(normalize_config(&saved), old, "what is saved reads back the same");
 
+        // Where they differ, an older build changed the old name since.
         let both = normalize_config(&json!({ "worktreeRoot": "/new", "workspaceRoot": "/old" }));
-        assert_eq!(both.worktree_root, "/new");
+        assert_eq!(both.worktree_root, "/old");
+        let muted = normalize_config(&json!({ "notifications": {
+            "mutedWorktreePaths": ["/stale"], "mutedWorkspacePaths": ["/ws/b"],
+        } }));
+        assert_eq!(muted.notifications.unwrap().muted_worktree_paths, Some(vec!["/ws/b".into()]));
+    }
+
+    #[test]
+    fn a_folder_the_file_names_is_kept_even_if_it_is_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        let chosen = AppConfig::default().worktree_root;
+        std::fs::write(&file, json!({ "worktreeRoot": &chosen }).to_string()).unwrap();
+        assert_eq!(AppConfig::load_from(&file).worktree_root, chosen);
     }
 
     #[test]

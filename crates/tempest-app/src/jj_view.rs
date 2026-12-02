@@ -65,6 +65,16 @@ enum ResizeEdge {
     Corner,
 }
 
+/// A restore preview tied to the exact revisions and file that were read.
+struct LoadedRestorePreview {
+    target: String,
+    target_commit_id: String,
+    source: String,
+    source_commit_id: String,
+    file: String,
+    diff: ShownDiff,
+}
+
 /// Modal dialog for restoring a file into the selected revision from another
 /// revision, with a live diff preview of what will change.
 struct RestoreDialog {
@@ -74,7 +84,8 @@ struct RestoreDialog {
     filter: Entity<InputState>,
     _filter_sub: Subscription,
     focus: FocusHandle,
-    preview: Option<ShownDiff>,
+    preview: Option<LoadedRestorePreview>,
+    preview_error: Option<String>,
     loading: bool,
     side_by_side: bool,
     width: f32,
@@ -125,6 +136,8 @@ pub struct JjView {
     bookmarks: Vec<Bookmark>,
     selected: Option<String>,
     files: Vec<ChangedFile>,
+    /// The revision that produced `files` (None in range mode or before files load).
+    files_revision: Option<String>,
     selected_file: Option<String>,
     diff: Option<ShownDiff>,
     side_by_side: bool,
@@ -195,6 +208,7 @@ impl JjView {
             bookmarks: Vec::new(),
             selected: None,
             files: Vec::new(),
+            files_revision: None,
             selected_file: None,
             diff: None,
             side_by_side: std::env::var_os("TEMPEST_VCS_SPLIT").is_some(),
@@ -303,11 +317,44 @@ impl JjView {
                 // A revision that is gone cannot stay chosen.
                 if this.selected.as_deref().is_some_and(|id| this.revision(id).is_none()) {
                     this.selected = None;
+                    this.files.clear();
+                    this.files_revision = None;
                     // Nor can a panel go on offering to do things to it.
                     if matches!(this.overlay, Some(Overlay::Rebase)) {
                         this.overlay = None;
                     }
                     this.close_restore_dialog(cx);
+                } else if let Some(action) = this.restore.as_ref().and_then(|dialog| {
+                    let target_rev = this.revision(&dialog.target);
+                    let Some(target_rev) = target_rev else {
+                        return Some(None);
+                    };
+                    let source_id = dialog.source.as_ref()?;
+                    let Some(source_rev) = this.revision(source_id) else {
+                        return Some(Some(None));
+                    };
+                    let stale = dialog.preview.as_ref().is_some_and(|preview| {
+                        !preview.target_commit_id.starts_with(&target_rev.commit_id)
+                            || !preview.source_commit_id.starts_with(&source_rev.commit_id)
+                    });
+                    stale.then(|| Some(Some(source_id.clone())))
+                }) {
+                    match action {
+                        // Target disappeared from the log.
+                        None => this.close_restore_dialog(cx),
+                        // Chosen source disappeared from the log.
+                        Some(None) => {
+                            if let Some(dialog) = &mut this.restore {
+                                dialog.source = None;
+                                dialog.preview = None;
+                                dialog.preview_error = None;
+                                dialog.loading = false;
+                                this.restore_request += 1;
+                            }
+                        }
+                        // Target or source was rewritten; reload the preview.
+                        Some(Some(source_id)) => this.load_restore_preview(source_id, true, cx),
+                    }
                 }
                 if this.selected.is_none() && !this.range_mode {
                     // Start on the working copy.
@@ -320,7 +367,10 @@ impl JjView {
                         .map(|revision| revision.change_id.clone());
                     match start {
                         Some(id) => return this.select_revision(id, cx),
-                        None => this.files.clear(),
+                        None => {
+                            this.files.clear();
+                            this.files_revision = None;
+                        }
                     }
                 }
                 this.load_files(cx);
@@ -358,6 +408,7 @@ impl JjView {
         self.diff = None;
         self.close_restore_dialog(cx);
         self.files.clear();
+        self.files_revision = None;
         self.refresh(cx);
     }
 
@@ -370,6 +421,8 @@ impl JjView {
         self.selected = None;
         self.selected_file = None;
         self.diff = None;
+        self.files.clear();
+        self.files_revision = None;
         self.close_restore_dialog(cx);
         self.load_files(cx);
         cx.notify();
@@ -379,6 +432,8 @@ impl JjView {
         if self.selected.as_ref() != Some(&change_id) {
             self.selected_file = None;
             self.diff = None;
+            self.files.clear();
+            self.files_revision = None;
             self.close_restore_dialog(cx);
         }
         self.selected = Some(change_id.clone());
@@ -417,9 +472,11 @@ impl JjView {
             (_, Some(bounds)) if self.range_mode => Err(bounds.clone()),
             _ => {
                 self.files.clear();
+                self.files_revision = None;
                 return;
             }
         };
+        let loaded_for = target.as_ref().ok().cloned();
         self.run(
             cx,
             move |jj| match target {
@@ -431,6 +488,7 @@ impl JjView {
                     return;
                 }
                 this.files = files.unwrap_or_default();
+                this.files_revision = loaded_for;
                 let still = this
                     .selected_file
                     .as_ref()
@@ -610,13 +668,20 @@ impl JjView {
         cx.notify();
     }
 
-    fn open_restore_dialog(&mut self, file: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.range_mode {
+    fn open_restore_dialog(
+        &mut self,
+        target: String,
+        file: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.range_mode
+            || self.busy.is_some()
+            || self.selected.as_deref() != Some(target.as_str())
+            || self.files_revision.as_deref() != Some(target.as_str())
+        {
             return;
         }
-        let Some(target) = self.selected.clone() else {
-            return;
-        };
         self.overlay = None;
         self.menu = None;
         self.restore_request += 1;
@@ -635,6 +700,7 @@ impl JjView {
             _filter_sub: filter_sub,
             focus: cx.focus_handle(),
             preview: None,
+            preview_error: None,
             loading: false,
             side_by_side: true,
             width: RESTORE_DEFAULT_WIDTH,
@@ -654,16 +720,22 @@ impl JjView {
     /// Pick a source revision in the restore dialog and load its diff preview
     /// off the main thread.
     fn select_restore_source(&mut self, source: String, cx: &mut Context<Self>) {
+        self.load_restore_preview(source, false, cx);
+    }
+
+    fn load_restore_preview(&mut self, source: String, force: bool, cx: &mut Context<Self>) {
         let Some(dialog) = &mut self.restore else {
             return;
         };
-        if dialog.source.as_deref() == Some(source.as_str())
+        if !force
+            && dialog.source.as_deref() == Some(source.as_str())
             && (dialog.preview.is_some() || dialog.loading)
         {
             return;
         }
         dialog.source = Some(source.clone());
         dialog.preview = None;
+        dialog.preview_error = None;
         dialog.loading = true;
         let (target, file) = (dialog.target.clone(), dialog.file.clone());
         self.restore_request += 1;
@@ -672,9 +744,13 @@ impl JjView {
             cx,
             {
                 let (target, source, file) = (target.clone(), source.clone(), file.clone());
-                move |jj| lay_out(jj.restore_preview(&target, &source, &file))
+                move |jj| {
+                    jj.restore_preview_checked(&target, &source, &file).map(|preview| {
+                        (preview.target_commit_id, preview.source_commit_id, lay_out(preview.diff))
+                    })
+                }
             },
-            move |this, parts, _| {
+            move |this, result, _| {
                 if this.restore_request != request {
                     return;
                 }
@@ -684,25 +760,93 @@ impl JjView {
                     && dialog.file == file
                 {
                     dialog.loading = false;
-                    dialog.preview = Some(parts.into());
+                    match result {
+                        Ok((target_commit_id, source_commit_id, parts)) => {
+                            dialog.preview = Some(LoadedRestorePreview {
+                                target,
+                                target_commit_id,
+                                source,
+                                source_commit_id,
+                                file,
+                                diff: parts.into(),
+                            });
+                            dialog.preview_error = None;
+                        }
+                        Err(error) => {
+                            dialog.preview = None;
+                            dialog.preview_error = Some(error);
+                        }
+                    }
                 }
             },
         );
         cx.notify();
     }
 
+    /// Move the restore dialog's source selection by `delta` (-1 or +1) among
+    /// the currently visible candidates and load its preview.
+    fn step_restore_source(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let next = {
+            let Some(dialog) = &self.restore else {
+                return;
+            };
+            let query = dialog.filter.read(cx).value().to_string();
+            let candidates = filter_restore_candidates(&self.log.revisions, &dialog.target, &query);
+            if candidates.is_empty() {
+                return;
+            }
+            let index = match dialog.source.as_deref() {
+                Some(current) => match candidates.iter().position(|r| r.change_id == current) {
+                    Some(pos) => {
+                        let len = candidates.len() as isize;
+                        (pos as isize + delta).clamp(0, len - 1) as usize
+                    }
+                    None => 0,
+                },
+                None => {
+                    if delta < 0 {
+                        candidates.len() - 1
+                    } else {
+                        0
+                    }
+                }
+            };
+            candidates[index].change_id.clone()
+        };
+        self.select_restore_source(next, cx);
+    }
+
     fn confirm_restore(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
-        let Some((target, source, file)) = self.restore.as_ref().and_then(|dialog| {
-            let source = dialog.source.clone()?;
-            Some((dialog.target.clone(), source, dialog.file.clone()))
-        }) else {
+        let Some((target, target_commit_id, source, source_commit_id, file)) =
+            self.restore.as_ref().and_then(|dialog| {
+                if dialog.loading || dialog.preview_error.is_some() {
+                    return None;
+                }
+                let preview = dialog.preview.as_ref()?;
+                if dialog.source.as_deref() != Some(preview.source.as_str())
+                    || dialog.target != preview.target
+                    || dialog.file != preview.file
+                {
+                    return None;
+                }
+                Some((
+                    preview.target.clone(),
+                    preview.target_commit_id.clone(),
+                    preview.source.clone(),
+                    preview.source_commit_id.clone(),
+                    preview.file.clone(),
+                ))
+            })
+        else {
             return;
         };
         let done = format!("Restored {file} from {source}");
-        self.op("Restoring…", done, cx, move |jj| jj.restore(&target, &source, &file));
+        self.op("Restoring…", done, cx, move |jj| {
+            jj.restore_checked(&target, &target_commit_id, &source_commit_id, &file)
+        });
     }
 
     // --- Rendering ---
@@ -1053,7 +1197,7 @@ impl JjView {
             let (select, open, restore, debug_path) =
                 (file.path.clone(), file.path.clone(), file.path.clone(), file.path.clone());
             let selected = self.selected_file.as_ref() == Some(&file.path);
-            let can_restore = !self.range_mode;
+            let target_rev = (!self.range_mode).then(|| self.files_revision.clone()).flatten();
             list = list.child(
                 file_row_marked(
                     format!("jj-file-{}", file.path),
@@ -1076,8 +1220,8 @@ impl JjView {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, _, window, cx| {
-                        if can_restore {
-                            this.open_restore_dialog(restore.clone(), window, cx)
+                        if let Some(target) = target_rev.clone() {
+                            this.open_restore_dialog(target, restore.clone(), window, cx)
                         }
                     }),
                 ),
@@ -1430,114 +1574,145 @@ impl JjView {
             )
             .child(revision_list);
 
-        let right_panel: AnyElement = match (&dialog.source, &dialog.preview, dialog.loading) {
-            (Some(source), Some(preview), false) => {
-                let mode_button = |id: &'static str, label: &'static str, split: bool| {
-                    let active = dialog.side_by_side == split;
+        let right_panel: AnyElement =
+            match (&dialog.source, &dialog.preview, &dialog.preview_error, dialog.loading) {
+                (Some(source), Some(preview), None, false) => {
+                    let mode_button = |id: &'static str, label: &'static str, split: bool| {
+                        let active = dialog.side_by_side == split;
+                        div()
+                            .id(id)
+                            .debug_selector(move || id.to_owned())
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(if active { theme::text() } else { theme::subtext() })
+                            .when(active, |button| button.bg(theme::surface1()))
+                            .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(dialog) = &mut this.restore {
+                                    dialog.side_by_side = split;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(label)
+                    };
                     div()
-                        .id(id)
-                        .debug_selector(move || id.to_owned())
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .text_color(if active { theme::text() } else { theme::subtext() })
-                        .when(active, |button| button.bg(theme::surface1()))
-                        .hover(|style| style.bg(theme::surface0()).text_color(theme::text()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(dialog) = &mut this.restore {
-                                dialog.side_by_side = split;
-                                cx.notify();
-                            }
-                        }))
-                        .child(label)
-                };
-                div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_none()
+                                .px_3()
+                                .py_1()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .bg(theme::mantle())
+                                .border_b_1()
+                                .border_color(theme::surface0())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family("Menlo")
+                                        .text_size(px(11.))
+                                        .text_color(theme::subtext())
+                                        .child(format!("{} → {}", dialog.target, source)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(mode_button("jj-restore-unified", "Unified", false))
+                                        .child(mode_button(
+                                            "jj-restore-split",
+                                            "Side-by-Side",
+                                            true,
+                                        )),
+                                ),
+                        )
+                        // Scope the reused diff viewer's element ids so they stay
+                        // separate from the main diff viewer behind the modal.
+                        .child(
+                            div()
+                                .id("jj-restore-diff")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(render_diff(Some(&preview.diff), dialog.side_by_side)),
+                        )
+                        .into_any_element()
+                }
+                (_, _, _, true) => div()
                     .flex_1()
-                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(theme::subtext())
+                    .child("Loading preview…")
+                    .into_any_element(),
+                (_, _, Some(error), false) => div()
+                    .flex_1()
+                    .h_full()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme::red())
+                            .child("Failed to load preview"),
+                    )
+                    .child(
+                        div().text_size(px(11.)).text_color(theme::subtext()).child(error.clone()),
+                    )
+                    .into_any_element(),
+                _ => div()
+                    .flex_1()
                     .h_full()
                     .flex()
                     .flex_col()
-                    .overflow_hidden()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
                     .child(
                         div()
-                            .flex_none()
-                            .px_3()
-                            .py_1()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .bg(theme::mantle())
-                            .border_b_1()
-                            .border_color(theme::surface0())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family("Menlo")
-                                    .text_size(px(11.))
-                                    .text_color(theme::subtext())
-                                    .child(format!("{} → {}", dialog.target, source)),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(mode_button("jj-restore-unified", "Unified", false))
-                                    .child(mode_button("jj-restore-split", "Side-by-Side", true)),
-                            ),
+                            .text_size(px(13.))
+                            .text_color(theme::subtext())
+                            .child("Select a Revision"),
                     )
-                    // Scope the reused diff viewer's element ids so they stay
-                    // separate from the main diff viewer behind the modal.
                     .child(
                         div()
-                            .id("jj-restore-diff")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_hidden()
-                            .child(render_diff(Some(preview), dialog.side_by_side)),
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child("Click a revision on the left to preview the changes."),
                     )
-                    .into_any_element()
-            }
-            (_, _, true) => div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.))
-                .text_color(theme::subtext())
-                .child("Loading preview…")
-                .into_any_element(),
-            _ => div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(theme::subtext())
-                        .child("Select a Revision"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme::overlay())
-                        .child("Click a revision on the left to preview the changes."),
-                )
-                .into_any_element(),
-        };
+                    .into_any_element(),
+            };
 
-        let can_restore = dialog.source.is_some() && self.busy.is_none();
+        let can_restore = !dialog.loading
+            && dialog.preview_error.is_none()
+            && dialog.preview.as_ref().is_some_and(|preview| {
+                dialog.source.as_deref() == Some(preview.source.as_str())
+                    && dialog.target == preview.target
+                    && dialog.file == preview.file
+            })
+            && self.busy.is_none();
         let start_resize = |edge: ResizeEdge| {
             cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
                 if let Some(dialog) = &mut this.restore {
@@ -1718,9 +1893,31 @@ impl JjView {
             .occlude()
             .track_focus(&dialog.focus)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close_restore_dialog(cx);
-                    cx.stop_propagation();
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        this.close_restore_dialog(cx);
+                        cx.stop_propagation();
+                    }
+                    "down" => {
+                        this.step_restore_source(1, cx);
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        this.step_restore_source(-1, cx);
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        let ready = this.restore.as_ref().is_some_and(|dialog| {
+                            !dialog.loading
+                                && dialog.preview_error.is_none()
+                                && dialog.preview.is_some()
+                        });
+                        if ready {
+                            this.confirm_restore(cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
                 }
             }))
             .on_mouse_down(
@@ -2084,12 +2281,13 @@ mod tests {
 
         view.update(cx, |view, cx| view.set_custom_revset("all()".into(), cx));
         cx.run_until_parked();
-        let (first, second) = view.read_with(cx, |view, _| {
+        let (first, second, current) = view.read_with(cx, |view, _| {
             let first =
                 view.log.revisions.iter().find(|r| r.description == "First version").unwrap();
             let second =
                 view.log.revisions.iter().find(|r| r.description == "Second version").unwrap();
-            (first.change_id.clone(), second.change_id.clone())
+            let current = view.selected_revision().unwrap();
+            (first.change_id.clone(), second.change_id.clone(), current.change_id.clone())
         });
 
         // Show the main diff behind the dialog so both diff viewers paint together.
@@ -2099,6 +2297,13 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.diff.is_some()));
+
+        // A stale file row from another revision cannot open a restore into the selected one.
+        view.update_in(cx, |view, window, cx| {
+            view.open_restore_dialog(first.clone(), "a.txt".into(), window, cx)
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.restore.is_none()));
 
         // Right-clicking the changed file opens the restore preview dialog.
         let file_row = cx.debug_bounds("jj-file-a.txt").expect("changed file is drawn").center();
@@ -2134,8 +2339,43 @@ mod tests {
             assert_eq!(dialog.source.as_deref(), Some(first.as_str()));
             assert!(!dialog.loading);
             let preview = dialog.preview.as_ref().expect("preview diff loaded");
-            assert_eq!((preview.path.as_str(), preview.added, preview.removed), ("a.txt", 0, 2));
+            assert_eq!(
+                (preview.diff.path.as_str(), preview.diff.added, preview.diff.removed),
+                ("a.txt", 0, 2)
+            );
         });
+
+        // Confirming while a new preview is still loading is ignored (cannot restore unseen diff).
+        view.update(cx, |view, cx| {
+            view.select_restore_source(second.clone(), cx);
+            assert!(view.restore.as_ref().unwrap().loading);
+            view.confirm_restore(cx);
+        });
+        assert!(view.read_with(cx, |view, _| view.restore.is_some()));
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+        cx.run_until_parked();
+        // Now the preview for `second` has loaded (removing only line 3).
+        view.read_with(cx, |view, _| {
+            let preview = view.restore.as_ref().unwrap().preview.as_ref().unwrap();
+            assert_eq!(preview.source, second);
+            assert_eq!((preview.diff.added, preview.diff.removed), (0, 1));
+        });
+
+        // Editing the working copy externally and refreshing reloads the stale preview.
+        let before_commit = view.read_with(cx, |view, _| {
+            view.restore.as_ref().unwrap().preview.as_ref().unwrap().target_commit_id.clone()
+        });
+        std::fs::write(root.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        view.update(cx, |view, cx| view.refresh(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let preview = view.restore.as_ref().unwrap().preview.as_ref().unwrap();
+            assert_ne!(preview.target_commit_id, before_commit);
+            assert_eq!((preview.diff.added, preview.diff.removed), (0, 2));
+        });
+        std::fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        view.update(cx, |view, cx| view.refresh(cx));
+        cx.run_until_parked();
 
         // Toggling between Unified and Side-by-Side updates the preview viewer.
         let unified = cx.debug_bounds("jj-restore-unified").expect("unified toggle drawn").center();
@@ -2171,30 +2411,43 @@ mod tests {
         assert!(view.read_with(cx, |view, _| view.restore.is_none()));
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
 
-        // Re-open, check Escape while the filter input is focused, then Cancel, then Restore.
-        view.update_in(cx, |view, window, cx| view.open_restore_dialog("a.txt".into(), window, cx));
+        // Re-open, check Escape while the filter input is focused, then Cancel, then keyboard navigation.
+        view.update_in(cx, |view, window, cx| {
+            view.open_restore_dialog(current.clone(), "a.txt".into(), window, cx)
+        });
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.restore.is_some()));
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.restore.is_none()));
 
-        view.update_in(cx, |view, window, cx| view.open_restore_dialog("a.txt".into(), window, cx));
+        view.update_in(cx, |view, window, cx| {
+            view.open_restore_dialog(current.clone(), "a.txt".into(), window, cx)
+        });
         cx.run_until_parked();
         let cancel = cx.debug_bounds("jj-restore-cancel").expect("cancel button drawn").center();
         cx.simulate_click(cancel, Modifiers::default());
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.restore.is_none()));
 
-        // Open once more, pick the first version, confirm Restore, and check disk + undo.
-        view.update_in(cx, |view, window, cx| view.open_restore_dialog("a.txt".into(), window, cx));
+        // Open once more, use keyboard Down to step to `first` (second candidate after `second`), then Enter to confirm.
+        view.update_in(cx, |view, window, cx| {
+            view.open_restore_dialog(current.clone(), "a.txt".into(), window, cx)
+        });
         cx.run_until_parked();
-        let pick_first = cx.debug_bounds(first_sel).expect("first revision drawn").center();
-        cx.simulate_click(pick_first, Modifiers::default());
+        cx.simulate_keystrokes("down");
         cx.run_until_parked();
-        let restore_btn =
-            cx.debug_bounds("jj-restore-confirm").expect("restore button drawn").center();
-        cx.simulate_click(restore_btn, Modifiers::default());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.restore.as_ref().unwrap().source.clone()),
+            Some(second.clone())
+        );
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.restore.as_ref().unwrap().source.clone()),
+            Some(first.clone())
+        );
+        cx.simulate_keystrokes("enter");
         cx.run_until_parked();
 
         assert!(view.read_with(cx, |view, _| view.restore.is_none()));
@@ -2211,7 +2464,9 @@ mod tests {
         // In range mode, restore dialog does not open because there is no single target revision.
         view.update(cx, |view, cx| view.set_custom_revset(format!("{first}..@"), cx));
         cx.run_until_parked();
-        view.update_in(cx, |view, window, cx| view.open_restore_dialog("a.txt".into(), window, cx));
+        view.update_in(cx, |view, window, cx| {
+            view.open_restore_dialog(current.clone(), "a.txt".into(), window, cx)
+        });
         cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.restore.is_none()));
     }

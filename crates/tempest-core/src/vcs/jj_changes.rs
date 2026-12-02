@@ -54,6 +54,17 @@ pub struct Bookmark {
     pub is_tracked: bool,
 }
 
+/// What restoring a file would change, pinned to the exact commit IDs
+/// read for the preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestorePreview {
+    pub diff: FileDiff,
+    /// Full commit ID of the target revision when the preview was read.
+    pub target_commit_id: String,
+    /// Full commit ID of the source revision when the preview was read.
+    pub source_commit_id: String,
+}
+
 /// One line per revision, between marker characters, so the graph jj
 /// draws before it can be told apart from the fields.
 const LOG_TEMPLATE: &str = concat!(
@@ -105,6 +116,10 @@ pub fn parse_revset_bounds(revset: &str) -> Option<(String, String)> {
 
 const BOOKMARK_TEMPLATE: &str =
     r#"name ++ "\x00" ++ if(remote, remote, "") ++ "\x00" ++ if(tracked, "true", "false") ++ "\n""#;
+
+/// One record per changed file, carrying the status character and the exact
+/// repo-relative path without trimming spaces or formatting renames as `{a => b}`.
+const CHANGED_FILES_TEMPLATE: &str = r#"status_char ++ "\x00" ++ path ++ "\x03""#;
 
 /// Each workspace's name and the change it is on, from `jj workspace list`
 /// (`name: changeid commitid description`).
@@ -183,6 +198,16 @@ pub fn parse_log(output: &str, workspaces: &[(String, String)]) -> Log {
     log
 }
 
+fn change_type_from_status(status: &str) -> ChangeType {
+    match status {
+        "A" => ChangeType::Added,
+        "D" => ChangeType::Deleted,
+        "R" => ChangeType::Renamed,
+        "C" => ChangeType::Copied,
+        _ => ChangeType::Modified,
+    }
+}
+
 /// Read `jj diff --summary`: `M path`, `A path`, `D path`, `R {old => new}`.
 pub fn parse_changed_files(output: &str) -> Vec<ChangedFile> {
     output
@@ -190,14 +215,26 @@ pub fn parse_changed_files(output: &str) -> Vec<ChangedFile> {
         .map(str::trim)
         .filter_map(|line| {
             let (status, path) = line.split_once(' ')?;
-            let change_type = match status {
-                "A" => ChangeType::Added,
-                "D" => ChangeType::Deleted,
-                "R" => ChangeType::Renamed,
-                "C" => ChangeType::Copied,
-                _ => ChangeType::Modified,
-            };
-            Some(ChangedFile { path: path.trim().to_owned(), change_type })
+            Some(ChangedFile {
+                path: path.trim().to_owned(),
+                change_type: change_type_from_status(status),
+            })
+        })
+        .collect()
+}
+
+/// Read `jj diff -T` output made with [`CHANGED_FILES_TEMPLATE`], preserving
+/// exact paths (including trailing whitespace, newlines, and rename targets).
+pub fn parse_changed_files_template(output: &str) -> Vec<ChangedFile> {
+    output
+        .split('\u{3}')
+        .filter(|record| !record.is_empty())
+        .filter_map(|record| {
+            let (status, path) = record.split_once('\0')?;
+            (!path.is_empty()).then(|| ChangedFile {
+                path: path.to_owned(),
+                change_type: change_type_from_status(status),
+            })
         })
         .collect()
 }
@@ -348,26 +385,96 @@ impl<'a> JjChanges<'a> {
         self.op(&["restore", "--from", source, "--to", target, "--", &exact_file(file_path)])
     }
 
+    /// Resolve a revision to its full commit ID.
+    pub fn commit_id(&self, revision: &str) -> Result<String, String> {
+        let output = self
+            .tool
+            .output(
+                &["log", "--no-graph", "--color=never", "-r", revision, "-T", "commit_id"],
+                self.workspace,
+            )
+            .map_err(|error| error.0)?;
+        if output.code != 0 {
+            let err = output.stderr.trim();
+            return Err(if err.is_empty() {
+                format!("Could not resolve revision {revision}")
+            } else {
+                err.to_owned()
+            });
+        }
+        let id = output.stdout.trim();
+        if id.is_empty() {
+            return Err(format!("Revision {revision} matched no commit"));
+        }
+        Ok(id.to_owned())
+    }
+
+    /// Restore a file from a previewed commit snapshot, refusing atomically in
+    /// the same `jj restore` command if the target revision was rewritten after
+    /// the preview was loaded.
+    pub fn restore_checked(
+        &self,
+        target: &str,
+        expected_target_commit_id: &str,
+        source_commit_id: &str,
+        file_path: &str,
+    ) -> Result<(), String> {
+        let pinned_target = format!("({target}) & ({expected_target_commit_id})");
+        self.restore(&pinned_target, source_commit_id, file_path).map_err(|error| {
+            if error.contains("didn't resolve to any revisions") {
+                "Target revision changed since the preview was loaded. Review the updated preview before restoring."
+                    .to_owned()
+            } else {
+                error
+            }
+        })
+    }
+
     /// The files a revision changed.
     pub fn changed_files(&self, revision: &str) -> Result<Vec<ChangedFile>, VcsError> {
-        self.run(&["diff", "--summary", "-r", revision]).map(|out| parse_changed_files(&out))
+        self.run(&["diff", "--color=never", "-r", revision, "-T", CHANGED_FILES_TEMPLATE])
+            .map(|out| parse_changed_files_template(&out))
     }
 
     /// The files that differ between two revisions.
     pub fn range_changed_files(&self, from: &str, to: &str) -> Result<Vec<ChangedFile>, VcsError> {
-        self.run(&["diff", "--summary", "--from", from, "--to", to])
-            .map(|out| parse_changed_files(&out))
+        self.run(&[
+            "diff",
+            "--color=never",
+            "--from",
+            from,
+            "--to",
+            to,
+            "-T",
+            CHANGED_FILES_TEMPLATE,
+        ])
+        .map(|out| parse_changed_files_template(&out))
     }
 
     /// A file as it is in a revision; empty if it is not there.
     fn show(&self, revision: &str, file_path: &str) -> String {
-        match self
+        self.show_checked(revision, file_path).unwrap_or_default()
+    }
+
+    /// A file as it is in a revision, treating a missing path as empty text
+    /// while surfacing any other `jj file show` failure.
+    fn show_checked(&self, revision: &str, file_path: &str) -> Result<String, String> {
+        let output = self
             .tool
             .output(&["file", "show", "-r", revision, "--", &exact_file(file_path)], self.workspace)
-        {
-            Ok(output) if output.code == 0 => output.stdout,
-            _ => String::new(),
+            .map_err(|error| error.0)?;
+        if output.code == 0 {
+            return Ok(output.stdout);
         }
+        let stderr = output.stderr.trim();
+        if stderr.contains("No such path") {
+            return Ok(String::new());
+        }
+        Err(if stderr.is_empty() {
+            format!("Could not read {file_path} at {revision}")
+        } else {
+            stderr.to_owned()
+        })
     }
 
     fn diff_between(&self, from: &str, to: &str, file_path: &str) -> FileDiff {
@@ -395,6 +502,30 @@ impl<'a> JjChanges<'a> {
         self.diff_between(target, source, file_path)
     }
 
+    /// What restoring a file would do, pinned to the exact target and source
+    /// commit IDs and surfacing read errors instead of treating them as empty.
+    pub fn restore_preview_checked(
+        &self,
+        target: &str,
+        source: &str,
+        file_path: &str,
+    ) -> Result<RestorePreview, String> {
+        let target_commit_id = self.commit_id(target)?;
+        let source_commit_id = self.commit_id(source)?;
+        let original_content = self.show_checked(&target_commit_id, file_path)?;
+        let modified_content = self.show_checked(&source_commit_id, file_path)?;
+        Ok(RestorePreview {
+            diff: FileDiff {
+                original_content,
+                modified_content,
+                file_path: file_path.to_owned(),
+                language: infer_language(file_path),
+            },
+            target_commit_id,
+            source_commit_id,
+        })
+    }
+
     /// Local and remote bookmarks, each name once.
     pub fn bookmarks(&self) -> Vec<Bookmark> {
         self.run(&["bookmark", "list", "--all-remotes", "-T", BOOKMARK_TEMPLATE])
@@ -406,7 +537,18 @@ impl<'a> JjChanges<'a> {
 /// A path from the workspace's root as a fileset that means that file
 /// and nothing else.
 pub fn exact_file(path: &str) -> String {
-    format!("root-file:\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut escaped = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other => escaped.push(other),
+        }
+    }
+    format!("root-file:\"{escaped}\"")
 }
 
 #[cfg(test)]
@@ -566,6 +708,97 @@ mod tests {
         assert_eq!(exact_file("src/a b.rs"), "root-file:\"src/a b.rs\"");
         assert_eq!(exact_file("--restore-descendants"), "root-file:\"--restore-descendants\"");
         assert_eq!(exact_file("a\"b\\c"), "root-file:\"a\\\"b\\\\c\"");
+        assert_eq!(exact_file("line1\nline2\t.txt "), "root-file:\"line1\\nline2\\t.txt \"");
+    }
+
+    #[test]
+    fn structured_changed_files_preserve_exact_paths() {
+        let output = "A\0draft.txt \u{3}R\0dir/new.rs\u{3}M\0line1\nline2.txt\u{3}";
+        let files = parse_changed_files_template(output);
+        assert_eq!(
+            files,
+            [
+                ChangedFile { path: "draft.txt ".into(), change_type: ChangeType::Added },
+                ChangedFile { path: "dir/new.rs".into(), change_type: ChangeType::Renamed },
+                ChangedFile { path: "line1\nline2.txt".into(), change_type: ChangeType::Modified },
+            ]
+        );
+    }
+
+    #[test]
+    fn checked_restore_preview_pins_commits_and_exact_paths() {
+        let resolver = PathResolver::default();
+        if resolver.resolve("jj", None).is_err() {
+            eprintln!("skipped: jj is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let done = Command::new("jj")
+            .args(["git", "init", "--colocate"])
+            .current_dir(root)
+            .env("JJ_USER", "Tester")
+            .env("JJ_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(done.status.success());
+        let tool = Tool::new("jj", None, resolver);
+        let changes = JjChanges::new(&tool, root);
+
+        std::fs::write(root.join("draft.txt"), "plain v1\n").unwrap();
+        std::fs::write(root.join("draft.txt "), "spaced v1\n").unwrap();
+        std::fs::write(root.join("old.txt"), "renamed content\n").unwrap();
+        changes.describe("@", "v1").unwrap();
+        let v1 = changes.log(Some("@")).unwrap().current_change_id;
+
+        changes.new_change(&[]).unwrap();
+        std::fs::write(root.join("draft.txt"), "plain v2\n").unwrap();
+        std::fs::write(root.join("draft.txt "), "spaced v2\n").unwrap();
+        std::fs::rename(root.join("old.txt"), root.join("new.txt")).unwrap();
+        let current = changes.log(Some("@")).unwrap().current_change_id;
+
+        let files = changes.changed_files(&current).unwrap();
+        assert!(files.iter().any(|f| f.path == "draft.txt "));
+        assert!(files.iter().any(|f| f.path == "draft.txt"));
+        assert!(
+            files.iter().any(|f| f.path == "new.txt" && f.change_type == ChangeType::Renamed),
+            "renames carry the exact repo-relative path, not {{old => new}}: {files:?}"
+        );
+
+        // Preview errors surface instead of masquerading as empty files.
+        assert!(changes.restore_preview_checked(&current, "no-such-rev", "draft.txt").is_err());
+
+        // Previewing the trailing-space file only targets that file.
+        let preview = changes.restore_preview_checked(&current, &v1, "draft.txt ").unwrap();
+        assert_eq!(preview.diff.original_content, "spaced v2\n");
+        assert_eq!(preview.diff.modified_content, "spaced v1\n");
+
+        // Editing the working copy after preview makes restore_checked refuse.
+        std::fs::write(root.join("draft.txt "), "unseen terminal edit\n").unwrap();
+        let refused = changes.restore_checked(
+            &current,
+            &preview.target_commit_id,
+            &preview.source_commit_id,
+            "draft.txt ",
+        );
+        assert!(refused.is_err(), "stale target commit must be rejected");
+        assert_eq!(
+            std::fs::read_to_string(root.join("draft.txt ")).unwrap(),
+            "unseen terminal edit\n"
+        );
+
+        // Re-previewing after the edit succeeds and restores only the trailing-space file.
+        let fresh = changes.restore_preview_checked(&current, &v1, "draft.txt ").unwrap();
+        changes
+            .restore_checked(
+                &current,
+                &fresh.target_commit_id,
+                &fresh.source_commit_id,
+                "draft.txt ",
+            )
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("draft.txt ")).unwrap(), "spaced v1\n");
+        assert_eq!(std::fs::read_to_string(root.join("draft.txt")).unwrap(), "plain v2\n");
     }
 
     #[test]

@@ -606,6 +606,7 @@ impl AppView {
     /// what is known is five minutes old or from another day.
     pub(super) fn watch_usage(&mut self, cx: &mut Context<Self>) {
         let state_file = self.paths.ccusage_state_file();
+        let perf_trace = self.perf_trace.clone();
         cx.spawn(async move |this, cx| {
             let service = Arc::new(parking_lot::Mutex::new(None::<usage::Service>));
             let show = |this: &gpui_kit::WeakEntity<Self>, shown, cx: &mut gpui_kit::AsyncApp| {
@@ -642,27 +643,30 @@ impl AppView {
                     }
                     if due {
                         let service = service.clone();
+                        let trace = perf_trace.clone();
                         let fetched = cx
                             .background_executor()
                             .spawn(async move {
-                                // The lock is not held while ccusage runs.
-                                let resolver = tempest_core::config::PathResolver::default();
-                                let command = usage::ccusage_command(&resolver)?;
-                                let merged = usage::fetch(
-                                    &|arguments| {
-                                        usage::run_for_output(
-                                            &command,
-                                            arguments,
-                                            resolver.search_path(),
-                                        )
-                                    },
-                                    &today,
-                                    previous.as_ref(),
-                                );
-                                let mut slot = service.lock();
-                                let service = slot.as_mut()?;
-                                service.store(&today, merged, tempest_core::time::now_ms());
-                                Some(service.current(&today))
+                                trace.measure_sync("usage.refresh", None, || {
+                                    // The lock is not held while ccusage runs.
+                                    let resolver = tempest_core::config::PathResolver::default();
+                                    let command = usage::ccusage_command(&resolver)?;
+                                    let merged = usage::fetch(
+                                        &|arguments| {
+                                            usage::run_for_output(
+                                                &command,
+                                                arguments,
+                                                resolver.search_path(),
+                                            )
+                                        },
+                                        &today,
+                                        previous.as_ref(),
+                                    );
+                                    let mut slot = service.lock();
+                                    let service = slot.as_mut()?;
+                                    service.store(&today, merged, tempest_core::time::now_ms());
+                                    Some(service.current(&today))
+                                })
                             })
                             .await;
                         if let Some(shown) = fetched

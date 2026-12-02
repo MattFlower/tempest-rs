@@ -5,8 +5,9 @@
 //! records slow background tasks and main-thread stalls as JSONL lines with
 //! 10 MiB single-file rotation to `backend.jsonl.1`.
 //!
-//! All disk I/O runs on a single lazily-started background writer thread so
-//! callers on any thread (including the UI thread) never block on the disk.
+//! All disk I/O runs on a single lazily-started background writer thread fed
+//! by a bounded non-blocking queue, so callers on any thread (including the UI
+//! thread) never block on the disk and memory stays bounded if writes stall.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -29,6 +30,8 @@ pub const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 pub const MONITOR_INTERVAL: Duration = Duration::from_millis(1000);
 /// Environment variable that forces performance logging on.
 pub const PERF_LOG_ENV: &str = "TEMPEST_PERF_LOG";
+/// Maximum queued log entries waiting on the background writer thread.
+const MAX_QUEUED_RECORDS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RuntimeConfig {
@@ -46,7 +49,7 @@ struct ActiveTask {
 
 enum WriterCommand {
     Line(String),
-    Flush(mpsc::SyncSender<()>),
+    Flush(mpsc::SyncSender<Result<(), String>>),
 }
 
 struct Inner {
@@ -57,7 +60,8 @@ struct Inner {
     config: Mutex<RuntimeConfig>,
     active_tasks: Mutex<BTreeMap<u64, ActiveTask>>,
     next_task_id: AtomicU64,
-    writer: Mutex<Option<mpsc::Sender<WriterCommand>>>,
+    dropped_records: AtomicU64,
+    writer: Mutex<Option<mpsc::SyncSender<WriterCommand>>>,
 }
 
 /// Performance logger shared across background tasks and the UI stall monitor.
@@ -90,6 +94,7 @@ impl PerfTrace {
                 config: Mutex::new(initial),
                 active_tasks: Mutex::new(BTreeMap::new()),
                 next_task_id: AtomicU64::new(1),
+                dropped_records: AtomicU64::new(0),
                 writer: Mutex::new(None),
             }),
         }
@@ -101,6 +106,11 @@ impl PerfTrace {
 
     pub fn is_enabled(&self) -> bool {
         self.inner.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Records dropped because the bounded writer queue was full or unavailable.
+    pub fn dropped_records(&self) -> u64 {
+        self.inner.dropped_records.load(Ordering::Relaxed)
     }
 
     /// Apply new settings from `config.json`. Writes a `perfLoggingConfigured`
@@ -186,9 +196,9 @@ impl PerfTrace {
         if !self.is_enabled() {
             return work();
         }
-        let (id, started_at, safe_details) = self.begin_task(name, details);
+        let (id, started_at, rss_start, safe_details) = self.begin_task(name, details);
         let result = work();
-        self.finish_task(id, name, started_at, safe_details, None);
+        self.finish_task(id, name, started_at, rss_start, safe_details, None);
         result
     }
 
@@ -203,43 +213,54 @@ impl PerfTrace {
         if !self.is_enabled() {
             return work();
         }
-        let (id, started_at, safe_details) = self.begin_task(name, details);
+        let (id, started_at, rss_start, safe_details) = self.begin_task(name, details);
         match work() {
             Ok(value) => {
-                self.finish_task(id, name, started_at, safe_details, None);
+                self.finish_task(id, name, started_at, rss_start, safe_details, None);
                 Ok(value)
             }
             Err(error) => {
-                self.finish_task(id, name, started_at, safe_details, Some(error.to_string()));
+                self.finish_task(
+                    id,
+                    name,
+                    started_at,
+                    rss_start,
+                    safe_details,
+                    Some(error.to_string()),
+                );
                 Err(error)
             }
         }
     }
 
-    /// Wait until every line enqueued so far has been written to disk.
-    pub fn flush(&self) {
+    /// Wait until every line enqueued so far has been processed by the writer
+    /// thread. Returns the most recent write error since the last flush, if any.
+    pub fn flush(&self) -> Result<(), String> {
         let sender = self.inner.writer.lock().unwrap().clone();
-        if let Some(sender) = sender {
-            let (done_tx, done_rx) = mpsc::sync_channel(1);
-            if sender.send(WriterCommand::Flush(done_tx)).is_ok() {
-                let _ = done_rx.recv();
-            }
-        }
+        let Some(sender) = sender else {
+            return Ok(());
+        };
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        sender
+            .send(WriterCommand::Flush(done_tx))
+            .map_err(|_| "perf-trace writer stopped".to_owned())?;
+        done_rx.recv().map_err(|_| "perf-trace writer stopped".to_owned())?
     }
 
     fn begin_task(
         &self,
         name: &str,
         details: Option<&[(&str, Value)]>,
-    ) -> (u64, Instant, Option<Map<String, Value>>) {
+    ) -> (u64, Instant, Option<u64>, Option<Map<String, Value>>) {
         let id = self.inner.next_task_id.fetch_add(1, Ordering::Relaxed);
         let started_at = Instant::now();
+        let rss_start = current_rss_bytes();
         let safe_details = details.and_then(sanitize_details);
         self.inner.active_tasks.lock().unwrap().insert(
             id,
             ActiveTask { id, name: name.to_owned(), started_at, details: safe_details.clone() },
         );
-        (id, started_at, safe_details)
+        (id, started_at, rss_start, safe_details)
     }
 
     fn finish_task(
@@ -247,6 +268,7 @@ impl PerfTrace {
         id: u64,
         name: &str,
         started_at: Instant,
+        rss_start: Option<u64>,
         details: Option<Map<String, Value>>,
         error: Option<String>,
     ) {
@@ -256,6 +278,7 @@ impl PerfTrace {
         if error.is_none() && duration_ms < threshold {
             return;
         }
+        let rss_end = current_rss_bytes();
         let mut payload = Map::new();
         payload.insert("type".into(), json!("task"));
         payload.insert("name".into(), json!(name));
@@ -265,6 +288,12 @@ impl PerfTrace {
         }
         if let Some(error) = error {
             payload.insert("error".into(), json!(error));
+        }
+        if let (Some(start), Some(end)) = (rss_start, rss_end) {
+            let delta = (end as i128) - (start as i128);
+            if let Ok(delta) = i64::try_from(delta) {
+                payload.insert("rssDeltaBytes".into(), json!(delta));
+            }
         }
         self.enqueue(payload);
     }
@@ -283,30 +312,56 @@ impl PerfTrace {
         line.push('\n');
         let sender = {
             let mut slot = self.inner.writer.lock().unwrap();
-            slot.get_or_insert_with(|| {
-                spawn_writer(self.inner.log_file.clone(), self.inner.max_log_bytes)
-            })
-            .clone()
+            if slot.is_none() {
+                match spawn_writer(self.inner.log_file.clone(), self.inner.max_log_bytes) {
+                    Ok(tx) => *slot = Some(tx),
+                    Err(error) => {
+                        self.inner.dropped_records.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("[perf-trace] could not start writer thread: {error}");
+                        return;
+                    }
+                }
+            }
+            slot.clone()
         };
-        let _ = sender.send(WriterCommand::Line(line));
+        let Some(sender) = sender else {
+            return;
+        };
+        if let Err(error) = sender.try_send(WriterCommand::Line(line)) {
+            self.inner.dropped_records.fetch_add(1, Ordering::Relaxed);
+            if matches!(error, mpsc::TrySendError::Disconnected(_)) {
+                *self.inner.writer.lock().unwrap() = None;
+            }
+        }
     }
 }
 
-fn spawn_writer(log_file: PathBuf, max_log_bytes: u64) -> mpsc::Sender<WriterCommand> {
-    let (sender, receiver) = mpsc::channel::<WriterCommand>();
-    let _ = std::thread::Builder::new().name("perf-trace".into()).spawn(move || {
+fn spawn_writer(
+    log_file: PathBuf,
+    max_log_bytes: u64,
+) -> std::io::Result<mpsc::SyncSender<WriterCommand>> {
+    let (sender, receiver) = mpsc::sync_channel::<WriterCommand>(MAX_QUEUED_RECORDS);
+    std::thread::Builder::new().name("perf-trace".into()).spawn(move || {
+        let mut last_error: Option<String> = None;
         for command in receiver {
             match command {
                 WriterCommand::Line(line) => {
-                    let _ = append_with_rotation(&log_file, &line, max_log_bytes);
+                    if let Err(error) = append_with_rotation(&log_file, &line, max_log_bytes) {
+                        eprintln!("[perf-trace] write failed: {error}");
+                        last_error = Some(error.to_string());
+                    }
                 }
                 WriterCommand::Flush(done) => {
-                    let _ = done.send(());
+                    let result = match last_error.take() {
+                        Some(error) => Err(error),
+                        None => Ok(()),
+                    };
+                    let _ = done.send(result);
                 }
             }
         }
-    });
-    sender
+    })?;
+    Ok(sender)
 }
 
 fn append_with_rotation(log_file: &Path, line: &str, max_log_bytes: u64) -> std::io::Result<()> {
@@ -322,6 +377,47 @@ fn append_with_rotation(log_file: &Path, line: &str, max_log_bytes: u64) -> std:
     }
     let mut file = OpenOptions::new().create(true).append(true).open(log_file)?;
     file.write_all(line.as_bytes())
+}
+
+#[cfg(target_os = "macos")]
+fn current_rss_bytes() -> Option<u64> {
+    const MACH_TASK_BASIC_INFO: u32 = 20;
+    #[repr(C)]
+    #[derive(Default)]
+    struct TimeValue {
+        seconds: i32,
+        microseconds: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct MachTaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: TimeValue,
+        system_time: TimeValue,
+        policy: i32,
+        suspend_count: i32,
+    }
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn task_info(
+            target_task: u32,
+            flavor: u32,
+            task_info_out: *mut MachTaskBasicInfo,
+            task_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    let mut info = MachTaskBasicInfo::default();
+    let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+    // SAFETY: `info` is a C-layout buffer of `count` 32-bit words matching `mach_task_basic_info`.
+    let kr = unsafe { task_info(mach_task_self_, MACH_TASK_BASIC_INFO, &mut info, &mut count) };
+    (kr == 0).then_some(info.resident_size)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn current_rss_bytes() -> Option<u64> {
+    None
 }
 
 /// Keep only scalar details and replace `*Path` keys with the file/folder basename,
@@ -368,7 +464,7 @@ mod tests {
         // Disabled by default: nothing is written.
         trace.measure_sync("ignored", None, || ());
         trace.record_event_loop_lag(5000);
-        trace.flush();
+        trace.flush().unwrap();
         assert!(!log_file.exists());
 
         // Enabling logs perfLoggingConfigured.
@@ -402,7 +498,8 @@ mod tests {
         // Event-loop lag below threshold is ignored; at/above threshold is logged.
         trace.record_event_loop_lag(149);
         trace.record_event_loop_lag(250);
-        trace.flush();
+        trace.flush().unwrap();
+        assert_eq!(trace.dropped_records(), 0);
 
         let lines = read_lines(&log_file);
         assert_eq!(lines.len(), 5, "{lines:#?}");
@@ -413,6 +510,8 @@ mod tests {
         assert_eq!(lines[1]["type"], "task");
         assert_eq!(lines[1]["name"], "sidebar.refresh");
         assert_eq!(lines[1]["details"], json!({ "workspaceName": "my-repo", "count": 3 }));
+        #[cfg(target_os = "macos")]
+        assert!(lines[1]["rssDeltaBytes"].is_i64(), "{:?}", lines[1]);
 
         assert_eq!(lines[2]["type"], "perfLoggingConfigured");
         assert_eq!(lines[2]["slowTaskThresholdMs"], 60_000);
@@ -440,9 +539,24 @@ mod tests {
             event_loop_lag_threshold_ms: Some(200),
         }));
         trace.measure_sync("second.task", None, || ());
-        trace.flush();
+        trace.flush().unwrap();
 
         assert!(log_file.exists());
         assert!(rotated.exists(), "log should rotate to backend.jsonl.1");
+    }
+
+    #[test]
+    fn flush_reports_write_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        // A regular file where the parent directory would be makes create_dir_all fail.
+        let blocker = dir.path().join("not-a-dir");
+        fs::write(&blocker, "x").unwrap();
+        let trace = PerfTrace::with_options(blocker.join("backend.jsonl"), false, MAX_LOG_BYTES);
+        trace.configure(Some(&PerformanceLoggingConfig {
+            enabled: Some(true),
+            slow_task_threshold_ms: Some(0),
+            event_loop_lag_threshold_ms: Some(200),
+        }));
+        assert!(trace.flush().is_err());
     }
 }

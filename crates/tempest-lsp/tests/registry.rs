@@ -308,11 +308,15 @@ fn running_server_formatting_capability_is_reported_per_language() {
 
     // fake-ls advertises documentFormattingProvider and serves both fake and fakescript.
     assert!(registry.did_open(WS, "file:///ws/app/a.fake", "fake", 1, "x"));
-    wait_for("fake-ls ready", || {
-        registry.state(WS, "fake").filter(|state| state.status == Status::Ready)
-    });
+    // Wait until the ready process is stored in the entry (not just Status::Ready,
+    // which arrives before `entry.process` is installed).
+    wait_for("fake-ls ready process", || registry.ready_process(WS, "fake"));
     assert_eq!(registry.any_running_server_advertises_formatting("fake"), Some(true));
     assert_eq!(registry.any_running_server_advertises_formatting("fakescript"), Some(true));
+    assert_eq!(
+        registry.state(WS, "fake").and_then(|state| state.advertises_formatting),
+        Some(true)
+    );
     assert_eq!(registry.any_running_server_advertises_formatting("ghost"), None);
 
     // A ready server that advertises no formatting reports Some(false).
@@ -344,9 +348,11 @@ fn running_server_formatting_capability_is_reported_per_language() {
     .unwrap();
     std::fs::set_permissions(&no_format, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(registry.did_open(WS, "file:///ws/app/a.ghost", "ghost", 1, "x"));
-    wait_for("ghost-ls ready", || {
-        registry.state(WS, "ghost").filter(|state| state.status == Status::Ready)
-    });
+    wait_for("ghost-ls ready process", || registry.ready_process(WS, "ghost"));
     assert_eq!(registry.any_running_server_advertises_formatting("ghost"), Some(false));
+    assert_eq!(
+        registry.state(WS, "ghost").and_then(|state| state.advertises_formatting),
+        Some(false)
+    );
     registry.stop_all_and_wait();
 }

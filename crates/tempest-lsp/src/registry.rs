@@ -30,6 +30,8 @@ pub struct ServerState {
     pub pid: Option<u32>,
     pub last_error: Option<String>,
     pub restart_count: u32,
+    /// Whether this server advertises `documentFormattingProvider`, once ready.
+    pub advertises_formatting: Option<bool>,
 }
 
 /// What the registry tells its owner. Called from background threads.
@@ -68,6 +70,15 @@ fn entry_id(workspace_path: &str, recipe: &Recipe) -> String {
 }
 
 fn state_of(id: &str, entry: &Entry) -> ServerState {
+    let advertises_formatting = matches!(entry.status, Status::Ready | Status::Indexing)
+        .then(|| {
+            entry
+                .process
+                .as_ref()
+                .and_then(ServerProcess::capabilities)
+                .map(|caps| crate::edits::advertises_formatting(&caps, false))
+        })
+        .flatten();
     ServerState {
         id: id.to_owned(),
         workspace_path: entry.workspace_path.clone(),
@@ -77,6 +88,7 @@ fn state_of(id: &str, entry: &Entry) -> ServerState {
         pid: entry.process.as_ref().and_then(ServerProcess::pid),
         last_error: entry.last_error.clone(),
         restart_count: entry.restart_count,
+        advertises_formatting,
     }
 }
 

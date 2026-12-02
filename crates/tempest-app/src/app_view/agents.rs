@@ -820,16 +820,7 @@ impl AppView {
     fn notifications_changed(&mut self, cx: &mut Context<Self>) {
         let effects = self.attention.config_changed(&self.notifications_config());
         self.perform(effects, cx);
-        if let Some(manager) = self.manager.clone() {
-            let config = self.config.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    if let Err(error) = manager.lock().save_config(config) {
-                        eprintln!("tempest: could not save settings: {error}");
-                    }
-                })
-                .detach();
-        }
+        self.save_config(cx);
         cx.notify();
     }
 

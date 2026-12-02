@@ -5,12 +5,13 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::setting::{
     NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
 use gpui_kit::component::{Disableable, Icon, Selectable, Sizable};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, MouseButton, SharedString, WeakEntity, div, px};
+use gpui_kit::{Anchor, AnyElement, App, Context, MouseButton, SharedString, WeakEntity, div, px};
 use gpui_kit::{Entity, Window};
 use tempest_core::commands::{COMMANDS, Command, CommandCategory, Keymap, effective_keystroke_for};
 use tempest_core::config::{
@@ -114,7 +115,7 @@ impl AppView {
 
     /// Write the settings as they now stand. One write at a time: two at
     /// once could finish in the wrong order and leave the older on disk.
-    fn save_config(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_config(&mut self, cx: &mut Context<Self>) {
         if self.saving_config {
             self.config_changed_while_saving = true;
             return;
@@ -957,11 +958,30 @@ fn pages(view: &WeakEntity<AppView>, app: &AppView) -> Vec<SettingPage> {
     ]
 }
 
+/// Derive LSP formatting support for `language` from the UI's cached server
+/// states (populated via `LspNotice::State`), avoiding any lock on the LSP
+/// registry during paint.
 fn lsp_formatting_support(app: &AppView, language: &str) -> LspFormattingSupport {
-    app.lsp
-        .as_ref()
-        .and_then(|registry| registry.any_running_server_advertises_formatting(language))
-        .into()
+    let mut saw_any = false;
+    for state in app.lsp_states.values() {
+        let Some(advertises) = state.advertises_formatting else {
+            continue;
+        };
+        let handles_language = tempest_lsp::recipes::RECIPES
+            .iter()
+            .find(|recipe| recipe.name == state.server_name)
+            .map_or(state.language_id == language, |recipe| {
+                recipe.language_ids.contains(&language)
+            });
+        if !handles_language {
+            continue;
+        }
+        saw_any = true;
+        if advertises {
+            return LspFormattingSupport::Yes;
+        }
+    }
+    if saw_any { LspFormattingSupport::No } else { LspFormattingSupport::Unknown }
 }
 
 fn default_formatter_group(view: &WeakEntity<AppView>, app: &AppView) -> SettingGroup {
@@ -1035,14 +1055,16 @@ fn per_language_formatters_group(view: &WeakEntity<AppView>, app: &AppView) -> S
     for language in languages {
         let eligible =
             formatters::eligible_for_language(&language, lsp_formatting_support(app, &language));
-        let current = app
+        let configured_entry = app
             .config
             .formatting
             .as_ref()
             .and_then(|f| f.languages.as_ref())
-            .and_then(|langs| langs.get(&language))
-            .and_then(|cfg| cfg.default_formatter.as_deref());
-        if eligible.is_empty() && current.is_none() {
+            .and_then(|langs| langs.get(&language));
+        let current = configured_entry.and_then(|cfg| cfg.default_formatter.as_deref());
+        let has_override = configured_entry.is_some();
+        let format_on_save_override = configured_entry.and_then(|cfg| cfg.format_on_save);
+        if eligible.is_empty() && !has_override {
             continue;
         }
         let options = formatter_picker_options(&eligible, current);
@@ -1052,46 +1074,137 @@ fn per_language_formatters_group(view: &WeakEntity<AppView>, app: &AppView) -> S
             keywords.push(option.id.into());
             keywords.push(option.display_name.into());
         }
-        let (reader, writer) = (view.clone(), view.clone());
-        let (lang_get, lang_set) = (language.clone(), language.clone());
-        group = group.item(
-            SettingItem::new(
-                language_display_name(&language),
-                SettingField::dropdown(
-                    options,
-                    move |cx| {
-                        reader
-                            .upgrade()
-                            .and_then(|app| {
-                                app.read(cx)
-                                    .config
-                                    .formatting
-                                    .as_ref()
-                                    .and_then(|f| f.languages.as_ref())
-                                    .and_then(|langs| langs.get(&lang_get))
-                                    .and_then(|cfg| cfg.default_formatter.clone())
-                            })
-                            .unwrap_or_default()
-                            .into()
-                    },
-                    move |value, cx| {
-                        let _ = writer.update(cx, |this, cx| {
-                            this.change_config(
-                                |config| {
-                                    formatters::set_language_formatter(
-                                        config,
-                                        &lang_set,
-                                        Some(value.as_ref()),
+        let (reader, writer, remover) = (view.clone(), view.clone(), view.clone());
+        let (lang_get, lang_set, lang_remove) =
+            (language.clone(), language.clone(), language.clone());
+        let field = if has_override {
+            SettingField::render(move |render_opts, _, cx| {
+                let selected: SharedString = reader
+                    .upgrade()
+                    .and_then(|app| {
+                        app.read(cx)
+                            .config
+                            .formatting
+                            .as_ref()
+                            .and_then(|f| f.languages.as_ref())
+                            .and_then(|langs| langs.get(&lang_get))
+                            .and_then(|cfg| cfg.default_formatter.clone())
+                    })
+                    .unwrap_or_default()
+                    .into();
+                let selected_label = options
+                    .iter()
+                    .find(|(value, _)| *value == selected)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| selected.clone());
+                let menu_options = options.clone();
+                let menu_selected = selected.clone();
+                let menu_writer = writer.clone();
+                let menu_lang = lang_set.clone();
+                let remove_writer = remover.clone();
+                let remove_lang = lang_remove.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(SharedString::from(format!("formatter-lang-{lang_get}")))
+                            .label(selected_label)
+                            .dropdown_caret(true)
+                            .outline()
+                            .with_size(render_opts.size())
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                menu_options.iter().fold(menu, |menu, (value, label)| {
+                                    let checked = menu_selected == *value;
+                                    let chosen = value.clone();
+                                    let writer = menu_writer.clone();
+                                    let lang = menu_lang.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(label.clone())
+                                            .checked(checked)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = writer.update(cx, |this, cx| {
+                                                    this.change_config(
+                                                        |config| {
+                                                            formatters::set_language_formatter(
+                                                                config,
+                                                                &lang,
+                                                                Some(chosen.as_ref()),
+                                                            );
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                })
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("formatter-remove-{lang_get}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::X)
+                            .tooltip("Remove language override")
+                            .on_click(move |_, _, cx| {
+                                let _ = remove_writer.update(cx, |this, cx| {
+                                    this.change_config(
+                                        |config| {
+                                            formatters::remove_language_formatting(
+                                                config,
+                                                &remove_lang,
+                                            );
+                                        },
+                                        cx,
                                     );
-                                },
-                                cx,
-                            );
-                        });
-                    },
-                ),
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            })
+        } else {
+            SettingField::dropdown(
+                options,
+                move |cx| {
+                    reader
+                        .upgrade()
+                        .and_then(|app| {
+                            app.read(cx)
+                                .config
+                                .formatting
+                                .as_ref()
+                                .and_then(|f| f.languages.as_ref())
+                                .and_then(|langs| langs.get(&lang_get))
+                                .and_then(|cfg| cfg.default_formatter.clone())
+                        })
+                        .unwrap_or_default()
+                        .into()
+                },
+                move |value, cx| {
+                    let _ = writer.update(cx, |this, cx| {
+                        this.change_config(
+                            |config| {
+                                formatters::set_language_formatter(
+                                    config,
+                                    &lang_set,
+                                    Some(value.as_ref()),
+                                );
+                            },
+                            cx,
+                        );
+                    });
+                },
             )
-            .keywords(keywords),
-        );
+        };
+        let mut item = SettingItem::new(language_display_name(&language), field).keywords(keywords);
+        if let Some(on_save) = format_on_save_override {
+            item = item.description(if on_save {
+                "formatOnSave is enabled for this language in config.json."
+            } else {
+                "formatOnSave is disabled for this language in config.json."
+            });
+        }
+        group = group.item(item);
     }
 
     group

@@ -26,7 +26,7 @@ type Set<T> = fn(&mut AppConfig, T);
 
 /// What new worktrees can open with, as the settings file names them
 /// and as they are shown.
-const PANE_KINDS: [(PaneTabKind, &str, &str); 9] = [
+const PANE_KINDS: [(PaneTabKind, &str, &str); 8] = [
     (PaneTabKind::Claude, "claude", "Claude"),
     (PaneTabKind::Pi, "pi", "Pi"),
     (PaneTabKind::Codex, "codex", "Codex"),
@@ -34,7 +34,6 @@ const PANE_KINDS: [(PaneTabKind, &str, &str); 9] = [
     (PaneTabKind::Shell, "shell", "Shell"),
     (PaneTabKind::Browser, "browser", "Browser"),
     (PaneTabKind::HistoryViewer, "history", "Chat History"),
-    (PaneTabKind::PrDashboard, "review", "Code Review"),
     (PaneTabKind::KeymapHelp, "shortcuts", "Keyboard Shortcuts"),
 ];
 
@@ -469,10 +468,11 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
                             &kinds,
                             |config| {
                                 let kind = config.default_pane_kind.unwrap_or(PaneTabKind::Claude);
+                                // A kind not offered here opens a shell.
                                 PANE_KINDS
                                     .iter()
                                     .find(|(candidate, _, _)| *candidate == kind)
-                                    .map_or("claude", |(_, value, _)| value)
+                                    .map_or("shell", |(_, value, _)| value)
                                     .into()
                             },
                             |config, value| {

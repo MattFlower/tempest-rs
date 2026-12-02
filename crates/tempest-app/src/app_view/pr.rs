@@ -349,17 +349,36 @@ impl AppView {
             .collect()
     }
 
-    /// Make the Code Review view when one of its tabs is in front, and
-    /// keep it told about the worktrees here.
+    /// Show Code Review over the window, or put it away and go back to
+    /// the worktree's tabs.
+    pub(super) fn set_code_review_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.code_review_open == open {
+            return;
+        }
+        self.code_review_open = open;
+        if open {
+            // The two cover the same place: one at a time.
+            self.worktree_manager = None;
+            // Out of the tab behind, which would go on taking the keys.
+            self.focus.focus(window, cx);
+        } else {
+            // On the next paint, after whatever comes next (another
+            // worktree, a new tab) has been chosen.
+            self.refocus = true;
+        }
+        cx.notify();
+    }
+
+    /// Make the Code Review view when it is shown, and keep it told about
+    /// the worktrees here.
     pub(super) fn sync_code_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::code_review_view::{CodeReviewEvent, CodeReviewView};
-        use tempest_core::types::PaneTabKind;
-        let in_front = self.current_tree().is_some_and(|(_, tree)| {
-            tree.all_panes().into_iter().any(|pane| {
-                pane.selected_tab().is_some_and(|tab| tab.kind == PaneTabKind::PrDashboard)
-            })
-        });
-        if !in_front {
+        if !self.code_review_open {
             self.code_review_shown = false;
             return;
         }
@@ -381,11 +400,19 @@ impl AppView {
                 let view = cx.new(|cx| CodeReviewView::new(tools, repos, window, cx));
                 cx.subscribe_in(&view, window, |this, _, event: &CodeReviewEvent, window, cx| {
                     match event {
+                        // What is opened from Code Review is shown in
+                        // place of it.
                         CodeReviewEvent::OpenUrl(url) => {
+                            // Without a pane it opens in the default browser,
+                            // and Code Review stays.
+                            if this.current_pane().is_some() {
+                                this.set_code_review_open(false, window, cx);
+                            }
                             this.open_in_browser_tab(&url.clone(), window, cx)
                         }
                         CodeReviewEvent::ShowWorktree(path) => {
                             let path = path.clone();
+                            this.set_code_review_open(false, window, cx);
                             this.select_worktree(&path, window, cx);
                         }
                         CodeReviewEvent::CheckOut { repo_id, slug, number } => {
@@ -395,6 +422,7 @@ impl AppView {
                         CodeReviewEvent::AskAgent { worktree, kind, label, prompt } => {
                             // A new agent tab in the pull request's worktree,
                             // started with the question.
+                            this.set_code_review_open(false, window, cx);
                             this.select_worktree(&worktree.clone(), window, cx);
                             let Some(pane_id) = this.current_pane().map(|pane| pane.id.clone())
                             else {
@@ -528,6 +556,7 @@ impl AppView {
             match made {
                 Ok((created, worktrees)) => {
                     this.worktrees.insert(repo_id, worktrees);
+                    this.set_code_review_open(false, window, cx);
                     this.select_worktree(&created.worktree.path, window, cx);
                     // The worktree exists even if its prepare script failed.
                     this.notice = created.prepare_error;
@@ -605,6 +634,74 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         view.read_with(cx, |app, _| assert!(app.dialog.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn code_review_covers_the_sidebar_session_panel_and_run_pane(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let worktree_id = view
+            .read_with(cx, |app, _| app.worktrees.values().flatten().next().unwrap().id.clone());
+        // Selectors are looked up by `&'static str`.
+        let row: &'static str = format!("worktree-{worktree_id}").leak();
+        view.update_in(cx, |app, window, cx| {
+            // Nothing is asked of GitHub.
+            app.config.gh_path = Some("/usr/bin/false".to_owned());
+            app.run_command("session-panel.toggle", window, cx);
+            app.run_command("run-pane.toggle", window, cx);
+        });
+        let shown =
+            |cx: &mut gpui_kit::VisualTestContext, id: &'static str| cx.debug_bounds(id).is_some();
+        eventually(cx, "the sidebar, Session panel and Run pane show", |cx| {
+            shown(cx, row) && shown(cx, "session-panel") && shown(cx, "run-pane-edge")
+        });
+        let tabs = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |app, _| app.current_tree().unwrap().1.all_panes()[0].tabs.len())
+        };
+        let before = tabs(cx);
+
+        view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
+        cx.run_until_parked();
+        for id in [row, "session-panel", "run-pane-edge"] {
+            assert!(!shown(cx, id), "{id} is covered");
+        }
+        view.read_with(cx, |app, _| assert!(app.code_review_open && app.code_review.is_some()));
+        // Not a tab.
+        assert_eq!(tabs(cx), before);
+
+        // The same key again, or another view's icon, puts it away.
+        view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
+        cx.run_until_parked();
+        assert!(shown(cx, row) && shown(cx, "session-panel") && shown(cx, "run-pane-edge"));
+        view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
+        view.update_in(cx, |app, window, cx| app.run_command("sidebar.files", window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| assert!(!app.code_review_open));
+        // ⌘W puts it away, and closes no tab hidden behind it.
+        view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
+        view.update_in(cx, |app, window, cx| app.run_command("close-tab", window, cx));
+        view.read_with(cx, |app, _| assert!(!app.code_review_open));
+        assert_eq!(tabs(cx), before);
+        // A new tab is not made behind it.
+        view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
+        view.update_in(cx, |app, window, cx| app.run_command("help.keymap", window, cx));
+        view.read_with(cx, |app, _| assert!(!app.code_review_open));
+        assert_eq!(tabs(cx), before + 1);
+        // It and the Worktree Manager cover the same place: one at a time.
+        view.update_in(cx, |app, window, cx| app.run_command("worktree-manager", window, cx));
+        view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
+        view.read_with(cx, |app, _| {
+            assert!(app.code_review_open && app.worktree_manager.is_none())
+        });
+        view.update_in(cx, |app, window, cx| app.run_command("worktree-manager", window, cx));
+        view.read_with(cx, |app, _| {
+            assert!(!app.code_review_open && app.worktree_manager.is_some())
+        });
+        view.update_in(cx, |app, window, cx| app.run_command("dashboard-view", window, cx));
+        view.update_in(cx, |app, window, cx| app.run_command("vcs-view", window, cx));
+        view.read_with(cx, |app, _| {
+            assert!(!app.code_review_open);
+            assert!(app.vcs_mode.contains(app.selected.as_ref().unwrap()));
+        });
     }
 
     #[test]

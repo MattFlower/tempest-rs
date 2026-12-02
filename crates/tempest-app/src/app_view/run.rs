@@ -579,6 +579,7 @@ impl AppView {
                 .child(
                     div()
                         .id("run-pane-edge")
+                        .debug_selector(|| "run-pane-edge".to_owned())
                         .h(px(4.))
                         .w_full()
                         .flex_none()

@@ -441,11 +441,13 @@ impl AppView {
         }
         match (found, worktree) {
             (Some((path, pane_id, tab_id)), _) => {
+                self.set_code_review_open(false, window, cx);
                 self.select_worktree(&path, window, cx);
                 self.select_tab(&pane_id, &tab_id, window, cx);
             }
             // The worktree is there, but no tab shows this terminal.
             (None, Some(path)) if self.trees.contains_key(&path) => {
+                self.set_code_review_open(false, window, cx);
                 self.select_worktree(&path, window, cx)
             }
             (None, _) => {}
@@ -484,6 +486,7 @@ impl AppView {
         else {
             return;
         };
+        self.set_code_review_open(false, window, cx);
         self.select_worktree(&path, window, cx);
         self.select_tab(&pane_id, &tab_id, window, cx);
     }

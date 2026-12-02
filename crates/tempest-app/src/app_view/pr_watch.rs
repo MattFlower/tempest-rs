@@ -639,11 +639,7 @@ impl AppView {
             return;
         };
         self.pending_review = Some(pr);
-        if let Some(path) = &self.selected {
-            self.vcs_mode.remove(path);
-        }
-        self.show_single_tab(tempest_core::types::PaneTabKind::PrDashboard, window, cx);
-        cx.notify();
+        self.set_code_review_open(true, window, cx);
     }
 
     /// Whether a pull request is known to be merged or closed.

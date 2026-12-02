@@ -903,7 +903,7 @@ mod tests {
                 agent_kind: Some(AgentKind::Claude),
                 session_id: Some(TEST_SESSION.to_owned()),
             },
-            history: Arc::default(),
+            history: Default::default(),
             service: Arc::new(Mutex::new(service)),
         };
         (file, ctx)
@@ -1058,7 +1058,7 @@ mod tests {
                 agent_kind: Some(AgentKind::Claude),
                 session_id: Some("missing-session".to_owned()),
             },
-            history: Arc::default(),
+            history: Default::default(),
             service: Arc::new(Mutex::new(service)),
         };
 
@@ -1103,7 +1103,7 @@ mod tests {
                 agent_kind: Some(AgentKind::Claude),
                 session_id: Some("no-transcript".to_owned()),
             },
-            history: Arc::default(),
+            history: Default::default(),
             service: Arc::new(Mutex::new(service)),
         };
 
@@ -1172,7 +1172,7 @@ mod tests {
                 agent_kind: Some(AgentKind::Claude),
                 session_id: Some("missing-session-b".to_owned()),
             },
-            history: Arc::default(),
+            history: Default::default(),
             service: Arc::new(Mutex::new(Service::new(
                 root.join("claude"),
                 root.join("codex"),

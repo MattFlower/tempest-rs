@@ -1117,7 +1117,7 @@ mod tests {
             dir.path().join("codex"),
             dir.path().join("brain"),
         );
-        let history: History = Arc::default();
+        let history = History::default();
         let (panel, cx) = cx
             .add_window_view(|_, cx| SessionPanel::new(history, Arc::new(Mutex::new(service)), cx));
         let request = Request {

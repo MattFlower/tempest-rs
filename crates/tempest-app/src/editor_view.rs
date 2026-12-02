@@ -996,6 +996,9 @@ impl EditorView {
 
     /// Show what the language server found wrong with the file.
     pub fn set_diagnostics(&mut self, diagnostics: &Value, cx: &mut Context<Self>) {
+        if let Some(sync) = &self.sync {
+            sync.set_diagnostics(diagnostics);
+        }
         let Content::Ready(state) = &self.content else {
             return;
         };

@@ -608,6 +608,45 @@ pub struct LocalRepo {
     pub worktrees: Vec<(String, String, Option<String>)>,
 }
 
+/// A worktree's current branch (git) or first local bookmark (jj), when
+/// `sidebar_info` has not supplied one yet.
+fn worktree_branch(tools: &Tools, path: &Path, vcs: VcsType) -> Option<String> {
+    match vcs {
+        VcsType::Git => {
+            let output = tools.git.output(&["rev-parse", "--abbrev-ref", "HEAD"], path).ok()?;
+            let name = output.stdout.trim();
+            (output.code == 0 && !name.is_empty() && name != "HEAD").then(|| name.to_owned())
+        }
+        VcsType::Jj => {
+            let output = tools
+                .jj
+                .output(
+                    &[
+                        "log",
+                        "-r",
+                        "@",
+                        "--no-graph",
+                        "-T",
+                        "local_bookmarks.map(|b| b.name()).join(\"\\n\")",
+                        "--ignore-working-copy",
+                    ],
+                    path,
+                )
+                .ok()?;
+            (output.code == 0)
+                .then(|| {
+                    output
+                        .stdout
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .map(str::to_owned)
+                })
+                .flatten()
+        }
+    }
+}
+
 /// Where a pull request's repository is on this machine, and which
 /// worktree has it checked out: one made for reviewing it
 /// (`pr-<number>-…`, or on `tempest/pr-<number>`), or one on its branch.
@@ -619,12 +658,24 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
     let prefix = format!("pr-{}-", detail.number);
     let own_branch = (!detail.is_cross_repository && !detail.head_ref_name.is_empty())
         .then_some(detail.head_ref_name.as_str());
-    let found =
-        repo.worktrees.iter().find(|(name, _, _)| name.starts_with(&prefix)).or_else(|| {
-            repo.worktrees.iter().find(|(_, _, branch)| {
-                branch
-                    .as_deref()
-                    .is_some_and(|branch| branch == review_branch || Some(branch) == own_branch)
+    let matches_branch = |branch: &str| branch == review_branch || Some(branch) == own_branch;
+    let found = repo
+        .worktrees
+        .iter()
+        .find(|(name, _, _)| name.starts_with(&prefix))
+        .or_else(|| {
+            repo.worktrees
+                .iter()
+                .find(|(_, _, branch)| branch.as_deref().is_some_and(matches_branch))
+        })
+        .or_else(|| {
+            // Code Review can open before `sidebar_info` has populated each
+            // worktree's branch; ask git/jj directly for any unknown branch.
+            repo.worktrees.iter().find(|(_, path, branch)| {
+                branch.is_none()
+                    && worktree_branch(tools, Path::new(path), repo.vcs)
+                        .as_deref()
+                        .is_some_and(matches_branch)
             })
         });
     let up_to_date = found.filter(|_| !detail.head_ref_oid.is_empty()).and_then(|(_, path, _)| {
@@ -2563,5 +2614,79 @@ mod tests {
             &crate::config::PathResolver::default(),
         );
         reply_to_comment(&tools_big, "o", "r", 7, 101, &big_body).unwrap();
+    }
+
+    #[test]
+    fn find_local_reads_git_branch_when_sidebar_branch_is_not_loaded_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+        std::fs::write(repo_path.join("a.txt"), "hi\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        git(&["checkout", "-b", "feat/review"]);
+        let head = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        let tools = Tools::new(
+            &crate::config::AppConfig::default(),
+            &crate::config::PathResolver::default(),
+        );
+        let path_str = repo_path.to_string_lossy().into_owned();
+        let repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "demo".into(),
+            path: path_str.clone(),
+            vcs: VcsType::Git,
+            worktrees: vec![("default".into(), path_str.clone(), None)],
+        }];
+        let mut detail = parse_detail(
+            &serde_json::json!({
+                "number": 5,
+                "url": "https://github.com/acme/demo/pull/5",
+                "title": "Demo",
+                "body": "",
+                "state": "OPEN",
+                "isDraft": false,
+                "author": { "login": "alice" },
+                "headRefName": "feat/review",
+                "headRefOid": head,
+                "baseRefName": "main",
+                "isCrossRepository": false
+            })
+            .to_string(),
+            "acme",
+            "demo",
+        )
+        .unwrap();
+        let local = find_local(&tools, &repos, &detail).unwrap();
+        assert_eq!(local.worktree_path.as_deref(), Some(path_str.as_str()));
+        assert_eq!(local.up_to_date, Some(true));
+
+        // A PR on a different branch still reports no local checkout.
+        detail.head_ref_name = "other/branch".into();
+        let other = find_local(&tools, &repos, &detail).unwrap();
+        assert_eq!(other.worktree_path, None);
     }
 }

@@ -681,6 +681,17 @@ impl BrowserView {
                     && let Some(page) = &self.page
                 {
                     page.run_tempest_script(MARKDOWN_SELECTION_SCRIPT);
+                    // Development aid for smoke runs: TEMPEST_MARKDOWN_SELECT=<css-selector>
+                    // selects that element's text inside the isolated content world and
+                    // reports it through the real selection watcher.
+                    if let Ok(selector) = std::env::var("TEMPEST_MARKDOWN_SELECT")
+                        && let Ok(encoded) = serde_json::to_string(&selector)
+                    {
+                        let script = format!(
+                            "(() => {{ const el = document.querySelector({encoded}); if (!el) return; const r = document.createRange(); r.selectNodeContents(el); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); window.__tempestMdSelection && window.__tempestMdSelection.report(); }})();"
+                        );
+                        page.run_tempest_script(&script);
+                    }
                 }
             }
             PageEvent::OpenLink(url) => {

@@ -88,6 +88,9 @@ pub struct DocumentSync {
     version: Cell<i64>,
     /// The text the code actions last offered were about.
     actions_for: std::cell::RefCell<String>,
+    /// The latest raw diagnostics published for this document, forwarded to
+    /// `textDocument/codeAction` so diagnostic quick fixes are offered.
+    diagnostics: std::cell::RefCell<Vec<Value>>,
     /// Told why a code action chosen was not made.
     refused: Rc<std::cell::RefCell<Option<Refused>>>,
     /// The editor's text has changed since the server was last told.
@@ -141,8 +144,15 @@ impl DocumentSync {
             version: Cell::new(1),
             stale: Cell::new(false),
             actions_for: Default::default(),
+            diagnostics: Default::default(),
             refused: Default::default(),
         }))
+    }
+
+    /// Remember the latest diagnostics the server published for this document.
+    pub fn set_diagnostics(&self, diagnostics: &Value) {
+        let list = diagnostics.as_array().cloned().unwrap_or_default();
+        *self.diagnostics.borrow_mut() = list;
     }
 
     /// Who is told why a code action chosen was not made.
@@ -371,6 +381,33 @@ fn only_this_document(edit: &lsp_types::WorkspaceEdit, uri: &str) -> bool {
     changes && documents
 }
 
+/// The published diagnostics whose range overlaps `[start, end]`, for
+/// `textDocument/codeAction`'s `context.diagnostics`.
+pub fn diagnostics_in_range(
+    diagnostics: &[Value],
+    start: lsp_types::Position,
+    end: lsp_types::Position,
+) -> Vec<Value> {
+    let pos = |value: &Value| -> Option<(u64, u64)> {
+        Some((value.get("line")?.as_u64()?, value.get("character")?.as_u64()?))
+    };
+    let req_start = (u64::from(start.line), u64::from(start.character));
+    let req_end = (u64::from(end.line), u64::from(end.character));
+    diagnostics
+        .iter()
+        .filter(|diag| {
+            let Some(range) = diag.get("range") else {
+                return false;
+            };
+            let (Some(d_start), Some(d_end)) = (pos(&range["start"]), pos(&range["end"])) else {
+                return false;
+            };
+            d_start <= req_end && req_start <= d_end
+        })
+        .cloned()
+        .collect()
+}
+
 /// The code actions among a server's answer. A bare command (a name and
 /// arguments, for the server to run) is left out: only an action that
 /// says what to change, or can be asked to, is offered.
@@ -404,13 +441,16 @@ impl CodeActionProvider for Provider {
         if self.0.stale.get() {
             self.0.flush(&text);
         }
+        let start = position_at(&text, range.start);
+        let end = position_at(&text, range.end);
+        let diagnostics = diagnostics_in_range(&self.0.diagnostics.borrow(), start, end);
         let params = json!({
             "textDocument": { "uri": self.0.uri },
             "range": {
-                "start": position_at(&text, range.start),
-                "end": position_at(&text, range.end),
+                "start": start,
+                "end": end,
             },
-            "context": { "diagnostics": [], "triggerKind": 1 },
+            "context": { "diagnostics": diagnostics, "triggerKind": 1 },
         });
         let answer = self.0.ask("textDocument/codeAction", params, cx);
         // Remembered: the actions are about this text and no later one.
@@ -891,6 +931,25 @@ mod tests {
         let titles: Vec<&str> = actions.iter().map(|action| action.title.as_str()).collect();
         assert_eq!(titles, ["Import it", "Later"]);
         assert!(code_actions_in(Value::Null).is_empty());
+    }
+
+    #[test]
+    fn code_action_context_includes_only_overlapping_diagnostics() {
+        let diag = |line: u64, start: u64, end: u64, msg: &str| {
+            json!({
+                "range": {
+                    "start": { "line": line, "character": start },
+                    "end": { "line": line, "character": end },
+                },
+                "message": msg,
+            })
+        };
+        let all =
+            vec![diag(1, 4, 10, "before"), diag(2, 4, 16, "on cursor"), diag(3, 0, 5, "after")];
+        let at_cursor = lsp_types::Position::new(2, 8);
+        let matched = diagnostics_in_range(&all, at_cursor, at_cursor);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0]["message"], "on cursor");
     }
 
     #[test]

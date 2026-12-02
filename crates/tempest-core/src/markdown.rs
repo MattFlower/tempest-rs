@@ -109,6 +109,7 @@ pub const MARKDOWN_SELECTION_SCRIPT: &str = r#"(() => {
       }
       lastKey = "";
     },
+    report,
     stop() {
       document.removeEventListener("mouseup", onMouseUp);
       document.removeEventListener("keyup", onKeyUp);

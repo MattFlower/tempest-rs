@@ -463,8 +463,8 @@ impl EditorView {
     }
 
     /// A development aid, for smoke runs, which cannot press keys: with
-    /// `TEMPEST_EDITOR_SHOW=references|rename|symbols|signature`, do that
-    /// once the file's server is ready. `@7` after the word puts the
+    /// `TEMPEST_EDITOR_SHOW=references|rename|symbols|signature|code-actions`,
+    /// do that once the file's server is ready. `@7` after the word puts the
     /// cursor at that column of its line first; `+5` waits that many
     /// seconds more, for a server that is slow to read its project.
     pub(super) fn show_for_smoke_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -505,6 +505,46 @@ impl EditorView {
                     "rename" => this.start_rename(window, cx),
                     "symbols" => this.show_symbols(window, cx),
                     "signature" => this.ask_signature(None, true, cx),
+                    "code-actions" => {
+                        if let Content::Ready(state) = &this.content {
+                            state.update(cx, |state, cx| state.focus(window, cx));
+                            window.dispatch_action(
+                                Box::new(gpui_kit::component::input::ToggleCodeActions),
+                                cx,
+                            );
+                        }
+                    }
+                    "code-action-apply" => {
+                        if let Content::Ready(state) = &this.content {
+                            let state = state.clone();
+                            let providers = state.read(cx).lsp().code_action_providers.clone();
+                            let range = state.read(cx).selected_range();
+                            if let Some(provider) = providers.into_iter().next() {
+                                let ask = provider.code_actions(state.clone(), range, window, cx);
+                                cx.spawn_in(window, async move |_, cx| {
+                                    let Ok(actions) = ask.await else {
+                                        return;
+                                    };
+                                    let Some(first) = actions.into_iter().next() else {
+                                        return;
+                                    };
+                                    let run = cx.update(|window, cx| {
+                                        provider.perform_code_action(
+                                            state.clone(),
+                                            first,
+                                            true,
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                    if let Ok(task) = run {
+                                        let _ = task.await;
+                                    }
+                                })
+                                .detach();
+                            }
+                        }
+                    }
                     _ => {}
                 }
             });

@@ -13,6 +13,16 @@ use std::process::Command;
 /// is historical (Pi was first) and shared with tempest2.
 pub const ENV_VAR_SERVICE: &str = "tempest-pi-env";
 
+/// The Keychain service to use for agent environment variables.
+/// `TEMPEST_KEYCHAIN_SERVICE` overrides it for tests and smoke runs so they
+/// never touch real Keychain items.
+pub fn env_var_service() -> String {
+    std::env::var("TEMPEST_KEYCHAIN_SERVICE")
+        .ok()
+        .filter(|service| !service.is_empty())
+        .unwrap_or_else(|| ENV_VAR_SERVICE.to_owned())
+}
+
 /// `security`'s exit status for "item not found".
 const NOT_FOUND: i32 = 44;
 

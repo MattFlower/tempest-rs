@@ -2240,10 +2240,24 @@ impl AppView {
             "open-settings" => {
                 self.settings_open = !self.settings_open;
                 if self.settings_open && self.env_inputs.is_none() {
-                    self.settings_state =
-                        Some(cx.new(|cx| {
-                            gpui_kit::component::setting::SettingsState::new(window, cx)
-                        }));
+                    let page_ix = std::env::var("TEMPEST_SETTINGS_PAGE")
+                        .ok()
+                        .and_then(|wanted| settings::page_index_for(&wanted))
+                        .unwrap_or(0);
+                    self.settings_state = Some(cx.new(|cx| {
+                        let mut state =
+                            gpui_kit::component::setting::SettingsState::new(window, cx);
+                        if page_ix > 0 {
+                            state.set_selected_index(
+                                gpui_kit::component::setting::SelectIndex {
+                                    page_ix,
+                                    group_ix: None,
+                                },
+                                cx,
+                            );
+                        }
+                        state
+                    }));
                     self.argument_inputs =
                         Some(settings::ArgumentInputs::new(&self.config.clone(), window, cx));
                     self.env_inputs = Some(settings::EnvInputs::new(window, cx));

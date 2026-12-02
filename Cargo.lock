@@ -7383,7 +7383,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-app"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -7408,7 +7408,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-cli"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "tempest-control",
  "tempest-core",
@@ -7417,7 +7417,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-control"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7430,7 +7430,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-core"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "comrak",
  "humantime",
@@ -7451,7 +7451,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-hc"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -7464,7 +7464,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-history"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "indexmap",
  "regex",
@@ -7477,7 +7477,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-hook"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "serde_json",
  "tempest-hc",
@@ -7486,7 +7486,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-lsp"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -7495,7 +7495,7 @@ dependencies = [
 
 [[package]]
 name = "tempest-term"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "alacritty_terminal",
  "futures",

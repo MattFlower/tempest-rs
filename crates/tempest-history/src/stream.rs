@@ -34,6 +34,10 @@ pub struct Lines {
     pub complete: bool,
     /// Lines passed over for being longer than the budget allows.
     pub long_lines: usize,
+    /// Whether the read stopped inside such a line: what it read of it is
+    /// counted as consumed, and the next read starts by passing over the
+    /// rest ([`for_each_line_from`]).
+    pub skipping: bool,
 }
 
 /// Hand each line of `reader` to `on_line`, without its end (`\n` or
@@ -44,6 +48,18 @@ pub fn for_each_line(
     reader: impl Read,
     budget: Budget,
     last_line: bool,
+    on_line: impl FnMut(&str),
+) -> io::Result<Lines> {
+    for_each_line_from(reader, budget, last_line, false, on_line)
+}
+
+/// The same, going on from a read that stopped inside a line too long to
+/// keep (`skipping`): the text up to the first line end is passed over.
+pub fn for_each_line_from(
+    reader: impl Read,
+    budget: Budget,
+    last_line: bool,
+    skipping: bool,
     mut on_line: impl FnMut(&str),
 ) -> io::Result<Lines> {
     let mut reader = BufReader::new(reader);
@@ -52,7 +68,7 @@ pub fn for_each_line(
     let mut line: Vec<u8> = Vec::new();
     // Bytes of the line under way, kept or not.
     let mut pending: u64 = 0;
-    let mut too_long = false;
+    let mut too_long = skipping;
     let mut hand = |line: &[u8], too_long: bool, lines: &mut Lines| {
         if too_long {
             lines.long_lines += 1;
@@ -96,6 +112,11 @@ pub fn for_each_line(
     if lines.complete && last_line && pending > 0 {
         hand(&line, too_long, &mut lines);
         lines.consumed += pending;
+    } else if too_long && pending > 0 {
+        // Nothing of a line too long is kept, so what was read of it need
+        // not be read again.
+        lines.consumed += pending;
+        lines.skipping = true;
     }
     Ok(lines)
 }
@@ -173,7 +194,10 @@ mod tests {
         let text = "one\r\ntwo\n\nthree";
         let (seen, lines) = lines_of(text.as_bytes(), Budget::WHOLE, true);
         assert_eq!(seen, text.lines().collect::<Vec<_>>());
-        assert_eq!(lines, Lines { consumed: text.len() as u64, complete: true, long_lines: 0 });
+        assert_eq!(
+            lines,
+            Lines { consumed: text.len() as u64, complete: true, long_lines: 0, skipping: false }
+        );
         // A file still being written keeps its last line for later.
         let (seen, lines) = lines_of(text.as_bytes(), Budget::WHOLE, false);
         assert_eq!(seen, ["one", "two", ""]);
@@ -187,7 +211,7 @@ mod tests {
         // Ten bytes: two whole lines, and the read is not complete.
         let (seen, lines) = lines_of(text, Budget { bytes: 12, line: 100 }, true);
         assert_eq!(seen, ["aaaa", "bbbb"]);
-        assert_eq!(lines, Lines { consumed: 10, complete: false, long_lines: 0 });
+        assert_eq!(lines, Lines { consumed: 10, complete: false, long_lines: 0, skipping: false });
         // Exactly the text's length is complete.
         let (seen, lines) = lines_of(text, Budget { bytes: 15, line: 100 }, true);
         assert_eq!(seen.len(), 3);
@@ -206,6 +230,28 @@ mod tests {
         assert_eq!(seen, ["short", "after"]);
         assert_eq!(lines.long_lines, 2);
         assert_eq!(lines.consumed, text.len() as u64);
+    }
+
+    #[test]
+    fn a_line_longer_than_a_read_is_passed_over_across_reads() {
+        let text = format!("{}\nafter\n", "x".repeat(30));
+        let budget = Budget { bytes: 12, line: 8 };
+        let (mut seen, mut skipping, mut offset) = (Vec::new(), false, 0usize);
+        for _ in 0..10 {
+            let lines =
+                for_each_line_from(&text.as_bytes()[offset..], budget, false, skipping, |line| {
+                    seen.push(line.to_owned())
+                })
+                .unwrap();
+            offset += lines.consumed as usize;
+            skipping = lines.skipping;
+            if lines.complete {
+                break;
+            }
+        }
+        assert_eq!(seen, ["after"]);
+        assert_eq!(offset, text.len());
+        assert!(!skipping);
     }
 
     #[test]

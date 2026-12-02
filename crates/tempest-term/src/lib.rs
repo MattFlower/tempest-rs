@@ -383,13 +383,18 @@ impl StartedPty {
 
 struct DeferredLink {
     pty: Option<Arc<LocalPty>>,
-    /// Typed before the program started.
+    /// Typed before the program started, or while that was being sent.
     queued: Vec<u8>,
+    /// Whether what was queued is still being sent: until it is, more
+    /// input joins the queue, to keep its order.
+    flushing: bool,
     size: TermSize,
     released: bool,
 }
 
-/// A local PTY that is started after its terminal is made.
+/// A local PTY that is started after its terminal is made. Nothing that
+/// can block on the PTY is done while its lock is held, since the UI takes
+/// the lock too.
 #[derive(Clone)]
 struct DeferredPty(Arc<Mutex<DeferredLink>>);
 
@@ -398,6 +403,7 @@ impl DeferredPty {
         Self(Arc::new(Mutex::new(DeferredLink {
             pty: None,
             queued: Vec::new(),
+            flushing: false,
             size,
             released: false,
         })))
@@ -406,17 +412,26 @@ impl DeferredPty {
 
 impl Backend for DeferredPty {
     fn write(&self, bytes: &[u8]) {
-        let mut link = self.0.lock();
-        match &link.pty {
-            Some(pty) => pty.write(bytes),
-            None => link.queued.extend_from_slice(bytes),
-        }
+        let pty = {
+            let mut link = self.0.lock();
+            if link.released {
+                return;
+            }
+            match &link.pty {
+                Some(pty) if !link.flushing => pty.clone(),
+                _ => return link.queued.extend_from_slice(bytes),
+            }
+        };
+        pty.write(bytes);
     }
 
     fn resize(&self, size: TermSize) {
-        let mut link = self.0.lock();
-        link.size = size;
-        if let Some(pty) = &link.pty {
+        let pty = {
+            let mut link = self.0.lock();
+            link.size = size;
+            link.pty.clone()
+        };
+        if let Some(pty) = pty {
             pty.resize(size);
         }
     }
@@ -425,6 +440,7 @@ impl Backend for DeferredPty {
         let pty = {
             let mut link = self.0.lock();
             link.released = true;
+            link.queued.clear();
             link.pty.take()
         };
         if let Some(pty) = pty {
@@ -443,7 +459,8 @@ pub struct PendingPty {
 
 impl PendingPty {
     /// Open the PTY and start the program. Blocks; run it off the main
-    /// thread. A failure is shown in the terminal, which then ends.
+    /// thread. A failure is shown in the terminal, which then ends; so
+    /// does a terminal let go of before its program started.
     pub fn start(self) {
         let PendingPty { options, link, feeder, pid } = self;
         let (size, released) = {
@@ -451,6 +468,7 @@ impl PendingPty {
             (link.size, link.released)
         };
         if released {
+            feeder.exited(None);
             return;
         }
         let started = match start_local_pty(options, size) {
@@ -467,25 +485,41 @@ impl PendingPty {
         let StartedPty { backend, reader, child, .. } = started;
         let ended = backend.ended.clone();
         let pty = Arc::new(backend);
-        {
-            let mut link = link.0.lock();
-            if link.released {
-                // Dropped while it started: it ends at once.
-                drop(link);
-                pty.release();
-            } else {
-                if link.size != size {
-                    pty.resize(link.size);
-                }
-                let queued = std::mem::take(&mut link.queued);
-                if !queued.is_empty() {
-                    pty.write(&queued);
-                }
-                link.pty = Some(pty);
-            }
-        }
+        // Output is drained before any input is sent, so that a program
+        // that writes before it reads cannot stall the sending.
         if let Err(error) = StartedPty::watch(reader, child, ended, feeder.clone()) {
             feeder.feed(format!("\x1b[31m{error}\x1b[0m\r\n").as_bytes());
+            pty.release();
+            return;
+        }
+        let latest_size = {
+            let mut link = link.0.lock();
+            if link.released {
+                None
+            } else {
+                link.pty = Some(pty.clone());
+                link.flushing = true;
+                Some(link.size)
+            }
+        };
+        let Some(latest_size) = latest_size else {
+            // Let go of while it started: it ends at once.
+            pty.release();
+            return;
+        };
+        if latest_size != size {
+            pty.resize(latest_size);
+        }
+        loop {
+            let queued = {
+                let mut link = link.0.lock();
+                if link.queued.is_empty() || link.released {
+                    link.flushing = false;
+                    break;
+                }
+                std::mem::take(&mut link.queued)
+            };
+            pty.write(&queued);
         }
     }
 }
@@ -1807,16 +1841,41 @@ mod tests {
     }
 
     #[test]
+    fn a_large_paste_before_the_start_does_not_stall_it() {
+        // `cat` writes back all it reads: unless its output is drained
+        // while the paste is sent, both sides wait on each other.
+        let options = SpawnOptions { command: vec!["/bin/cat".into()], ..Default::default() };
+        let (terminal, _events, pending) = Terminal::spawn_deferred(options, TermSize::new(40, 5));
+        let line = format!("{}\n", "p".repeat(99));
+        terminal.write(line.repeat(4000).as_bytes());
+        terminal.write(b"last-line\n");
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            pending.start();
+            let _ = done.send(());
+        });
+        finished.recv_timeout(Duration::from_secs(20)).expect("the start never finished");
+        wait_for(&terminal, "last-line");
+    }
+
+    #[test]
     fn a_deferred_terminal_dropped_before_its_start_starts_nothing() {
         let options = SpawnOptions {
             command: vec!["/bin/sh".into(), "-c".into(), "echo started".into()],
             ..Default::default()
         };
-        let (terminal, _events, pending) = Terminal::spawn_deferred(options, TermSize::new(40, 5));
+        let (terminal, mut events, pending) =
+            Terminal::spawn_deferred(options, TermSize::new(40, 5));
         let pid = pending.pid.clone();
         drop(terminal);
         pending.start();
         assert_eq!(pid.get(), None);
+        // It is reported ended, so nothing waits on it.
+        let mut exited = false;
+        while let Ok(event) = events.try_recv() {
+            exited |= matches!(event, TerminalEvent::Exit(None));
+        }
+        assert!(exited);
     }
 
     #[test]

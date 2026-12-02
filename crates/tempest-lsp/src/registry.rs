@@ -414,6 +414,34 @@ impl Registry {
         matches!(entry.status, Status::Ready | Status::Indexing).then(|| entry.process.clone())?
     }
 
+    /// Across every ready server that handles `language_id`, whether any
+    /// advertises `documentFormattingProvider`: `Some(true)` if at least one
+    /// does, `Some(false)` if at least one is running and none do, or `None`
+    /// when no ready server is running for the language yet.
+    pub fn any_running_server_advertises_formatting(&self, language_id: &str) -> Option<bool> {
+        let servers = self.inner.servers.lock().unwrap();
+        let mut saw_any = false;
+        for entry in servers.values() {
+            if !entry.recipe.language_ids.contains(&language_id) {
+                continue;
+            }
+            if !matches!(entry.status, Status::Ready | Status::Indexing) {
+                continue;
+            }
+            let Some(process) = &entry.process else {
+                continue;
+            };
+            saw_any = true;
+            if process
+                .capabilities()
+                .is_some_and(|caps| crate::edits::advertises_formatting(&caps, false))
+            {
+                return Some(true);
+            }
+        }
+        saw_any.then_some(false)
+    }
+
     /// Ask the language's server something. `None` when there is no ready
     /// server; the request's own failures come back as `Some(Err(..))`.
     pub fn request(

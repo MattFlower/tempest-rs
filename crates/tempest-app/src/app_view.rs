@@ -507,6 +507,8 @@ pub struct AppView {
     checking_out: std::collections::HashSet<(String, u64)>,
     /// The settings are showing.
     settings_open: bool,
+    /// Which page and search query Settings shows.
+    settings_state: Option<Entity<gpui_kit::component::setting::SettingsState>>,
     /// Where a new environment variable for an agent is typed.
     env_inputs: Option<settings::EnvInputs>,
     /// Where each agent's extra arguments are typed.
@@ -700,6 +702,7 @@ impl AppView {
             checking_out: Default::default(),
             hidden_shown: Default::default(),
             settings_open: false,
+            settings_state: None,
             env_inputs: None,
             argument_inputs: None,
             env_asked: 0,
@@ -2049,6 +2052,10 @@ impl AppView {
             "open-settings" => {
                 self.settings_open = !self.settings_open;
                 if self.settings_open && self.env_inputs.is_none() {
+                    self.settings_state =
+                        Some(cx.new(|cx| {
+                            gpui_kit::component::setting::SettingsState::new(window, cx)
+                        }));
                     self.argument_inputs =
                         Some(settings::ArgumentInputs::new(&self.config.clone(), window, cx));
                     self.env_inputs = Some(settings::EnvInputs::new(window, cx));

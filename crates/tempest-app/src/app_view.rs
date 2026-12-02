@@ -14,6 +14,7 @@ mod chrome;
 mod core_install;
 mod cutover;
 mod dialogs;
+pub(crate) use dialogs::about_key_bindings;
 mod files;
 mod find;
 mod history;
@@ -22,13 +23,15 @@ mod hosts;
 mod language_tests;
 mod layout;
 mod pr;
+mod pr_watch;
 mod run;
 mod settings;
 mod status;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod updates;
 mod vcs;
+mod worktree_manager;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -75,6 +78,8 @@ const SCROLLBACK_LINES: usize = 200;
 
 /// Commands that act on what Code Review covers, and so put it away first.
 const COVERED_COMMANDS: &[&str] = &[
+    "vcs-view",
+    "worktree-manager",
     "help.keymap",
     "history",
     "new-browser",
@@ -112,6 +117,9 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "open-repo-in-browser",
     "session-panel.toggle",
     "view-pr-in-browser",
+    "pr.create",
+    "pr.link",
+    "pr.review",
     "palette.files",
     "run-script",
     "palette.recent-files",
@@ -120,6 +128,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "find-in-files",
     "vcs-view",
     "vcs.refresh",
+    "worktree-manager",
     "open-with-neovim",
     "open-with-monaco",
     "attention.next",
@@ -146,6 +155,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "add-host",
     "install-herdr-core",
     "check-for-updates",
+    "about",
     "dashboard-view",
     "terminal-view",
     "open-plan",
@@ -316,6 +326,8 @@ fn session_root(session: &SessionStateStore) -> PathBuf {
 pub struct AppView {
     focus: FocusHandle,
     manager: Option<Arc<Mutex<WorktreeManager>>>,
+    /// The Worktree Manager, shown in place of the worktree's panes while open.
+    worktree_manager: Option<Entity<crate::worktree_manager_view::WorktreeManagerView>>,
     session: Option<SessionStateStore>,
     scrollback_store: Option<ScrollbackStore>,
     /// Contents saved by the last run, waiting for their tabs to be opened.
@@ -382,6 +394,7 @@ pub struct AppView {
     maximized_panes: HashMap<String, String>,
     divider_drag: Option<DividerDrag>,
     dialog: Option<dialogs::DialogState>,
+    about: Option<dialogs::AboutModal>,
     context_menu: Option<dialogs::ContextMenu>,
     /// The menu shown by right-clicking a repository, and where.
     repo_menu: Option<(gpui_kit::Point<Pixels>, SourceRepo)>,
@@ -503,6 +516,18 @@ pub struct AppView {
     session_panel_tabs: HashMap<String, String>,
     /// What GitHub last said about each worktree's pull request, and when it was asked.
     pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
+    /// What each pull request is watched for (`pr-watch.json`).
+    pr_watch: tempest_core::pr::watch::WatchStore,
+    /// What is under way for watched pull requests.
+    pr_work: pr_watch::PrWork,
+    /// What GitHub last said about each pull request, by address, and when it was asked.
+    pr_statuses: HashMap<String, (Instant, Option<tempest_core::pr::review::Detail>)>,
+    /// The pull requests the Session panel lists for each worktree.
+    panel_prs: HashMap<String, Vec<String>>,
+    /// The GitHub account `gh` is signed in as, once known.
+    pr_viewer: Option<String>,
+    /// A pull request Code Review is to show the changes of when it next comes up.
+    pending_review: Option<(String, String, u64)>,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
     /// The file tree of each worktree it has been shown for.
@@ -561,6 +586,7 @@ impl AppView {
         Self {
             focus,
             manager: None,
+            worktree_manager: None,
             session: None,
             scrollback_store: None,
             saved_scrollback: HashMap::new(),
@@ -604,6 +630,7 @@ impl AppView {
             maximized_panes: HashMap::new(),
             divider_drag: None,
             dialog: None,
+            about: None,
             context_menu: None,
             repo_menu: None,
             notice: None,
@@ -668,6 +695,12 @@ impl AppView {
             first_prompts: HashMap::new(),
             session_panel_tabs: HashMap::new(),
             pr_details: HashMap::new(),
+            pr_watch: Default::default(),
+            pr_work: Default::default(),
+            pr_statuses: HashMap::new(),
+            panel_prs: HashMap::new(),
+            pr_viewer: None,
+            pending_review: None,
             sidebar_mode: SidebarMode::Worktrees,
             file_trees: HashMap::new(),
             file_menu: None,
@@ -822,6 +855,7 @@ impl AppView {
         });
         self._tasks.push(autosave);
         self.watch_session_host(cx);
+        self.start_pr_watch(window, cx);
 
         // On quit, write the layout and every terminal's contents before exiting.
         cx.on_app_quit(|this, cx| {
@@ -899,7 +933,7 @@ impl AppView {
         if let Ok(commands) = std::env::var("TEMPEST_RUN_COMMANDS") {
             for command_id in commands.split(',').filter(|id| !id.is_empty()) {
                 match command_id {
-                    "debug.open-pr" => self.open_or_update_pr(window, cx),
+                    "debug.open-pr" => self.open_or_update_pr(true, window, cx),
                     "debug.new-worktree" | "debug.new-workspace" => {
                         if let Some(repo_id) = self.repos.first().map(|repo| repo.id.clone()) {
                             self.open_new_worktree(&repo_id, window, cx);
@@ -1171,6 +1205,8 @@ impl AppView {
     }
 
     fn select_worktree(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Going to a worktree is going to see it, not the Worktree Manager.
+        self.worktree_manager = None;
         self.ensure_worktree_tree(path, cx);
         self.selected = Some(path.to_owned());
         if let Some(session) = &mut self.session {
@@ -1401,8 +1437,9 @@ impl AppView {
             return;
         }
         let visible: HashSet<&str> = match self.current_tree() {
-            // Code Review covers every pane, and the Git view the worktree's.
-            Some(_) if self.code_review_open => HashSet::new(),
+            // Code Review covers every pane, the Worktree Manager and the
+            // Git view the worktree's.
+            _ if self.code_review_open || self.worktree_manager.is_some() => HashSet::new(),
             Some((path, _)) if self.vcs_mode.contains(path) => HashSet::new(),
             Some((path, tree)) => {
                 let maximized = self.maximized_panes.get(path).and_then(|id| tree.find_pane(id));
@@ -1651,6 +1688,11 @@ impl AppView {
         if self.palette.is_some() || self.code_review_open {
             return;
         }
+        // Nothing behind the Worktree Manager may take the keys.
+        if self.worktree_manager.is_some() {
+            self.focus.focus(window, cx);
+            return;
+        }
         let editor = self
             .current_pane()
             .and_then(|pane| pane.selected_tab())
@@ -1687,6 +1729,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A tab is selected to be seen, not left behind the Worktree Manager.
+        self.worktree_manager = None;
         let Some((path, tree)) = self.current_tree() else {
             return;
         };
@@ -1788,6 +1832,44 @@ impl AppView {
     /// Every key press passes through here before anything inside the
     /// window sees it, so Tempest's shortcuts win over a focused terminal.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(about) = &self.about {
+            // About sits above every other overlay and keeps keyboard focus inside itself.
+            if event.keystroke.key == "tab"
+                && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+            {
+                if !about.focus.contains_focused(window, cx) {
+                    about.close_focus.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                return;
+            }
+            match event.keystroke.key.as_str() {
+                "escape" => self.close_about(window, cx),
+                "enter" | "space" => {
+                    if about.url_focus.is_focused(window) {
+                        cx.open_url(dialogs::ABOUT_URL);
+                    } else {
+                        self.close_about(window, cx);
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.dialog.is_some() {
+            // A dialog sits above settings and takes the keyboard; only its own keys do anything.
+            match event.keystroke.key.as_str() {
+                "escape" => self.close_dialog(window, cx),
+                "enter" => self.submit_dialog(window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.settings_open {
             // A shortcut being recorded takes the next key press whole.
             if let Some(command) = self.recording_key {
@@ -1807,16 +1889,6 @@ impl AppView {
                 cx.notify();
                 cx.stop_propagation();
             }
-            return;
-        }
-        if self.dialog.is_some() {
-            // A dialog takes the keyboard; only its own keys do anything.
-            match event.keystroke.key.as_str() {
-                "escape" => self.close_dialog(window, cx),
-                "enter" => self.submit_dialog(window, cx),
-                _ => return,
-            }
-            cx.stop_propagation();
             return;
         }
         if self.palette.is_some() && self.palette_key(event, window, cx) {
@@ -1864,17 +1936,42 @@ impl AppView {
         if self.refused_on_host(command_id, cx) {
             return;
         }
-        if self.code_review_open {
-            // ⌘W puts Code Review away, as it closed its tab before; it
-            // must not close a tab hidden behind it.
+        // What a command shows in the worktree's place, its sidebar or Run
+        // pane would be hidden behind Code Review. ⌘5 with no worktree
+        // shows nothing.
+        let was_reviewing = self.code_review_open
+            && (command_id == "close-tab"
+                || (COVERED_COMMANDS.contains(&command_id)
+                    && !(command_id == "vcs-view" && self.selected.is_none())));
+        if was_reviewing {
+            self.set_code_review_open(false, window, cx);
+            // ⌘W puts Code Review away; it must not close a tab hidden
+            // behind it.
             if command_id == "close-tab" {
-                return self.set_code_review_open(false, window, cx);
+                return;
             }
-            // What these do happens in the worktree's panes, sidebar or
-            // Run pane, which Code Review covers.
-            if COVERED_COMMANDS.contains(&command_id) {
-                self.set_code_review_open(false, window, cx);
+        }
+        if self.worktree_manager.is_some() {
+            match command_id {
+                // ⌘W closes what is in front: the manager, not a tab behind it.
+                "close-tab" => return self.close_worktree_manager(window, cx),
+                // ⌘R measures again.
+                "vcs.refresh" => {
+                    if let Some(view) = self.worktree_manager.clone() {
+                        view.update(cx, |view, cx| view.refresh(cx));
+                    }
+                    return;
+                }
+                _ => {}
             }
+        }
+        // What a command shows in the worktree's place would be hidden
+        // behind the Worktree Manager.
+        let was_managing = !worktree_manager::keeps_worktree_manager(command_id)
+            && self.worktree_manager.take().is_some();
+        if was_managing {
+            self.focus_current_tab(window, cx);
+            cx.notify();
         }
         match command_id {
             "palette.toggle" => self.toggle_palette(window, cx),
@@ -1886,6 +1983,9 @@ impl AppView {
             // Review rather than toggling it.
             "pr-dashboard" => self.set_code_review_open(true, window, cx),
             "view-pr-in-browser" => self.view_pr_in_browser(window, cx),
+            "pr.create" => self.open_pr_dialog(false, window, cx),
+            "pr.link" => self.open_link_pr(window, cx),
+            "pr.review" => self.open_review_pr(window, cx),
             "session-panel.toggle" => {
                 self.session_panel_visible = !self.session_panel_visible;
                 self.save_layout(cx);
@@ -1912,18 +2012,17 @@ impl AppView {
             "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
             "vcs-view" if self.selected.is_none() => {}
-            "vcs-view" => {
-                // From Code Review, the Git view comes forward, whatever
-                // it was before.
-                let vcs = self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
-                if self.code_review_open && vcs {
-                    self.set_code_review_open(false, window, cx);
-                } else {
-                    self.set_code_review_open(false, window, cx);
-                    self.toggle_vcs_view(window, cx);
-                }
+            // Out of Code Review or the Worktree Manager into a VCS view
+            // it was hiding: that is the view asked for, so it stays.
+            "vcs-view"
+                if (was_managing || was_reviewing)
+                    && self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) =>
+            {
+                cx.notify()
             }
+            "vcs-view" => self.toggle_vcs_view(window, cx),
             "vcs.refresh" => self.refresh_vcs_view(cx),
+            "worktree-manager" => self.toggle_worktree_manager(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
             "open-with-monaco" => self.open_file_palette(Some(EditorType::BuiltIn), window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),
@@ -1989,6 +2088,7 @@ impl AppView {
             "add-host" => self.open_add_host(window, cx),
             "install-herdr-core" => self.ask_core_install(window, cx),
             "check-for-updates" => self.check_for_updates_now(window, cx),
+            "about" => self.open_about(window, cx),
             "dashboard-view" => {
                 let open = !self.code_review_open;
                 self.set_code_review_open(open, window, cx)
@@ -2301,7 +2401,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A file is opened to be seen.
         self.set_code_review_open(false, window, cx);
+        self.worktree_manager = None;
         // Remembered for "Open Recent File".
         if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
             session.record_recent_file(&worktree, path);
@@ -3602,6 +3704,11 @@ impl AppView {
         let current = self.current_tree().map(|(path, tree)| (path.to_owned(), tree.clone()));
         let vcs = self.selected.clone().filter(|path| self.vcs_mode.contains(path));
         let main: AnyElement = match current {
+            _ if self.worktree_manager.is_some() => self
+                .worktree_manager
+                .clone()
+                .map(IntoElement::into_any_element)
+                .unwrap_or_else(|| div().into_any_element()),
             Some(_) if vcs.is_some() => self.render_vcs_view(&vcs.unwrap_or_default()),
             Some((path, tree)) => {
                 let maximized =
@@ -3642,6 +3749,7 @@ impl AppView {
                 .filter(|_| self.session_panel_visible && self.selected_host().is_none())
                 .map(|panel| {
                     div()
+                        .debug_selector(|| "session-panel".to_owned())
                         .h_full()
                         .flex_none()
                         .flex()
@@ -3786,6 +3894,7 @@ impl Render for AppView {
         self.sync_session_panel(window, cx);
         self.ensure_scripts(cx);
         self.sync_code_review(window, cx);
+        self.sync_worktree_manager(cx);
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }
@@ -3865,6 +3974,14 @@ impl Render for AppView {
                     .child(notice)
             }))
             .children(self.render_dialog(cx))
+            .children(self.render_about(window, cx))
+    }
+}
+
+#[cfg(test)]
+impl AppView {
+    pub(crate) fn is_about_open(&self) -> bool {
+        self.about.is_some()
     }
 }
 

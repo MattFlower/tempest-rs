@@ -126,6 +126,8 @@ pub const COMMANDS: &[Command] = &[
     command("vcs-view", "Toggle VCS View", View, Some("cmd+5"), false),
     command("vcs.refresh", "Refresh VCS View", View, Some("cmd+r"), false),
     command("terminal-view", "Terminal View", View, None, false),
+    // Not in tempest2: every worktree of a repository, its size and pull request.
+    command("worktree-manager", "Worktree Manager", View, None, false),
     // tempest2 runs scripts from its workspace toolbar and shows the Run
     // pane from its activity bar; here both are commands.
     command("run-script", "Run Script…", View, None, false),
@@ -137,11 +139,17 @@ pub const COMMANDS: &[Command] = &[
     command("install-herdr-core", "Install herdr-core…", App, None, false),
     // Not in tempest2, which had no updater.
     command("check-for-updates", "Check for Updates…", App, None, false),
+    // Not in tempest2.
+    command("about", "About Tempest", App, None, false),
     command("open-plan", "Open Current Plan", Claude, None, true),
     command("open-user-claude-settings", "Open User Claude Settings", Claude, None, true),
     command("open-workspace-claude-settings", "Open Worktree Claude Settings", Claude, None, true),
     command("open-repo-in-browser", "Open Repo in Browser", Github, None, true),
     command("view-pr-in-browser", "View PR in Browser", Github, None, true),
+    // Not in tempest2, where these were buttons in the Session panel.
+    command("pr.create", "Create Pull Request…", Github, None, true),
+    command("pr.link", "Link Existing Pull Request…", Github, None, true),
+    command("pr.review", "Check Out Pull Request for Review…", Github, None, true),
     command("toggle-sidebar", "Toggle Sidebar", App, None, false),
     // tempest2 opens its Settings from the app menu alone.
     command("open-settings", "Settings…", App, Some("cmd+,"), false),

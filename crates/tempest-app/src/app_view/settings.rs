@@ -320,7 +320,7 @@ impl ArgumentInputs {
         )
     }
 
-    fn of(&self, program: &str) -> Option<Entity<InputState>> {
+    pub(super) fn of(&self, program: &str) -> Option<Entity<InputState>> {
         self.0.iter().find(|(name, _)| *name == program).map(|(_, input)| input.clone())
     }
 }

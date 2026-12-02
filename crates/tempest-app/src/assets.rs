@@ -1,8 +1,21 @@
 //! Icons. The component library brings its own; these are the others the
 //! app draws, taken from the same Lucide set.
 
+use std::sync::{Arc, OnceLock};
+
 use gpui_kit::assets::Assets;
-use gpui_kit::{AssetSource, Result, SharedString};
+use gpui_kit::{AssetSource, Image, ImageFormat, Result, SharedString};
+
+/// Tempest's application icon, embedded for the About dialog.
+pub fn app_icon() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    Arc::clone(ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../assets/icon.iconset/icon_128x128@2x.png").to_vec(),
+        ))
+    }))
+}
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
@@ -24,6 +37,9 @@ gpui_kit::assets::icon_assets!(
         // The browser pane's Pick button and its Send bar.
         Crosshair,
         Send,
+        // The Worktree Manager.
+        HardDrive,
+        Trash,
     ]
 );
 

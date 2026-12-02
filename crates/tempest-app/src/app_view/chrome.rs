@@ -355,8 +355,11 @@ impl AppView {
         let showing =
             |mode: SidebarMode| !review && self.sidebar_visible && self.sidebar_mode == mode;
         let has_worktree = self.selected.is_some();
-        let vcs =
-            !review && self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
+        // The Worktree Manager covers whatever else the worktree shows.
+        let managing = self.worktree_manager.is_some();
+        let vcs = !review
+            && !managing
+            && self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
         let run = !review && self.selected.as_ref().is_some_and(|path| self.run_pane_visible(path));
         // Who is waiting: the badge is red when someone needs an answer.
         let waiting: Vec<Activity> = self
@@ -449,6 +452,15 @@ impl AppView {
                 "dashboard-view",
                 review,
                 true,
+                theme::blue(),
+                cx,
+            ))
+            .child(activity_button(
+                IconName::HardDrive,
+                "Worktree Manager",
+                "worktree-manager",
+                self.worktree_manager.is_some(),
+                !self.repos.is_empty(),
                 theme::blue(),
                 cx,
             ))

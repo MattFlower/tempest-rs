@@ -42,6 +42,8 @@ colors! {
     base = 0x2e2e2e, 0xf0f0f0;
     crust = 0x2a2a2a, 0xdcdcdc;
     blue = 0x4a9eff, 0x1a6fdb;
+    // Higher-contrast link foreground (>= 5.4:1 against surface0 in both themes).
+    link = 0x70b8ff, 0x0b53b5;
     green = 0x5ec85e, 0x2c9e2c;
     red = 0xeb6f92, 0xd20f39;
     terminal_background = 0x242424, 0x242424;

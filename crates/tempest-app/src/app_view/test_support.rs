@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext};
 use tempest_core::config::{PathResolver, Paths};
 use tempest_core::worktree::WorktreeManager;
 
@@ -31,7 +31,7 @@ pub(super) fn eventually(
     }
 }
 
-pub(super) struct Scratch {
+pub(crate) struct Scratch {
     /// Holds everything; removed when dropped.
     pub _dir: tempfile::TempDir,
     pub config: PathBuf,
@@ -46,9 +46,25 @@ pub(super) struct Scratch {
 pub(super) fn app_on_repo(
     cx: &mut TestAppContext,
 ) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
+    app_on_repo_with_root(cx, false)
+}
+
+/// Same as [`app_on_repo`], wrapped in GPUI Kit's production `Root` so
+/// window-level key bindings (such as Tab traversal) run as they do in the app.
+pub(crate) fn app_on_repo_in_root(
+    cx: &mut TestAppContext,
+) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
+    app_on_repo_with_root(cx, true)
+}
+
+fn app_on_repo_with_root(
+    cx: &mut TestAppContext,
+    in_root: bool,
+) -> (Scratch, Entity<AppView>, &mut VisualTestContext) {
     cx.update(gpui_kit::init);
     cx.update(|cx| cx.bind_keys(crate::browser_view::key_bindings()));
     cx.update(|cx| cx.bind_keys(crate::terminal_view::key_bindings()));
+    cx.update(|cx| cx.bind_keys(crate::app_view::about_key_bindings()));
     cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
     // The path as the tools report it, without symbolic links.
@@ -76,7 +92,17 @@ pub(super) fn app_on_repo(
         let added = manager.add_repo(&repo.to_string_lossy()).unwrap();
         manager.worktrees(&added.id)[0].path.clone()
     };
-    let (view, cx) = cx.add_window_view(|window, cx| AppView::with_paths(paths, false, window, cx));
+    let (view, cx) = if in_root {
+        let mut inner = None;
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| AppView::with_paths(paths, false, window, cx));
+            inner = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        (inner.unwrap(), cx)
+    } else {
+        cx.add_window_view(|window, cx| AppView::with_paths(paths, false, window, cx))
+    };
     eventually(cx, "the repository is listed", |cx| {
         view.read_with(cx, |app, _| !app.repos.is_empty())
     });

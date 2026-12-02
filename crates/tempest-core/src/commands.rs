@@ -135,6 +135,8 @@ pub const COMMANDS: &[Command] = &[
     command("install-herdr-core", "Install herdr-core…", App, None, false),
     // Not in tempest2, which had no updater.
     command("check-for-updates", "Check for Updates…", App, None, false),
+    // Not in tempest2.
+    command("about", "About Tempest", App, None, false),
     command("open-plan", "Open Current Plan", Claude, None, true),
     command("open-user-claude-settings", "Open User Claude Settings", Claude, None, true),
     command("open-workspace-claude-settings", "Open Worktree Claude Settings", Claude, None, true),

@@ -15,7 +15,7 @@ use gpui_kit::{
     MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, WeakEntity, canvas, div, list,
     px,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use tempest_core::config::{PathResolver, Paths, home_dir};
 use tempest_core::diff::{self, Row, RowKind};
 use tempest_core::time::now_ms;
@@ -30,37 +30,72 @@ use crate::history_view::{ago, readable};
 use crate::theme;
 use crate::vcs_view::{button, plain_unified_row};
 
-/// Every agent's past sessions. Reading them blocks, so the lock is only
-/// ever taken on a background executor.
-pub(crate) type History = Arc<Mutex<Aggregator>>;
+/// Every agent's past sessions. Reading them blocks, so [`History::lock`]
+/// is only ever called on a background executor.
+#[derive(Clone, Default)]
+pub(crate) struct History(Arc<HistoryInner>);
+
+/// What registers the providers.
+type Opener = Box<dyn FnOnce(&mut Aggregator) + Send>;
+
+#[derive(Default)]
+struct HistoryInner {
+    aggregator: Mutex<Aggregator>,
+    /// Registers the providers, on the first lock: finding `rg` and
+    /// `sqlite3` waits on the login shell's `PATH`.
+    open: Mutex<Option<Opener>>,
+}
+
+impl History {
+    /// The providers, opened first if this is the first time.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Aggregator> {
+        let mut aggregator = self.0.aggregator.lock();
+        if let Some(open) = self.0.open.lock().take() {
+            open(&mut aggregator);
+        }
+        aggregator
+    }
+}
+
+impl From<Aggregator> for History {
+    fn from(aggregator: Aggregator) -> Self {
+        Self(Arc::new(HistoryInner { aggregator: Mutex::new(aggregator), open: Mutex::default() }))
+    }
+}
 
 /// The four providers, reading the agents' own directories and keeping
-/// their caches in Tempest's data directory. Nothing is scanned until
-/// the first question is asked.
+/// their caches in Tempest's data directory. Nothing is done here, on the
+/// main thread: the providers are made on the first [`History::lock`],
+/// and nothing is scanned until the first question is asked.
 pub(crate) fn open_history(paths: &Paths) -> History {
-    let (home, resolver) = (home_dir(), PathResolver::default());
-    let mut aggregator = Aggregator::default();
-    aggregator.register(Box::new(ClaudeStore::new(
-        home.join(".claude"),
-        paths.history_cache_file(),
-        &resolver,
-    )));
-    aggregator.register(Box::new(CodexStore::new(
-        home.join(".codex/sessions"),
-        paths.codex_history_cache_file(),
-        &resolver,
-    )));
-    aggregator.register(Box::new(PiStore::new(
-        home.join(".pi/agent/sessions"),
-        paths.pi_history_cache_file(),
-        &resolver,
-    )));
-    aggregator.register(Box::new(AntigravityStore::new(
-        &home.join(".gemini/antigravity-cli"),
-        paths.antigravity_history_cache_file(),
-        &resolver,
-    )));
-    Arc::new(Mutex::new(aggregator))
+    let paths = paths.clone();
+    let open = move |aggregator: &mut Aggregator| {
+        let (home, resolver) = (home_dir(), PathResolver::default());
+        aggregator.register(Box::new(ClaudeStore::new(
+            home.join(".claude"),
+            paths.history_cache_file(),
+            &resolver,
+        )));
+        aggregator.register(Box::new(CodexStore::new(
+            home.join(".codex/sessions"),
+            paths.codex_history_cache_file(),
+            &resolver,
+        )));
+        aggregator.register(Box::new(PiStore::new(
+            home.join(".pi/agent/sessions"),
+            paths.pi_history_cache_file(),
+            &resolver,
+        )));
+        aggregator.register(Box::new(AntigravityStore::new(
+            &home.join(".gemini/antigravity-cli"),
+            paths.antigravity_history_cache_file(),
+            &resolver,
+        )));
+    };
+    History(Arc::new(HistoryInner {
+        aggregator: Mutex::default(),
+        open: Mutex::new(Some(Box::new(open))),
+    }))
 }
 
 /// The most lines of a written file that are shown.
@@ -806,6 +841,17 @@ pub(crate) mod tests {
     use tempest_history::ai_context::{FileChangeEvent, SessionContext, VersionChange};
     use tempest_history::{SessionMessage, ToolCallInfo};
 
+    #[test]
+    fn the_providers_are_made_on_the_first_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = open_history(&Paths::new(dir.path()));
+        assert!(history.0.open.lock().is_some(), "nothing is done when it is opened");
+        let clone = history.clone();
+        assert!(clone.lock().provider(tempest_history::ProviderId::Claude).is_some());
+        assert!(history.0.open.lock().is_none());
+        assert!(history.lock().provider(tempest_history::ProviderId::Antigravity).is_some());
+    }
+
     /// A history with one Claude session, in which the agent was asked
     /// something long, edited `file` twice and wrote `other`.
     pub(crate) fn history_with_a_session(
@@ -839,7 +885,7 @@ pub(crate) mod tests {
             ClaudeStore::new(dir.join("claude"), dir.join("cache.json"), &PathResolver::default())
                 .with_searcher(tempest_history::ripgrep::Ripgrep::unavailable()),
         ));
-        Arc::new(Mutex::new(aggregator))
+        History::from(aggregator)
     }
 
     impl AiContext {

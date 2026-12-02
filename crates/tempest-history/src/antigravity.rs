@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::codex::apply_patch_tool_calls;
 use crate::message::{MessageKind, ParsedMessage, ToolCall, pretty_input, searchable_text};
+use crate::stream::{self, Budget};
 
 /// Whether this is a conversation's id: a UUID.
 pub fn is_conversation_id(id: &str) -> bool {
@@ -115,9 +116,15 @@ pub fn parse_text(text: &str) -> Vec<ParsedMessage> {
     text.lines().filter_map(parse_line).collect()
 }
 
-/// Every message in a transcript file.
+/// Every message in a transcript file, read a line at a time as far as
+/// [`Budget::WHOLE`] goes.
 pub fn parse_file(path: &Path) -> std::io::Result<Vec<ParsedMessage>> {
-    Ok(parse_text(&String::from_utf8_lossy(&std::fs::read(path)?)))
+    parse_file_within(path, Budget::WHOLE)
+}
+
+/// [`parse_file`] within another budget.
+pub fn parse_file_within(path: &Path, budget: Budget) -> std::io::Result<Vec<ParsedMessage>> {
+    stream::collect_file(path, budget, parse_line)
 }
 
 /// What the person typed: the inside of the `<USER_REQUEST>` block when
@@ -530,5 +537,25 @@ mod tests {
         let texts: Vec<String> =
             parse_text(&lines.join("\n")).into_iter().filter_map(|m| m.text_content).collect();
         assert_eq!(texts, ["One", "Two", "Three"]);
+    }
+
+    #[test]
+    fn a_file_over_the_budget_is_read_as_far_as_it_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let user = |text: &str| json!({"type": "USER_INPUT", "content": text}).to_string();
+        let lines = [user("one"), user(&"x".repeat(500)), user("two"), user("three")];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let budget = Budget {
+            bytes: (lines[0].len() + lines[1].len() + lines[2].len() + 4) as u64,
+            line: 200,
+        };
+        let texts: Vec<String> = parse_file_within(&path, budget)
+            .unwrap()
+            .into_iter()
+            .filter_map(|message| message.text_content)
+            .collect();
+        assert_eq!(texts, ["one", "two"]);
+        assert_eq!(parse_file(&path).unwrap().len(), 4);
     }
 }

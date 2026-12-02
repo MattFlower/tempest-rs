@@ -18,9 +18,10 @@ use super::{
 };
 use crate::antigravity::transcript_paths_for;
 use crate::claude_cache::file_stamp;
-use crate::codex::{is_compressed_rollout, is_rollout_file, read_rollout_text};
+use crate::codex::{is_compressed_rollout, is_rollout_file, open_rollout};
 use crate::lru::Lru;
 use crate::provider::Aggregator;
+use crate::stream::{self, Budget};
 
 const CHARS_PER_TOKEN: f64 = 4.0;
 const MAX_CACHED: usize = 24;
@@ -104,8 +105,13 @@ struct CachedParse {
     acc: Accumulator,
     /// How far into the file has been read.
     offset: u64,
+    /// The file's size when last looked at.
     size: u64,
     mtime: u64,
+    /// Whether the read stopped inside a line too long to keep.
+    skipping: bool,
+    /// Whether everything up to `size` has been read.
+    caught_up: bool,
 }
 
 /// Where the rendered file of a shown page is, by its kind and id.
@@ -166,9 +172,11 @@ impl Service {
         config: &AppConfig,
         resolver: &PathResolver,
     ) -> Baseline {
+        // Undoing the session's edits needs all of them: the transcript is
+        // read to its end first, however many reads that takes.
         let parsed = self
             .transcript_for(request)
-            .and_then(|(kind, path)| self.parse(aggregator, kind, &path));
+            .and_then(|(kind, path)| self.parse_to_end(aggregator, kind, &path));
         if let Some(acc) =
             parsed.as_ref().and_then(|path| self.cache.get(path)).map(|entry| &entry.acc)
         {
@@ -309,6 +317,25 @@ impl Service {
         None
     }
 
+    /// [`Self::parse`], again until all of the transcript has been read.
+    fn parse_to_end(
+        &mut self,
+        aggregator: &mut Aggregator,
+        kind: AgentKind,
+        path: &str,
+    ) -> Option<String> {
+        let mut last_offset = None;
+        loop {
+            let key = self.parse(aggregator, kind, path)?;
+            let entry = self.cache.get(&key)?;
+            // A read that got no further would get no further again.
+            if entry.caught_up || last_offset == Some(entry.offset) {
+                return Some(key);
+            }
+            last_offset = Some(entry.offset);
+        }
+    }
+
     /// Read a transcript, or what was added to it since it was last
     /// read. Returns the cache key to find the result under.
     fn parse(
@@ -327,12 +354,20 @@ impl Service {
             return Some(path.to_owned());
         }
         // Claude and Codex append to their files, so only the new lines
-        // need reading. A file that shrank was rewritten.
+        // need reading. A file smaller than when last looked at was
+        // rewritten.
         let incremental =
             matches!(kind, AgentKind::Claude | AgentKind::Codex) && !is_compressed_rollout(path);
-        let mut entry =
-            known.filter(|entry| incremental && size >= entry.offset).unwrap_or_else(|| {
-                CachedParse { kind, acc: Accumulator::default(), offset: 0, size: 0, mtime: 0 }
+        let mut entry = known
+            .filter(|entry| incremental && size >= entry.size && entry.size >= entry.offset)
+            .unwrap_or_else(|| CachedParse {
+                kind,
+                acc: Accumulator::default(),
+                offset: 0,
+                size: 0,
+                mtime: 0,
+                skipping: false,
+                caught_up: false,
             });
         let ingest = if kind == AgentKind::Claude { claude::ingest } else { codex::ingest };
         let take = |acc: &mut Accumulator, line: &str| {
@@ -340,22 +375,37 @@ impl Service {
                 ingest(acc, &record);
             }
         };
+        // Whether all there is was read; if not, the rest is read next time.
+        let mut caught_up = true;
         if incremental {
-            entry.offset = read_appended_lines(Path::new(path), entry.offset, size, |line| {
-                take(&mut entry.acc, line)
-            })?;
+            let read = read_appended_lines(
+                Path::new(path),
+                entry.offset,
+                size,
+                Budget::APPENDED,
+                entry.skipping,
+                |line| take(&mut entry.acc, line),
+            )?;
+            entry.offset = read.offset;
+            entry.skipping = read.skipping;
+            caught_up = read.complete;
         } else if kind == AgentKind::Codex {
-            let text = read_rollout_text(Path::new(path)).ok()?;
-            text.lines()
-                .filter(|line| !line.is_empty())
-                .for_each(|line| take(&mut entry.acc, line));
+            let rollout = open_rollout(Path::new(path)).ok()?;
+            stream::for_each_line(rollout, Budget::WHOLE, true, |line| {
+                if !line.is_empty() {
+                    take(&mut entry.acc, line);
+                }
+            })
+            .ok()?;
             entry.offset = size;
         } else {
             ingest_messages(&mut entry.acc, aggregator, path);
             entry.offset = size;
         }
         entry.size = size;
-        entry.mtime = mtime;
+        entry.caught_up = caught_up;
+        // A stamp no file has, so that the next look reads on.
+        entry.mtime = if caught_up { mtime } else { 0 };
         self.cache.insert(path.to_owned(), entry);
         Some(path.to_owned())
     }
@@ -384,29 +434,46 @@ fn ingest_messages(acc: &mut Accumulator, aggregator: &mut Aggregator, path: &st
     }
 }
 
-/// Hand each whole line between `offset` and `size` to `on_line`, and
-/// return where the last whole line ended. A line still being written
-/// waits for its end.
+/// How far a read of appended lines got.
+#[derive(Debug, PartialEq, Eq)]
+struct Appended {
+    /// Where the next read starts.
+    offset: u64,
+    /// Whether that is all there was.
+    complete: bool,
+    /// Whether it starts inside a line too long to keep.
+    skipping: bool,
+}
+
+/// Hand each whole line between `offset` and `size` to `on_line`, as far
+/// as `budget` goes. A line still being written waits for its end; one
+/// longer than the budget allows is passed over, across reads if need be
+/// (`skipping`: the read starts inside one).
 fn read_appended_lines(
     path: &Path,
     offset: u64,
     size: u64,
+    budget: Budget,
+    skipping: bool,
     mut on_line: impl FnMut(&str),
-) -> Option<u64> {
+) -> Option<Appended> {
     if size <= offset {
-        return Some(offset);
+        return Some(Appended { offset, complete: true, skipping });
     }
     let mut file = std::fs::File::open(path).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut bytes = Vec::with_capacity((size - offset) as usize);
-    file.take(size - offset).read_to_end(&mut bytes).ok()?;
-    let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
-        return Some(offset);
-    };
-    for line in bytes[..end].split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
-        on_line(&String::from_utf8_lossy(line));
-    }
-    Some(offset + end as u64 + 1)
+    let lines =
+        stream::for_each_line_from(file.take(size - offset), budget, false, skipping, |line| {
+            if !line.is_empty() {
+                on_line(line);
+            }
+        })
+        .ok()?;
+    Some(Appended {
+        offset: offset + lines.consumed,
+        complete: lines.complete,
+        skipping: lines.skipping,
+    })
 }
 
 /// How the context window is filled. Each kind of content is estimated
@@ -1020,5 +1087,46 @@ mod tests {
         // An overwrite cannot be undone, and nothing is committed here.
         assert_eq!(baseline(&lost), Baseline::Unknown);
         assert_eq!(baseline(&path("untouched.txt")), Baseline::Unknown);
+    }
+
+    #[test]
+    fn appended_lines_over_the_budget_are_read_over_several_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        std::fs::write(&path, "aaaa\nbbbb\ncccc\ndd").unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let budget = Budget { bytes: 11, line: 100 };
+        let mut seen = Vec::new();
+        let mut read = |offset, skipping| {
+            let read = read_appended_lines(&path, offset, size, budget, skipping, |line| {
+                seen.push(line.to_owned())
+            })
+            .unwrap();
+            (read.offset, read.complete, read.skipping)
+        };
+        assert_eq!(read(0, false), (10, false, false));
+        // The rest, and the line still being written waits.
+        assert_eq!(read(10, false), (15, true, false));
+        assert_eq!(read(15, false), (15, true, false));
+        assert_eq!(seen, ["aaaa", "bbbb", "cccc"]);
+
+        // A line longer than a whole read is passed over across reads,
+        // and what follows it is read.
+        let long = format!("{}\nnext\n", "x".repeat(40));
+        std::fs::write(&path, &long).unwrap();
+        let size = long.len() as u64;
+        let budget = Budget { bytes: 16, line: 8 };
+        let (mut offset, mut skipping, mut after) = (0, false, Vec::new());
+        for _ in 0..10 {
+            let read = read_appended_lines(&path, offset, size, budget, skipping, |line| {
+                after.push(line.to_owned())
+            })
+            .unwrap();
+            (offset, skipping) = (read.offset, read.skipping);
+            if read.complete {
+                break;
+            }
+        }
+        assert_eq!((offset, after), (size, vec!["next".to_owned()]));
     }
 }

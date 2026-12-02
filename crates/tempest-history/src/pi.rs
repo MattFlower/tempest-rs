@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use crate::message::{
     MessageKind, ParsedMessage, ToolCall, pretty_input, searchable_text, string_field,
 };
+use crate::stream::{self, Budget};
 
 /// What a session's first record says about it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -63,17 +64,25 @@ pub fn parse_line(line: &str) -> Option<Parsed> {
 
 /// Every message in the text of a session file.
 pub fn parse_text(text: &str) -> Vec<ParsedMessage> {
-    text.lines()
-        .filter_map(|line| match parse_line(line)? {
-            Parsed::Message(message) => Some(message),
-            Parsed::Header(_) => None,
-        })
-        .collect()
+    text.lines().filter_map(message_of).collect()
 }
 
-/// Every message in a session file.
+/// Every message in a session file, read a line at a time as far as
+/// [`Budget::WHOLE`] goes.
 pub fn parse_file(path: &Path) -> std::io::Result<Vec<ParsedMessage>> {
-    Ok(parse_text(&String::from_utf8_lossy(&std::fs::read(path)?)))
+    parse_file_within(path, Budget::WHOLE)
+}
+
+/// [`parse_file`] within another budget.
+pub fn parse_file_within(path: &Path, budget: Budget) -> std::io::Result<Vec<ParsedMessage>> {
+    stream::collect_file(path, budget, message_of)
+}
+
+fn message_of(line: &str) -> Option<ParsedMessage> {
+    match parse_line(line)? {
+        Parsed::Message(message) => Some(message),
+        Parsed::Header(_) => None,
+    }
 }
 
 /// The session header, if this line is one.
@@ -282,5 +291,26 @@ mod tests {
         let kinds: Vec<&str> = parse_file(&path).unwrap().iter().map(|m| m.kind.as_str()).collect();
         assert_eq!(kinds, ["user", "assistant"]);
         assert!(parse_file(&dir.path().join("missing.jsonl")).is_err());
+    }
+
+    #[test]
+    fn a_file_over_the_budget_is_read_as_far_as_it_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let user = |text: &str| {
+            json!({"type": "message", "message": {"role": "user", "content": text}}).to_string()
+        };
+        let lines = [user("one"), user(&"x".repeat(500)), user("two"), user("three")];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let budget = Budget {
+            bytes: (lines[0].len() + lines[1].len() + lines[2].len() + 4) as u64,
+            line: 200,
+        };
+        let texts: Vec<String> = parse_file_within(&path, budget)
+            .unwrap()
+            .into_iter()
+            .filter_map(|message| message.text_content)
+            .collect();
+        assert_eq!(texts, ["one", "two"]);
     }
 }

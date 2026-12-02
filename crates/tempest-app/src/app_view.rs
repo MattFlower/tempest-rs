@@ -1695,7 +1695,12 @@ impl AppView {
                     restored_scrollback: tab.scrollback_content.clone(),
                     ..Default::default()
                 };
-                Terminal::spawn(options, size).ok()?
+                // Opening the PTY and starting the program wait on the
+                // system: the terminal is shown at once and starts off this
+                // thread. One whose view is gone by then starts nothing.
+                let (terminal, events, pending) = Terminal::spawn_deferred(options, size);
+                cx.background_executor().spawn(async move { pending.start() }).detach();
+                (terminal, events)
             }
         };
         let view = cx.new(|cx| TerminalView::new(terminal, events, cx));

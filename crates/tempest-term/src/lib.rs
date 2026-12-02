@@ -14,8 +14,8 @@ mod serialize;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -221,7 +221,8 @@ pub struct Terminal {
     shared: Arc<Shared>,
     /// Releases the backend when the last clone goes.
     _guard: Arc<Guard>,
-    pid: Option<u32>,
+    /// Known once the program has started.
+    pid: Arc<OnceLock<u32>>,
 }
 
 /// Where a terminal's program actually runs: a PTY in this process, or a
@@ -296,6 +297,229 @@ impl Backend for LocalPty {
                     }
                 }
             });
+        }
+    }
+}
+
+/// A program started on a PTY, whose output is not yet being read.
+struct StartedPty {
+    backend: LocalPty,
+    pid: Option<u32>,
+    reader: Box<dyn Read + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+}
+
+/// Open a PTY and start the program on it. Waits on the system.
+fn start_local_pty(options: SpawnOptions, size: TermSize) -> std::io::Result<StartedPty> {
+    let to_io = |e| std::io::Error::other(format!("{e:#}"));
+    let to_io: fn(_) -> std::io::Error = to_io;
+    let pair = native_pty_system().openpty(size.pty_size()).map_err(to_io)?;
+
+    let mut command = match options.command.split_first() {
+        Some((program, args)) => {
+            let mut command = CommandBuilder::new(program);
+            command.args(args);
+            command
+        }
+        None => {
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+            let mut command = CommandBuilder::new(shell);
+            command.arg("-l");
+            command
+        }
+    };
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+    for (key, value) in &options.env {
+        command.env(key, value);
+    }
+    let cwd = options.cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    if let Some(cwd) = cwd {
+        command.cwd(cwd);
+    }
+
+    let child = pair.slave.spawn_command(command).map_err(to_io)?;
+    drop(pair.slave);
+    let pid = child.process_id();
+    let reader = pair.master.try_clone_reader().map_err(to_io)?;
+    let backend = LocalPty {
+        writer: Mutex::new(pair.master.take_writer().map_err(to_io)?),
+        killer: Mutex::new(child.clone_killer()),
+        master: Mutex::new(pair.master),
+        pid,
+        ended: Arc::new(AtomicBool::new(false)),
+    };
+    Ok(StartedPty { backend, pid, reader, child })
+}
+
+impl StartedPty {
+    /// Read the program's output into `feeder`, and say when it ends.
+    fn watch(
+        mut reader: Box<dyn Read + Send>,
+        mut child: Box<dyn portable_pty::Child + Send + Sync>,
+        ended: Arc<AtomicBool>,
+        feeder: Feeder,
+    ) -> std::io::Result<()> {
+        {
+            let feeder = feeder.clone();
+            std::thread::Builder::new().name("pty-reader".into()).spawn(move || {
+                let mut buffer = vec![0u8; 64 * 1024];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => feeder.feed(&buffer[..count]),
+                    }
+                }
+            })?;
+        }
+        std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
+            let code = child.wait().ok().map(|status| status.exit_code());
+            ended.store(true, Ordering::Release);
+            feeder.exited(code);
+        })?;
+        Ok(())
+    }
+}
+
+struct DeferredLink {
+    pty: Option<Arc<LocalPty>>,
+    /// Typed before the program started, or while that was being sent.
+    queued: Vec<u8>,
+    /// Whether what was queued is still being sent: until it is, more
+    /// input joins the queue, to keep its order.
+    flushing: bool,
+    size: TermSize,
+    released: bool,
+}
+
+/// A local PTY that is started after its terminal is made. Nothing that
+/// can block on the PTY is done while its lock is held, since the UI takes
+/// the lock too.
+#[derive(Clone)]
+struct DeferredPty(Arc<Mutex<DeferredLink>>);
+
+impl DeferredPty {
+    fn new(size: TermSize) -> Self {
+        Self(Arc::new(Mutex::new(DeferredLink {
+            pty: None,
+            queued: Vec::new(),
+            flushing: false,
+            size,
+            released: false,
+        })))
+    }
+}
+
+impl Backend for DeferredPty {
+    fn write(&self, bytes: &[u8]) {
+        let pty = {
+            let mut link = self.0.lock();
+            if link.released {
+                return;
+            }
+            match &link.pty {
+                Some(pty) if !link.flushing => pty.clone(),
+                _ => return link.queued.extend_from_slice(bytes),
+            }
+        };
+        pty.write(bytes);
+    }
+
+    fn resize(&self, size: TermSize) {
+        let pty = {
+            let mut link = self.0.lock();
+            link.size = size;
+            link.pty.clone()
+        };
+        if let Some(pty) = pty {
+            pty.resize(size);
+        }
+    }
+
+    fn release(&self) {
+        let pty = {
+            let mut link = self.0.lock();
+            link.released = true;
+            link.queued.clear();
+            link.pty.take()
+        };
+        if let Some(pty) = pty {
+            pty.release();
+        }
+    }
+}
+
+/// The start of a terminal made by [`Terminal::spawn_deferred`].
+pub struct PendingPty {
+    options: SpawnOptions,
+    link: DeferredPty,
+    feeder: Feeder,
+    pid: Arc<OnceLock<u32>>,
+}
+
+impl PendingPty {
+    /// Open the PTY and start the program. Blocks; run it off the main
+    /// thread. A failure is shown in the terminal, which then ends; so
+    /// does a terminal let go of before its program started.
+    pub fn start(self) {
+        let PendingPty { options, link, feeder, pid } = self;
+        let (size, released) = {
+            let link = link.0.lock();
+            (link.size, link.released)
+        };
+        if released {
+            feeder.exited(None);
+            return;
+        }
+        let started = match start_local_pty(options, size) {
+            Ok(started) => started,
+            Err(error) => {
+                feeder.feed(format!("\x1b[31mCould not start: {error}\x1b[0m\r\n").as_bytes());
+                feeder.exited(None);
+                return;
+            }
+        };
+        if let Some(started_pid) = started.pid {
+            let _ = pid.set(started_pid);
+        }
+        let StartedPty { backend, reader, child, .. } = started;
+        let ended = backend.ended.clone();
+        let pty = Arc::new(backend);
+        // Output is drained before any input is sent, so that a program
+        // that writes before it reads cannot stall the sending.
+        if let Err(error) = StartedPty::watch(reader, child, ended, feeder.clone()) {
+            feeder.feed(format!("\x1b[31m{error}\x1b[0m\r\n").as_bytes());
+            pty.release();
+            return;
+        }
+        let latest_size = {
+            let mut link = link.0.lock();
+            if link.released {
+                None
+            } else {
+                link.pty = Some(pty.clone());
+                link.flushing = true;
+                Some(link.size)
+            }
+        };
+        let Some(latest_size) = latest_size else {
+            // Let go of while it started: it ends at once.
+            pty.release();
+            return;
+        };
+        if latest_size != size {
+            pty.resize(latest_size);
+        }
+        loop {
+            let queued = {
+                let mut link = link.0.lock();
+                if link.queued.is_empty() || link.released {
+                    link.flushing = false;
+                    break;
+                }
+                std::mem::take(&mut link.queued)
+            };
+            pty.write(&queued);
         }
     }
 }
@@ -431,7 +655,7 @@ impl Terminal {
             watching: Arc::new(AtomicBool::new(false)),
         };
         let guard = Arc::new(Guard(shared.clone()));
-        (Terminal { term, shared, _guard: guard, pid: None }, feeder, receiver)
+        (Terminal { term, shared, _guard: guard, pid: Arc::default() }, feeder, receiver)
     }
 
     /// Start a program on a new PTY in this process. The receiver must be
@@ -440,72 +664,42 @@ impl Terminal {
         options: SpawnOptions,
         size: TermSize,
     ) -> std::io::Result<(Terminal, UnboundedReceiver<TerminalEvent>)> {
-        let to_io = |e| std::io::Error::other(format!("{e:#}"));
-        let to_io: fn(_) -> std::io::Error = to_io;
-        let pair = native_pty_system().openpty(size.pty_size()).map_err(to_io)?;
-
-        let mut command = match options.command.split_first() {
-            Some((program, args)) => {
-                let mut command = CommandBuilder::new(program);
-                command.args(args);
-                command
-            }
-            None => {
-                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-                let mut command = CommandBuilder::new(shell);
-                command.arg("-l");
-                command
-            }
-        };
-        command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
-        for (key, value) in &options.env {
-            command.env(key, value);
+        let restored = options.restored_scrollback.clone();
+        let scrollback_lines = options.scrollback_lines;
+        let StartedPty { backend, pid, reader, child } = start_local_pty(options, size)?;
+        let ended = backend.ended.clone();
+        let (terminal, feeder, receiver) =
+            Terminal::with_backend(size, scrollback_lines, Box::new(backend));
+        if let Some(pid) = pid {
+            let _ = terminal.pid.set(pid);
         }
-        let cwd = options.cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-        if let Some(cwd) = cwd {
-            command.cwd(cwd);
-        }
-
-        let mut child = pair.slave.spawn_command(command).map_err(to_io)?;
-        drop(pair.slave);
-        let pid = child.process_id();
-        let ended = Arc::new(AtomicBool::new(false));
-        let mut reader = pair.master.try_clone_reader().map_err(to_io)?;
-        let backend = LocalPty {
-            writer: Mutex::new(pair.master.take_writer().map_err(to_io)?),
-            killer: Mutex::new(child.clone_killer()),
-            master: Mutex::new(pair.master),
-            pid,
-            ended: ended.clone(),
-        };
-
-        let (mut terminal, feeder, receiver) =
-            Terminal::with_backend(size, options.scrollback_lines, Box::new(backend));
-        terminal.pid = pid;
-        if let Some(saved) = options.restored_scrollback.filter(|saved| !saved.is_empty()) {
-            terminal.print(&saved);
-            terminal.print("\r\n\x1b[90m--- previous session restored ---\x1b[0m\r\n\r\n");
-        }
-
-        {
-            let feeder = feeder.clone();
-            std::thread::Builder::new().name("pty-reader".into()).spawn(move || {
-                let mut buffer = vec![0u8; 64 * 1024];
-                loop {
-                    match reader.read(&mut buffer) {
-                        Ok(0) | Err(_) => break,
-                        Ok(count) => feeder.feed(&buffer[..count]),
-                    }
-                }
-            })?;
-        }
-        std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
-            let code = child.wait().ok().map(|status| status.exit_code());
-            ended.store(true, Ordering::Release);
-            feeder.exited(code);
-        })?;
+        terminal.print_restored(restored);
+        StartedPty::watch(reader, child, ended, feeder)?;
         Ok((terminal, receiver))
+    }
+
+    /// The same, returning the terminal at once: opening the PTY and
+    /// starting the program (which wait on the system) are left to the
+    /// returned [`PendingPty`], for a background thread. What is typed
+    /// meanwhile is held, and a terminal dropped before then starts
+    /// nothing.
+    pub fn spawn_deferred(
+        options: SpawnOptions,
+        size: TermSize,
+    ) -> (Terminal, UnboundedReceiver<TerminalEvent>, PendingPty) {
+        let link = DeferredPty::new(size);
+        let (terminal, feeder, receiver) =
+            Terminal::with_backend(size, options.scrollback_lines, Box::new(link.clone()));
+        terminal.print_restored(options.restored_scrollback.clone());
+        let pending = PendingPty { options, link, feeder, pid: terminal.pid.clone() };
+        (terminal, receiver, pending)
+    }
+
+    fn print_restored(&self, restored: Option<String>) {
+        if let Some(saved) = restored.filter(|saved| !saved.is_empty()) {
+            self.print(&saved);
+            self.print("\r\n\x1b[90m--- previous session restored ---\x1b[0m\r\n\r\n");
+        }
     }
 
     /// End the program, keeping what it printed. A terminal hosted by the
@@ -514,8 +708,9 @@ impl Terminal {
         self.shared.backend.release();
     }
 
+    /// The program's process id, once it has started.
     pub fn pid(&self) -> Option<u32> {
-        self.pid
+        self.pid.get().copied()
     }
 
     pub fn size(&self) -> TermSize {
@@ -1625,6 +1820,71 @@ mod tests {
     unsafe extern "C" {
         #[link_name = "kill"]
         fn libc_kill(pid: i32, signal: i32) -> i32;
+    }
+
+    #[test]
+    fn a_deferred_terminal_starts_when_asked_and_keeps_what_was_typed() {
+        let options = SpawnOptions {
+            command: vec!["/bin/cat".into()],
+            restored_scrollback: Some("before".into()),
+            ..Default::default()
+        };
+        let (terminal, _events, pending) = Terminal::spawn_deferred(options, TermSize::new(40, 5));
+        // Nothing is running yet, but what was there before shows.
+        assert_eq!(terminal.pid(), None);
+        wait_for(&terminal, "before");
+        terminal.write(b"typed early\n");
+        terminal.resize(TermSize::new(50, 6));
+        std::thread::spawn(move || pending.start()).join().unwrap();
+        assert!(terminal.pid().is_some());
+        wait_for(&terminal, "early");
+    }
+
+    #[test]
+    fn a_large_paste_before_the_start_does_not_stall_it() {
+        // `cat` writes back all it reads: unless its output is drained
+        // while the paste is sent, both sides wait on each other.
+        let options = SpawnOptions { command: vec!["/bin/cat".into()], ..Default::default() };
+        let (terminal, _events, pending) = Terminal::spawn_deferred(options, TermSize::new(40, 5));
+        let line = format!("{}\n", "p".repeat(99));
+        terminal.write(line.repeat(4000).as_bytes());
+        terminal.write(b"last-line\n");
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            pending.start();
+            let _ = done.send(());
+        });
+        finished.recv_timeout(Duration::from_secs(20)).expect("the start never finished");
+        wait_for(&terminal, "last-line");
+    }
+
+    #[test]
+    fn a_deferred_terminal_dropped_before_its_start_starts_nothing() {
+        let options = SpawnOptions {
+            command: vec!["/bin/sh".into(), "-c".into(), "echo started".into()],
+            ..Default::default()
+        };
+        let (terminal, mut events, pending) =
+            Terminal::spawn_deferred(options, TermSize::new(40, 5));
+        let pid = pending.pid.clone();
+        drop(terminal);
+        pending.start();
+        assert_eq!(pid.get(), None);
+        // It is reported ended, so nothing waits on it.
+        let mut exited = false;
+        while let Ok(event) = events.try_recv() {
+            exited |= matches!(event, TerminalEvent::Exit(None));
+        }
+        assert!(exited);
+    }
+
+    #[test]
+    fn a_deferred_terminal_that_cannot_start_says_so() {
+        let options =
+            SpawnOptions { command: vec!["/nonexistent/program".into()], ..Default::default() };
+        let (terminal, _events, pending) = Terminal::spawn_deferred(options, TermSize::new(60, 5));
+        pending.start();
+        wait_for(&terminal, "Could");
     }
 
     #[test]

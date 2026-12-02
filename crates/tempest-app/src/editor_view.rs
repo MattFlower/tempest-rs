@@ -1,6 +1,7 @@
 //! The built-in editor: one file in a tab, for looking at code and making
 //! small changes. Reading and writing the file happen off the main thread.
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
@@ -58,12 +59,23 @@ pub enum EditorViewEvent {
     OpenFile { path: String, line: Option<u32> },
 }
 
+/// Inspect only the single line covering `offset` so hover/click never
+/// materializes the entire buffer on the UI thread.
+fn import_at_rope_offset(text: &Rope, offset: usize) -> Option<import_links::DocumentImport> {
+    let point = text.offset_to_point(offset);
+    let line_text = text.slice_line(point.row).to_string();
+    let line_start = text.line_start_offset(point.row);
+    import_links::import_in_line_at_byte(&line_text, point.row as u32, line_start, point.column)
+}
+
 /// Resolves TypeScript/JavaScript import specifiers on Cmd+hover and
 /// Go to Definition, falling back to the language server when not on an
 /// import or when the specifier cannot be resolved on disk.
 struct ImportDefinitionProvider {
     file_path: PathBuf,
     inner: Option<Rc<Provider>>,
+    edit_revision: Rc<Cell<u64>>,
+    last_import_uri: Rc<RefCell<Option<String>>>,
 }
 
 impl DefinitionProvider for ImportDefinitionProvider {
@@ -74,11 +86,13 @@ impl DefinitionProvider for ImportDefinitionProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<anyhow::Result<Vec<lsp_types::LocationLink>>> {
-        let text_str = text.to_string();
-        if let Some(hit) = import_links::import_at_offset(&text_str, offset) {
+        if let Some(hit) = import_at_rope_offset(text, offset) {
             let file_path = self.file_path.clone();
             let inner = self.inner.clone();
             let rope = text.clone();
+            let edit_revision = self.edit_revision.clone();
+            let start_revision = edit_revision.get();
+            let last_import_uri = self.last_import_uri.clone();
             return window.spawn(cx, async move |cx| {
                 let resolved =
                     cx.background_executor()
@@ -89,6 +103,7 @@ impl DefinitionProvider for ImportDefinitionProvider {
                 if let Some(resolved) = resolved {
                     let uri_str = file_uri(&resolved.to_string_lossy());
                     if let Ok(target_uri) = uri_str.parse() {
+                        *last_import_uri.borrow_mut() = Some(uri_str);
                         let origin = lsp_types::Range::new(
                             lsp_types::Position::new(hit.line, hit.start_char),
                             lsp_types::Position::new(hit.line, hit.end_char),
@@ -102,6 +117,11 @@ impl DefinitionProvider for ImportDefinitionProvider {
                         }]);
                     }
                 }
+                // Do not flush a stale Rope to LSP if the buffer changed during resolution.
+                if edit_revision.get() != start_revision {
+                    return Ok(Vec::new());
+                }
+                *last_import_uri.borrow_mut() = None;
                 let Some(inner) = inner else {
                     return Ok(Vec::new());
                 };
@@ -109,6 +129,7 @@ impl DefinitionProvider for ImportDefinitionProvider {
                 task.await
             });
         }
+        *self.last_import_uri.borrow_mut() = None;
         match &self.inner {
             Some(inner) => inner.definitions(text, offset, window, cx),
             None => Task::ready(Ok(Vec::new())),
@@ -248,6 +269,12 @@ pub struct EditorView {
     /// Last known cursor, selection and scroll position; also holds the
     /// initial restored state until the editor has painted once.
     last_view_state: Option<EditorViewState>,
+    /// Incremented on every buffer mutation so delayed import fallbacks
+    /// never flush a stale Rope snapshot to the language server.
+    edit_revision: Rc<Cell<u64>>,
+    /// Monotonic counter for Cmd+click import resolutions, so an older
+    /// slow resolution never overrides a newer click.
+    import_click_gen: u64,
     focus: FocusHandle,
     _changes: Option<Subscription>,
     _moves: Option<Subscription>,
@@ -506,6 +533,8 @@ impl EditorView {
             signature_triggers: None,
             said: None,
             last_view_state: if line.is_some_and(|l| l > 0) { None } else { initial_view_state },
+            edit_revision: Rc::new(Cell::new(0)),
+            import_click_gen: 0,
             focus: cx.focus_handle(),
             _changes: None,
             _moves: None,
@@ -556,6 +585,7 @@ impl EditorView {
                 return;
             }
             this.text_revision = this.text_revision.wrapping_add(1);
+            this.edit_revision.set(this.edit_revision.get().wrapping_add(1));
             this.said = None;
             this.revealed_first = true;
             this.clear_gutter_hover(cx);
@@ -586,6 +616,9 @@ impl EditorView {
                 self.sync.as_ref().map(|sync| sync.uri.clone()).unwrap_or_else(|| file_uri(&path));
             let view = cx.weak_entity();
             let file_path = self.path.clone();
+            let edit_revision = self.edit_revision.clone();
+            let last_import_uri: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+            let show_import_uri = last_import_uri.clone();
             state.update(cx, |state, _| {
                 let lsp = state.lsp_mut();
                 if let Some(provider) = &lsp_provider {
@@ -595,8 +628,12 @@ impl EditorView {
                     lsp.completion_provider = Some(provider.clone());
                 }
                 if has_imports {
-                    lsp.definition_provider =
-                        Some(Rc::new(ImportDefinitionProvider { file_path, inner: lsp_provider }));
+                    lsp.definition_provider = Some(Rc::new(ImportDefinitionProvider {
+                        file_path,
+                        inner: lsp_provider,
+                        edit_revision,
+                        last_import_uri,
+                    }));
                 } else if let Some(provider) = lsp_provider {
                     lsp.definition_provider = Some(provider);
                 }
@@ -610,10 +647,13 @@ impl EditorView {
                     let Some(path) = uri_path(uri) else {
                         return false;
                     };
-                    let line = params
-                        .selection
-                        .filter(|range| *range != lsp_types::Range::default())
-                        .map(|range| range.start.line + 1);
+                    let is_import = params.selection == Some(lsp_types::Range::default())
+                        && show_import_uri.borrow().as_deref() == Some(uri);
+                    let line = if is_import {
+                        None
+                    } else {
+                        Some(params.selection.map_or(1, |range| range.start.line + 1))
+                    };
                     view.update(cx, |_, cx| cx.emit(EditorViewEvent::OpenFile { path, line }))
                         .is_ok()
                 }));
@@ -792,6 +832,7 @@ impl EditorView {
                         sync.replaced(&text);
                     }
                     state.set_value(text, window, cx);
+                    this.edit_revision.set(this.edit_revision.get().wrapping_add(1));
                     apply_view_state(state, &saved, cx);
                     if focused {
                         state.focus(window, cx);
@@ -989,6 +1030,7 @@ impl EditorView {
             let saved = capture_view_state(state);
             let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
             state.set_value(text.to_owned(), window, cx);
+            self.edit_revision.set(self.edit_revision.get().wrapping_add(1));
             apply_view_state(state, &saved, cx);
             if focused {
                 state.focus(window, cx);
@@ -1164,16 +1206,19 @@ impl EditorView {
         let Content::Ready(state) = &self.content else {
             return;
         };
+        let state_ref = state.read(cx);
         let Some(InputHit { area: InputHitArea::Text { offset, .. }, .. }) =
-            state.read(cx).hit_test(event.position)
+            state_ref.hit_test(event.position)
         else {
             return;
         };
-        let text = state.read(cx).value().to_string();
-        let Some(hit) = import_links::import_at_offset(&text, offset) else {
+        let Some(hit) = import_at_rope_offset(state_ref.text(), offset) else {
             return;
         };
         cx.stop_propagation();
+        self.import_click_gen = self.import_click_gen.wrapping_add(1);
+        let click_gen = self.import_click_gen;
+        let start_revision = self.edit_revision.get();
         let file_path = self.path.clone();
         let fallback_sync = self.sync.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -1183,18 +1228,29 @@ impl EditorView {
                 .await;
             if let Some(resolved) = resolved {
                 let path = resolved.to_string_lossy().into_owned();
-                let _ = this.update(cx, |_, cx| {
-                    cx.emit(EditorViewEvent::OpenFile { path, line: None });
+                let _ = this.update(cx, |this, cx| {
+                    if this.import_click_gen == click_gen {
+                        cx.emit(EditorViewEvent::OpenFile { path, line: None });
+                    }
                 });
                 return;
             }
             let Some(sync) = fallback_sync else {
                 return;
             };
-            let rope = Rope::from(text);
-            let Ok(task) =
-                cx.update(|window, cx| Provider(sync).definitions(&rope, offset, window, cx))
-            else {
+            let Ok(Some(task)) = this.update_in(cx, |this, window, cx| {
+                // Revalidate both click recency and document revision before
+                // asking LSP, so we never flush a stale buffer or jump on an old click.
+                if this.import_click_gen != click_gen || this.edit_revision.get() != start_revision
+                {
+                    return None;
+                }
+                let Content::Ready(state) = &this.content else {
+                    return None;
+                };
+                let rope = state.read(cx).text().clone();
+                Some(Provider(sync).definitions(&rope, offset, window, cx))
+            }) else {
                 return;
             };
             if let Ok(links) = task.await
@@ -1202,8 +1258,10 @@ impl EditorView {
                 && let Some(path) = uri_path(link.target_uri.as_str())
             {
                 let line = link.target_selection_range.start.line + 1;
-                let _ = this.update(cx, |_, cx| {
-                    cx.emit(EditorViewEvent::OpenFile { path, line: Some(line) });
+                let _ = this.update(cx, |this, cx| {
+                    if this.import_click_gen == click_gen {
+                        cx.emit(EditorViewEvent::OpenFile { path, line: Some(line) });
+                    }
                 });
             }
         })

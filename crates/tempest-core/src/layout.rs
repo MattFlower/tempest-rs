@@ -106,6 +106,11 @@ fn file(paths: &Paths) -> PathBuf {
 }
 
 impl Layout {
+    /// Where `layout.json` lives for `paths`.
+    pub fn path(paths: &Paths) -> PathBuf {
+        file(paths)
+    }
+
     /// Read the file. Missing or unreadable, everything is as it comes.
     pub fn load(paths: &Paths) -> Layout {
         Self::load_from(&file(paths))

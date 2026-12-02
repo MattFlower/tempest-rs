@@ -3,12 +3,12 @@
 //! own beside the settings.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use gpui_kit::{App, Context};
-use tempest_core::config::Paths;
 pub(super) use tempest_core::layout::{EditorViewState, Layout, RunPaneLayout};
 
-use super::AppView;
+use super::{AppView, SessionWrite};
 
 /// Cap persisted editor view states so `layout.json` stays lean over time.
 const MAX_EDITOR_VIEW_STATES: usize = 500;
@@ -52,80 +52,203 @@ impl AppView {
             .into_iter()
             .map(|(path, state)| (path, state.sanitized()))
             .collect();
+        self.editor_view_order = self.editor_view_states.keys().cloned().collect();
         self.saved_layout = self.layout();
     }
 
-    /// Snapshot cursor, selection and scroll state from every open built-in
-    /// editor into `self.editor_view_states`.
-    pub(super) fn snapshot_editor_view_states(&mut self, cx: &App) {
-        let mut open_paths = HashSet::new();
-        for editor in self.editors.values() {
-            let editor = editor.read(cx);
-            let path = editor.path().to_string_lossy().into_owned();
-            if let Some(state) = editor.view_state(cx) {
-                self.editor_view_states.insert(path.clone(), state);
-            }
-            open_paths.insert(path);
+    /// Record `state` for `path`, marking it most-recently-used and evicting
+    /// the oldest non-open entries if the cap is exceeded.
+    pub(super) fn record_editor_view_state(
+        &mut self,
+        path: String,
+        state: EditorViewState,
+        open_paths: &HashSet<String>,
+    ) {
+        self.editor_view_states.insert(path.clone(), state.sanitized());
+        if let Some(pos) = self.editor_view_order.iter().position(|existing| existing == &path) {
+            self.editor_view_order.remove(pos);
         }
-        if self.editor_view_states.len() > MAX_EDITOR_VIEW_STATES {
-            let excess = self.editor_view_states.len() - MAX_EDITOR_VIEW_STATES;
-            let drop_keys: Vec<String> = self
-                .editor_view_states
-                .keys()
-                .filter(|path| !open_paths.contains(*path))
-                .take(excess)
-                .cloned()
-                .collect();
-            for key in drop_keys {
-                self.editor_view_states.remove(&key);
+        self.editor_view_order.push(path);
+        self.evict_old_editor_view_states(open_paths);
+    }
+
+    fn evict_old_editor_view_states(&mut self, open_paths: &HashSet<String>) {
+        if self.editor_view_states.len() <= MAX_EDITOR_VIEW_STATES {
+            return;
+        }
+        let mut excess = self.editor_view_states.len() - MAX_EDITOR_VIEW_STATES;
+        let mut evicted = HashSet::new();
+        for key in &self.editor_view_order {
+            if excess == 0 {
+                break;
             }
+            if !open_paths.contains(key) && self.editor_view_states.remove(key).is_some() {
+                evicted.insert(key.clone());
+                excess -= 1;
+            }
+        }
+        if !evicted.is_empty() {
+            self.editor_view_order.retain(|key| !evicted.contains(key));
         }
     }
 
+    /// Record the view state of one specific editor tab (so duplicate editors
+    /// on the same path do not overwrite the editor that actually changed).
+    pub(super) fn record_editor_tab_view_state(&mut self, tab_id: &str, cx: &App) {
+        let Some(editor) = self.editors.get(tab_id) else {
+            return;
+        };
+        let editor = editor.read(cx);
+        let path = editor.path().to_string_lossy().into_owned();
+        let Some(state) = editor.view_state(cx) else {
+            return;
+        };
+        let open_paths: HashSet<String> = self
+            .editors
+            .values()
+            .map(|ed| ed.read(cx).path().to_string_lossy().into_owned())
+            .collect();
+        self.record_editor_view_state(path, state, &open_paths);
+    }
+
+    /// Snapshot cursor, selection and scroll state from every open built-in
+    /// editor in deterministic priority order: background editors first,
+    /// current worktree's visible editors next, and the focused pane's
+    /// selected tab last so it always wins when a file is open in two places.
+    pub(super) fn snapshot_editor_view_states(&mut self, cx: &App) {
+        let focused_tab =
+            self.current_pane().and_then(|pane| pane.selected_tab()).map(|tab| tab.id.clone());
+        let visible_tabs: HashSet<String> = self
+            .current_tree()
+            .map(|(_, tree)| {
+                tree.all_panes()
+                    .into_iter()
+                    .filter_map(|pane| pane.selected_tab())
+                    .map(|tab| tab.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut ordered_ids: Vec<String> = self.editors.keys().cloned().collect();
+        ordered_ids.sort_by(|a, b| {
+            let rank = |id: &String| -> u8 {
+                if focused_tab.as_ref() == Some(id) {
+                    2
+                } else if visible_tabs.contains(id) {
+                    1
+                } else {
+                    0
+                }
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+        });
+
+        let open_paths: HashSet<String> = self
+            .editors
+            .values()
+            .map(|ed| ed.read(cx).path().to_string_lossy().into_owned())
+            .collect();
+        let updates: Vec<(String, EditorViewState)> = ordered_ids
+            .iter()
+            .filter_map(|tab_id| {
+                let editor = self.editors.get(tab_id)?.read(cx);
+                let path = editor.path().to_string_lossy().into_owned();
+                let state = editor.view_state(cx)?;
+                Some((path, state))
+            })
+            .collect();
+        for (path, state) in updates {
+            self.record_editor_view_state(path, state, &open_paths);
+        }
+    }
+
+    /// Allocate a numbered atomic write for `layout` so an older in-flight
+    /// debounced save can never overwrite a newer write (such as on quit).
+    pub(super) fn layout_write(&mut self, layout: Layout) -> Option<(u64, SessionWrite)> {
+        let bytes = serde_json::to_vec_pretty(&layout).ok()?;
+        self.layout_snapshot += 1;
+        let (number, bytes) = (self.layout_snapshot, Arc::new(bytes));
+        self.layout_unwritten = Some((number, layout, bytes.clone()));
+        let file = Layout::path(&self.paths);
+        Some((number, Self::numbered_write(number, self.layout_written.clone(), file, bytes)))
+    }
+
     /// Snapshot the final layout on quit if anything changed since the last
-    /// write (such as an editor cursor or scroll change inside the debounce window).
-    pub(super) fn layout_for_quit(&mut self, cx: &App) -> Option<(Layout, Paths)> {
+    /// confirmed write, or flush the latest in-flight snapshot if it has not
+    /// been seen to finish yet.
+    pub(super) fn layout_for_quit(&mut self, cx: &App) -> Option<SessionWrite> {
         self.snapshot_editor_view_states(cx);
         if !self.live {
             return None;
         }
-        let layout = self.layout();
-        if layout == self.saved_layout {
-            return None;
+        let current = self.layout();
+        if current != self.saved_layout {
+            if let Some((number, pending, bytes)) = &self.layout_unwritten
+                && *pending == current
+            {
+                let file = Layout::path(&self.paths);
+                return Some(Self::numbered_write(
+                    *number,
+                    self.layout_written.clone(),
+                    file,
+                    bytes.clone(),
+                ));
+            }
+            return self.layout_write(current).map(|(_, write)| write);
         }
-        self.saved_layout = layout.clone();
-        Some((layout, self.paths.clone()))
+        self.layout_unwritten.clone().map(|(number, _, bytes)| {
+            let file = Layout::path(&self.paths);
+            Self::numbered_write(number, self.layout_written.clone(), file, bytes)
+        })
     }
 
-    /// Write the layout, soon, if it has changed since it was last
-    /// written. Changes close together share one write, and there is only
-    /// ever one write under way. Cheap to call often: it is called
-    /// whenever a drag ends, a panel is shown or hidden, or an editor's
-    /// cursor or scroll moves.
-    pub(super) fn save_layout(&mut self, cx: &mut Context<Self>) {
-        self.snapshot_editor_view_states(cx);
+    /// Schedule a debounced write of `layout.json` without re-snapshotting
+    /// every editor (used when one editor just reported its own change).
+    pub(super) fn schedule_layout_write(&mut self, cx: &mut Context<Self>) {
         if !self.live || self.layout_save_scheduled || self.layout() == self.saved_layout {
             return;
         }
         self.layout_save_scheduled = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
-            let Ok((layout, paths)) = this.update(cx, |this, cx| {
+            let Ok(pending) = this.update(cx, |this, cx| {
                 this.snapshot_editor_view_states(cx);
                 let layout = this.layout();
-                this.saved_layout = layout.clone();
-                (layout, this.paths.clone())
+                if layout == this.saved_layout {
+                    this.layout_save_scheduled = false;
+                    return None;
+                }
+                this.layout_write(layout)
             }) else {
                 return;
             };
-            let _ = cx.background_executor().spawn(async move { layout.save(&paths) }).await;
+            let Some((number, write)) = pending else {
+                return;
+            };
+            let written = cx.background_executor().spawn(async move { write() }).await;
             let _ = this.update(cx, |this, cx| {
+                if written.is_ok()
+                    && this.layout_unwritten.as_ref().is_some_and(|(n, _, _)| *n == number)
+                    && let Some((_, committed, _)) = this.layout_unwritten.take()
+                {
+                    this.saved_layout = committed;
+                }
                 this.layout_save_scheduled = false;
                 // Something may have changed while that was being written.
-                this.save_layout(cx);
+                if written.is_ok() {
+                    this.schedule_layout_write(cx);
+                }
             });
         })
         .detach();
+    }
+
+    /// Snapshot open editors and write the layout, soon, if it has changed
+    /// since it was last committed. Cheap to call often: it is called whenever
+    /// a drag ends, a panel is shown or hidden, or tabs/worktrees switch.
+    pub(super) fn save_layout(&mut self, cx: &mut Context<Self>) {
+        self.snapshot_editor_view_states(cx);
+        self.schedule_layout_write(cx);
     }
 }
 
@@ -388,5 +511,73 @@ mod tests {
         assert_eq!(still.cursor_line, 80);
         assert_eq!(still.cursor_column, 5);
         assert!((still.scroll_top - 600.0).abs() < 2.0);
+    }
+
+    #[gpui_kit::test]
+    fn layout_writes_preserve_latest_snapshot_on_quit_and_evict_oldest_first(
+        cx: &mut TestAppContext,
+    ) {
+        use std::collections::HashSet;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let paths = Paths::new(&scratch.config);
+
+        // 1. Out-of-order write protection & quit flush of uncommitted snapshot:
+        //    simulate debounced write A still in flight while quit captures newer B.
+        view.update(cx, |app, cx| {
+            app.live = true;
+            let open = HashSet::new();
+            app.record_editor_view_state(
+                "/tmp/a.ts".to_owned(),
+                EditorViewState { cursor_line: 10, ..Default::default() },
+                &open,
+            );
+            let layout_a = app.layout();
+            let (_, write_a) = app.layout_write(layout_a).unwrap();
+
+            // Even with no further edits, quit still gets a flush for uncommitted A.
+            assert!(app.layout_for_quit(cx).is_some());
+
+            // Now move to line 99 and quit writes B before A lands.
+            app.record_editor_view_state(
+                "/tmp/a.ts".to_owned(),
+                EditorViewState { cursor_line: 99, ..Default::default() },
+                &open,
+            );
+            let write_b = app.layout_for_quit(cx).unwrap();
+            write_b().unwrap();
+            // Stale in-flight A finishes later and must NOT overwrite B.
+            write_a().unwrap();
+        });
+        let loaded = super::Layout::load(&paths);
+        assert_eq!(loaded.editor_view_states.get("/tmp/a.ts").unwrap().cursor_line, 99);
+
+        // 2. Recency eviction: filling past MAX_EDITOR_VIEW_STATES evicts the oldest
+        //    entry ("/z-oldest.ts"), keeping lexically-earlier but newer "/a-recent.ts".
+        view.update(cx, |app, _| {
+            app.editor_view_states.clear();
+            app.editor_view_order.clear();
+            let open = HashSet::new();
+            app.record_editor_view_state(
+                "/z-oldest.ts".to_owned(),
+                EditorViewState { cursor_line: 1, ..Default::default() },
+                &open,
+            );
+            for i in 0..(super::MAX_EDITOR_VIEW_STATES - 1) {
+                app.record_editor_view_state(
+                    format!("/mid-{i:04}.ts"),
+                    EditorViewState { cursor_line: 2, ..Default::default() },
+                    &open,
+                );
+            }
+            app.record_editor_view_state(
+                "/a-recent.ts".to_owned(),
+                EditorViewState { cursor_line: 3, ..Default::default() },
+                &open,
+            );
+            assert_eq!(app.editor_view_states.len(), super::MAX_EDITOR_VIEW_STATES);
+            assert!(!app.editor_view_states.contains_key("/z-oldest.ts"));
+            assert!(app.editor_view_states.contains_key("/a-recent.ts"));
+        });
     }
 }

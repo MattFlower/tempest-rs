@@ -28,7 +28,7 @@ use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Processor, Rgb, StdSyncHandler};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use parking_lot::Mutex;
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
 
 /// Grid size in cells, with the cell size in pixels for programs that ask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,6 +309,14 @@ struct StartedPty {
     pid: Option<u32>,
     reader: Box<dyn Read + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
+    /// The terminal's slave side, kept open on Tempest's behalf until the
+    /// program has ended, so that its own exit is never the terminal's last
+    /// close. When the last slave closes, macOS waits about 0.6 s for output
+    /// nobody has read and then throws it away: a script that prints and
+    /// ends at once lost everything it printed if the reader thread was
+    /// slow to get going, as on a busy machine. While another slave is
+    /// open, the program's exit waits for its output to be read instead.
+    slave: Box<dyn SlavePty + Send>,
 }
 
 /// Open a PTY and start the program on it. Waits on the system.
@@ -349,7 +357,6 @@ fn start_local_pty(options: SpawnOptions, size: TermSize) -> std::io::Result<Sta
     }
 
     let child = pair.slave.spawn_command(command).map_err(to_io)?;
-    drop(pair.slave);
     let pid = child.process_id();
     let reader = pair.master.try_clone_reader().map_err(to_io)?;
     let backend = LocalPty {
@@ -359,7 +366,7 @@ fn start_local_pty(options: SpawnOptions, size: TermSize) -> std::io::Result<Sta
         pid,
         ended: Arc::new(AtomicBool::new(false)),
     };
-    Ok(StartedPty { backend, pid, reader, child })
+    Ok(StartedPty { backend, pid, reader, child, slave: pair.slave })
 }
 
 impl StartedPty {
@@ -369,6 +376,7 @@ impl StartedPty {
         mut child: Box<dyn portable_pty::Child + Send + Sync>,
         ended: Arc<AtomicBool>,
         feeder: Feeder,
+        slave: Box<dyn SlavePty + Send>,
     ) -> std::io::Result<()> {
         {
             let feeder = feeder.clone();
@@ -385,6 +393,9 @@ impl StartedPty {
         std::thread::Builder::new().name("pty-wait".into()).spawn(move || {
             let code = child.wait().ok().map(|status| status.exit_code());
             ended.store(true, Ordering::Release);
+            // What it wrote has been read: the reader ends once nothing
+            // else (a program it left running) has the terminal open.
+            drop(slave);
             feeder.exited(code);
         })?;
         Ok(())
@@ -494,12 +505,12 @@ impl PendingPty {
         if let Some(started_pid) = started.pid {
             let _ = pid.set(started_pid);
         }
-        let StartedPty { backend, reader, child, .. } = started;
+        let StartedPty { backend, reader, child, slave, .. } = started;
         let ended = backend.ended.clone();
         let pty = Arc::new(backend);
         // Output is drained before any input is sent, so that a program
         // that writes before it reads cannot stall the sending.
-        if let Err(error) = StartedPty::watch(reader, child, ended, feeder.clone()) {
+        if let Err(error) = StartedPty::watch(reader, child, ended, feeder.clone(), slave) {
             feeder.feed(format!("\x1b[31m{error}\x1b[0m\r\n").as_bytes());
             pty.release();
             return;
@@ -683,7 +694,7 @@ impl Terminal {
     ) -> std::io::Result<(Terminal, UnboundedReceiver<TerminalEvent>)> {
         let restored = options.restored_scrollback.clone();
         let scrollback_lines = options.scrollback_lines;
-        let StartedPty { backend, pid, reader, child } = start_local_pty(options, size)?;
+        let StartedPty { backend, pid, reader, child, slave } = start_local_pty(options, size)?;
         let ended = backend.ended.clone();
         let (terminal, feeder, receiver) =
             Terminal::with_backend(size, scrollback_lines, Box::new(backend));
@@ -691,7 +702,7 @@ impl Terminal {
             let _ = terminal.pid.set(pid);
         }
         terminal.print_restored(restored);
-        StartedPty::watch(reader, child, ended, feeder)?;
+        StartedPty::watch(reader, child, ended, feeder, slave)?;
         Ok((terminal, receiver))
     }
 
@@ -1415,6 +1426,38 @@ pub struct Snapshot {
 mod tests {
     use super::*;
     use futures::StreamExt;
+
+    /// A program that prints and ends at once keeps what it printed for a
+    /// reader that is slow to start: macOS throws unread output away about
+    /// 0.6 s after the terminal's last slave closes, and that used to be the
+    /// program's own exit.
+    #[test]
+    fn output_of_a_program_that_ends_at_once_waits_for_a_slow_reader() {
+        let options = SpawnOptions {
+            command: vec!["/bin/zsh".into(), "-fc".into(), "echo printed-before-exit".into()],
+            ..Default::default()
+        };
+        let StartedPty { backend, mut reader, mut child, slave, .. } =
+            start_local_pty(options, TermSize::new(80, 24)).unwrap();
+        // As `StartedPty::watch` does: the slave goes once the program has.
+        let waiter = std::thread::spawn(move || {
+            let _ = child.wait();
+            drop(slave);
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => output.extend_from_slice(&buffer[..count]),
+            }
+        }
+        waiter.join().unwrap();
+        drop(backend);
+        let output = String::from_utf8_lossy(&output);
+        assert!(output.contains("printed-before-exit"), "got {output:?}");
+    }
 
     #[test]
     fn an_address_is_found_under_a_character() {

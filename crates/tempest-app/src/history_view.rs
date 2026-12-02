@@ -45,10 +45,19 @@ const MAX_DIFF_INPUT_BYTES: usize = 256 * 1024;
 /// Most cached `HighlightedMarkdown` rows kept per session so scrolling never re-parses.
 const MAX_CACHED_MARKDOWN: usize = 256;
 
+/// One diff row prepared off the main thread: tabs expanded, long lines
+/// bounded, and word-level change ranges mapped into `text`.
+#[derive(Clone, Debug, PartialEq)]
+struct CallDiffRow {
+    kind: RowKind,
+    text: SharedString,
+    marks: Vec<std::ops::Range<usize>>,
+}
+
 /// Off-thread prepared body of an expanded tool call.
 #[derive(Clone, Debug, PartialEq)]
 enum CallPreview {
-    Diff { rows: Vec<Row>, hidden_lines: usize, expandable: bool },
+    Diff { rows: Vec<CallDiffRow>, hidden_lines: usize, expandable: bool },
     Raw(String),
 }
 
@@ -900,6 +909,21 @@ fn matching_messages(messages: &[SessionMessage], query: &str) -> Vec<usize> {
 fn prepare_call_preview(call: &ToolCallInfo, full: bool) -> CallPreview {
     let limit = if full { MAX_FULL_DIFF_LINES } else { PREVIEW_DIFF_LINES };
     if let Some((rows, hidden_lines)) = tool_call_diff(call, limit) {
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                if row.kind == RowKind::Gap {
+                    return CallDiffRow {
+                        kind: RowKind::Gap,
+                        text: SharedString::from(row.text),
+                        marks: Vec::new(),
+                    };
+                }
+                let expanded = diff::expand_tabs_line(&row.text, Some(diff::MAX_DISPLAY_COLS));
+                let marks = expanded.map_raw_ranges(&row.marks);
+                CallDiffRow { kind: row.kind, text: SharedString::from(expanded.text), marks }
+            })
+            .collect();
         return CallPreview::Diff { rows, hidden_lines, expandable: !full && hidden_lines > 0 };
     }
     let raw = call.input.as_deref().unwrap_or_default();
@@ -951,6 +975,7 @@ fn tool_call_diff(call: &ToolCallInfo, limit: usize) -> Option<(Vec<Row>, usize)
                             old_line: None,
                             new_line: None,
                             text: "⋯".to_owned(),
+                            marks: Vec::new(),
                         });
                     }
                     rows.extend(part);
@@ -980,7 +1005,7 @@ fn tool_call_diff(call: &ToolCallInfo, limit: usize) -> Option<(Vec<Row>, usize)
     Some((rows, hidden))
 }
 
-fn diff_row(row: &Row) -> gpui_kit::Div {
+fn diff_row(row: &CallDiffRow) -> gpui_kit::Div {
     if row.kind == RowKind::Gap {
         return div()
             .min_w_full()
@@ -992,13 +1017,28 @@ fn diff_row(row: &Row) -> gpui_kit::Div {
             .text_color(theme::overlay())
             .child(row.text.clone());
     }
-    let (bg, fg, prefix) = match row.kind {
-        RowKind::Added => (Some(theme::green().opacity(0.14)), theme::green(), "+"),
-        RowKind::Removed => (Some(theme::red().opacity(0.14)), theme::red(), "−"),
-        RowKind::Context => (None, theme::subtext(), " "),
+    let (bg, mark_bg, fg, prefix) = match row.kind {
+        RowKind::Added => (
+            Some(theme::green().opacity(0.14)),
+            Some(theme::green().opacity(0.32)),
+            theme::green(),
+            "+",
+        ),
+        RowKind::Removed => {
+            (Some(theme::red().opacity(0.14)), Some(theme::red().opacity(0.32)), theme::red(), "−")
+        }
+        RowKind::Context => (None, None, theme::subtext(), " "),
         RowKind::Gap => unreachable!(),
     };
-    let text = row.text.replace('\t', "    ");
+    let content = if let (Some(mark_bg), false) = (mark_bg, row.marks.is_empty()) {
+        let style =
+            gpui_kit::HighlightStyle { background_color: Some(mark_bg), ..Default::default() };
+        gpui_kit::StyledText::new(row.text.clone())
+            .with_highlights(row.marks.iter().map(|r| (r.clone(), style)).collect::<Vec<_>>())
+            .into_any_element()
+    } else {
+        row.text.clone().into_any_element()
+    };
     div()
         .min_w_full()
         .h(px(16.))
@@ -1009,7 +1049,7 @@ fn diff_row(row: &Row) -> gpui_kit::Div {
         .text_color(fg)
         .when_some(bg, |line, bg| line.bg(bg))
         .child(div().flex_none().child(prefix))
-        .child(div().flex_none().whitespace_nowrap().child(text))
+        .child(div().flex_none().whitespace_nowrap().child(content))
 }
 
 /// Where some text appears in another, whatever the case: byte ranges
@@ -1490,13 +1530,23 @@ mod tests {
             [RowKind::Removed, RowKind::Added, RowKind::Gap, RowKind::Removed, RowKind::Added]
         );
 
-        // Pi single-edit shape.
-        let (pi_single, _) = tool_call_diff(
-            &call("Edit", Some(json!({"path": "/ws/a.rs", "oldText": "x", "newText": "y"}))),
-            PREVIEW_DIFF_LINES,
-        )
-        .unwrap();
-        assert_eq!(pi_single.len(), 2);
+        // Pi single-edit shape, including tab expansion and word-level marks.
+        let pi_single = call(
+            "Edit",
+            Some(
+                json!({"path": "/ws/a.rs", "oldText": "\tlet x = old;", "newText": "\tlet x = new;"}),
+            ),
+        );
+        match prepare_call_preview(&pi_single, false) {
+            CallPreview::Diff { rows, hidden_lines: 0, expandable: false } => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].text.as_ref(), "    let x = old;");
+                assert_eq!(rows[1].text.as_ref(), "    let x = new;");
+                assert_eq!(rows[0].marks.as_slice(), std::slice::from_ref(&(12..15)));
+                assert_eq!(rows[1].marks.as_slice(), std::slice::from_ref(&(12..15)));
+            }
+            other => panic!("expected marked Diff, got {other:?}"),
+        }
 
         // Long Write starts as an expandable preview and expands when asked.
         let content: String = (0..PREVIEW_DIFF_LINES + 10).map(|n| format!("line {n}\n")).collect();

@@ -507,6 +507,12 @@ pub struct AppView {
     checking_out: std::collections::HashSet<(String, u64)>,
     /// The settings are showing.
     settings_open: bool,
+    /// Which page and search query Settings shows.
+    settings_state: Option<Entity<gpui_kit::component::setting::SettingsState>>,
+    /// Background performance diagnostics log (`perf/backend.jsonl`).
+    perf_trace: tempest_core::perf_trace::PerfTrace,
+    /// Main-thread stall monitor task, kept alive while `perf_trace` is enabled.
+    perf_monitor: Option<Task<()>>,
     /// Where a new environment variable for an agent is typed.
     env_inputs: Option<settings::EnvInputs>,
     /// Where each agent's extra arguments are typed.
@@ -596,6 +602,7 @@ impl AppView {
             let _ = this.update_in(cx, |this, window, cx| this.finish_loading(loaded, window, cx));
         });
 
+        let perf_log_file = paths.perf_log_file();
         Self {
             focus,
             manager: None,
@@ -700,6 +707,9 @@ impl AppView {
             checking_out: Default::default(),
             hidden_shown: Default::default(),
             settings_open: false,
+            settings_state: None,
+            perf_trace: tempest_core::perf_trace::PerfTrace::new(perf_log_file),
+            perf_monitor: None,
             env_inputs: None,
             argument_inputs: None,
             env_asked: 0,
@@ -764,6 +774,7 @@ impl AppView {
         }
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
+        self.sync_perf_trace(cx);
         // The settings as loaded have the last word on the theme: on a
         // first run they were not there to be read at startup.
         let light = self.config.theme == Some(tempest_core::config::Theme::Light);
@@ -857,23 +868,27 @@ impl AppView {
 
         // Keep the sidebar's branch names and diff counts fresh, and notice
         // worktrees added or removed outside Tempest.
+        let perf_trace = self.perf_trace.clone();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
                 let manager = manager.clone();
+                let trace = perf_trace.clone();
                 let (changes, infos) = cx
                     .background_executor()
                     .spawn(async move {
-                        let (changes, targets) = {
-                            let mut manager = manager.lock();
-                            (manager.check_for_worktree_changes(), manager.sidebar_targets())
-                        };
-                        let infos: Vec<(String, SidebarInfo)> = targets
-                            .into_iter()
-                            .filter_map(|target| {
-                                Some((target.worktree_path.clone(), target.info()?))
-                            })
-                            .collect();
-                        (changes, infos)
+                        trace.measure_sync("sidebar.refresh", None, || {
+                            let (changes, targets) = {
+                                let mut manager = manager.lock();
+                                (manager.check_for_worktree_changes(), manager.sidebar_targets())
+                            };
+                            let infos: Vec<(String, SidebarInfo)> = targets
+                                .into_iter()
+                                .filter_map(|target| {
+                                    Some((target.worktree_path.clone(), target.info()?))
+                                })
+                                .collect();
+                            (changes, infos)
+                        })
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
@@ -2049,6 +2064,10 @@ impl AppView {
             "open-settings" => {
                 self.settings_open = !self.settings_open;
                 if self.settings_open && self.env_inputs.is_none() {
+                    self.settings_state =
+                        Some(cx.new(|cx| {
+                            gpui_kit::component::setting::SettingsState::new(window, cx)
+                        }));
                     self.argument_inputs =
                         Some(settings::ArgumentInputs::new(&self.config.clone(), window, cx));
                     self.env_inputs = Some(settings::EnvInputs::new(window, cx));

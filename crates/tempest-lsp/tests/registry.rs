@@ -293,3 +293,66 @@ fn a_server_that_cannot_be_found_is_an_error_that_can_be_retried() {
     assert_eq!((ready.restart_count, ready.last_error), (1, None));
     registry.stop_all();
 }
+
+#[test]
+fn running_server_formatting_capability_is_reported_per_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = Recorder::default();
+    let Some(registry) = registry(dir.path(), events) else {
+        return;
+    };
+    // Before any server runs, the answer is unknown (`None`).
+    assert_eq!(registry.any_running_server_advertises_formatting("fake"), None);
+    assert_eq!(registry.any_running_server_advertises_formatting("fakescript"), None);
+    assert_eq!(registry.any_running_server_advertises_formatting("ghost"), None);
+
+    // fake-ls advertises documentFormattingProvider and serves both fake and fakescript.
+    assert!(registry.did_open(WS, "file:///ws/app/a.fake", "fake", 1, "x"));
+    // Wait until the ready process is stored in the entry (not just Status::Ready,
+    // which arrives before `entry.process` is installed).
+    wait_for("fake-ls ready process", || registry.ready_process(WS, "fake"));
+    assert_eq!(registry.any_running_server_advertises_formatting("fake"), Some(true));
+    assert_eq!(registry.any_running_server_advertises_formatting("fakescript"), Some(true));
+    assert_eq!(
+        registry.state(WS, "fake").and_then(|state| state.advertises_formatting),
+        Some(true)
+    );
+    assert_eq!(registry.any_running_server_advertises_formatting("ghost"), None);
+
+    // A ready server that advertises no formatting reports Some(false).
+    let no_format = dir.path().join("bin/ghost-ls");
+    std::fs::write(
+        &no_format,
+        concat!(
+            "#!/usr/bin/env python3\n",
+            "import json, sys\n",
+            "def read():\n",
+            "    n = 0\n",
+            "    while True:\n",
+            "        line = sys.stdin.buffer.readline()\n",
+            "        if not line: return None\n",
+            "        if line in (b'\\r\\n', b'\\n'): break\n",
+            "        if line.lower().startswith(b'content-length:'): n = int(line.split(b':')[1])\n",
+            "    return json.loads(sys.stdin.buffer.read(n))\n",
+            "while True:\n",
+            "    msg = read()\n",
+            "    if msg is None: break\n",
+            "    if msg.get('method') == 'initialize':\n",
+            "        body = json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'capabilities': {}}}).encode()\n",
+            "        sys.stdout.buffer.write(f'Content-Length: {len(body)}\\r\\n\\r\\n'.encode() + body)\n",
+            "        sys.stdout.buffer.flush()\n",
+            "    elif msg.get('method') == 'exit':\n",
+            "        break\n",
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&no_format, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(registry.did_open(WS, "file:///ws/app/a.ghost", "ghost", 1, "x"));
+    wait_for("ghost-ls ready process", || registry.ready_process(WS, "ghost"));
+    assert_eq!(registry.any_running_server_advertises_formatting("ghost"), Some(false));
+    assert_eq!(
+        registry.state(WS, "ghost").and_then(|state| state.advertises_formatting),
+        Some(false)
+    );
+    registry.stop_all_and_wait();
+}

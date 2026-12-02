@@ -22,6 +22,7 @@ pub mod line_changes;
 pub mod markdown;
 pub mod open_in;
 pub mod pane;
+pub mod perf_trace;
 pub mod pr;
 pub mod previous_sessions;
 pub mod process;

@@ -30,6 +30,8 @@ pub struct ServerState {
     pub pid: Option<u32>,
     pub last_error: Option<String>,
     pub restart_count: u32,
+    /// Whether this server advertises `documentFormattingProvider`, once ready.
+    pub advertises_formatting: Option<bool>,
 }
 
 /// What the registry tells its owner. Called from background threads.
@@ -68,6 +70,15 @@ fn entry_id(workspace_path: &str, recipe: &Recipe) -> String {
 }
 
 fn state_of(id: &str, entry: &Entry) -> ServerState {
+    let advertises_formatting = matches!(entry.status, Status::Ready | Status::Indexing)
+        .then(|| {
+            entry
+                .process
+                .as_ref()
+                .and_then(ServerProcess::capabilities)
+                .map(|caps| crate::edits::advertises_formatting(&caps, false))
+        })
+        .flatten();
     ServerState {
         id: id.to_owned(),
         workspace_path: entry.workspace_path.clone(),
@@ -77,6 +88,7 @@ fn state_of(id: &str, entry: &Entry) -> ServerState {
         pid: entry.process.as_ref().and_then(ServerProcess::pid),
         last_error: entry.last_error.clone(),
         restart_count: entry.restart_count,
+        advertises_formatting,
     }
 }
 
@@ -412,6 +424,34 @@ impl Registry {
         let servers = self.inner.servers.lock().unwrap();
         let entry = servers.get(&id)?;
         matches!(entry.status, Status::Ready | Status::Indexing).then(|| entry.process.clone())?
+    }
+
+    /// Across every ready server that handles `language_id`, whether any
+    /// advertises `documentFormattingProvider`: `Some(true)` if at least one
+    /// does, `Some(false)` if at least one is running and none do, or `None`
+    /// when no ready server is running for the language yet.
+    pub fn any_running_server_advertises_formatting(&self, language_id: &str) -> Option<bool> {
+        let servers = self.inner.servers.lock().unwrap();
+        let mut saw_any = false;
+        for entry in servers.values() {
+            if !entry.recipe.language_ids.contains(&language_id) {
+                continue;
+            }
+            if !matches!(entry.status, Status::Ready | Status::Indexing) {
+                continue;
+            }
+            let Some(process) = &entry.process else {
+                continue;
+            };
+            saw_any = true;
+            if process
+                .capabilities()
+                .is_some_and(|caps| crate::edits::advertises_formatting(&caps, false))
+            {
+                return Some(true);
+            }
+        }
+        saw_any.then_some(false)
     }
 
     /// Ask the language's server something. `None` when there is no ready

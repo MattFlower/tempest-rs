@@ -91,6 +91,10 @@ pub struct EditorSaveActionsConfig {
     pub insert_final_newline: Option<bool>,
 }
 
+pub const DEFAULT_SLOW_TASK_THRESHOLD_MS: u64 = 500;
+pub const DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS: u64 = 200;
+pub const MAX_PERF_THRESHOLD_MS: u64 = 60_000;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PerformanceLoggingConfig {
@@ -100,6 +104,92 @@ pub struct PerformanceLoggingConfig {
     pub slow_task_threshold_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_loop_lag_threshold_ms: Option<u64>,
+}
+
+/// [`PerformanceLoggingConfig`] with every default applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedPerformanceLoggingConfig {
+    pub enabled: bool,
+    pub slow_task_threshold_ms: u64,
+    pub event_loop_lag_threshold_ms: u64,
+}
+
+impl PerformanceLoggingConfig {
+    pub fn resolve(config: Option<&PerformanceLoggingConfig>) -> ResolvedPerformanceLoggingConfig {
+        let default = PerformanceLoggingConfig::default();
+        let config = config.unwrap_or(&default);
+        ResolvedPerformanceLoggingConfig {
+            enabled: config.enabled == Some(true),
+            slow_task_threshold_ms: config
+                .slow_task_threshold_ms
+                .unwrap_or(DEFAULT_SLOW_TASK_THRESHOLD_MS),
+            event_loop_lag_threshold_ms: config
+                .event_loop_lag_threshold_ms
+                .unwrap_or(DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS),
+        }
+    }
+
+    /// Clamp a threshold from the UI to the range tempest2 accepts (`0..=60_000` ms).
+    pub fn clamp_threshold_ms(value: f64, fallback: u64) -> u64 {
+        if !value.is_finite() {
+            return fallback;
+        }
+        value.clamp(0.0, MAX_PERF_THRESHOLD_MS as f64).round() as u64
+    }
+}
+
+impl ResolvedPerformanceLoggingConfig {
+    pub fn thresholds_are_default(self) -> bool {
+        self.slow_task_threshold_ms == DEFAULT_SLOW_TASK_THRESHOLD_MS
+            && self.event_loop_lag_threshold_ms == DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS
+    }
+}
+
+impl AppConfig {
+    /// Toggle `performanceLogging.enabled`, writing the same block shape as tempest2.
+    pub fn set_performance_logging_enabled(&mut self, enabled: bool) {
+        let resolved = PerformanceLoggingConfig::resolve(self.performance_logging.as_ref());
+        self.performance_logging = Some(PerformanceLoggingConfig {
+            enabled: Some(enabled),
+            slow_task_threshold_ms: Some(resolved.slow_task_threshold_ms),
+            event_loop_lag_threshold_ms: Some(resolved.event_loop_lag_threshold_ms),
+        });
+    }
+
+    /// Update `performanceLogging.slowTaskThresholdMs`, clamped to `0..=60_000` ms.
+    pub fn set_slow_task_threshold_ms(&mut self, ms: f64) {
+        let resolved = PerformanceLoggingConfig::resolve(self.performance_logging.as_ref());
+        let clamped =
+            PerformanceLoggingConfig::clamp_threshold_ms(ms, DEFAULT_SLOW_TASK_THRESHOLD_MS);
+        self.performance_logging = Some(PerformanceLoggingConfig {
+            enabled: Some(resolved.enabled),
+            slow_task_threshold_ms: Some(clamped),
+            event_loop_lag_threshold_ms: Some(resolved.event_loop_lag_threshold_ms),
+        });
+    }
+
+    /// Update `performanceLogging.eventLoopLagThresholdMs`, clamped to `0..=60_000` ms.
+    pub fn set_event_loop_lag_threshold_ms(&mut self, ms: f64) {
+        let resolved = PerformanceLoggingConfig::resolve(self.performance_logging.as_ref());
+        let clamped =
+            PerformanceLoggingConfig::clamp_threshold_ms(ms, DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS);
+        self.performance_logging = Some(PerformanceLoggingConfig {
+            enabled: Some(resolved.enabled),
+            slow_task_threshold_ms: Some(resolved.slow_task_threshold_ms),
+            event_loop_lag_threshold_ms: Some(clamped),
+        });
+    }
+
+    /// Reset both performance-logging thresholds to their defaults (`500` ms and `200` ms),
+    /// keeping `enabled` as it was.
+    pub fn reset_performance_logging_thresholds(&mut self) {
+        let resolved = PerformanceLoggingConfig::resolve(self.performance_logging.as_ref());
+        self.performance_logging = Some(PerformanceLoggingConfig {
+            enabled: Some(resolved.enabled),
+            slow_task_threshold_ms: Some(DEFAULT_SLOW_TASK_THRESHOLD_MS),
+            event_loop_lag_threshold_ms: Some(DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS),
+        });
+    }
 }
 
 pub const DEFAULT_NOTIFICATION_SOUND: &str = "Glass";
@@ -769,6 +859,53 @@ mod tests {
             "performanceLogging": { "enabled": "yes", "slowTaskThresholdMs": -1 },
         }));
         assert_eq!(malformed.performance_logging, None);
+    }
+
+    #[test]
+    fn performance_logging_defaults_clamp_and_round_trip() {
+        let defaults = PerformanceLoggingConfig::resolve(None);
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.slow_task_threshold_ms, DEFAULT_SLOW_TASK_THRESHOLD_MS);
+        assert_eq!(defaults.event_loop_lag_threshold_ms, DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS);
+        assert!(defaults.thresholds_are_default());
+
+        assert_eq!(PerformanceLoggingConfig::clamp_threshold_ms(-50.0, 500), 0);
+        assert_eq!(PerformanceLoggingConfig::clamp_threshold_ms(99_999.0, 500), 60_000);
+        assert_eq!(PerformanceLoggingConfig::clamp_threshold_ms(f64::NAN, 500), 500);
+        assert_eq!(PerformanceLoggingConfig::clamp_threshold_ms(750.6, 500), 751);
+
+        let mut config = AppConfig::default();
+        config.set_performance_logging_enabled(true);
+        config.set_slow_task_threshold_ms(1250.0);
+        config.set_event_loop_lag_threshold_ms(350.0);
+        let disk = config.on_disk();
+        assert_eq!(
+            disk["performanceLogging"],
+            json!({
+                "enabled": true,
+                "slowTaskThresholdMs": 1250,
+                "eventLoopLagThresholdMs": 350,
+            })
+        );
+        assert_eq!(normalize_config(&disk), config);
+        assert!(
+            !PerformanceLoggingConfig::resolve(config.performance_logging.as_ref())
+                .thresholds_are_default()
+        );
+
+        config.reset_performance_logging_thresholds();
+        assert_eq!(
+            config.on_disk()["performanceLogging"],
+            json!({
+                "enabled": true,
+                "slowTaskThresholdMs": 500,
+                "eventLoopLagThresholdMs": 200,
+            })
+        );
+        assert!(
+            PerformanceLoggingConfig::resolve(config.performance_logging.as_ref())
+                .thresholds_are_default()
+        );
     }
 
     #[test]

@@ -4,13 +4,16 @@
 //! Each formatter is an external program fed the text on standard input.
 //! Running one blocks, so do it off the main thread.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::config::{AppConfig, EditorSaveActionsConfig, FormattingConfig, RepoSettings};
+use crate::config::{
+    AppConfig, EditorSaveActionsConfig, FormattingConfig, LanguageFormattingConfig, RepoSettings,
+};
 use crate::editorconfig;
 
 /// What is being formatted.
@@ -188,6 +191,198 @@ pub const PROVIDERS: &[Provider] = &[
         install_hint: "Install shfmt: brew install shfmt (or go install mvdan.cc/sh/v3/cmd/shfmt@latest)",
     },
 ];
+
+/// Languages that have a language server recipe and can therefore offer LSP
+/// as a formatting provider. Matches tempest2's `LSP_SUPPORTED_LANGUAGES`.
+pub const LSP_SUPPORTED_LANGUAGES: &[&str] = &[
+    "typescript",
+    "javascript",
+    "typescriptreact",
+    "javascriptreact",
+    "python",
+    "html",
+    "css",
+    "scss",
+    "less",
+    "json",
+    "jsonc",
+    "shell",
+    "yaml",
+    "dockerfile",
+    "rust",
+    "lua",
+    "c",
+    "cpp",
+    "markdown",
+    "go",
+    "java",
+];
+
+/// The languages offered in Settings for per-language formatter selection.
+/// Matches tempest2's `COMMON_LANGUAGES`.
+pub const COMMON_LANGUAGES: &[&str] = &[
+    "typescript",
+    "javascript",
+    "typescriptreact",
+    "javascriptreact",
+    "python",
+    "go",
+    "rust",
+    "json",
+    "html",
+    "css",
+    "markdown",
+    "yaml",
+    "shell",
+    "c",
+    "cpp",
+];
+
+/// Whether any currently running language server for a language advertises
+/// `documentFormattingProvider`, used when listing eligible formatters in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LspFormattingSupport {
+    /// At least one ready server for this language advertises formatting.
+    Yes,
+    /// At least one ready server is running for this language and none advertise formatting.
+    No,
+    /// No ready server is running for this language yet; stay optimistic.
+    Unknown,
+}
+
+impl From<Option<bool>> for LspFormattingSupport {
+    fn from(value: Option<bool>) -> Self {
+        match value {
+            Some(true) => Self::Yes,
+            Some(false) => Self::No,
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// A formatter choice offered in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatterOption {
+    pub id: &'static str,
+    pub display_name: &'static str,
+}
+
+pub const LSP_OPTION: FormatterOption = FormatterOption { id: "lsp", display_name: "LSP" };
+
+/// Every formatter that handles `language_id`, in registry order.
+///
+/// The LSP tier is dropped only when a running server for this language is
+/// known not to advertise `documentFormattingProvider` (e.g. pyright for
+/// Python); when no server is running yet (`Unknown`), LSP is included.
+pub fn eligible_for_language(language_id: &str, lsp: LspFormattingSupport) -> Vec<FormatterOption> {
+    let mut options: Vec<FormatterOption> = PROVIDERS
+        .iter()
+        .filter(|provider| provider.languages.contains(&language_id))
+        .map(|provider| FormatterOption { id: provider.id, display_name: provider.display_name })
+        .collect();
+    if LSP_SUPPORTED_LANGUAGES.contains(&language_id) && lsp != LspFormattingSupport::No {
+        options.push(LSP_OPTION);
+    }
+    options
+}
+
+/// Formatters eligible as the global `formatting.defaultFormatter`: those
+/// covering at least two of [`COMMON_LANGUAGES`], sorted by id.
+/// Single-language tools (e.g. `gofmt`, `rustfmt`, `ruff`) are excluded.
+pub fn global_default_options(
+    lsp_support: impl Fn(&str) -> LspFormattingSupport,
+) -> Vec<FormatterOption> {
+    let mut counts: BTreeMap<&'static str, (FormatterOption, usize)> = BTreeMap::new();
+    for language in COMMON_LANGUAGES {
+        for option in eligible_for_language(language, lsp_support(language)) {
+            counts.entry(option.id).and_modify(|(_, count)| *count += 1).or_insert((option, 1));
+        }
+    }
+    counts.into_values().filter_map(|(option, count)| (count >= 2).then_some(option)).collect()
+}
+
+fn prune_formatting(config: &mut AppConfig) {
+    if let Some(formatting) = &mut config.formatting {
+        if formatting.languages.as_ref().is_some_and(BTreeMap::is_empty) {
+            formatting.languages = None;
+        }
+        if *formatting == FormattingConfig::default() {
+            config.formatting = None;
+        }
+    }
+}
+
+fn prune_save_actions(config: &mut AppConfig) {
+    if config.editor_save_actions.as_ref().is_some_and(|a| *a == EditorSaveActionsConfig::default())
+    {
+        config.editor_save_actions = None;
+    }
+}
+
+/// Set or clear global `formatting.formatOnSave`, dropping empty blocks as tempest2 does.
+pub fn set_format_on_save(config: &mut AppConfig, enabled: bool) {
+    config.formatting.get_or_insert_with(Default::default).format_on_save = enabled.then_some(true);
+    prune_formatting(config);
+}
+
+/// Set or clear global `formatting.defaultFormatter`. Empty or `None` means automatic.
+pub fn set_default_formatter(config: &mut AppConfig, provider_id: Option<&str>) {
+    let provider = provider_id.map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned);
+    config.formatting.get_or_insert_with(Default::default).default_formatter = provider;
+    prune_formatting(config);
+}
+
+/// Set or clear `formatting.languages[language_id].defaultFormatter`.
+/// Empty or `None` clears the override and drops the language entry if no other
+/// fields (such as `formatOnSave`) remain on it.
+pub fn set_language_formatter(
+    config: &mut AppConfig,
+    language_id: &str,
+    provider_id: Option<&str>,
+) {
+    let provider = provider_id.map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned);
+    if let Some(provider) = provider {
+        let languages = config
+            .formatting
+            .get_or_insert_with(Default::default)
+            .languages
+            .get_or_insert_with(BTreeMap::new);
+        languages.entry(language_id.to_owned()).or_default().default_formatter = Some(provider);
+    } else if let Some(formatting) = &mut config.formatting
+        && let Some(languages) = &mut formatting.languages
+        && let Some(entry) = languages.get_mut(language_id)
+    {
+        entry.default_formatter = None;
+        if *entry == LanguageFormattingConfig::default() {
+            languages.remove(language_id);
+        }
+    }
+    prune_formatting(config);
+}
+
+/// Remove a language entry from `formatting.languages`, dropping empty maps/blocks.
+pub fn remove_language_formatting(config: &mut AppConfig, language_id: &str) {
+    if let Some(formatting) = &mut config.formatting
+        && let Some(languages) = &mut formatting.languages
+    {
+        languages.remove(language_id);
+    }
+    prune_formatting(config);
+}
+
+/// Set or clear `editorSaveActions.trimTrailingWhitespace`, dropping empty blocks.
+pub fn set_trim_trailing_whitespace(config: &mut AppConfig, enabled: bool) {
+    config.editor_save_actions.get_or_insert_with(Default::default).trim_trailing_whitespace =
+        enabled.then_some(true);
+    prune_save_actions(config);
+}
+
+/// Set or clear `editorSaveActions.insertFinalNewline`, dropping empty blocks.
+pub fn set_insert_final_newline(config: &mut AppConfig, enabled: bool) {
+    config.editor_save_actions.get_or_insert_with(Default::default).insert_final_newline =
+        enabled.then_some(true);
+    prune_save_actions(config);
+}
 
 /// The first of `names` found in the file's directory or one above it, up
 /// to the worktree.
@@ -870,5 +1065,102 @@ mod tests {
         assert_eq!(tidy_whitespace("a\r\nb", false, true), "a\r\nb\r\n");
         assert_eq!(tidy_whitespace("", true, true), "", "an empty file stays empty");
         assert_eq!(tidy_whitespace("a \n", false, false), "a \n");
+    }
+
+    #[test]
+    fn eligible_formatters_for_language_respect_lsp_capability() {
+        let ids = |lang: &str, lsp: LspFormattingSupport| -> Vec<&str> {
+            eligible_for_language(lang, lsp).into_iter().map(|opt| opt.id).collect()
+        };
+        // Mirrors tempest2 formatter-service.test.ts: pyright does not format,
+        // so LSP is dropped when a running server reports No, while Ruff and Black stay.
+        assert_eq!(ids("python", LspFormattingSupport::No), ["ruff", "black"]);
+        // When no server is running yet, stay optimistic and include LSP.
+        assert_eq!(ids("python", LspFormattingSupport::Unknown), ["ruff", "black", "lsp"]);
+        assert_eq!(ids("python", LspFormattingSupport::Yes), ["ruff", "black", "lsp"]);
+        assert_eq!(ids("typescript", LspFormattingSupport::Unknown), ["prettier", "lsp"]);
+        assert_eq!(ids("go", LspFormattingSupport::Unknown), ["gofmt", "lsp"]);
+        assert_eq!(ids("rust", LspFormattingSupport::Unknown), ["rustfmt", "lsp"]);
+        // Dart has no LSP recipe, so LSP is never offered for it.
+        assert_eq!(ids("dart", LspFormattingSupport::Unknown), ["dart-format"]);
+        assert!(ids("plaintext", LspFormattingSupport::Unknown).is_empty());
+    }
+
+    #[test]
+    fn global_default_options_only_include_multi_language_formatters() {
+        let ids: Vec<&str> = global_default_options(|_| LspFormattingSupport::Unknown)
+            .into_iter()
+            .map(|opt| opt.id)
+            .collect();
+        // Sorted by id; excludes single-language tools like gofmt, rustfmt, ruff, black, shfmt.
+        assert_eq!(ids, ["clang-format", "lsp", "prettier"]);
+        // If every running LSP server reports No, LSP drops out of global defaults too.
+        let without_lsp: Vec<&str> = global_default_options(|_| LspFormattingSupport::No)
+            .into_iter()
+            .map(|opt| opt.id)
+            .collect();
+        assert_eq!(without_lsp, ["clang-format", "prettier"]);
+    }
+
+    #[test]
+    fn formatting_mutations_match_tempest2_on_disk_shape() {
+        use crate::config::normalize_config;
+        use serde_json::json;
+
+        let mut config = AppConfig::default();
+        set_default_formatter(&mut config, Some("prettier"));
+        set_language_formatter(&mut config, "python", Some("ruff"));
+        set_format_on_save(&mut config, true);
+        set_trim_trailing_whitespace(&mut config, true);
+        set_insert_final_newline(&mut config, true);
+
+        let disk = config.on_disk();
+        assert_eq!(
+            disk["formatting"],
+            json!({
+                "formatOnSave": true,
+                "defaultFormatter": "prettier",
+                "languages": {
+                    "python": { "defaultFormatter": "ruff" }
+                }
+            })
+        );
+        assert_eq!(
+            disk["editorSaveActions"],
+            json!({
+                "trimTrailingWhitespace": true,
+                "insertFinalNewline": true
+            })
+        );
+        assert_eq!(normalize_config(&disk), config);
+
+        // Preserve sibling per-language fields (e.g. formatOnSave) when clearing defaultFormatter.
+        config
+            .formatting
+            .as_mut()
+            .unwrap()
+            .languages
+            .as_mut()
+            .unwrap()
+            .get_mut("python")
+            .unwrap()
+            .format_on_save = Some(false);
+        set_language_formatter(&mut config, "python", Some(""));
+        assert_eq!(
+            config.on_disk()["formatting"]["languages"],
+            json!({ "python": { "formatOnSave": false } })
+        );
+
+        // Removing the language and clearing the rest drops empty objects cleanly.
+        remove_language_formatting(&mut config, "python");
+        set_default_formatter(&mut config, None);
+        set_format_on_save(&mut config, false);
+        set_trim_trailing_whitespace(&mut config, false);
+        set_insert_final_newline(&mut config, false);
+        assert_eq!(config.formatting, None);
+        assert_eq!(config.editor_save_actions, None);
+        let cleaned = config.on_disk();
+        assert!(cleaned.get("formatting").is_none());
+        assert!(cleaned.get("editorSaveActions").is_none());
     }
 }

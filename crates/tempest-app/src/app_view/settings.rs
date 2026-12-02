@@ -5,15 +5,21 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::setting::{
-    SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+    NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
-use gpui_kit::component::{Icon, Selectable, Sizable};
+use gpui_kit::component::{Disableable, Icon, Selectable, Sizable};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, MouseButton, SharedString, WeakEntity, div, px};
+use gpui_kit::{Anchor, AnyElement, App, Context, MouseButton, SharedString, WeakEntity, div, px};
 use gpui_kit::{Entity, Window};
 use tempest_core::commands::{COMMANDS, Command, CommandCategory, Keymap, effective_keystroke_for};
-use tempest_core::config::{AppConfig, McpToolConfig, NotificationsConfig, SessionsOnQuit};
+use tempest_core::config::{
+    AppConfig, DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS, DEFAULT_SLOW_TASK_THRESHOLD_MS,
+    MAX_PERF_THRESHOLD_MS, McpToolConfig, NotificationsConfig, PerformanceLoggingConfig,
+    SessionsOnQuit,
+};
+use tempest_core::formatters::{self, FormatterOption, LspFormattingSupport};
 use tempest_core::keystroke::format_keystroke;
 use tempest_core::secrets::{MacKeychain, SecretStore};
 use tempest_core::types::PaneTabKind;
@@ -48,9 +54,13 @@ impl AppView {
         let servers_were_on = self.config.lsp_disabled != Some(true);
         let was_light = self.config.theme == Some(tempest_core::config::Theme::Light);
         let updates_were = (self.config.check_for_updates, self.config.install_updates_on_quit);
+        let perf_was = self.config.performance_logging.clone();
         change(&mut self.config);
         if updates_were != (self.config.check_for_updates, self.config.install_updates_on_quit) {
             self.update_settings_changed(cx);
+        }
+        if perf_was != self.config.performance_logging {
+            self.sync_perf_trace(cx);
         }
         let is_light = self.config.theme == Some(tempest_core::config::Theme::Light);
         if was_light != is_light {
@@ -79,9 +89,33 @@ impl AppView {
         self.save_config(cx);
     }
 
+    /// Apply `performanceLogging` settings to the background performance tracer
+    /// and start or stop the main-thread stall monitor accordingly.
+    pub(super) fn sync_perf_trace(&mut self, cx: &mut Context<Self>) {
+        self.perf_trace.configure(self.config.performance_logging.as_ref());
+        if self.perf_trace.is_enabled() && self.live {
+            if self.perf_monitor.is_none() {
+                let trace = self.perf_trace.clone();
+                self.perf_monitor = Some(cx.spawn(async move |_this, cx| {
+                    let interval = tempest_core::perf_trace::MONITOR_INTERVAL;
+                    let mut expected = std::time::Instant::now() + interval;
+                    loop {
+                        cx.background_executor().timer(interval).await;
+                        let now = std::time::Instant::now();
+                        let lag_ms = now.saturating_duration_since(expected).as_millis() as u64;
+                        expected = now + interval;
+                        trace.record_event_loop_lag(lag_ms);
+                    }
+                }));
+            }
+        } else {
+            self.perf_monitor = None;
+        }
+    }
+
     /// Write the settings as they now stand. One write at a time: two at
     /// once could finish in the wrong order and leave the older on disk.
-    fn save_config(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_config(&mut self, cx: &mut Context<Self>) {
         if self.saving_config {
             self.config_changed_while_saving = true;
             return;
@@ -89,11 +123,14 @@ impl AppView {
         let (Some(manager), config) = (self.manager.clone(), self.config.clone()) else {
             return;
         };
+        let trace = self.perf_trace.clone();
         self.saving_config = true;
         cx.spawn(async move |this, cx| {
             let saved = cx
                 .background_executor()
-                .spawn(async move { manager.lock().save_config(config) })
+                .spawn(async move {
+                    trace.measure_result("config.save", None, || manager.lock().save_config(config))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.saving_config = false;
@@ -183,14 +220,16 @@ impl AppView {
             // A click inside is not a click on what is behind.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
-            .child(
-                div().flex_1().min_h_0().child(
-                    Settings::new("tempest-settings")
-                        .small()
-                        .sidebar_width(px(210.))
-                        .pages(pages(&view)),
-                ),
-            );
+            .child(div().flex_1().min_h_0().child({
+                let mut settings = Settings::new("tempest-settings")
+                    .small()
+                    .sidebar_width(px(210.))
+                    .pages(pages(&view, self));
+                if let Some(state) = &self.settings_state {
+                    settings = settings.state(state);
+                }
+                settings
+            }));
         Some(
             div()
                 .id("settings-backdrop")
@@ -244,6 +283,83 @@ fn choice(
         move |cx| read(&reader, cx, get),
         move |value, cx| write(&writer, cx, set, value),
     )
+}
+
+/// A bounded number input.
+fn number(
+    view: &WeakEntity<AppView>,
+    options: NumberFieldOptions,
+    get: Get<f64>,
+    set: Set<f64>,
+) -> SettingField<f64> {
+    let (reader, writer) = (view.clone(), view.clone());
+    SettingField::number_input(
+        options,
+        move |cx| read(&reader, cx, get),
+        move |value, cx| write(&writer, cx, set, value),
+    )
+}
+
+fn formatter_option_label(option: FormatterOption) -> SharedString {
+    if option.display_name == option.id {
+        option.display_name.into()
+    } else {
+        format!("{} ({})", option.display_name, option.id).into()
+    }
+}
+
+/// Dropdown options for a formatter picker: `(auto)` first, then eligible
+/// formatters, plus any currently configured id that is not eligible (so it
+/// stays visible and can be cleared explicitly).
+fn formatter_picker_options(
+    eligible: &[FormatterOption],
+    current: Option<&str>,
+) -> Vec<(SharedString, SharedString)> {
+    let mut options = Vec::with_capacity(eligible.len() + 2);
+    options.push((SharedString::from(""), SharedString::from("(auto)")));
+    for option in eligible {
+        options.push((SharedString::from(option.id), formatter_option_label(*option)));
+    }
+    if let Some(current) = current.filter(|id| !id.is_empty())
+        && !eligible.iter().any(|option| option.id == current)
+    {
+        options.push((
+            SharedString::from(current.to_owned()),
+            SharedString::from(format!("{current} — not eligible")),
+        ));
+    }
+    options
+}
+
+fn language_display_name(language_id: &str) -> String {
+    match language_id {
+        "typescript" => "TypeScript".into(),
+        "javascript" => "JavaScript".into(),
+        "typescriptreact" => "TypeScript React".into(),
+        "javascriptreact" => "JavaScript React".into(),
+        "python" => "Python".into(),
+        "go" => "Go".into(),
+        "rust" => "Rust".into(),
+        "json" => "JSON".into(),
+        "jsonc" => "JSONC".into(),
+        "json5" => "JSON5".into(),
+        "html" => "HTML".into(),
+        "css" => "CSS".into(),
+        "scss" => "SCSS".into(),
+        "less" => "Less".into(),
+        "markdown" => "Markdown".into(),
+        "yaml" => "YAML".into(),
+        "shell" => "Shell".into(),
+        "c" => "C".into(),
+        "cpp" => "C++".into(),
+        "dart" => "Dart".into(),
+        "terraform" => "Terraform".into(),
+        "hcl" => "HCL".into(),
+        "lua" => "Lua".into(),
+        "java" => "Java".into(),
+        "dockerfile" => "Dockerfile".into(),
+        other => other.to_owned(),
+    }
 }
 
 /// The alert sounds macOS comes with, as tempest2 lists them.
@@ -425,7 +541,7 @@ fn tool_on(config: &AppConfig, get: fn(&McpToolConfig) -> Option<bool>) -> bool 
     config.mcp_tools.as_ref().and_then(get) != Some(false)
 }
 
-fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
+fn pages(view: &WeakEntity<AppView>, app: &AppView) -> Vec<SettingPage> {
     let kinds: Vec<(&str, &str)> =
         PANE_KINDS.iter().map(|(_, value, label)| (*value, *label)).collect();
     let general = SettingPage::new("General")
@@ -589,12 +705,7 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
                                 config.formatting.as_ref().and_then(|f| f.format_on_save)
                                     == Some(true)
                             },
-                            |config, on| {
-                                config
-                                    .formatting
-                                    .get_or_insert_with(Default::default)
-                                    .format_on_save = Some(on)
-                            },
+                            formatters::set_format_on_save,
                         ),
                     )
                     .description(
@@ -612,12 +723,7 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
                                 .and_then(|actions| actions.trim_trailing_whitespace)
                                 == Some(true)
                         },
-                        |config, on| {
-                            config
-                                .editor_save_actions
-                                .get_or_insert_with(Default::default)
-                                .trim_trailing_whitespace = Some(on)
-                        },
+                        formatters::set_trim_trailing_whitespace,
                     ),
                 ))
                 .item(
@@ -632,12 +738,7 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
                                     .and_then(|actions| actions.insert_final_newline)
                                     == Some(true)
                             },
-                            |config, on| {
-                                config
-                                    .editor_save_actions
-                                    .get_or_insert_with(Default::default)
-                                    .insert_final_newline = Some(on)
-                            },
+                            formatters::set_insert_final_newline,
                         ),
                     )
                     .description(
@@ -657,7 +758,9 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
                 )
                 .description("A repository can turn them off for itself in its own settings."),
             ),
-        );
+        )
+        .group(default_formatter_group(view, app))
+        .group(per_language_formatters_group(view, app));
 
     let notifications_page = SettingPage::new("Notifications")
         .icon(Icon::new(IconName::Bell))
@@ -851,7 +954,429 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
         super::hosts::hosts_page(view),
         keyboard_page(view),
         programs,
+        diagnostics_page(view, app),
     ]
+}
+
+/// Derive LSP formatting support for `language` from the UI's cached server
+/// states (populated via `LspNotice::State`), avoiding any lock on the LSP
+/// registry during paint.
+fn lsp_formatting_support(app: &AppView, language: &str) -> LspFormattingSupport {
+    let mut saw_any = false;
+    for state in app.lsp_states.values() {
+        let Some(advertises) = state.advertises_formatting else {
+            continue;
+        };
+        let handles_language = tempest_lsp::recipes::RECIPES
+            .iter()
+            .find(|recipe| recipe.name == state.server_name)
+            .map_or(state.language_id == language, |recipe| {
+                recipe.language_ids.contains(&language)
+            });
+        if !handles_language {
+            continue;
+        }
+        saw_any = true;
+        if advertises {
+            return LspFormattingSupport::Yes;
+        }
+    }
+    if saw_any { LspFormattingSupport::No } else { LspFormattingSupport::Unknown }
+}
+
+fn default_formatter_group(view: &WeakEntity<AppView>, app: &AppView) -> SettingGroup {
+    let eligible = formatters::global_default_options(|lang| lsp_formatting_support(app, lang));
+    let current = app.config.formatting.as_ref().and_then(|f| f.default_formatter.as_deref());
+    let options = formatter_picker_options(&eligible, current);
+    let mut keywords: Vec<SharedString> =
+        vec!["formatter".into(), "formatting".into(), "defaultFormatter".into()];
+    for option in &eligible {
+        keywords.push(option.id.into());
+        keywords.push(option.display_name.into());
+    }
+    let (reader, writer) = (view.clone(), view.clone());
+    SettingGroup::new()
+        .title("Formatters")
+        .description(
+            "Format Document and format on save use Prettier, gofmt, rustfmt and other external tools, falling back to the language server when none applies.",
+        )
+        .item(
+            SettingItem::new(
+                "Default formatter",
+                SettingField::dropdown(
+                    options,
+                    move |cx| {
+                        reader
+                            .upgrade()
+                            .and_then(|app| {
+                                app.read(cx)
+                                    .config
+                                    .formatting
+                                    .as_ref()
+                                    .and_then(|f| f.default_formatter.clone())
+                            })
+                            .unwrap_or_default()
+                            .into()
+                    },
+                    move |value, cx| {
+                        let _ = writer.update(cx, |this, cx| {
+                            this.change_config(
+                                |config| {
+                                    formatters::set_default_formatter(config, Some(value.as_ref()));
+                                },
+                                cx,
+                            );
+                        });
+                    },
+                ),
+            )
+            .description(
+                "When set, every language uses this provider instead of picking automatically.",
+            )
+            .keywords(keywords),
+        )
+}
+
+fn per_language_formatters_group(view: &WeakEntity<AppView>, app: &AppView) -> SettingGroup {
+    let mut languages: Vec<String> =
+        formatters::COMMON_LANGUAGES.iter().map(|&id| id.to_owned()).collect();
+    if let Some(configured) = app.config.formatting.as_ref().and_then(|f| f.languages.as_ref()) {
+        for language in configured.keys() {
+            if !languages.iter().any(|known| known == language) {
+                languages.push(language.clone());
+            }
+        }
+    }
+
+    let mut group = SettingGroup::new().title("Formatters by language").description(
+        "Force a specific formatter for one language, overriding the global default and project config.",
+    );
+
+    for language in languages {
+        let eligible =
+            formatters::eligible_for_language(&language, lsp_formatting_support(app, &language));
+        let configured_entry = app
+            .config
+            .formatting
+            .as_ref()
+            .and_then(|f| f.languages.as_ref())
+            .and_then(|langs| langs.get(&language));
+        let current = configured_entry.and_then(|cfg| cfg.default_formatter.as_deref());
+        let has_override = configured_entry.is_some();
+        let format_on_save_override = configured_entry.and_then(|cfg| cfg.format_on_save);
+        if eligible.is_empty() && !has_override {
+            continue;
+        }
+        let options = formatter_picker_options(&eligible, current);
+        let mut keywords: Vec<SharedString> =
+            vec!["formatter".into(), "formatting".into(), SharedString::from(language.clone())];
+        for option in &eligible {
+            keywords.push(option.id.into());
+            keywords.push(option.display_name.into());
+        }
+        let (reader, writer, remover) = (view.clone(), view.clone(), view.clone());
+        let (lang_get, lang_set, lang_remove) =
+            (language.clone(), language.clone(), language.clone());
+        let field = if has_override {
+            SettingField::render(move |render_opts, _, cx| {
+                let selected: SharedString = reader
+                    .upgrade()
+                    .and_then(|app| {
+                        app.read(cx)
+                            .config
+                            .formatting
+                            .as_ref()
+                            .and_then(|f| f.languages.as_ref())
+                            .and_then(|langs| langs.get(&lang_get))
+                            .and_then(|cfg| cfg.default_formatter.clone())
+                    })
+                    .unwrap_or_default()
+                    .into();
+                let selected_label = options
+                    .iter()
+                    .find(|(value, _)| *value == selected)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| selected.clone());
+                let menu_options = options.clone();
+                let menu_selected = selected.clone();
+                let menu_writer = writer.clone();
+                let menu_lang = lang_set.clone();
+                let remove_writer = remover.clone();
+                let remove_lang = lang_remove.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(SharedString::from(format!("formatter-lang-{lang_get}")))
+                            .label(selected_label)
+                            .dropdown_caret(true)
+                            .outline()
+                            .with_size(render_opts.size())
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                menu_options.iter().fold(menu, |menu, (value, label)| {
+                                    let checked = menu_selected == *value;
+                                    let chosen = value.clone();
+                                    let writer = menu_writer.clone();
+                                    let lang = menu_lang.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(label.clone())
+                                            .checked(checked)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = writer.update(cx, |this, cx| {
+                                                    this.change_config(
+                                                        |config| {
+                                                            formatters::set_language_formatter(
+                                                                config,
+                                                                &lang,
+                                                                Some(chosen.as_ref()),
+                                                            );
+                                                        },
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                })
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("formatter-remove-{lang_get}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::X)
+                            .tooltip("Remove language override")
+                            .on_click(move |_, _, cx| {
+                                let _ = remove_writer.update(cx, |this, cx| {
+                                    this.change_config(
+                                        |config| {
+                                            formatters::remove_language_formatting(
+                                                config,
+                                                &remove_lang,
+                                            );
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            })
+        } else {
+            SettingField::dropdown(
+                options,
+                move |cx| {
+                    reader
+                        .upgrade()
+                        .and_then(|app| {
+                            app.read(cx)
+                                .config
+                                .formatting
+                                .as_ref()
+                                .and_then(|f| f.languages.as_ref())
+                                .and_then(|langs| langs.get(&lang_get))
+                                .and_then(|cfg| cfg.default_formatter.clone())
+                        })
+                        .unwrap_or_default()
+                        .into()
+                },
+                move |value, cx| {
+                    let _ = writer.update(cx, |this, cx| {
+                        this.change_config(
+                            |config| {
+                                formatters::set_language_formatter(
+                                    config,
+                                    &lang_set,
+                                    Some(value.as_ref()),
+                                );
+                            },
+                            cx,
+                        );
+                    });
+                },
+            )
+        };
+        let mut item = SettingItem::new(language_display_name(&language), field).keywords(keywords);
+        if let Some(on_save) = format_on_save_override {
+            item = item.description(if on_save {
+                "formatOnSave is enabled for this language in config.json."
+            } else {
+                "formatOnSave is disabled for this language in config.json."
+            });
+        }
+        group = group.item(item);
+    }
+
+    group
+}
+
+/// Performance diagnostics: background logging toggle, thresholds, reset, and log path.
+fn diagnostics_page(view: &WeakEntity<AppView>, app: &AppView) -> SettingPage {
+    let perf_log_path = app.paths.perf_log_file().to_string_lossy().into_owned();
+    let threshold_options =
+        NumberFieldOptions { min: 0.0, max: MAX_PERF_THRESHOLD_MS as f64, step: 50.0 };
+    let reset_view = view.clone();
+    let copy_path = perf_log_path.clone();
+
+    SettingPage::new("Diagnostics")
+        .icon(Icon::new(IconName::Cpu))
+        .description("Record slow background work in release builds without opening developer tools.")
+        .group(
+            SettingGroup::new()
+                .title("Performance log")
+                .item(
+                    SettingItem::new(
+                        "Background performance log",
+                        switch(
+                            view,
+                            |config| {
+                                PerformanceLoggingConfig::resolve(
+                                    config.performance_logging.as_ref(),
+                                )
+                                .enabled
+                            },
+                            AppConfig::set_performance_logging_enabled,
+                        ),
+                    )
+                    .description(
+                        "Writes JSONL entries for slow background tasks and event-loop stalls.",
+                    )
+                    .keywords(["diagnostics", "performance", "performanceLogging", "jsonl", "log"]),
+                )
+                .item(
+                    SettingItem::new(
+                        "Slow task threshold (ms)",
+                        number(
+                            view,
+                            threshold_options.clone(),
+                            |config| {
+                                PerformanceLoggingConfig::resolve(
+                                    config.performance_logging.as_ref(),
+                                )
+                                .slow_task_threshold_ms as f64
+                            },
+                            AppConfig::set_slow_task_threshold_ms,
+                        ),
+                    )
+                    .description(format!(
+                        "Tasks slower than this are recorded (0–60,000 ms, default {DEFAULT_SLOW_TASK_THRESHOLD_MS} ms)."
+                    ))
+                    .keywords([
+                        "diagnostics",
+                        "slowTaskThresholdMs",
+                        "slow task",
+                        "threshold",
+                        "performance",
+                    ]),
+                )
+                .item(
+                    SettingItem::new(
+                        "Event loop lag threshold (ms)",
+                        number(
+                            view,
+                            threshold_options,
+                            |config| {
+                                PerformanceLoggingConfig::resolve(
+                                    config.performance_logging.as_ref(),
+                                )
+                                .event_loop_lag_threshold_ms as f64
+                            },
+                            AppConfig::set_event_loop_lag_threshold_ms,
+                        ),
+                    )
+                    .description(format!(
+                        "Stalls longer than this are recorded (0–60,000 ms, default {DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS} ms)."
+                    ))
+                    .keywords([
+                        "diagnostics",
+                        "eventLoopLagThresholdMs",
+                        "event loop",
+                        "lag",
+                        "threshold",
+                        "performance",
+                    ]),
+                )
+                .item(
+                    SettingItem::render(move |_, _, cx| {
+                        let is_default = reset_view.upgrade().is_none_or(|app| {
+                            PerformanceLoggingConfig::resolve(
+                                app.read(cx).config.performance_logging.as_ref(),
+                            )
+                            .thresholds_are_default()
+                        });
+                        let reset = reset_view.clone();
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .child({
+                                let button = div().child(
+                                    Button::new("diagnostics-reset-thresholds")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Reset Thresholds")
+                                        .disabled(is_default)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = reset.update(cx, |this, cx| {
+                                                this.change_config(
+                                                    AppConfig::reset_performance_logging_thresholds,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                );
+                                #[cfg(test)]
+                                let button =
+                                    button.debug_selector(|| "diagnostics-reset-thresholds".into());
+                                button
+                            })
+                            .into_any_element()
+                    })
+                    .keywords(["diagnostics", "reset", "thresholds", "performance"]),
+                )
+                .item(
+                    SettingItem::render(move |_, _, _| {
+                        let path_to_copy = copy_path.clone();
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_md()
+                            .px_3()
+                            .py_2()
+                            .bg(theme::surface0())
+                            .border_1()
+                            .border_color(theme::surface1())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.))
+                                    .text_color(theme::subtext())
+                                    .truncate()
+                                    .child(perf_log_path.clone()),
+                            )
+                            .child(
+                                Button::new("diagnostics-copy-log-path")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .tooltip("Copy log path")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(
+                                            gpui_kit::ClipboardItem::new_string(
+                                                path_to_copy.clone(),
+                                            ),
+                                        );
+                                    }),
+                            )
+                            .into_any_element()
+                    })
+                    .keywords(["diagnostics", "log", "path", "backend.jsonl", "performance"]),
+                ),
+        )
 }
 
 /// The agents that can be given environment variables of their own.
@@ -1326,5 +1851,162 @@ mod tests {
         view.update(cx, |app, cx| app.set_keybinding("run-pane.toggle", None, cx));
         view.read_with(cx, |app, _| assert!(app.config.keybindings.is_none()));
         eventually(cx, "the shortcut is gone from the file", |_| !saved().contains("keybindings"));
+    }
+
+    #[test]
+    fn formatter_picker_options_include_auto_eligible_and_stale_entries() {
+        use super::{FormatterOption, formatter_picker_options};
+        let eligible = [
+            FormatterOption { id: "ruff", display_name: "Ruff" },
+            FormatterOption { id: "gofmt", display_name: "gofmt" },
+        ];
+        assert_eq!(
+            formatter_picker_options(&eligible, None),
+            vec![
+                ("".into(), "(auto)".into()),
+                ("ruff".into(), "Ruff (ruff)".into()),
+                ("gofmt".into(), "gofmt".into()),
+            ]
+        );
+        // An existing eligible choice is not duplicated.
+        assert_eq!(formatter_picker_options(&eligible, Some("ruff")).len(), 3);
+        // A stale choice from an older config stays visible so the user can clear it.
+        assert_eq!(
+            formatter_picker_options(&eligible, Some("yapf")).last().cloned(),
+            Some(("yapf".into(), "yapf — not eligible".into()))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn formatters_and_diagnostics_pages_render_and_persist_to_config(cx: &mut TestAppContext) {
+        use gpui_kit::component::setting::SelectIndex;
+        use serde_json::json;
+        use tempest_core::config::PerformanceLoggingConfig;
+        use tempest_core::formatters;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let config_path = scratch.config.join("config.json");
+        let read_disk = || -> Option<serde_json::Value> {
+            let text = std::fs::read_to_string(&config_path).ok()?;
+            serde_json::from_str(&text).ok()
+        };
+
+        // Pre-populate a stale global formatter and a non-common language override to exercise
+        // both stale-option display and extra language rows on the Editor page.
+        view.update_in(cx, |app, window, cx| {
+            app.change_config(
+                |config| {
+                    formatters::set_default_formatter(config, Some("obsolete-fmt"));
+                    formatters::set_language_formatter(config, "dart", Some("dart-format"));
+                },
+                cx,
+            );
+            app.run_command("open-settings", window, cx);
+        });
+        cx.run_until_parked();
+
+        // Switch to Editor page (index 1) and render Formatters + Formatters by language.
+        let settings_state =
+            view.read_with(cx, |app, _| app.settings_state.clone().expect("settings state"));
+        settings_state.update(cx, |state, cx| {
+            state.set_selected_index(SelectIndex { page_ix: 1, group_ix: None }, cx);
+        });
+        cx.run_until_parked();
+
+        // Update default formatter and a per-language formatter, then verify config.json.
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |config| {
+                    formatters::set_default_formatter(config, Some("prettier"));
+                    formatters::set_language_formatter(config, "python", Some("ruff"));
+                    formatters::set_language_formatter(config, "dart", Some(""));
+                },
+                cx,
+            );
+        });
+        eventually(cx, "formatting overrides saved to config.json", |_| {
+            read_disk().is_some_and(|disk| {
+                disk["formatting"]
+                    == json!({
+                        "defaultFormatter": "prettier",
+                        "languages": {
+                            "python": { "defaultFormatter": "ruff" }
+                        }
+                    })
+            })
+        });
+
+        // Switch to Diagnostics page (index 8) and exercise all diagnostics settings.
+        settings_state.update(cx, |state, cx| {
+            state.set_selected_index(SelectIndex { page_ix: 8, group_ix: None }, cx);
+        });
+        cx.run_until_parked();
+
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |config| {
+                    config.set_performance_logging_enabled(true);
+                    config.set_slow_task_threshold_ms(1200.0);
+                    config.set_event_loop_lag_threshold_ms(400.0);
+                },
+                cx,
+            );
+        });
+        eventually(cx, "performanceLogging saved to config.json", |_| {
+            read_disk().is_some_and(|disk| {
+                disk["performanceLogging"]
+                    == json!({
+                        "enabled": true,
+                        "slowTaskThresholdMs": 1200,
+                        "eventLoopLagThresholdMs": 400
+                    })
+            })
+        });
+        // Enabling background performance logging actually records to perf/backend.jsonl.
+        let perf_log = scratch.config.join("perf/backend.jsonl");
+        eventually(cx, "perf/backend.jsonl records configuration", |_| {
+            std::fs::read_to_string(&perf_log)
+                .is_ok_and(|text| text.contains(r#""type":"perfLoggingConfigured""#))
+        });
+
+        // Search inside Settings finds both per-language formatters and diagnostics.
+        settings_state.update_in(cx, |state, window, cx| {
+            state.set_query("python", window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(settings_state.read_with(cx, |state, _| state.selected_index().page_ix), 1);
+
+        settings_state.update_in(cx, |state, window, cx| {
+            state.set_query("slowTaskThresholdMs", window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(settings_state.read_with(cx, |state, _| state.selected_index().page_ix), 8);
+
+        // Clear search so the full Diagnostics page shows, then click Reset Thresholds.
+        settings_state.update_in(cx, |state, window, cx| {
+            state.set_query("", window, cx);
+            state.set_selected_index(SelectIndex { page_ix: 8, group_ix: None }, cx);
+        });
+        cx.run_until_parked();
+        let reset_bounds = cx
+            .debug_bounds("diagnostics-reset-thresholds")
+            .expect("Reset Thresholds button rendered");
+        cx.simulate_click(reset_bounds.center(), gpui_kit::Modifiers::default());
+        eventually(cx, "reset performanceLogging thresholds saved", |_| {
+            read_disk().is_some_and(|disk| {
+                disk["performanceLogging"]
+                    == json!({
+                        "enabled": true,
+                        "slowTaskThresholdMs": 500,
+                        "eventLoopLagThresholdMs": 200
+                    })
+            })
+        });
+        view.read_with(cx, |app, _| {
+            assert!(
+                PerformanceLoggingConfig::resolve(app.config.performance_logging.as_ref())
+                    .thresholds_are_default()
+            );
+        });
     }
 }

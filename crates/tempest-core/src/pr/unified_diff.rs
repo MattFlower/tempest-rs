@@ -149,6 +149,7 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
         old_line,
         new_line,
         text: text.to_owned(),
+        marks: Vec::new(),
     };
     for line in lines {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -232,6 +233,7 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
         if !moved && file.old_path.as_deref() == Some(file.path.as_str()) {
             file.old_path = None;
         }
+        crate::diff::mark_words(&mut file.rows);
     }
     files
 }
@@ -362,5 +364,27 @@ Binary files a/image.png and b/image.png differ
         assert_eq!(files[1].rows.last().unwrap().text, "--- not a marker");
         assert!(parse_unified_diff("").is_empty());
         assert!(parse_unified_diff("no diff here\n").is_empty());
+    }
+
+    #[test]
+    fn parsed_patch_rows_carry_word_marks() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ fn demo() {
+-    let value = old_call(42);
++    let value = new_call(42);
+ }
+";
+        let files = parse_unified_diff(diff);
+        let removed = files[0].rows.iter().find(|r| r.kind == RowKind::Removed).unwrap();
+        let added = files[0].rows.iter().find(|r| r.kind == RowKind::Added).unwrap();
+        fn slices(r: &Row) -> Vec<&str> {
+            r.marks.iter().map(|m| &r.text[m.clone()]).collect()
+        }
+        assert_eq!(slices(removed), ["old_call"]);
+        assert_eq!(slices(added), ["new_call"]);
     }
 }

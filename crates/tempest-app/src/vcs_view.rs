@@ -5,6 +5,8 @@
 //! Every git command runs on a background executor; the view only shows
 //! what came back.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -28,6 +30,11 @@ use crate::theme;
 
 const LEFT_WIDTH: f32 = 300.;
 const ROW_HEIGHT: f32 = 18.;
+const UNIFIED_GUTTER: f32 = 44. + 44. + 14.;
+const SPLIT_GUTTER: f32 = 44.;
+const DIFF_RIGHT_PAD: f32 = 24.;
+const SCROLLBAR_HEIGHT: f32 = 10.;
+const SCROLLBAR_MIN_THUMB: f32 = 28.;
 const TOAST_TIME: Duration = Duration::from_secs(4);
 
 pub enum GitViewEvent {
@@ -55,6 +62,10 @@ pub(crate) struct ShownDiff {
     /// Neither side could be read as text, or both are empty.
     empty: bool,
     colours: Rc<Colours>,
+    /// Widest shown line in the diff, for horizontal scrolling.
+    longest: Rc<String>,
+    /// Horizontal scroll state, shared with the diff viewer across paints.
+    scroll: DiffScroll,
 }
 
 /// A diff laid out off the main thread, ready to be shown.
@@ -64,16 +75,39 @@ pub(crate) struct DiffParts {
     pairs: Vec<(Option<Row>, Option<Row>)>,
     empty: bool,
     colours: Colours,
+    longest: String,
 }
 
 /// The syntax colours of one line: stretches of its shown text.
 type LineColours = Vec<(Range<usize>, Hsla)>;
 
+/// Syntax colours for one side of a diff: either every line of a whole file
+/// (indexed by `line - 1`) or only the lines present in a patch (by 1-based line).
+enum SideColours {
+    Dense(Vec<LineColours>),
+    Sparse(HashMap<usize, LineColours>),
+}
+
+impl Default for SideColours {
+    fn default() -> Self {
+        Self::Dense(Vec::new())
+    }
+}
+
+impl SideColours {
+    fn get(&self, line: usize) -> Option<&LineColours> {
+        match self {
+            Self::Dense(lines) => lines.get(line.checked_sub(1)?),
+            Self::Sparse(map) => map.get(&line),
+        }
+    }
+}
+
 /// The syntax colours of both sides of a diff, line by line.
 #[derive(Default)]
 pub(crate) struct Colours {
-    old: Vec<LineColours>,
-    new: Vec<LineColours>,
+    old: SideColours,
+    new: SideColours,
 }
 
 impl Colours {
@@ -83,12 +117,16 @@ impl Colours {
             RowKind::Removed => (&self.old, row.old_line?),
             _ => (&self.new, row.new_line?),
         };
-        side.get(line.checked_sub(1)?)
+        side.get(line)
     }
 }
 
 /// Files longer than this are shown without syntax colours.
 const MAX_COLOURED_BYTES: usize = 400_000;
+
+/// Up to this many hunks in a patch are highlighted individually so an
+/// unclosed delimiter in one hunk cannot affect the next.
+const MAX_SEPARATE_HUNKS: usize = 16;
 
 /// Colour a file's text by its syntax, line by line. The offsets are into
 /// each line as it is shown, with tabs widened.
@@ -102,7 +140,11 @@ pub(crate) fn colour_lines(path: &str, text: &str) -> Vec<LineColours> {
     let rope = gpui_kit::component::Rope::from_str(&text);
     let mut highlighter = SyntaxHighlighter::new(language);
     highlighter.update(None, &rope, None);
-    let theme = HighlightTheme::default_dark();
+    let theme = if theme::is_light() {
+        HighlightTheme::default_light()
+    } else {
+        HighlightTheme::default_dark()
+    };
     let mut styles = highlighter
         .styles(&(0..text.len()), &*theme)
         .into_iter()
@@ -133,16 +175,207 @@ pub(crate) fn colour_lines(path: &str, text: &str) -> Vec<LineColours> {
     lines
 }
 
+/// Colour a diff patch when only its hunks are available (Code Review).
+/// Each hunk's old and new sides are reconstructed with their context lines
+/// and run through the editor's highlighter.
+pub(crate) fn colour_patch(path: &str, old_path: Option<&str>, rows: &[Row]) -> Colours {
+    let old_file = old_path.unwrap_or(path);
+    let has_old_lang = crate::editor_view::highlighter_language(old_file) != "text";
+    let has_new_lang = crate::editor_view::highlighter_language(path) != "text";
+    if (!has_old_lang && !has_new_lang) || rows.is_empty() {
+        return Colours::default();
+    }
+    let total_bytes: usize =
+        rows.iter().filter(|row| row.kind != RowKind::Gap).map(|row| row.text.len() + 1).sum();
+    if total_bytes > MAX_COLOURED_BYTES {
+        return Colours::default();
+    }
+    let hunks: Vec<&[Row]> =
+        rows.split(|row| row.kind == RowKind::Gap).filter(|hunk| !hunk.is_empty()).collect();
+
+    let mut old_map: HashMap<usize, LineColours> = HashMap::new();
+    let mut new_map: HashMap<usize, LineColours> = HashMap::new();
+
+    let colour_side = |file_path: &str,
+                       chunks: &[&[Row]],
+                       is_old: bool,
+                       target: &mut HashMap<usize, LineColours>| {
+        let mut lines: Vec<(Option<usize>, &str)> = Vec::new();
+        let mut has_owned = false;
+        for hunk in chunks {
+            if !lines.is_empty() {
+                lines.push((None, ""));
+            }
+            for row in *hunk {
+                match (is_old, row.kind) {
+                    (true, RowKind::Removed) => {
+                        has_owned = true;
+                        lines.push((row.old_line, &row.text));
+                    }
+                    (true, RowKind::Context) => {
+                        // Included for parser context; `Colours::of` reads context from `new`.
+                        lines.push((None, &row.text));
+                    }
+                    (false, RowKind::Added | RowKind::Context) => {
+                        has_owned = true;
+                        lines.push((row.new_line, &row.text));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !has_owned || lines.is_empty() {
+            return;
+        }
+        let joined: String = lines
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (_, text))| [if i > 0 { "\n" } else { "" }, *text])
+            .collect();
+        for ((line_no, _), colours) in lines.into_iter().zip(colour_lines(file_path, &joined)) {
+            if let Some(line_no) = line_no
+                && !colours.is_empty()
+            {
+                target.insert(line_no, colours);
+            }
+        }
+    };
+
+    if hunks.len() <= MAX_SEPARATE_HUNKS {
+        for hunk in &hunks {
+            if has_old_lang {
+                colour_side(old_file, &[*hunk], true, &mut old_map);
+            }
+            if has_new_lang {
+                colour_side(path, &[*hunk], false, &mut new_map);
+            }
+        }
+    } else {
+        if has_old_lang {
+            colour_side(old_file, &hunks, true, &mut old_map);
+        }
+        if has_new_lang {
+            colour_side(path, &hunks, false, &mut new_map);
+        }
+    }
+
+    Colours { old: SideColours::Sparse(old_map), new: SideColours::Sparse(new_map) }
+}
+
+/// Pick the widest non-gap row's shown text, for measuring how far a diff
+/// needs to scroll horizontally.
+pub(crate) fn longest_line(rows: &[Row]) -> String {
+    rows.iter()
+        .filter(|row| row.kind != RowKind::Gap)
+        .map(|row| shown_text(&row.text))
+        .max_by_key(|text| {
+            text.chars().map(|c| if c.is_ascii() { 1usize } else { 2 }).sum::<usize>()
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Default)]
+struct DiffScrollState {
+    /// Pixels scrolled to the right (>= 0).
+    offset: f32,
+    /// Last measured code viewport width (per half in split mode).
+    viewport: f32,
+    /// Last measured width of the widest line plus right padding.
+    content: f32,
+    /// Cached `(longest_line, measured_px)` to avoid reshaping on every paint.
+    measured: Option<(String, f32)>,
+    /// Active scrollbar thumb drag: `(start_mouse_x, start_offset, travel)`.
+    drag: Option<(f32, f32, f32)>,
+}
+
+/// Shared horizontal scroll state for a diff viewer (unified or split).
+#[derive(Clone, Default)]
+pub(crate) struct DiffScroll(Rc<RefCell<DiffScrollState>>);
+
+impl DiffScroll {
+    pub(crate) fn reset(&self) {
+        let mut state = self.0.borrow_mut();
+        state.offset = 0.;
+        state.measured = None;
+        state.drag = None;
+    }
+
+    pub(crate) fn offset(&self) -> f32 {
+        self.0.borrow().offset
+    }
+
+    pub(crate) fn max_offset(&self) -> f32 {
+        let state = self.0.borrow();
+        (state.content - state.viewport).max(0.)
+    }
+
+    fn set_offset(&self, offset: f32) -> bool {
+        let mut state = self.0.borrow_mut();
+        let max = (state.content - state.viewport).max(0.);
+        let clamped = offset.clamp(0., max);
+        if (clamped - state.offset).abs() > 0.25 {
+            state.offset = clamped;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn update_metrics(&self, viewport: f32, longest: &str, window: &Window) -> bool {
+        let mut state = self.0.borrow_mut();
+        let content = match &state.measured {
+            Some((cached, width)) if cached == longest => *width,
+            _ => {
+                let width = if longest.is_empty() {
+                    0.
+                } else {
+                    measure_line_width(longest, window) + DIFF_RIGHT_PAD
+                };
+                state.measured = Some((longest.to_owned(), width));
+                width
+            }
+        };
+        let max = (content - viewport).max(0.);
+        let clamped = state.offset.clamp(0., max);
+        let changed = (state.viewport - viewport).abs() > 0.5
+            || (state.content - content).abs() > 0.5
+            || (state.offset - clamped).abs() > 0.25;
+        state.viewport = viewport;
+        state.content = content;
+        state.offset = clamped;
+        changed
+    }
+}
+
+fn measure_line_width(text: &str, window: &Window) -> f32 {
+    if text.is_empty() {
+        return 0.;
+    }
+    let font = gpui_kit::Font { family: SharedString::from("Menlo"), ..gpui_kit::Font::default() };
+    let run = gpui_kit::TextRun {
+        len: text.len(),
+        font,
+        color: theme::text(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped =
+        window.text_system().shape_line(SharedString::from(text.to_owned()), px(12.), &[run], None);
+    f32::from(shaped.width)
+}
+
 /// Lay out the two sides of a file. This is the slow part; run it in the background.
 pub(crate) fn lay_out(sides: FileDiff) -> DiffParts {
     let rows = diff::unified(&sides.original_content, &sides.modified_content, diff::CONTEXT);
     let pairs = diff::side_by_side(&rows);
     let empty = sides.original_content.is_empty() && sides.modified_content.is_empty();
     let colours = Colours {
-        old: colour_lines(&sides.file_path, &sides.original_content),
-        new: colour_lines(&sides.file_path, &sides.modified_content),
+        old: SideColours::Dense(colour_lines(&sides.file_path, &sides.original_content)),
+        new: SideColours::Dense(colour_lines(&sides.file_path, &sides.modified_content)),
     };
-    DiffParts { path: sides.file_path, rows, pairs, empty, colours }
+    let longest = longest_line(&rows);
+    DiffParts { path: sides.file_path, rows, pairs, empty, colours, longest }
 }
 
 impl From<DiffParts> for ShownDiff {
@@ -156,6 +389,8 @@ impl From<DiffParts> for ShownDiff {
             removed,
             empty: parts.empty,
             colours: Rc::new(parts.colours),
+            longest: Rc::new(parts.longest),
+            scroll: DiffScroll::default(),
         }
     }
 }
@@ -1208,20 +1443,16 @@ pub(crate) fn render_diff(shown: Option<&ShownDiff>, side_by_side: bool) -> AnyE
         .child(div().text_color(theme::red()).child(format!("−{}", shown.removed)));
     let body: AnyElement = if shown.rows.is_empty() {
         message(if shown.empty { "Nothing to show for this file" } else { "No differences" })
-    } else if side_by_side {
-        let (pairs, colours) = (shown.pairs.clone(), shown.colours.clone());
-        uniform_list("diff-split", pairs.len(), move |range, _, _| {
-            range.map(|index| split_row(&pairs[index], &colours)).collect::<Vec<_>>()
-        })
-        .size_full()
-        .into_any_element()
     } else {
-        let (rows, colours) = (shown.rows.clone(), shown.colours.clone());
-        uniform_list("diff-unified", rows.len(), move |range, _, _| {
-            range.map(|index| unified_row(&rows[index], Some(&colours))).collect::<Vec<_>>()
-        })
-        .size_full()
-        .into_any_element()
+        render_diff_rows(
+            SharedString::from(if side_by_side { "diff-split" } else { "diff-unified" }),
+            shown.rows.clone(),
+            shown.pairs.clone(),
+            shown.colours.clone(),
+            shown.longest.clone(),
+            shown.scroll.clone(),
+            side_by_side,
+        )
     };
     div()
         .size_full()
@@ -1230,6 +1461,202 @@ pub(crate) fn render_diff(shown: Option<&ShownDiff>, side_by_side: bool) -> AnyE
         .child(header)
         .child(div().flex_1().overflow_hidden().font_family("Menlo").child(body))
         .into_any_element()
+}
+
+/// The scrollable rows of a diff, in one column or two, with horizontal
+/// scrolling of long lines and a horizontal scrollbar when any line overflows.
+pub(crate) fn render_diff_rows(
+    id: SharedString,
+    rows: Rc<Vec<Row>>,
+    pairs: Rc<Vec<(Option<Row>, Option<Row>)>>,
+    colours: Rc<Colours>,
+    longest: Rc<String>,
+    scroll: DiffScroll,
+    side_by_side: bool,
+) -> AnyElement {
+    let h_scroll = scroll.offset();
+    let mut list = if side_by_side {
+        uniform_list(id, pairs.len(), move |range, _, _| {
+            range.map(|index| split_row(&pairs[index], &colours, h_scroll)).collect::<Vec<_>>()
+        })
+    } else {
+        uniform_list(id, rows.len(), move |range, _, _| {
+            range
+                .map(|index| unified_row(&rows[index], Some(&colours), h_scroll))
+                .collect::<Vec<_>>()
+        })
+    }
+    .size_full();
+    // Horizontal scroll belongs to the diff viewer; keep the list strictly vertical.
+    list.style().restrict_scroll_to_axis = Some(true);
+
+    let measure_scroll = scroll.clone();
+    let overlay = gpui_kit::canvas(
+        |_, _, _| (),
+        move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, (), window, cx| {
+            let total = f32::from(bounds.size.width);
+            let viewport = if side_by_side {
+                ((total - 1.) / 2. - SPLIT_GUTTER).max(0.)
+            } else {
+                (total - UNIFIED_GUTTER).max(0.)
+            };
+            let current_view = window.current_view();
+            if measure_scroll.update_metrics(viewport, &longest, window) {
+                // `cx.notify` during paint does not mark the window dirty;
+                // defer it so the scrollbar and clamped offset repaint next frame.
+                cx.defer(move |cx| cx.notify(current_view));
+            }
+            let line_height = window.line_height();
+            let wheel_scroll = measure_scroll.clone();
+            window.on_mouse_event(move |event: &gpui_kit::ScrollEvent, phase, _, cx| {
+                if phase != gpui_kit::DispatchPhase::Capture || !bounds.contains(&event.position) {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(line_height);
+                let (dx_raw, dy_raw) = (f32::from(delta.x), f32::from(delta.y));
+                let dx = if dx_raw != 0. && dx_raw.abs() >= dy_raw.abs() {
+                    dx_raw
+                } else if event.modifiers.shift && dx_raw == 0. && dy_raw != 0. {
+                    dy_raw
+                } else {
+                    return;
+                };
+                if wheel_scroll.max_offset() <= 0. {
+                    return;
+                }
+                let next = wheel_scroll.offset() - dx;
+                if wheel_scroll.set_offset(next) {
+                    cx.notify(current_view);
+                }
+                // Keep horizontal swipes and Shift+wheel from also scrolling vertically.
+                cx.stop_propagation();
+            });
+        },
+    )
+    .absolute()
+    .inset_0();
+
+    let viewport = div().relative().flex_1().min_h_0().overflow_hidden().child(list).child(overlay);
+    #[cfg(test)]
+    let viewport = viewport.debug_selector(|| "diff-body".to_owned());
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(viewport)
+        .children(render_h_scrollbar(scroll))
+        .into_any_element()
+}
+
+fn render_h_scrollbar(scroll: DiffScroll) -> Option<AnyElement> {
+    let (offset, viewport, content, dragging) = {
+        let state = scroll.0.borrow();
+        (state.offset, state.viewport, state.content, state.drag.is_some())
+    };
+    let max_offset = (content - viewport).max(0.);
+    if max_offset <= 0.5 || content <= 0. {
+        return None;
+    }
+    let ratio = (viewport / content).clamp(0.05, 1.);
+    let progress = (offset / max_offset).clamp(0., 1.);
+    let track = gpui_kit::canvas(
+        |_, _, _| (),
+        move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, (), window, _| {
+            let track_left = f32::from(bounds.left());
+            let track_width = f32::from(bounds.size.width);
+            if track_width <= 0. {
+                return;
+            }
+            let thumb_width = (ratio * track_width).max(SCROLLBAR_MIN_THUMB).min(track_width);
+            let travel = (track_width - thumb_width).max(0.);
+            let thumb_left = track_left + progress * travel;
+            let thumb_bounds = gpui_kit::Bounds::new(
+                gpui_kit::point(px(thumb_left), bounds.top() + px(2.)),
+                gpui_kit::size(px(thumb_width), (bounds.size.height - px(4.)).max(px(2.))),
+            );
+            let color = if dragging { theme::subtext() } else { theme::surface2() };
+            window.paint_quad(gpui_kit::fill(thumb_bounds, color).corner_radii(px(3.)));
+
+            let current_view = window.current_view();
+            let down_scroll = scroll.clone();
+            window.on_mouse_event(move |event: &gpui_kit::MouseDownEvent, phase, _, cx| {
+                if phase != gpui_kit::DispatchPhase::Bubble
+                    || event.button != MouseButton::Left
+                    || !bounds.contains(&event.position)
+                {
+                    return;
+                }
+                let x = f32::from(event.position.x);
+                let mut state = down_scroll.0.borrow_mut();
+                let current_max = (state.content - state.viewport).max(0.);
+                if current_max <= 0. || travel <= 0. {
+                    return;
+                }
+                let current_progress = (state.offset / current_max).clamp(0., 1.);
+                let current_thumb_left = track_left + current_progress * travel;
+                if x < current_thumb_left || x > current_thumb_left + thumb_width {
+                    let target = ((x - track_left - thumb_width / 2.) / travel).clamp(0., 1.);
+                    state.offset = target * current_max;
+                }
+                state.drag = Some((x, state.offset, travel));
+                cx.notify(current_view);
+                cx.stop_propagation();
+            });
+
+            if dragging {
+                let move_scroll = scroll.clone();
+                window.on_mouse_event(move |event: &gpui_kit::MouseMoveEvent, phase, _, cx| {
+                    if phase != gpui_kit::DispatchPhase::Bubble {
+                        return;
+                    }
+                    let mut state = move_scroll.0.borrow_mut();
+                    let Some((start_x, start_offset, drag_travel)) = state.drag else {
+                        return;
+                    };
+                    if !event.dragging() {
+                        state.drag = None;
+                        cx.notify(current_view);
+                        return;
+                    }
+                    let current_max = (state.content - state.viewport).max(0.);
+                    if drag_travel > 0. && current_max > 0. {
+                        let dx = f32::from(event.position.x) - start_x;
+                        let next =
+                            (start_offset + dx / drag_travel * current_max).clamp(0., current_max);
+                        if (next - state.offset).abs() > 0.25 {
+                            state.offset = next;
+                            cx.notify(current_view);
+                        }
+                    }
+                });
+                let up_scroll = scroll.clone();
+                window.on_mouse_event(move |_: &gpui_kit::MouseUpEvent, phase, _, cx| {
+                    if phase != gpui_kit::DispatchPhase::Bubble {
+                        return;
+                    }
+                    if up_scroll.0.borrow_mut().drag.take().is_some() {
+                        cx.notify(current_view);
+                    }
+                });
+            }
+        },
+    )
+    .size_full();
+    let strip = div()
+        .h(px(SCROLLBAR_HEIGHT))
+        .w_full()
+        .flex_none()
+        .px_1()
+        .border_t_1()
+        .border_color(theme::surface0())
+        .bg(theme::crust())
+        .cursor_pointer()
+        .child(track);
+    #[cfg(test)]
+    let strip = strip.debug_selector(|| "diff-h-scrollbar".to_owned());
+    Some(strip.into_any_element())
 }
 
 fn line_number(line: Option<usize>) -> gpui_kit::Div {
@@ -1251,55 +1678,158 @@ fn row_colors(kind: RowKind) -> (Option<Hsla>, &'static str) {
     }
 }
 
-/// A row's text, in its syntax colours when they are known.
+fn word_mark_color(kind: RowKind) -> Option<Hsla> {
+    match kind {
+        RowKind::Added => Some(theme::green().opacity(0.32)),
+        RowKind::Removed => Some(theme::red().opacity(0.32)),
+        RowKind::Context | RowKind::Gap => None,
+    }
+}
+
+/// Map byte ranges from `raw` into `shown_text(raw)`, where each tab is
+/// widened from 1 byte to 4 spaces.
+fn expand_tabs_ranges(raw: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    if !raw.as_bytes().contains(&b'\t') {
+        return ranges.to_vec();
+    }
+    let bytes = raw.as_bytes();
+    let map_offset = |pos: usize| {
+        let clamped = pos.min(bytes.len());
+        let tabs = bytes[..clamped].iter().filter(|&&b| b == b'\t').count();
+        clamped + tabs * 3
+    };
+    ranges.iter().map(|range| map_offset(range.start)..map_offset(range.end)).collect()
+}
+
+/// Combine syntax foreground runs and word-diff background ranges into
+/// disjoint, sorted `HighlightStyle` runs for `StyledText`.
+fn merge_highlights(
+    text: &str,
+    fg: &[(Range<usize>, Hsla)],
+    bg: &[Range<usize>],
+    bg_color: Option<Hsla>,
+) -> Vec<(Range<usize>, gpui_kit::HighlightStyle)> {
+    let valid = |range: &Range<usize>| {
+        range.start < range.end
+            && range.end <= text.len()
+            && text.is_char_boundary(range.start)
+            && text.is_char_boundary(range.end)
+    };
+    let bg = if bg_color.is_some() { bg } else { &[] };
+    if bg.is_empty() {
+        return fg
+            .iter()
+            .filter(|(range, _)| valid(range))
+            .map(|(range, colour)| (range.clone(), gpui_kit::HighlightStyle::color(*colour)))
+            .collect();
+    }
+    let mut points: Vec<usize> = Vec::with_capacity((fg.len() + bg.len()) * 2);
+    for (range, _) in fg {
+        if valid(range) {
+            points.push(range.start);
+            points.push(range.end);
+        }
+    }
+    for range in bg {
+        if valid(range) {
+            points.push(range.start);
+            points.push(range.end);
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+
+    let mut runs: Vec<(Range<usize>, gpui_kit::HighlightStyle)> = Vec::new();
+    for pair in points.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        let color = fg
+            .iter()
+            .rev()
+            .find(|(range, _)| valid(range) && range.start <= start && end <= range.end)
+            .map(|(_, colour)| *colour);
+        let marked =
+            bg.iter().any(|range| valid(range) && range.start <= start && end <= range.end);
+        let background_color = marked.then_some(bg_color).flatten();
+        if color.is_none() && background_color.is_none() {
+            continue;
+        }
+        let style = gpui_kit::HighlightStyle { color, background_color, ..Default::default() };
+        match runs.last_mut() {
+            Some((last_range, last_style)) if last_range.end == start && *last_style == style => {
+                last_range.end = end;
+            }
+            _ => runs.push((start..end, style)),
+        }
+    }
+    runs
+}
+
+/// A row's text, in its syntax colours when they are known and with word-level
+/// marks on changed parts.
 fn row_text(row: &Row, colours: Option<&Colours>) -> gpui_kit::StyledText {
     let text = shown_text(&row.text);
-    let runs: Vec<(Range<usize>, gpui_kit::HighlightStyle)> = colours
-        .and_then(|colours| colours.of(row))
-        .into_iter()
-        .flatten()
-        .filter(|(range, _)| range.end <= text.len() && text.is_char_boundary(range.end))
-        .map(|(range, colour)| (range.clone(), gpui_kit::HighlightStyle::color(*colour)))
-        .collect();
+    let fg: &[(Range<usize>, Hsla)] =
+        colours.and_then(|colours| colours.of(row)).map_or(&[], Vec::as_slice);
+    let bg = expand_tabs_ranges(&row.text, &row.marks);
+    let runs = merge_highlights(&text, fg, &bg, word_mark_color(row.kind));
     gpui_kit::StyledText::new(text).with_highlights(runs)
 }
 
-pub(crate) fn unified_row(row: &Row, colours: Option<&Colours>) -> gpui_kit::Div {
+pub(crate) fn unified_row(row: &Row, colours: Option<&Colours>, h_scroll: f32) -> gpui_kit::Div {
     let (background, mark) = row_colors(row.kind);
     let line = div().w_full().h(px(ROW_HEIGHT)).flex().items_center().text_size(px(12.));
     if row.kind == RowKind::Gap {
         return line
             .bg(theme::surface0())
             .text_color(theme::overlay())
-            .child(div().pl(px(100.)).child(row.text.clone()));
+            .overflow_hidden()
+            .child(div().pl(px(100.)).whitespace_nowrap().child(row.text.clone()));
     }
     line.when_some(background, |line, background| line.bg(background))
         .child(line_number(row.old_line))
         .child(line_number(row.new_line))
         .child(div().w(px(14.)).flex_none().text_color(theme::subtext()).child(mark))
-        .child(div().flex_1().whitespace_nowrap().overflow_hidden().child(row_text(row, colours)))
+        .child(div().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden().child(
+            div().flex_none().whitespace_nowrap().ml(px(-h_scroll)).child(row_text(row, colours)),
+        ))
 }
 
-pub(crate) fn split_row(pair: &(Option<Row>, Option<Row>), colours: &Colours) -> gpui_kit::Div {
+pub(crate) fn split_row(
+    pair: &(Option<Row>, Option<Row>),
+    colours: &Colours,
+    h_scroll: f32,
+) -> gpui_kit::Div {
     let side = |row: &Option<Row>, old: bool| {
-        let half = div().w_1_2().h_full().flex().items_center().overflow_hidden();
+        let half = div().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden();
         let Some(row) = row else {
             return half.bg(theme::crust());
         };
         if row.kind == RowKind::Gap {
             return half.bg(theme::surface0()).text_color(theme::overlay()).child(
-                div().pl(px(52.)).child(if old { row.text.clone() } else { String::new() }),
+                div().pl(px(52.)).whitespace_nowrap().child(if old {
+                    row.text.clone()
+                } else {
+                    String::new()
+                }),
             );
         }
         let (background, _) = row_colors(row.kind);
         half.when_some(background, |half, background| half.bg(background))
             .child(line_number(if old { row.old_line } else { row.new_line }))
             .child(
-                div()
-                    .flex_1()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(row_text(row, Some(colours))),
+                div().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden().child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .ml(px(-h_scroll))
+                        .child(row_text(row, Some(colours))),
+                ),
             )
     };
     div()
@@ -1618,5 +2148,228 @@ mod tests {
         // Nothing to go on, nothing coloured.
         assert!(colour_lines("LICENSE", "fn main() {}").is_empty());
         assert!(colour_lines("a.rs", "").is_empty());
+    }
+
+    #[test]
+    fn tabs_and_word_marks_merge_with_syntax_colours() {
+        let raw = "\tlet x = old_name + \"café\";";
+        let shown = shown_text(raw);
+        let mark_start = raw.find("old_name").unwrap();
+        let mark_end = mark_start + "old_name".len();
+        let cafe_start = raw.find("café").unwrap();
+        let cafe_end = cafe_start + "café".len();
+        let expanded = expand_tabs_ranges(raw, &[0..1, mark_start..mark_end, cafe_start..cafe_end]);
+        assert_eq!(&shown[expanded[0].clone()], "    ");
+        assert_eq!(&shown[expanded[1].clone()], "old_name");
+        assert_eq!(&shown[expanded[2].clone()], "café");
+
+        // Overlapping syntax colour and word mark produce disjoint sorted runs
+        // that keep both foreground colour and word-mark background.
+        let fg_a = theme::blue();
+        let fg_b = theme::yellow();
+        let bg = theme::green().opacity(0.32);
+        let runs = merge_highlights(
+            "abcdef",
+            &[(0..4, fg_a), (4..6, fg_b)],
+            std::slice::from_ref(&(2..5)),
+            Some(bg),
+        );
+        assert_eq!(
+            runs,
+            [
+                (0..2, gpui_kit::HighlightStyle::color(fg_a)),
+                (
+                    2..4,
+                    gpui_kit::HighlightStyle {
+                        color: Some(fg_a),
+                        background_color: Some(bg),
+                        ..Default::default()
+                    }
+                ),
+                (
+                    4..5,
+                    gpui_kit::HighlightStyle {
+                        color: Some(fg_b),
+                        background_color: Some(bg),
+                        ..Default::default()
+                    }
+                ),
+                (5..6, gpui_kit::HighlightStyle::color(fg_b)),
+            ]
+        );
+    }
+
+    #[test]
+    fn patch_hunks_are_coloured_by_syntax() {
+        let patch = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,4 +10,4 @@
+ fn first() {
+-\tlet old = \"hi\";
++\tlet new = \"hi\";
+ /* unclosed comment in hunk 1
+@@ -40,3 +40,3 @@
+ fn second() {
+-    return 1;
++    return 2;
+ }
+";
+        let files = tempest_core::pr::unified_diff::parse_unified_diff(patch);
+        let file = &files[0];
+        let colours = colour_patch(&file.path, file.old_path.as_deref(), &file.rows);
+
+        let removed_1 = file.rows.iter().find(|r| r.old_line == Some(11)).unwrap();
+        let added_1 = file.rows.iter().find(|r| r.new_line == Some(11)).unwrap();
+        let hunk2_fn = file.rows.iter().find(|r| r.new_line == Some(40)).unwrap();
+        let hunk2_ret = file.rows.iter().find(|r| r.new_line == Some(41)).unwrap();
+
+        // Tab is widened to 4 spaces before highlighting, so `let` starts at byte 4.
+        assert!(colours.of(removed_1).unwrap().iter().any(|(r, _)| *r == (4..7)));
+        assert!(colours.of(added_1).unwrap().iter().any(|(r, _)| *r == (4..7)));
+        // Hunk 2 is highlighted independently, so hunk 1's unclosed `/*` does not swallow `fn`.
+        assert!(colours.of(hunk2_fn).unwrap().iter().any(|(r, _)| *r == (0..2)));
+        assert!(colours.of(hunk2_ret).unwrap().iter().any(|(r, _)| *r == (4..10)));
+
+        // Plaintext patches produce no syntax colours.
+        let plain = colour_patch("LICENSE", None, &file.rows);
+        assert!(plain.of(added_1).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn long_diff_lines_scroll_horizontally_in_unified_and_split(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        git(&root, &["init", "-q", "-b", "main"]);
+        for (key, value) in
+            [("user.name", "Tester"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")]
+        {
+            git(&root, &["config", key, value]);
+        }
+        let padding = "x".repeat(260);
+        std::fs::write(
+            root.join("long.rs"),
+            format!("fn demo() {{ let old_val = \"{padding}\"; }}\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join("short.rs"), "fn a() {}\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "first"]);
+        std::fs::write(
+            root.join("long.rs"),
+            format!("fn demo() {{ let new_val = \"{padding}\"; }}\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join("short.rs"), "fn b() {}\n").unwrap();
+
+        let tool = Tool::new("git", None, tempest_core::config::PathResolver::default());
+        let (view, cx) =
+            cx.add_window_view(|window, cx| GitView::new(root.clone(), tool, None, window, cx));
+        cx.run_until_parked();
+
+        // Select the long file: it should overflow horizontally and show a scrollbar.
+        view.update(cx, |view, cx| {
+            view.selected = Some(("long.rs".into(), false));
+            view.load_diff(cx);
+        });
+        cx.run_until_parked();
+
+        let (unified_max, initial_offset) = view.read_with(cx, |view, _| {
+            let shown = view.diff.as_ref().unwrap();
+            (shown.scroll.max_offset(), shown.scroll.offset())
+        });
+        assert!(unified_max > 0., "long line should overflow unified viewport");
+        assert_eq!(initial_offset, 0.);
+        assert!(cx.debug_bounds("diff-h-scrollbar").is_some(), "scrollbar should show");
+
+        // Trackpad horizontal scroll pans right, and Shift+vertical wheel pans further.
+        let send_scroll = |cx: &mut gpui_kit::VisualTestContext,
+                           position: gpui_kit::Point<gpui_kit::Pixels>,
+                           delta: gpui_kit::Point<gpui_kit::Pixels>,
+                           modifiers: Modifiers| {
+            cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(delta),
+                modifiers,
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+            });
+        };
+        let body_center = cx.debug_bounds("diff-body").expect("diff body drawn").center();
+        send_scroll(cx, body_center, point(px(-120.), px(0.)), Modifiers::default());
+        let after_swipe = view.read_with(cx, |view, _| view.diff.as_ref().unwrap().scroll.offset());
+        assert!(after_swipe > 100., "horizontal scroll should move right: {after_swipe}");
+
+        send_scroll(
+            cx,
+            body_center,
+            point(px(0.), px(-80.)),
+            Modifiers { shift: true, ..Modifiers::default() },
+        );
+        let after_shift = view.read_with(cx, |view, _| view.diff.as_ref().unwrap().scroll.offset());
+        assert!(
+            after_shift > after_swipe,
+            "shift+wheel should scroll right: {after_shift} > {after_swipe}"
+        );
+
+        // Scrolling far right clamps to max_offset, and scrolling back left clamps to 0.
+        send_scroll(cx, body_center, point(px(-10_000.), px(0.)), Modifiers::default());
+        let at_end = view.read_with(cx, |view, _| view.diff.as_ref().unwrap().scroll.offset());
+        assert!((at_end - unified_max).abs() < 1., "clamped at end: {at_end} vs {unified_max}");
+
+        send_scroll(cx, body_center, point(px(10_000.), px(0.)), Modifiers::default());
+        let at_start = view.read_with(cx, |view, _| view.diff.as_ref().unwrap().scroll.offset());
+        assert_eq!(at_start, 0.);
+
+        // Clicking on the track past the thumb jumps right, and dragging moves smoothly.
+        let bar = cx.debug_bounds("diff-h-scrollbar").expect("scrollbar drawn");
+        let far_right = point(bar.right() - px(6.), bar.center().y);
+        cx.simulate_mouse_down(far_right, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(far_right, MouseButton::Left, Modifiers::default());
+        let after_click = view.read_with(cx, |view, _| view.diff.as_ref().unwrap().scroll.offset());
+        assert!(after_click > 0., "clicking scrollbar track should scroll right: {after_click}");
+
+        // Dragging the thumb left moves back toward the start.
+        let drag_start = point(bar.right() - px(10.), bar.center().y);
+        let drag_end = point(bar.left() + px(40.), bar.center().y);
+        cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(drag_end, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::default());
+        let after_drag = view.read_with(cx, |view, _| view.diff.as_ref().unwrap().scroll.offset());
+        assert!(
+            after_drag < after_click,
+            "dragging scrollbar thumb left should scroll left: {after_drag} < {after_click}"
+        );
+
+        // Split mode has narrower columns, so max_offset is larger and scrolling works there too.
+        view.update(cx, |view, cx| {
+            view.side_by_side = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let split_max =
+            view.read_with(cx, |view, _| view.diff.as_ref().unwrap().scroll.max_offset());
+        assert!(split_max > unified_max, "split columns are narrower: {split_max} > {unified_max}");
+        send_scroll(cx, body_center, point(px(-90.), px(0.)), Modifiers::default());
+        let split_scrolled =
+            view.read_with(cx, |view, _| view.diff.as_ref().unwrap().scroll.offset());
+        assert!(split_scrolled > after_drag, "split mode should scroll horizontally");
+
+        // Switching to a short file resets horizontal scroll and hides the scrollbar.
+        view.update(cx, |view, cx| {
+            view.selected = Some(("short.rs".into(), false));
+            view.load_diff(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let shown = view.diff.as_ref().unwrap();
+            assert_eq!(shown.scroll.offset(), 0.);
+            assert_eq!(shown.scroll.max_offset(), 0.);
+        });
+        assert!(cx.debug_bounds("diff-h-scrollbar").is_none());
     }
 }

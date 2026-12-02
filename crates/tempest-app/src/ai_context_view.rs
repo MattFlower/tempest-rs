@@ -129,6 +129,7 @@ fn rows_of(detail: &ChangeDetail) -> Vec<Row> {
                     old_line: None,
                     new_line: None,
                     text: format!("{} more lines", total - MAX_WRITE_LINES),
+                    marks: Vec::new(),
                 });
             }
             rows
@@ -569,7 +570,7 @@ fn item_row<V: 'static>(
                 div()
                     .bg(theme::base())
                     .font_family("Menlo")
-                    .children(rows.iter().map(|row| unified_row(row, None)))
+                    .children(rows.iter().map(|row| unified_row(row, None, 0.)))
             };
             div()
                 .pb_1p5()

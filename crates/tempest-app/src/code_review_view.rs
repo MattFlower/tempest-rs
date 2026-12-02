@@ -11,7 +11,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, Context, Entity, EventEmitter, Hsla, PromptLevel, SharedString,
-    Window, div, px, uniform_list,
+    Window, div, px,
 };
 use tempest_core::attention::elapsed;
 use tempest_core::diff::Row;
@@ -25,7 +25,9 @@ use tempest_core::time::{now_ms, parse_iso8601};
 use tempest_core::types::PaneTabKind;
 
 use crate::theme;
-use crate::vcs_view::{Colours, button, file_row, section, split_row, unified_row};
+use crate::vcs_view::{
+    Colours, DiffScroll, button, colour_patch, file_row, longest_line, render_diff_rows, section,
+};
 
 const LIST_WIDTH: f32 = 340.;
 /// How long the lists are good for before they are fetched again.
@@ -59,6 +61,12 @@ struct ShownDiff {
     rows: Rc<Vec<Row>>,
     /// The same rows as two columns: before, and after.
     pairs: Rc<Vec<(Option<Row>, Option<Row>)>>,
+    /// The widest shown line of the selected file, for horizontal scrolling.
+    longest: Rc<String>,
+    /// Syntax colours for each file's patch, computed on demand off the main thread.
+    colours: Vec<Option<Rc<Colours>>>,
+    /// Horizontal scroll state for the selected file's diff.
+    scroll: DiffScroll,
 }
 
 pub struct CodeReviewView {
@@ -306,23 +314,82 @@ impl CodeReviewView {
             let files = cx
                 .background_executor()
                 .spawn(async move {
-                    review::fetch_diff(&tools, &owner, &repo, number)
-                        .map(|diff| parse_unified_diff(&diff))
+                    review::fetch_diff(&tools, &owner, &repo, number).map(|diff| {
+                        let files = parse_unified_diff(&diff);
+                        let first = files.first().filter(|file| !file.binary).map(|file| {
+                            colour_patch(&file.path, file.old_path.as_deref(), &file.rows)
+                        });
+                        (files, first)
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.diff_request != request || this.selected != wanted {
                     return;
                 }
-                this.diff = Some(files.map(|files| {
+                this.diff = Some(files.map(|(files, first)| {
                     let rows = files.first().map(|file| file.rows.clone()).unwrap_or_default();
                     let pairs = Rc::new(tempest_core::diff::side_by_side(&rows));
-                    ShownDiff { files, selected: 0, rows: Rc::new(rows), pairs }
+                    let longest = Rc::new(longest_line(&rows));
+                    let mut colours = vec![None; files.len()];
+                    if let Some(first) = first {
+                        colours[0] = Some(Rc::new(first));
+                    }
+                    ShownDiff {
+                        files,
+                        selected: 0,
+                        rows: Rc::new(rows),
+                        pairs,
+                        longest,
+                        colours,
+                        scroll: DiffScroll::default(),
+                    }
                 }));
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn select_diff_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(Ok(shown)) = &mut self.diff else {
+            return;
+        };
+        let Some(file) = shown.files.get(index) else {
+            return;
+        };
+        if shown.selected == index {
+            return;
+        }
+        shown.selected = index;
+        shown.rows = Rc::new(file.rows.clone());
+        shown.pairs = Rc::new(tempest_core::diff::side_by_side(&file.rows));
+        shown.longest = Rc::new(longest_line(&file.rows));
+        shown.scroll.reset();
+        let needs_colours = shown.colours.get(index).is_some_and(Option::is_none) && !file.binary;
+        if needs_colours {
+            let (path, old_path, rows, request) =
+                (file.path.clone(), file.old_path.clone(), file.rows.clone(), self.diff_request);
+            cx.spawn(async move |this, cx| {
+                let colours = cx
+                    .background_executor()
+                    .spawn(async move { colour_patch(&path, old_path.as_deref(), &rows) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.diff_request != request {
+                        return;
+                    }
+                    if let Some(Ok(shown)) = &mut this.diff
+                        && let Some(slot) = shown.colours.get_mut(index)
+                    {
+                        *slot = Some(Rc::new(colours));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -872,14 +939,7 @@ impl CodeReviewView {
                     index == shown.selected,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(Ok(shown)) = &mut this.diff
-                        && let Some(file) = shown.files.get(index)
-                    {
-                        shown.selected = index;
-                        shown.rows = Rc::new(file.rows.clone());
-                        shown.pairs = Rc::new(tempest_core::diff::side_by_side(&file.rows));
-                        cx.notify();
-                    }
+                    this.select_diff_file(index, cx);
                 })),
             );
         }
@@ -889,29 +949,23 @@ impl CodeReviewView {
             note("Binary file".into(), theme::overlay())
         } else if rows.is_empty() {
             note("No lines changed".into(), theme::overlay())
-        } else if self.side_by_side {
-            let pairs = shown.pairs.clone();
-            // The patch is all there is: no whole file to take colours from.
-            let plain = Rc::new(Colours::default());
-            uniform_list(
-                SharedString::from(format!("review-split-{}", shown.selected)),
-                pairs.len(),
-                move |range, _, _| {
-                    range.map(|index| split_row(&pairs[index], &plain)).collect::<Vec<_>>()
-                },
-            )
-            .size_full()
-            .into_any_element()
         } else {
-            uniform_list(
-                SharedString::from(format!("review-diff-{}", shown.selected)),
-                rows.len(),
-                move |range, _, _| {
-                    range.map(|index| unified_row(&rows[index], None)).collect::<Vec<_>>()
-                },
+            let colours =
+                shown.colours.get(shown.selected).and_then(|c| c.clone()).unwrap_or_default();
+            let id = SharedString::from(format!(
+                "review-{}-{}",
+                if self.side_by_side { "split" } else { "diff" },
+                shown.selected
+            ));
+            render_diff_rows(
+                id,
+                rows,
+                shown.pairs.clone(),
+                colours,
+                shown.longest.clone(),
+                shown.scroll.clone(),
+                self.side_by_side,
             )
-            .size_full()
-            .into_any_element()
         };
         let mut title = file.path.clone();
         if let Some(old) = &file.old_path {
@@ -1117,5 +1171,119 @@ mod tests {
         assert_eq!(short_age("2026-01-02T01:04:05Z", now), "2h");
         assert_eq!(short_age("2025-12-26T03:04:05Z", now), "7d");
         assert_eq!(short_age("", now), "");
+    }
+
+    #[gpui_kit::test]
+    fn code_review_diff_colours_patches_and_scrolls_horizontally(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point};
+        use tempest_core::config::PathResolver;
+        use tempest_core::vcs::Tool;
+
+        cx.update(gpui_kit::init);
+        let resolver = PathResolver::default();
+        let tools = Tools {
+            git: Tool::new("git", Some("/nonexistent/git".into()), resolver.clone()),
+            jj: Tool::new("jj", Some("/nonexistent/jj".into()), resolver.clone()),
+            gh: Tool::new("gh", Some("/nonexistent/gh".into()), resolver),
+        };
+        let (view, cx) =
+            cx.add_window_view(|window, cx| CodeReviewView::new(tools, Vec::new(), window, cx));
+        cx.run_until_parked();
+
+        let long_pad = "z".repeat(260);
+        let patch = format!(
+            "diff --git a/src/a.rs b/src/a.rs\n\
+             --- a/src/a.rs\n\
+             +++ b/src/a.rs\n\
+             @@ -1,3 +1,3 @@\n\
+             \x20fn alpha() {{\n\
+             -    let old_name = \"{long_pad}\";\n\
+             +    let new_name = \"{long_pad}\";\n\
+             \x20}}\n\
+             diff --git a/src/b.rs b/src/b.rs\n\
+             --- a/src/b.rs\n\
+             +++ b/src/b.rs\n\
+             @@ -5,2 +5,2 @@\n\
+             -fn beta(x: i32) {{}}\n\
+             +fn beta(y: i32) {{}}\n"
+        );
+        let files = parse_unified_diff(&patch);
+        let first_colours =
+            colour_patch(&files[0].path, files[0].old_path.as_deref(), &files[0].rows);
+        let rows = files[0].rows.clone();
+        let pairs = Rc::new(tempest_core::diff::side_by_side(&rows));
+        let longest = Rc::new(longest_line(&rows));
+        let colours = vec![Some(Rc::new(first_colours)), None];
+
+        view.update(cx, |view, cx| {
+            view.selected = Some(("o".into(), "r".into(), 1));
+            view.detail = Some(Ok(Detail {
+                owner: "o".into(),
+                repo: "r".into(),
+                number: 1,
+                title: "Test PR".into(),
+                body: String::new(),
+                url: "https://github.com/o/r/pull/1".into(),
+                state: DetailState::Open,
+                author: "alice".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                head_ref_name: "feat".into(),
+                base_ref_name: "main".into(),
+                head_ref_oid: "abc".into(),
+                is_cross_repository: false,
+                additions: 2,
+                deletions: 2,
+                changed_files: 2,
+                mergeable: Mergeable::Mergeable,
+                review_decision: None,
+                reviewers: Vec::new(),
+                checks: Vec::new(),
+                labels: Vec::new(),
+                viewer_login: None,
+                local: None,
+            }));
+            view.page = Page::Changes;
+            view.diff = Some(Ok(ShownDiff {
+                files,
+                selected: 0,
+                rows: Rc::new(rows),
+                pairs,
+                longest,
+                colours,
+                scroll: DiffScroll::default(),
+            }));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // File 0 overflows horizontally and scrolls on horizontal wheel.
+        let body = cx.debug_bounds("diff-body").expect("code review diff body drawn");
+        assert!(cx.debug_bounds("diff-h-scrollbar").is_some());
+        cx.simulate_event(ScrollEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(-150.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        view.read_with(cx, |view, _| {
+            let shown = view.diff.as_ref().unwrap().as_ref().unwrap();
+            assert!(shown.scroll.offset() > 100.);
+            assert!(shown.colours[0].is_some());
+            assert!(shown.colours[1].is_none());
+        });
+
+        // Selecting file 1 resets horizontal scroll and colours its patch off the main thread.
+        view.update(cx, |view, cx| view.select_diff_file(1, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let shown = view.diff.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(shown.selected, 1);
+            assert_eq!(shown.scroll.offset(), 0.);
+            assert!(shown.colours[1].is_some(), "second file's patch should be coloured");
+        });
     }
 }

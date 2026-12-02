@@ -80,12 +80,22 @@ pub(super) struct ScriptParameterRow {
     pub name: Entity<InputState>,
 }
 
+/// The executable target of a script editor draft, compared by value to detect
+/// whether the draft changed after a Test Run was launched (including via
+/// programmatic updates such as Browse…).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LaunchedTarget {
+    pub from_file: bool,
+    pub target: String,
+}
+
 /// Live status of a custom script's Test Run in the Run pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TestRunState {
-    Starting { worktree: String, tab_id: String },
-    Running { worktree: String, tab_id: String },
-    Finished { exit_code: Option<u32> },
+    Starting { worktree: String, tab_id: String, launched: LaunchedTarget },
+    Running { worktree: String, tab_id: String, launched: LaunchedTarget, stop_requested: bool },
+    Stopped,
+    Finished { exit_code: u32 },
     Failed(String),
 }
 
@@ -206,12 +216,13 @@ pub(super) enum Dialog {
 
 pub(super) struct DialogState {
     pub id: u64,
+    pub focus: FocusHandle,
     pub dialog: Dialog,
     pub error: Option<String>,
     pub busy: bool,
-    /// A script's file to open in the editor once the repository's
-    /// settings are saved.
-    pub then_edit: Option<String>,
+    /// ID of a custom script whose file should be opened in the editor once
+    /// the repository's settings are validated and saved.
+    pub then_edit_script_id: Option<String>,
 }
 
 /// The menu shown by right-clicking a worktree.
@@ -261,20 +272,22 @@ impl AppView {
                 Some(title.clone())
             }
         };
+        let focus = cx.focus_handle();
         match input {
             Some(input) => {
                 self.submit_on_enter(&input, window, cx);
                 input.update(cx, |input, cx| input.focus(window, cx));
             }
-            None => self.focus.focus(window, cx),
+            None => focus.focus(window, cx),
         }
         self.context_menu = None;
         self.dialog = Some(DialogState {
             id: NEXT_DIALOG_ID.fetch_add(1, Ordering::Relaxed),
+            focus,
             dialog,
             error: None,
             busy: false,
-            then_edit: None,
+            then_edit_script_id: None,
         });
         cx.notify();
     }
@@ -311,14 +324,39 @@ impl AppView {
         let modifiers = event.keystroke.modifiers;
         let plain = !modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift;
         match event.keystroke.key.as_str() {
+            "tab" if !modifiers.platform && !modifiers.control && !modifiers.alt => {
+                // Keep Tab / Shift-Tab traversal trapped inside the open modal dialog.
+                if let Some(dialog_focus) = self.dialog.as_ref().map(|state| state.focus.clone()) {
+                    for _ in 0..64 {
+                        if modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        if dialog_focus.contains_focused(window, cx) {
+                            return true;
+                        }
+                    }
+                    dialog_focus.focus(window, cx);
+                    return true;
+                }
+                false
+            }
             "escape" => {
                 if let Some(DialogState {
-                    dialog: Dialog::RepoSettings { script_editor, .. }, ..
+                    focus,
+                    busy,
+                    dialog: Dialog::RepoSettings { script_editor, .. },
+                    ..
                 }) = &mut self.dialog
                     && script_editor.is_some()
                 {
+                    if *busy {
+                        return true;
+                    }
+                    let focus = focus.clone();
                     *script_editor = None;
-                    self.focus.focus(window, cx);
+                    focus.focus(window, cx);
                     cx.notify();
                     return true;
                 }
@@ -333,11 +371,12 @@ impl AppView {
                 if matches!(
                     &self.dialog,
                     Some(DialogState {
+                        busy: false,
                         dialog: Dialog::RepoSettings { script_editor: Some(_), .. },
                         ..
                     })
                 ) {
-                    self.commit_custom_script(cx);
+                    self.commit_custom_script(window, cx);
                     return true;
                 }
                 false
@@ -347,15 +386,27 @@ impl AppView {
                 if self.dialog_textarea_focused(window, cx) {
                     return false;
                 }
-                if matches!(
-                    &self.dialog,
-                    Some(DialogState {
-                        dialog: Dialog::RepoSettings { script_editor: Some(_), .. },
-                        ..
-                    })
-                ) {
-                    self.commit_custom_script(cx);
-                    return true;
+                if let Some(DialogState {
+                    focus,
+                    dialog: Dialog::RepoSettings { script_editor, .. },
+                    ..
+                }) = &self.dialog
+                {
+                    // Inside Repository Settings, only commit or submit on Return
+                    // when a single-line script field (or the dialog container
+                    // itself) is focused — never override a focused button or checkbox.
+                    if let Some(editor) = script_editor {
+                        if script_editor_input_focused(editor, window, cx) {
+                            self.commit_custom_script(window, cx);
+                            return true;
+                        }
+                        return false;
+                    }
+                    if focus.is_focused(window) {
+                        self.submit_dialog(window, cx);
+                        return true;
+                    }
+                    return false;
                 }
                 self.submit_dialog(window, cx);
                 true
@@ -657,8 +708,10 @@ impl AppView {
                 .detach();
             }
             Dialog::RepoSettings { repo, draft, prepare, archive, script_editor, .. } => {
-                // Asked for by a script's Open File; not kept if this fails.
-                let then_edit = state.then_edit.take();
+                // Asked for by a script's Open File; resolved from the committed
+                // settings snapshot after any open in-place edit is applied.
+                let then_edit_script_id = state.then_edit_script_id.take();
+                let dialog_id = state.id;
                 let mut settings = (**draft).clone();
                 settings.prepare_script = prepare.read(cx).value().to_string();
                 settings.archive_script = archive.read(cx).value().to_string();
@@ -686,6 +739,15 @@ impl AppView {
                         return self.fail_dialog(&error, cx);
                     }
                 }
+                let then_edit_path = then_edit_script_id.and_then(|script_id| {
+                    settings
+                        .custom_scripts
+                        .as_ref()?
+                        .iter()
+                        .find(|script| script.id == script_id)?
+                        .script_path
+                        .clone()
+                });
                 let repo_path = repo.path.clone();
                 state.busy = true;
                 state.error = None;
@@ -702,12 +764,21 @@ impl AppView {
                             this.repo_settings.insert(path.clone(), kept);
                             // The toolbar's menu of scripts follows.
                             this.refresh_scripts(cx);
-                            this.close_dialog(window, cx);
-                            if let Some(script_path) = then_edit {
-                                this.edit_script_file(&path, script_path, window, cx);
+                            if this.dialog.as_ref().is_some_and(|state| state.id == dialog_id) {
+                                this.close_dialog(window, cx);
+                                if let Some(script_path) = then_edit_path {
+                                    this.edit_script_file(&path, script_path, window, cx);
+                                }
                             }
                         }
-                        Err(error) => this.fail_dialog(error.to_string(), cx),
+                        Err(error) => {
+                            if this.dialog.as_ref().is_some_and(|state| state.id == dialog_id) {
+                                this.fail_dialog(error.to_string(), cx);
+                            } else {
+                                this.notice = Some(error.to_string());
+                                cx.notify();
+                            }
+                        }
                     });
                 })
                 .detach();
@@ -1299,14 +1370,16 @@ impl AppView {
                         .overflow_hidden()
                         .child(Textarea::new(input).appearance(false).h(px(height)))
                 };
+                let busy = state.busy;
                 let toggle = |id: &'static str,
                               text: &'static str,
                               on: bool,
                               cx: &mut Context<Self>,
                               change: fn(&mut RepoSettings, bool)| {
-                    Checkbox::new(id).small().checked(on).label(text).on_click(cx.listener(
-                        move |this, checked: &bool, _, cx| {
+                    Checkbox::new(id).small().checked(on).disabled(busy).label(text).on_click(
+                        cx.listener(move |this, checked: &bool, _, cx| {
                             if let Some(DialogState {
+                                busy: false,
                                 dialog: Dialog::RepoSettings { draft, .. },
                                 ..
                             }) = &mut this.dialog
@@ -1314,8 +1387,8 @@ impl AppView {
                                 change(draft, *checked);
                                 cx.notify();
                             }
-                        },
-                    ))
+                        }),
+                    )
                 };
                 let shown = |hidden: Option<bool>| hidden != Some(true);
                 let editing_id = script_editor.as_ref().and_then(|e| e.editing_id.clone());
@@ -1438,7 +1511,9 @@ impl AppView {
                                                 )
                                                 .children(param_summary.map(|summary| {
                                                     div()
-                                                        .flex_none()
+                                                        .min_w_0()
+                                                        .max_w(px(180.))
+                                                        .truncate()
                                                         .text_color(theme::blue())
                                                         .child(summary)
                                                 })),
@@ -1459,13 +1534,15 @@ impl AppView {
                                             })
                                             .ghost()
                                             .xsmall()
+                                            .disabled(busy)
                                             .label("Edit")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.open_edit_custom_script(index, window, cx);
                                             })),
                                         )
                                         // A script kept in a file can also be opened directly in an editor tab.
-                                        .children(script.script_path.clone().map(|script_path| {
+                                        .children(script.script_path.as_ref().map(|_| {
+                                            let script_id = script.id.clone();
                                             Button::new(SharedString::from(format!(
                                                 "repo-script-open-file-{index}"
                                             )))
@@ -1474,13 +1551,15 @@ impl AppView {
                                             })
                                             .ghost()
                                             .xsmall()
+                                            .disabled(busy)
                                             .icon(IconName::FileCode)
                                             .tooltip("Save, and open the file in the editor")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if let Some(state) =
                                                     this.dialog.as_mut().filter(|state| !state.busy)
                                                 {
-                                                    state.then_edit = Some(script_path.clone());
+                                                    state.then_edit_script_id =
+                                                        Some(script_id.clone());
                                                 }
                                                 this.submit_dialog(window, cx);
                                             }))
@@ -1494,10 +1573,11 @@ impl AppView {
                                             })
                                             .ghost()
                                             .xsmall()
+                                            .disabled(busy)
                                             .icon(IconName::Trash)
                                             .tooltip(delete_tip)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.remove_custom_script(index, cx);
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.remove_custom_script(index, window, cx);
                                             })),
                                         ),
                                 ),
@@ -1520,7 +1600,7 @@ impl AppView {
                         editor.test_run,
                         Some(TestRunState::Starting { .. } | TestRunState::Running { .. })
                     );
-                    let can_test = has_script && !is_running;
+                    let can_test = has_script && !is_running && !busy;
                     let mode_button =
                         |id: &'static str,
                          text: &'static str,
@@ -1529,6 +1609,7 @@ impl AppView {
                             let button = Button::new(id)
                                 .debug_selector(move || id.to_owned())
                                 .xsmall()
+                                .disabled(busy)
                                 .label(text)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_custom_script_mode(file, cx);
@@ -1546,6 +1627,7 @@ impl AppView {
                                     .debug_selector(|| "repo-script-browse".to_owned())
                                     .outline()
                                     .small()
+                                    .disabled(busy)
                                     .label("Browse…")
                                     .on_click(cx.listener({
                                         let script_file = editor.file.clone();
@@ -1578,6 +1660,7 @@ impl AppView {
                                     .debug_selector(|| "repo-script-param-add".to_owned())
                                     .ghost()
                                     .xsmall()
+                                    .disabled(busy)
                                     .icon(IconName::Plus)
                                     .label("Add")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1609,6 +1692,7 @@ impl AppView {
                                     })
                                     .ghost()
                                     .xsmall()
+                                    .disabled(busy)
                                     .icon(IconName::X)
                                     .tooltip("Remove parameter")
                                     .on_click(cx.listener(
@@ -1621,22 +1705,27 @@ impl AppView {
                     }
 
                     let test_status: Option<AnyElement> = match &editor.test_run {
-                        Some(TestRunState::Running { worktree, tab_id }) => {
-                            let (worktree, tab_id) = (worktree.clone(), tab_id.clone());
-                            Some(
-                                Button::new("repo-script-test-stop")
-                                    .debug_selector(|| "repo-script-test-stop".to_owned())
-                                    .outline()
-                                    .small()
-                                    .icon(Icon::new(IconName::Square).text_color(theme::red()))
-                                    .label("Stop")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.stop_run_tab(&worktree, &tab_id, cx);
-                                    }))
-                                    .into_any_element(),
-                            )
-                        }
-                        Some(TestRunState::Finished { exit_code: Some(0) }) => Some(
+                        Some(TestRunState::Starting { .. } | TestRunState::Running { .. }) => Some(
+                            Button::new("repo-script-test-stop")
+                                .debug_selector(|| "repo-script-test-stop".to_owned())
+                                .outline()
+                                .small()
+                                .icon(Icon::new(IconName::Square).text_color(theme::red()))
+                                .label("Stop")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_test_run(cx);
+                                }))
+                                .into_any_element(),
+                        ),
+                        Some(TestRunState::Stopped) => Some(
+                            div()
+                                .debug_selector(|| "repo-script-test-status".to_owned())
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .child("Stopped")
+                                .into_any_element(),
+                        ),
+                        Some(TestRunState::Finished { exit_code: 0 }) => Some(
                             div()
                                 .debug_selector(|| "repo-script-test-status".to_owned())
                                 .text_size(px(11.))
@@ -1645,36 +1734,30 @@ impl AppView {
                                 .child("Success")
                                 .into_any_element(),
                         ),
-                        Some(TestRunState::Finished { exit_code: Some(code) }) => Some(
+                        Some(TestRunState::Finished { exit_code }) => Some(
                             div()
                                 .debug_selector(|| "repo-script-test-status".to_owned())
                                 .text_size(px(11.))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(theme::red())
-                                .child(format!("Failed (exit {code})"))
-                                .into_any_element(),
-                        ),
-                        Some(TestRunState::Finished { exit_code: None }) => Some(
-                            div()
-                                .debug_selector(|| "repo-script-test-status".to_owned())
-                                .text_size(px(11.))
-                                .text_color(theme::overlay())
-                                .child("Stopped")
+                                .child(format!("Failed (exit {exit_code})"))
                                 .into_any_element(),
                         ),
                         Some(TestRunState::Failed(message)) => Some(
                             div()
                                 .debug_selector(|| "repo-script-test-status".to_owned())
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(11.))
                                 .text_color(theme::red())
                                 .child(message.clone())
                                 .into_any_element(),
                         ),
-                        Some(TestRunState::Starting { .. }) | None => None,
+                        None => None,
                     };
 
                     let save_label =
-                        if editor.editing_id.is_some() { "Save Changes" } else { "Add Script" };
+                        if editor.editing_id.is_some() { "Update Script" } else { "Add Script" };
                     let editor_card = div()
                         .debug_selector(|| "repo-script-editor".to_owned())
                         .p_3()
@@ -1745,15 +1828,19 @@ impl AppView {
                                         .debug_selector(|| "repo-script-cancel".to_owned())
                                         .ghost()
                                         .small()
+                                        .disabled(busy)
                                         .label("Cancel")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             if let Some(DialogState {
+                                                focus,
+                                                busy: false,
                                                 dialog: Dialog::RepoSettings { script_editor, .. },
                                                 ..
                                             }) = &mut this.dialog
                                             {
+                                                let focus = focus.clone();
                                                 *script_editor = None;
-                                                this.focus.focus(window, cx);
+                                                focus.focus(window, cx);
                                                 cx.notify();
                                             }
                                         })),
@@ -1763,9 +1850,10 @@ impl AppView {
                                         .debug_selector(|| "repo-script-save".to_owned())
                                         .primary()
                                         .small()
+                                        .disabled(busy)
                                         .label(save_label)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.commit_custom_script(cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.commit_custom_script(window, cx);
                                         })),
                                 ),
                         );
@@ -1777,6 +1865,7 @@ impl AppView {
                                 .debug_selector(|| "repo-script-add-new".to_owned())
                                 .outline()
                                 .small()
+                                .disabled(busy)
                                 .icon(IconName::Plus)
                                 .label("Add Script")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1798,6 +1887,8 @@ impl AppView {
                     .into_any_element();
                 let scrollable = div()
                     .id("repo-settings-body")
+                    .flex_1()
+                    .min_h_0()
                     .max_h(px(500.))
                     .overflow_y_scroll()
                     .track_scroll(scroll)
@@ -2087,7 +2178,9 @@ impl AppView {
 
         let is_repo_settings = matches!(state.dialog, Dialog::RepoSettings { .. });
         let card = div()
+            .track_focus(&state.focus)
             .w(if is_repo_settings { px(560.) } else { px(440.) })
+            .when(is_repo_settings, |card| card.max_h_full())
             .p_4()
             .flex()
             .flex_col()
@@ -2099,15 +2192,16 @@ impl AppView {
             .shadow_xl()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                div().text_size(px(14.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).child(title),
+                div()
+                    .flex_none()
+                    .text_size(px(14.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(title),
             )
             .child(body)
-            .children(
-                state
-                    .error
-                    .clone()
-                    .map(|error| div().text_size(px(12.)).text_color(theme::red()).child(error)),
-            )
+            .children(state.error.clone().map(|error| {
+                div().flex_none().text_size(px(12.)).text_color(theme::red()).child(error)
+            }))
             .child({
                 let pending = matches!(
                     state.dialog,
@@ -2121,6 +2215,7 @@ impl AppView {
                     confirm
                 };
                 div()
+                    .flex_none()
                     .flex()
                     .justify_end()
                     .gap_2()
@@ -2142,10 +2237,12 @@ impl AppView {
             div()
                 .absolute()
                 .inset_0()
+                .h_full()
                 .flex()
                 .items_start()
                 .justify_center()
-                .pt(if is_repo_settings { px(40.) } else { px(120.) })
+                .when(is_repo_settings, |backdrop| backdrop.py_6())
+                .when(!is_repo_settings, |backdrop| backdrop.pt(px(120.)))
                 .bg(gpui_kit::black().opacity(0.4))
                 .occlude()
                 .on_mouse_down(
@@ -2293,7 +2390,7 @@ impl AppView {
     fn subscribe_script_input(
         &mut self,
         input: &Entity<InputState>,
-        reset_test_run: bool,
+        affects_test_run: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2305,10 +2402,14 @@ impl AppView {
                 }) = &mut this.dialog
                 {
                     editor.error = None;
-                    if reset_test_run
+                    if affects_test_run
                         && matches!(
                             editor.test_run,
-                            Some(TestRunState::Finished { .. } | TestRunState::Failed(_))
+                            Some(
+                                TestRunState::Stopped
+                                    | TestRunState::Finished { .. }
+                                    | TestRunState::Failed(_)
+                            )
                         )
                     {
                         editor.test_run = None;
@@ -2336,7 +2437,11 @@ impl AppView {
                     editor.error = None;
                     if matches!(
                         editor.test_run,
-                        Some(TestRunState::Finished { .. } | TestRunState::Failed(_))
+                        Some(
+                            TestRunState::Stopped
+                                | TestRunState::Finished { .. }
+                                | TestRunState::Failed(_)
+                        )
                     ) {
                         editor.test_run = None;
                     }
@@ -2435,13 +2540,39 @@ impl AppView {
         })
     }
 
+    /// The worktree to run or resolve relative script files in for a repository:
+    /// the selected worktree if it belongs to `repo_path`, else the repository's
+    /// first registered worktree.
+    fn repo_worktree(&self, repo_path: &str) -> Option<String> {
+        self.selected
+            .as_ref()
+            .filter(|selected| {
+                self.worktrees
+                    .values()
+                    .flatten()
+                    .any(|worktree| &worktree.path == *selected && worktree.repo_path == repo_path)
+            })
+            .cloned()
+            .or_else(|| {
+                self.worktrees
+                    .values()
+                    .flatten()
+                    .find(|worktree| worktree.repo_path == repo_path)
+                    .map(|worktree| worktree.path.clone())
+            })
+    }
+
     /// Open the in-place form to add a new custom script.
     pub(super) fn open_new_custom_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(&self.dialog, Some(DialogState { dialog: Dialog::RepoSettings { .. }, .. })) {
+        if !matches!(
+            &self.dialog,
+            Some(DialogState { busy: false, dialog: Dialog::RepoSettings { .. }, .. })
+        ) {
             return;
         }
         let editor = self.new_script_editor(None, window, cx);
         if let Some(DialogState {
+            busy: false,
             dialog: Dialog::RepoSettings { script_editor, scroll, .. },
             error,
             ..
@@ -2462,9 +2593,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let existing = match &self.dialog {
-            Some(DialogState { dialog: Dialog::RepoSettings { draft, .. }, .. }) => {
-                draft.custom_scripts.as_ref().and_then(|scripts| scripts.get(index)).cloned()
-            }
+            Some(DialogState {
+                busy: false, dialog: Dialog::RepoSettings { draft, .. }, ..
+            }) => draft.custom_scripts.as_ref().and_then(|scripts| scripts.get(index)).cloned(),
             _ => None,
         };
         let Some(script) = existing else {
@@ -2472,6 +2603,7 @@ impl AppView {
         };
         let editor = self.new_script_editor(Some(script), window, cx);
         if let Some(DialogState {
+            busy: false,
             dialog: Dialog::RepoSettings { script_editor, scroll, .. },
             error,
             ..
@@ -2486,9 +2618,17 @@ impl AppView {
 
     /// Remove a custom script from the repository settings draft; if it is
     /// currently open in the in-place editor, close the editor too.
-    pub(super) fn remove_custom_script(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn remove_custom_script(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(DialogState {
-            dialog: Dialog::RepoSettings { draft, script_editor, .. }, ..
+            focus,
+            busy: false,
+            dialog: Dialog::RepoSettings { draft, script_editor, .. },
+            ..
         }) = &mut self.dialog
             && let Some(scripts) = &mut draft.custom_scripts
             && index < scripts.len()
@@ -2497,7 +2637,9 @@ impl AppView {
             if script_editor.as_ref().and_then(|editor| editor.editing_id.as_deref())
                 == Some(removed.id.as_str())
             {
+                let focus = focus.clone();
                 *script_editor = None;
+                focus.focus(window, cx);
             }
             cx.notify();
         }
@@ -2506,6 +2648,7 @@ impl AppView {
     /// Switch the in-place script editor between inline command and script file.
     pub(super) fn set_custom_script_mode(&mut self, from_file: bool, cx: &mut Context<Self>) {
         if let Some(DialogState {
+            busy: false,
             dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
             ..
         }) = &mut self.dialog
@@ -2531,7 +2674,11 @@ impl AppView {
     ) {
         if !matches!(
             &self.dialog,
-            Some(DialogState { dialog: Dialog::RepoSettings { script_editor: Some(_), .. }, .. })
+            Some(DialogState {
+                busy: false,
+                dialog: Dialog::RepoSettings { script_editor: Some(_), .. },
+                ..
+            })
         ) {
             return;
         }
@@ -2541,6 +2688,7 @@ impl AppView {
         self.subscribe_script_input(&name, false, window, cx);
         display_name.update(cx, |input, cx| input.focus(window, cx));
         if let Some(DialogState {
+            busy: false,
             dialog: Dialog::RepoSettings { script_editor: Some(editor), scroll, .. },
             ..
         }) = &mut self.dialog
@@ -2555,6 +2703,7 @@ impl AppView {
     /// Remove a parameter row from the in-place script editor.
     pub(super) fn remove_custom_script_parameter(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(DialogState {
+            busy: false,
             dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
             ..
         }) = &mut self.dialog
@@ -2566,10 +2715,15 @@ impl AppView {
         }
     }
 
-    /// Validate and save the in-place script editor into the dialog's draft.
-    pub(super) fn commit_custom_script(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Validate and stage the in-place script editor into the dialog's draft.
+    pub(super) fn commit_custom_script(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let extracted = match &self.dialog {
             Some(DialogState {
+                busy: false,
                 dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
                 ..
             }) => Some((editor.editing_id.clone(), read_script_editor(editor, cx))),
@@ -2586,30 +2740,35 @@ impl AppView {
             file_path: &file_path,
             parameters: &parameters,
         };
-        let result =
-            if let Some(DialogState { dialog: Dialog::RepoSettings { draft, .. }, .. }) =
-                &mut self.dialog
-            {
-                upsert_custom_script(
-                    &mut draft.custom_scripts,
-                    editing_id.as_deref(),
-                    &script_draft,
-                    uuid::Uuid::new_v4().to_string(),
-                    &tempest_core::config::home_dir(),
-                )
-            } else {
-                return false;
-            };
+        let result = if let Some(DialogState {
+            busy: false,
+            dialog: Dialog::RepoSettings { draft, .. },
+            ..
+        }) = &mut self.dialog
+        {
+            upsert_custom_script(
+                &mut draft.custom_scripts,
+                editing_id.as_deref(),
+                &script_draft,
+                uuid::Uuid::new_v4().to_string(),
+                &tempest_core::config::home_dir(),
+            )
+        } else {
+            return false;
+        };
         match result {
             Ok(()) => {
                 if let Some(DialogState {
+                    focus,
                     dialog: Dialog::RepoSettings { script_editor, .. },
                     error,
                     ..
                 }) = &mut self.dialog
                 {
+                    let focus = focus.clone();
                     *script_editor = None;
                     *error = None;
+                    focus.focus(window, cx);
                 }
                 cx.notify();
                 true
@@ -2633,6 +2792,7 @@ impl AppView {
     pub(super) fn test_run_custom_script(&mut self, cx: &mut Context<Self>) {
         let extracted = match &self.dialog {
             Some(DialogState {
+                busy: false,
                 dialog: Dialog::RepoSettings { repo, script_editor: Some(editor), .. },
                 ..
             }) => {
@@ -2642,11 +2802,16 @@ impl AppView {
                 ) {
                     return;
                 }
-                Some((repo.path.clone(), read_script_editor(editor, cx)))
+                Some((
+                    repo.path.clone(),
+                    current_launched_target(editor, cx),
+                    read_script_editor(editor, cx),
+                ))
             }
             _ => None,
         };
-        let Some((repo_path, (name, from_file, command, file_path, _))) = extracted else {
+        let Some((repo_path, launched, (name, from_file, command, file_path, _))) = extracted
+        else {
             return;
         };
         let draft = CustomScriptDraft {
@@ -2659,41 +2824,22 @@ impl AppView {
         if !draft_has_script(&draft) {
             return;
         }
-        // Prefer the active worktree if it belongs to this repository; otherwise
-        // use the repository's first worktree and show it so its Run pane is visible.
-        let active_matches = self.selected.as_ref().filter(|selected| {
-            self.worktrees
-                .values()
-                .flatten()
-                .any(|worktree| &worktree.path == *selected && worktree.repo_path == repo_path)
-        });
-        let worktree_path = match active_matches.cloned() {
-            Some(path) => path,
-            None => {
-                let Some(path) = self
-                    .worktrees
-                    .values()
-                    .flatten()
-                    .find(|worktree| worktree.repo_path == repo_path)
-                    .map(|worktree| worktree.path.clone())
-                else {
-                    if let Some(DialogState {
-                        dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
-                        ..
-                    }) = &mut self.dialog
-                    {
-                        editor.test_run = Some(TestRunState::Failed(
-                            "No worktree available to run in".to_owned(),
-                        ));
-                    }
-                    cx.notify();
-                    return;
-                };
-                self.ensure_worktree_tree(&path, cx);
-                self.selected = Some(path.clone());
-                path
+        let Some(worktree_path) = self.repo_worktree(&repo_path) else {
+            if let Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) = &mut self.dialog
+            {
+                editor.test_run =
+                    Some(TestRunState::Failed("No worktree available to run in".to_owned()));
             }
+            cx.notify();
+            return;
         };
+        if self.selected.as_deref() != Some(worktree_path.as_str()) {
+            self.ensure_worktree_tree(&worktree_path, cx);
+            self.selected = Some(worktree_path.clone());
+        }
 
         let label = {
             let trimmed = name.trim();
@@ -2716,7 +2862,7 @@ impl AppView {
                 }) = &mut self.dialog
                 {
                     editor.test_run =
-                        Some(TestRunState::Starting { worktree: worktree_path, tab_id });
+                        Some(TestRunState::Starting { worktree: worktree_path, tab_id, launched });
                 }
             }
             None => {
@@ -2733,51 +2879,140 @@ impl AppView {
         cx.notify();
     }
 
+    /// Stop or cancel the active Test Run from inside the script editor.
+    pub(super) fn stop_test_run(&mut self, cx: &mut Context<Self>) {
+        let current = match &self.dialog {
+            Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) => Some(current_launched_target(editor, cx)),
+            _ => None,
+        };
+        let action = match &mut self.dialog {
+            Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) => match &mut editor.test_run {
+                Some(TestRunState::Starting { tab_id, launched, .. }) => {
+                    let id = tab_id.clone();
+                    let stale = current.as_ref() != Some(launched);
+                    editor.test_run = if stale { None } else { Some(TestRunState::Stopped) };
+                    Some((None, id))
+                }
+                Some(TestRunState::Running { worktree, tab_id, stop_requested, .. }) => {
+                    *stop_requested = true;
+                    Some((Some(worktree.clone()), tab_id.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match action {
+            Some((None, tab_id)) => {
+                self.cancel_pending_run(&tab_id);
+                cx.notify();
+            }
+            Some((Some(worktree), tab_id)) => {
+                self.stop_run_tab(&worktree, &tab_id, cx);
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
     pub(super) fn on_test_run_started(&mut self, worktree: &str, tab_id: &str) {
         if let Some(DialogState {
             dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
             ..
         }) = &mut self.dialog
-            && matches!(&editor.test_run, Some(TestRunState::Starting { tab_id: id, .. }) if id == tab_id)
+            && let Some(TestRunState::Starting { tab_id: id, launched, .. }) = &editor.test_run
+            && id == tab_id
         {
             editor.test_run = Some(TestRunState::Running {
                 worktree: worktree.to_owned(),
                 tab_id: tab_id.to_owned(),
+                launched: launched.clone(),
+                stop_requested: false,
             });
         }
     }
 
-    pub(super) fn on_test_run_exited(&mut self, tab_id: &str, exit_code: Option<u32>) {
+    pub(super) fn on_test_run_exited(
+        &mut self,
+        tab_id: &str,
+        exit_code: Option<u32>,
+        cx: &Context<Self>,
+    ) {
+        let current = match &self.dialog {
+            Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) => Some(current_launched_target(editor, cx)),
+            _ => None,
+        };
         if let Some(DialogState {
             dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
             ..
         }) = &mut self.dialog
-            && matches!(
-                &editor.test_run,
-                Some(
-                    TestRunState::Starting { tab_id: id, .. }
-                        | TestRunState::Running { tab_id: id, .. }
-                ) if id == tab_id
-            )
         {
-            editor.test_run = Some(TestRunState::Finished { exit_code });
+            let next = match &editor.test_run {
+                Some(TestRunState::Starting { tab_id: id, launched, .. }) if id == tab_id => {
+                    if current.as_ref() != Some(launched) {
+                        None
+                    } else {
+                        match exit_code {
+                            Some(code) => Some(TestRunState::Finished { exit_code: code }),
+                            None => Some(TestRunState::Failed("Failed to start".to_owned())),
+                        }
+                    }
+                }
+                Some(TestRunState::Running { tab_id: id, launched, stop_requested, .. })
+                    if id == tab_id =>
+                {
+                    if current.as_ref() != Some(launched) {
+                        None
+                    } else if *stop_requested {
+                        Some(TestRunState::Stopped)
+                    } else {
+                        match exit_code {
+                            Some(code) => Some(TestRunState::Finished { exit_code: code }),
+                            None => Some(TestRunState::Failed("Failed to start".to_owned())),
+                        }
+                    }
+                }
+                _ => return,
+            };
+            editor.test_run = next;
         }
     }
 
-    pub(super) fn on_test_run_failed(&mut self, tab_id: &str, message: &str) {
+    pub(super) fn on_test_run_failed(&mut self, tab_id: &str, message: &str, cx: &Context<Self>) {
+        let current = match &self.dialog {
+            Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) => Some(current_launched_target(editor, cx)),
+            _ => None,
+        };
         if let Some(DialogState {
             dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
             ..
         }) = &mut self.dialog
-            && matches!(
-                &editor.test_run,
-                Some(
-                    TestRunState::Starting { tab_id: id, .. }
-                        | TestRunState::Running { tab_id: id, .. }
-                ) if id == tab_id
-            )
         {
-            editor.test_run = Some(TestRunState::Failed(message.to_owned()));
+            let next = match &editor.test_run {
+                Some(
+                    TestRunState::Starting { tab_id: id, launched, .. }
+                    | TestRunState::Running { tab_id: id, launched, .. },
+                ) if id == tab_id => {
+                    if current.as_ref() != Some(launched) {
+                        None
+                    } else {
+                        Some(TestRunState::Failed(message.to_owned()))
+                    }
+                }
+                _ => return,
+            };
+            editor.test_run = next;
         }
     }
 
@@ -2823,7 +3058,7 @@ impl AppView {
             multiple: false,
             prompt: Some("Choose".into()),
         });
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = chosen.await else {
                 return;
             };
@@ -2832,6 +3067,26 @@ impl AppView {
             };
             let _ = input.update_in(cx, |input, window, cx| {
                 input.set_value(path.to_string_lossy().into_owned(), window, cx);
+            });
+            let _ = this.update(cx, |this, cx| {
+                if let Some(DialogState {
+                    dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                    ..
+                }) = &mut this.dialog
+                {
+                    editor.error = None;
+                    if matches!(
+                        editor.test_run,
+                        Some(
+                            TestRunState::Stopped
+                                | TestRunState::Finished { .. }
+                                | TestRunState::Failed(_)
+                        )
+                    ) {
+                        editor.test_run = None;
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -2848,23 +3103,19 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The worktree in front, if it is one of this repository's.
-        let worktree =
-            self.selected
-                .as_ref()
-                .filter(|selected| {
-                    self.worktrees.values().flatten().any(|worktree| {
-                        &worktree.path == *selected && worktree.repo_path == repo_path
-                    })
-                })
-                .cloned()
-                .unwrap_or_else(|| repo_path.to_owned());
-        // The file Run runs: both ask `script_file` where it is.
-        let file = tempest_core::scripts::script_file(
-            &script_path,
-            &worktree,
-            &tempest_core::config::home_dir(),
-        );
+        let home = tempest_core::config::home_dir();
+        let kept = kept_script_path(&script_path, &home);
+        let worktree = self.repo_worktree(repo_path);
+        let (file, target_worktree) = if std::path::Path::new(&kept).is_absolute() {
+            (std::path::PathBuf::from(&kept), worktree)
+        } else {
+            let Some(worktree) = worktree else {
+                self.notice = Some("No worktree available for this repository".to_owned());
+                cx.notify();
+                return;
+            };
+            (tempest_core::scripts::script_file(&script_path, &worktree, &home), Some(worktree))
+        };
         cx.spawn_in(window, async move |this, cx| {
             let made = {
                 let file = file.clone();
@@ -2873,7 +3124,15 @@ impl AppView {
                     .await
             };
             let _ = this.update_in(cx, |this, window, cx| match made {
-                Ok(()) => this.open_file(&file.to_string_lossy(), None, None, window, cx),
+                Ok(()) => {
+                    if let Some(worktree) = target_worktree
+                        && this.selected.as_deref() != Some(worktree.as_str())
+                        && this.worktrees.values().flatten().any(|w| w.path == worktree)
+                    {
+                        this.select_worktree(&worktree, window, cx);
+                    }
+                    this.open_file(&file.to_string_lossy(), None, None, window, cx);
+                }
                 Err(error) => {
                     this.notice = Some(format!("Could not make {}: {error}", file.display()));
                     cx.notify();
@@ -3144,6 +3403,30 @@ fn declared_scripts(
         );
     }
     Some(row.into_any_element())
+}
+
+/// Whether one of the in-place script editor's single-line text fields is focused.
+fn script_editor_input_focused(
+    editor: &ScriptEditorState,
+    window: &Window,
+    cx: &Context<AppView>,
+) -> bool {
+    editor.name.read(cx).focus_handle(cx).is_focused(window)
+        || editor.file.read(cx).focus_handle(cx).is_focused(window)
+        || editor.parameters.iter().any(|row| {
+            row.display_name.read(cx).focus_handle(cx).is_focused(window)
+                || row.name.read(cx).focus_handle(cx).is_focused(window)
+        })
+}
+
+/// The executable target of the script editor as it currently stands.
+fn current_launched_target(editor: &ScriptEditorState, cx: &Context<AppView>) -> LaunchedTarget {
+    let target = if editor.from_file {
+        kept_script_path(&editor.file.read(cx).value(), &tempest_core::config::home_dir())
+    } else {
+        editor.command.read(cx).value().to_string()
+    };
+    LaunchedTarget { from_file: editor.from_file, target }
 }
 
 /// Read the current text values of the in-place custom script editor.
@@ -3829,7 +4112,7 @@ mod tests {
         });
 
         // Saving with an invalid parameter shows an error and keeps the editor open.
-        view.update_in(cx, |app, _, cx| assert!(!app.commit_custom_script(cx)));
+        view.update_in(cx, |app, window, cx| assert!(!app.commit_custom_script(window, cx)));
         view.read_with(cx, |app, _| {
             let Some(DialogState {
                 dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
@@ -3886,7 +4169,7 @@ mod tests {
         // Deleting a script currently open in the editor closes the editor too.
         view.update_in(cx, |app, window, cx| {
             app.open_edit_custom_script(1, window, cx);
-            app.remove_custom_script(1, cx);
+            app.remove_custom_script(1, window, cx);
         });
         view.read_with(cx, |app, _| {
             let Some(DialogState {
@@ -3954,10 +4237,7 @@ mod tests {
             view.read_with(cx, |app, cx| {
                 app.run_pane_visible(&worktree)
                     && app.run_pane_output(&worktree, cx).contains("draft test default")
-                    && matches!(
-                        test_run_state(app),
-                        Some(TestRunState::Finished { exit_code: Some(0) })
-                    )
+                    && matches!(test_run_state(app), Some(TestRunState::Finished { exit_code: 0 }))
             })
         });
 
@@ -3974,11 +4254,11 @@ mod tests {
         });
         eventually(cx, "failing test run reports exit code 7", |cx| {
             view.read_with(cx, |app, _| {
-                matches!(test_run_state(app), Some(TestRunState::Finished { exit_code: Some(7) }))
+                matches!(test_run_state(app), Some(TestRunState::Finished { exit_code: 7 }))
             })
         });
 
-        // A long-running test script can be stopped right from the editor.
+        // A long-running test script stopped via Stop reports Stopped (not Failed exit 1).
         view.update_in(cx, |app, window, cx| {
             if let Some(DialogState {
                 dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
@@ -3997,17 +4277,45 @@ mod tests {
                     && matches!(test_run_state(app), Some(TestRunState::Running { .. }))
             })
         });
-        let (stop_wt, stop_tab) = view.read_with(cx, |app, _| {
-            let Some(TestRunState::Running { worktree, tab_id }) = test_run_state(app) else {
-                panic!("test run should be running");
-            };
-            (worktree, tab_id)
+        view.update_in(cx, |app, _, cx| app.stop_test_run(cx));
+        eventually(cx, "stopped test run reports Stopped", |cx| {
+            view.read_with(cx, |app, _| matches!(test_run_state(app), Some(TestRunState::Stopped)))
         });
-        view.update_in(cx, |app, _, cx| app.stop_run_tab(&stop_wt, &stop_tab, cx));
-        eventually(cx, "stopped test run finishes", |cx| {
-            view.read_with(cx, |app, _| {
-                matches!(test_run_state(app), Some(TestRunState::Finished { .. }))
+
+        // Editing the script while a Test Run is running suppresses the stale result.
+        view.update_in(cx, |app, window, cx| {
+            if let Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) = &app.dialog
+            {
+                editor.command.clone().update(cx, |area, cx| {
+                    area.set_value("echo \"stale-run\"; sleep 30", window, cx)
+                });
+            }
+            app.test_run_custom_script(cx);
+        });
+        eventually(cx, "stale test run is running", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.run_pane_output(&worktree, cx).contains("stale-run")
+                    && matches!(test_run_state(app), Some(TestRunState::Running { .. }))
             })
+        });
+        view.update_in(cx, |app, window, cx| {
+            if let Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) = &app.dialog
+            {
+                editor.command.clone().update(cx, |area, cx| {
+                    area.set_value("echo \"newer-draft\"", window, cx);
+                });
+            }
+            // Stop is still available for the running tab, and finishing suppresses stale status.
+            app.stop_test_run(cx);
+        });
+        eventually(cx, "stale test run result is suppressed after draft changed", |cx| {
+            view.read_with(cx, |app, _| test_run_state(app).is_none())
         });
 
         // File mode Test Run also runs the linked file in the Run pane.
@@ -4029,12 +4337,65 @@ mod tests {
         eventually(cx, "file script test run succeeds", |cx| {
             view.read_with(cx, |app, cx| {
                 app.run_pane_output(&worktree, cx).contains("from-file-script")
-                    && matches!(
-                        test_run_state(app),
-                        Some(TestRunState::Finished { exit_code: Some(0) })
-                    )
+                    && matches!(test_run_state(app), Some(TestRunState::Finished { exit_code: 0 }))
             })
         });
+
+        // Cancelling a Test Run while still Starting prevents spawning a Run tab.
+        view.update_in(cx, |app, _, cx| {
+            app.test_run_custom_script(cx);
+            assert!(matches!(test_run_state(app), Some(TestRunState::Starting { .. })));
+            app.stop_test_run(cx);
+            assert!(matches!(test_run_state(app), Some(TestRunState::Stopped)));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(matches!(test_run_state(app), Some(TestRunState::Stopped)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn open_file_uses_updated_script_path_from_open_editor(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        let initial: RepoSettings = serde_json::from_value(serde_json::json!({
+            "prepareScript": "",
+            "archiveScript": "",
+            "customScripts": [{ "id": "s1", "name": "deploy", "script": "", "scriptPath": "scripts/a.sh" }],
+        }))
+        .unwrap();
+        view.update(cx, |app, _| app.repo_settings.insert(repo.path.clone(), initial));
+
+        // Open Edit on the file script, change path from a.sh to b.sh, then click the row's Open File.
+        view.update_in(cx, |app, window, cx| {
+            app.open_repo_settings(repo.clone(), window, cx);
+            app.open_edit_custom_script(0, window, cx);
+            if let Some(DialogState {
+                dialog: Dialog::RepoSettings { script_editor: Some(editor), .. },
+                ..
+            }) = &app.dialog
+            {
+                editor.file.clone().update(cx, |input, cx| {
+                    input.set_value("scripts/b.sh", window, cx);
+                });
+            }
+        });
+        cx.run_until_parked();
+        let open =
+            cx.debug_bounds("repo-script-open-file-0").expect("Open File button is drawn").center();
+        cx.simulate_click(open, gpui_kit::Modifiers::default());
+        let wanted = scratch.repo.join("scripts/b.sh").to_string_lossy().into_owned();
+        eventually(cx, "the updated script path b.sh is opened", |cx| {
+            view.read_with(cx, |app, _| {
+                let (_, tree) = app.current_tree().unwrap();
+                tree.all_panes()
+                    .iter()
+                    .flat_map(|pane| &pane.tabs)
+                    .any(|tab| tab.editor_file_path.as_deref() == Some(wanted.as_str()))
+            })
+        });
+        assert!(scratch.repo.join("scripts/b.sh").exists());
+        assert!(!scratch.repo.join("scripts/a.sh").exists(), "stale path must not be created");
     }
 
     #[gpui_kit::test]

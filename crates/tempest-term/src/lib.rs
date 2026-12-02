@@ -86,6 +86,8 @@ pub enum TerminalEvent {
     Wakeup,
     Title(String),
     Bell,
+    /// Starting the program failed before it could run (followed by `Exit(None)`).
+    SpawnFailed(String),
     Exit(Option<u32>),
     /// The shell reported a new working directory (OSC 7).
     Cwd(String),
@@ -333,6 +335,14 @@ fn start_local_pty(options: SpawnOptions, size: TermSize) -> std::io::Result<Sta
     for (key, value) in &options.env {
         command.env(key, value);
     }
+    if let Some(cwd) = &options.cwd
+        && !cwd.is_dir()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Working directory does not exist: {}", cwd.display()),
+        ));
+    }
     let cwd = options.cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     if let Some(cwd) = cwd {
         command.cwd(cwd);
@@ -474,7 +484,9 @@ impl PendingPty {
         let started = match start_local_pty(options, size) {
             Ok(started) => started,
             Err(error) => {
-                feeder.feed(format!("\x1b[31mCould not start: {error}\x1b[0m\r\n").as_bytes());
+                let message = format!("Could not start: {error}");
+                feeder.feed(format!("\x1b[31m{message}\x1b[0m\r\n").as_bytes());
+                feeder.spawn_failed(message);
                 feeder.exited(None);
                 return;
             }
@@ -613,6 +625,11 @@ impl Feeder {
                 &self.watching,
             );
         }
+    }
+
+    /// Starting the program failed before a child process could run.
+    pub fn spawn_failed(&self, message: String) {
+        let _ = self.shared.events.unbounded_send(TerminalEvent::SpawnFailed(message));
     }
 
     /// The program has ended.
@@ -1882,9 +1899,43 @@ mod tests {
     fn a_deferred_terminal_that_cannot_start_says_so() {
         let options =
             SpawnOptions { command: vec!["/nonexistent/program".into()], ..Default::default() };
-        let (terminal, _events, pending) = Terminal::spawn_deferred(options, TermSize::new(60, 5));
+        let (terminal, mut events, pending) =
+            Terminal::spawn_deferred(options, TermSize::new(60, 5));
         pending.start();
         wait_for(&terminal, "Could");
+        let mut saw_spawn_failed = false;
+        let mut saw_exit = false;
+        while let Ok(event) = events.try_recv() {
+            saw_spawn_failed |= matches!(event, TerminalEvent::SpawnFailed(_));
+            saw_exit |= matches!(event, TerminalEvent::Exit(None));
+        }
+        assert!(saw_spawn_failed && saw_exit);
+    }
+
+    #[test]
+    fn a_missing_explicit_cwd_refuses_to_fall_back_to_home() {
+        let missing = PathBuf::from("/nonexistent-tempest-cwd-that-must-not-run-in-home");
+        let options = SpawnOptions {
+            command: vec!["/bin/sh".into(), "-c".into(), "pwd".into()],
+            cwd: Some(missing),
+            ..Default::default()
+        };
+        let (terminal, mut events, pending) =
+            Terminal::spawn_deferred(options, TermSize::new(80, 5));
+        pending.start();
+        wait_for(&terminal, "Working");
+        let mut spawn_error = None;
+        while let Ok(event) = events.try_recv() {
+            if let TerminalEvent::SpawnFailed(message) = event {
+                spawn_error = Some(message);
+            }
+        }
+        assert!(
+            spawn_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Working directory does not exist")),
+            "{spawn_error:?}"
+        );
     }
 
     #[test]

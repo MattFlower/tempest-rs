@@ -337,17 +337,36 @@ impl AppView {
         let tab_id = id.clone();
         let manager = self.manager.clone();
         cx.spawn(async move |this, cx| {
-            // The remotes are asked of git the first time.
+            // The remotes and resolved PATH are fetched off the main thread.
             let repo_path = worktree.repo_path.clone();
-            let remotes = cx
+            let (remotes, resolved_path) = cx
                 .background_executor()
                 .spawn(async move {
-                    manager
+                    let remotes = manager
                         .map(|manager| manager.lock().remote_repos(&repo_path))
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    let path = tempest_core::config::resolved_path().to_owned();
+                    (remotes, path)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                // Cancelled before the PTY started.
+                if this.cancelled_runs.remove(&id) {
+                    return;
+                }
+                // Revalidate that the worktree is still registered (not archived
+                // or removed while remotes were loading).
+                let still_exists = this
+                    .worktrees
+                    .values()
+                    .flatten()
+                    .any(|w| w.path == worktree.path && w.repo_path == worktree.repo_path);
+                if !still_exists {
+                    let message = format!("Worktree {} is no longer available", worktree.name);
+                    this.on_test_run_failed(&id, &message, cx);
+                    this.notice = Some(message);
+                    return cx.notify();
+                }
                 let launch = scripts::launch(
                     &worktree.path,
                     &worktree.name,
@@ -356,10 +375,11 @@ impl AppView {
                     choice.script_path.as_deref(),
                     &parameters,
                     &tempest_core::config::home_dir(),
-                );
+                )
+                .map(|launch| launch.with_default_path(&resolved_path));
                 let Some(launch) = launch else {
                     let message = format!("{} has nothing to run", choice.name);
-                    this.on_test_run_failed(&id, &message);
+                    this.on_test_run_failed(&id, &message, cx);
                     this.notice = Some(message);
                     return cx.notify();
                 };
@@ -376,6 +396,11 @@ impl AppView {
         })
         .detach();
         Some(tab_id)
+    }
+
+    /// Cancel a pending script launch before its Run tab is created.
+    pub(super) fn cancel_pending_run(&mut self, tab_id: &str) {
+        self.cancelled_runs.insert(tab_id.to_owned());
     }
 
     /// A terminal running a script. It belongs to the app: closing its tab,
@@ -409,8 +434,12 @@ impl AppView {
                 TerminalViewEvent::CloseRequested => {
                     this.close_run_tab(&worktree, &tab_id, cx);
                 }
+                TerminalViewEvent::SpawnFailed(message) => {
+                    this.on_test_run_failed(&tab_id, message, cx);
+                    cx.notify();
+                }
                 TerminalViewEvent::Exited(code) => {
-                    this.on_test_run_exited(&tab_id, *code);
+                    this.on_test_run_exited(&tab_id, *code, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -445,6 +474,11 @@ impl AppView {
 
     /// Run a tab's script again, from the start.
     fn restart_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
+        if !self.worktrees.values().flatten().any(|w| w.path == worktree) {
+            self.notice = Some("Worktree is no longer available".to_owned());
+            cx.notify();
+            return;
+        }
         let Some(launch) = self.run_tab(worktree, tab_id).map(|tab| tab.launch.clone()) else {
             return;
         };

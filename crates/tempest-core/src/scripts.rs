@@ -226,6 +226,17 @@ pub struct Launch {
     pub env: BTreeMap<String, String>,
 }
 
+impl Launch {
+    /// Seed `PATH` with Tempest's resolved search path unless the script's
+    /// parameters already override `PATH` (matching tempest2's env ordering).
+    pub fn with_default_path(mut self, path: &str) -> Self {
+        if !path.is_empty() {
+            self.env.entry("PATH".to_owned()).or_insert_with(|| path.to_owned());
+        }
+        self
+    }
+}
+
 /// How to run a script: inline text, or a script file. `None` when
 /// neither is given. `remote_repos` are the `owner/name` of the
 /// repository's remotes; `params` are the script's own parameters.
@@ -563,6 +574,15 @@ mod tests {
         assert_eq!(inline.env["WORKTREE_NAME"], "fix-login");
         assert_eq!(inline.env["WORKSPACE_NAME"], "fix-login");
         assert_eq!(inline.env["TARGET"], "staging");
+        // Resolved PATH is seeded unless a parameter overrides PATH.
+        let seeded = inline.clone().with_default_path("/opt/homebrew/bin:/usr/bin");
+        assert_eq!(seeded.env["PATH"], "/opt/homebrew/bin:/usr/bin");
+        let custom_path = BTreeMap::from([("PATH".to_owned(), "/custom/bin".to_owned())]);
+        let overridden =
+            launch("/ws/app", "fix-login", &remotes, Some("env"), None, &custom_path, home)
+                .unwrap()
+                .with_default_path("/opt/homebrew/bin:/usr/bin");
+        assert_eq!(overridden.env["PATH"], "/custom/bin");
         // A script file wins over inline text.
         let none = BTreeMap::new();
         let file =

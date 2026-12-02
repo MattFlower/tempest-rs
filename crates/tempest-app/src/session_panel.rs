@@ -27,6 +27,9 @@ const POLL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug)]
 pub enum SessionPanelEvent {
+    /// Open a file this session changed in the built-in editor with its
+    /// session changes marked.
+    OpenChangedFile { path: String, request: Request },
     /// Open this address in a browser tab.
     OpenUrl(String),
     /// Open this address in the system's browser.
@@ -712,6 +715,63 @@ impl SessionPanel {
         body = body.child(self.render_changes(insights, cx));
         let folded = |title: &str| self.folded.contains(title);
 
+        // Files edited by this session: click opens with session changes marked.
+        if insights.agent_kind.is_some() && !insights.files.is_empty() {
+            body = body.child(self.folding_section("Files", insights.files.len(), cx));
+            let request =
+                self.target.as_ref().map(|target| target.request.clone()).unwrap_or_else(|| {
+                    Request {
+                        workspace_path: insights.cwd.clone(),
+                        agent_kind: insights.agent_kind,
+                        session_id: insights.session_id.clone(),
+                    }
+                });
+            for (index, file) in insights.files.iter().enumerate().filter(|_| !folded("Files")) {
+                let path = file.path.clone();
+                let request = request.clone();
+                let shown = display_path(&file.path, &insights.cwd, &home);
+                let (name, dir) =
+                    shown.rsplit_once('/').map_or((shown.as_str(), ""), |(dir, name)| (name, dir));
+                let mut row = Self::row(format!("session-file-{index}"))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(SessionPanelEvent::OpenChangedFile {
+                            path: path.clone(),
+                            request: request.clone(),
+                        })
+                    }))
+                    .child(div().flex_none().max_w(px(150.)).truncate().child(name.to_owned()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child(dir.to_owned()),
+                    );
+                if file.added > 0 {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(theme::green())
+                            .child(format!("+{}", file.added)),
+                    );
+                }
+                if file.removed > 0 {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(theme::red())
+                            .child(format!("−{}", file.removed)),
+                    );
+                }
+                body = body.child(row);
+            }
+        }
+
         // Artifacts
         if !insights.artifacts.is_empty() {
             body = body.child(self.folding_section("Artifacts", insights.artifacts.len(), cx));
@@ -1034,5 +1094,77 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("source-0").is_none());
         assert!(cx.debug_bounds("browser-source-0").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_changed_file_emits_open_changed_file_with_session_request(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use tempest_history::insights::ChangedFile;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::new(
+            dir.path().join("claude"),
+            dir.path().join("codex"),
+            dir.path().join("brain"),
+        );
+        let history: History = Arc::default();
+        let (panel, cx) = cx
+            .add_window_view(|_, cx| SessionPanel::new(history, Arc::new(Mutex::new(service)), cx));
+        let request = Request {
+            workspace_path: dir.path().to_string_lossy().into_owned(),
+            agent_kind: Some(AgentKind::Claude),
+            session_id: Some("sess-123".into()),
+        };
+        let target = Target {
+            request: request.clone(),
+            label: "Claude".into(),
+            pr_url: None,
+            branch: Some("main".into()),
+            diff: None,
+            statuses: Default::default(),
+            watches: Default::default(),
+            browser_urls: Vec::new(),
+        };
+        panel.update(cx, |panel, cx| panel.set_target(Some(target), cx));
+        cx.run_until_parked();
+        let edited_path = dir.path().join("src/lib.rs").to_string_lossy().into_owned();
+        panel.update(cx, |panel, cx| {
+            let insights = panel.insights.as_mut().expect("insights loaded");
+            insights.files = vec![ChangedFile {
+                path: edited_path.clone(),
+                edits: 1,
+                added: 4,
+                removed: 1,
+                last_at: None,
+            }];
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event: &SessionPanelEvent, _| {
+                if let SessionPanelEvent::OpenChangedFile { path, request } = event {
+                    seen.borrow_mut().push((path.clone(), request.clone()));
+                }
+            })
+            .detach();
+        });
+
+        let at = cx.debug_bounds("session-file-0").expect("file row is drawn").center();
+        cx.simulate_click(at, Modifiers::default());
+        assert_eq!(*opened.borrow(), [(edited_path, request)]);
+
+        // Folding the Files section hides the rows.
+        panel.update(cx, |panel, cx| {
+            panel.folded.insert("Files");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-file-0").is_none());
     }
 }

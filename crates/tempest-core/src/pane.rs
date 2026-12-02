@@ -33,6 +33,14 @@ pub enum DiffScope {
     SingleCommit,
 }
 
+/// Transient: which coding-agent session's changes an editor tab marks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionChangesRef {
+    pub agent_kind: PaneTabKind,
+    pub session_id: Option<String>,
+    pub worktree_path: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaneTab {
     pub id: String,
@@ -63,6 +71,9 @@ pub struct PaneTab {
     /// Transient: the terminal survived the last quit; attach, and only
     /// start a new one if that fails.
     pub reattach: bool,
+    /// Transient: editor tab opened from the Session panel marks the lines
+    /// this coding-agent session changed.
+    pub session_changes: Option<SessionChangesRef>,
 }
 
 impl PaneTab {
@@ -87,6 +98,7 @@ impl PaneTab {
             scrollback_content: None,
             prestarted: false,
             reattach: false,
+            session_changes: None,
         }
     }
 

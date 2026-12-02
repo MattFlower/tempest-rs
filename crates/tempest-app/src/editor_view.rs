@@ -6,9 +6,8 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{
-    Editor, EditorState, GutterDecoration, GutterDecorationCollection, InputEvent,
-    OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position,
-    RopeExt,
+    Editor, EditorState, GutterDecorationCollection, InputEvent, LineDecorationCollection,
+    OverviewRulerDecorationCollection, Position, RopeExt,
 };
 use gpui_kit::component::input::{GoToDefinition, Redo, Search, Undo};
 use gpui_kit::{
@@ -19,8 +18,7 @@ use tempest_core::config::{AppConfig, PathResolver, RepoSettings, write_atomic};
 use tempest_core::editorconfig;
 use tempest_core::files::{infer_language, is_text};
 use tempest_core::formatters::{self, FormatContext, FormatResult, Formatters};
-use tempest_core::line_changes::{ChangeKind, compute_line_changes, summarize};
-use tempest_core::vcs::committed_content;
+use tempest_core::line_changes::LineChange;
 use tempest_core::vim;
 
 use serde_json::Value;
@@ -28,7 +26,10 @@ use serde_json::Value;
 use crate::lsp::{DocumentSync, LspContext, LspFormat, Provider, uri_path};
 use crate::theme;
 
+mod changes;
 mod language;
+
+pub use changes::SessionBaselineContext;
 
 /// Files larger than this are not opened: the editor holds the whole text.
 const MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -80,13 +81,29 @@ pub struct EditorView {
     sync: Option<Rc<DocumentSync>>,
     /// A change is waiting to be sent to the server.
     sync_scheduled: bool,
-    /// The file as of the last commit; `None` outside a repository.
-    baseline: Option<String>,
-    /// Lines added and removed since that commit.
+    /// Session-insights context when opened to mark a coding-agent session's changes.
+    session_baseline: Option<SessionBaselineContext>,
+    /// The file's baseline (before this session, or its last commit).
+    baseline: changes::BaselineState,
+    /// Counts baseline fetches so a late answer is ignored.
+    baseline_request: u64,
+    /// Counts line-change diffs so a late answer is ignored.
+    changes_request: u64,
+    /// Changed line ranges against the baseline, in current 1-based line numbers.
+    line_changes: Vec<LineChange>,
+    /// Lines added and removed since the baseline.
     changes: (usize, usize),
-    /// The marks for changed lines, in the gutter and on the scrollbar.
+    /// The marks for changed lines, in the gutter, on the scrollbar, and line tint.
     gutter: GutterDecorationCollection,
     ruler: OverviewRulerDecorationCollection,
+    line_tint: Option<LineDecorationCollection>,
+    /// Scroll to the first change once session markers arrive (skipped if opened at a line).
+    reveal_first: bool,
+    revealed_first: bool,
+    /// Hover card over a gutter change mark showing the baseline lines.
+    gutter_hover: Option<changes::GutterHover>,
+    /// Read-only baseline-vs-buffer diff shown over the editor.
+    diff_view: Option<changes::DiffOverlay>,
     /// The marks are due to be recomputed.
     marks_scheduled: bool,
     /// Vim keys, when the settings ask for them.
@@ -257,6 +274,7 @@ pub(crate) fn read(path: &PathBuf) -> Result<String, String> {
 
 impl EditorView {
     /// Open `path`, with the cursor on `line` (1-based) if given.
+    #[cfg(test)]
     pub fn new(
         path: PathBuf,
         line: Option<u32>,
@@ -265,6 +283,26 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::open(path, line, lsp, format, None, window, cx)
+    }
+
+    /// Open `path`, optionally marking changes against a coding-agent session's
+    /// pre-session baseline.
+    pub fn open(
+        path: PathBuf,
+        line: Option<u32>,
+        lsp: Option<LspContext>,
+        format: Option<FormatSettings>,
+        session_baseline: Option<SessionBaselineContext>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let reveal_first = session_baseline.is_some() && line.is_none();
+        let initial_baseline = if session_baseline.is_some() {
+            changes::BaselineState::Loading
+        } else {
+            changes::BaselineState::None
+        };
         let file = path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let reading = file.clone();
@@ -313,10 +351,19 @@ impl EditorView {
             lsp,
             sync: None,
             sync_scheduled: false,
-            baseline: None,
+            session_baseline,
+            baseline: initial_baseline,
+            baseline_request: 0,
+            changes_request: 0,
+            line_changes: Vec::new(),
             changes: (0, 0),
             gutter: GutterDecorationCollection::default(),
             ruler: OverviewRulerDecorationCollection::default(),
+            line_tint: None,
+            reveal_first,
+            revealed_first: false,
+            gutter_hover: None,
+            diff_view: None,
             marks_scheduled: false,
             canonical: None,
             picker: None,
@@ -369,11 +416,16 @@ impl EditorView {
         self._changes = Some(cx.subscribe(&state, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Blur) {
                 this.hide_signature(cx);
+                if this.gutter_hover.take().is_some() {
+                    cx.notify();
+                }
             }
             if !matches!(event, InputEvent::Change) {
                 return;
             }
             this.said = None;
+            this.revealed_first = true;
+            this.gutter_hover = None;
             this.schedule_sync(cx);
             this.signature_after_change(cx);
             this.schedule_marks(cx);
@@ -427,120 +479,26 @@ impl EditorView {
         self.content = Content::Ready(state);
         language::register(cx.weak_entity(), cx);
         self.show_for_smoke_run(window, cx);
-        self.refresh_baseline(cx);
+        self.refresh_baseline(Some(window), cx);
         cx.notify();
-    }
-
-    /// Read the file's last committed version again, then mark what
-    /// differs from it. Called when the file is opened, saved or reloaded:
-    /// a commit made meanwhile changes what counts as changed.
-    fn refresh_baseline(&mut self, cx: &mut Context<Self>) {
-        let path = self.path.clone();
-        let config = self.format.as_ref().map(|format| format.config.clone()).unwrap_or_default();
-        cx.spawn(async move |this, cx| {
-            let baseline = cx
-                .background_executor()
-                .spawn(async move { committed_content(&path, &config, &PathResolver::default()) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.baseline = baseline;
-                this.mark_changes(cx);
-            });
-        })
-        .detach();
     }
 
     /// Mark the changed lines shortly, so typing does not diff on every key.
     fn schedule_marks(&mut self, cx: &mut Context<Self>) {
-        if self.baseline.is_none() || std::mem::replace(&mut self.marks_scheduled, true) {
+        if self.baseline.content().is_none() || std::mem::replace(&mut self.marks_scheduled, true) {
             return;
         }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(MARKS_DELAY).await;
             let _ = this.update(cx, |this, cx| {
                 this.marks_scheduled = false;
-                this.mark_changes(cx);
+                this.mark_changes(None, cx);
             });
         })
         .detach();
     }
 
-    /// Show, in the gutter and on the scrollbar, the lines that differ
-    /// from the last commit.
-    fn mark_changes(&mut self, cx: &mut Context<Self>) {
-        let (Some(baseline), Content::Ready(state)) = (self.baseline.clone(), &self.content) else {
-            self.gutter.clear(cx);
-            self.ruler.clear(cx);
-            return;
-        };
-        let current = state.read(cx).value().to_string();
-        cx.spawn(async move |this, cx| {
-            let compared = current.clone();
-            let changes = cx
-                .background_executor()
-                .spawn(async move { compute_line_changes(&baseline, &compared) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let Content::Ready(state) = &this.content else {
-                    return;
-                };
-                // The text moved on while the diff ran: a newer one follows.
-                if state.read(cx).value().as_ref() != current {
-                    return;
-                }
-                let text = state.read(cx).text().clone();
-                let line_start = |line: usize| {
-                    text.position_to_offset(&Position::new(line.saturating_sub(1) as u32, 0))
-                };
-                let marks: Vec<(std::ops::Range<usize>, gpui_kit::Hsla)> = changes
-                    .iter()
-                    .map(|change| match change.kind {
-                        // An empty range marks the boundary the lines were removed at.
-                        ChangeKind::Deleted => {
-                            let at = line_start(change.start_line);
-                            (at..at, theme::red())
-                        }
-                        kind => {
-                            let start = line_start(change.start_line);
-                            // Up to and including the first character of the last line.
-                            let end = (line_start(change.end_line) + 1).min(text.len()).max(start);
-                            let color = if kind == ChangeKind::Added {
-                                theme::green()
-                            } else {
-                                theme::blue()
-                            };
-                            (start..end, color)
-                        }
-                    })
-                    .collect();
-                this.gutter.set(
-                    marks
-                        .iter()
-                        .map(|(range, color)| {
-                            GutterDecoration::new(range.clone()).with_color(*color)
-                        })
-                        .collect(),
-                    cx,
-                );
-                this.ruler.set(
-                    marks
-                        .iter()
-                        .map(|(range, color)| {
-                            OverviewRulerDecoration::new(range.clone())
-                                .with_lane(OverviewRulerLane::Left)
-                                .with_color(*color)
-                        })
-                        .collect(),
-                    cx,
-                );
-                this.changes = summarize(&changes);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Lines added and removed since the last commit.
+    /// Lines added and removed since the baseline.
     pub fn change_summary(&self) -> (usize, usize) {
         self.changes
     }
@@ -681,7 +639,7 @@ impl EditorView {
                 if std::mem::take(&mut this.dirty) {
                     cx.emit(EditorViewEvent::DirtyChanged);
                 }
-                this.refresh_baseline(cx);
+                this.refresh_baseline(None, cx);
                 cx.notify();
             });
         })
@@ -877,7 +835,7 @@ impl EditorView {
                             this.replace_text(&text, window, cx);
                             this.dirty = false;
                         }
-                        this.refresh_baseline(cx);
+                        this.refresh_baseline(None, cx);
                         cx.emit(EditorViewEvent::DirtyChanged);
                         true
                     }
@@ -973,7 +931,23 @@ impl EditorView {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
+        if self.diff_view.is_some() && keystroke.key == "escape" {
+            self.diff_view = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if self.language_key(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        // Alt+F5 / Shift+Alt+F5 step to the next / previous changed hunk.
+        if keystroke.key == "f5"
+            && modifiers.alt
+            && !modifiers.platform
+            && !modifiers.control
+            && self.go_to_change(!modifiers.shift, window, cx)
+        {
             cx.stop_propagation();
             return;
         }
@@ -1080,16 +1054,24 @@ impl Render for EditorView {
                 .child(text)
                 .into_any_element()
         };
-        let body = match &self.content {
-            Content::Loading => message("Opening…".to_owned()),
-            Content::Failed(error) => message(error.clone()),
-            Content::Ready(state) => {
-                Editor::new(state).h_full().appearance(false).into_any_element()
-            }
+        let session_header = self.render_session_header(cx);
+        let diff_overlay = self.render_diff_overlay(cx);
+        let body = match diff_overlay {
+            Some(diff) => diff,
+            None => match &self.content {
+                Content::Loading => message("Opening…".to_owned()),
+                Content::Failed(error) => message(error.clone()),
+                Content::Ready(state) => div()
+                    .size_full()
+                    .on_mouse_move(cx.listener(Self::editor_mouse_move))
+                    .child(Editor::new(state).h_full().appearance(false))
+                    .into_any_element(),
+            },
         };
         let picker = self.render_picker(cx);
         let rename = self.render_rename(cx);
         let signature = self.render_signature(cx);
+        let gutter_hover = self.render_gutter_hover();
         div()
             .size_full()
             .relative()
@@ -1098,6 +1080,7 @@ impl Render for EditorView {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::key_down))
             .bg(theme::pane_background(false))
+            .children(session_header)
             .children(self.changed_on_disk.then(|| {
                 let choice = |id: &'static str, label: &'static str| {
                     div()
@@ -1173,6 +1156,7 @@ impl Render for EditorView {
             .children(picker)
             .children(rename)
             .children(signature)
+            .children(gutter_hover)
     }
 }
 

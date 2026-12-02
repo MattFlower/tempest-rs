@@ -348,16 +348,13 @@ impl AppView {
                 };
                 this.run_counter += 1;
                 let id = format!("run-{}", this.run_counter);
-                match this.spawn_run_terminal(&worktree.path, &id, &launch, cx) {
-                    Some(view) => {
-                        let pane = this.run_panes.entry(worktree.path.clone()).or_default();
-                        pane.tabs.push(RunTab { id: id.clone(), label: choice.name, launch, view });
-                        pane.active = Some(id);
-                        pane.visible = true;
-                        this.save_layout(cx);
-                    }
-                    None => this.notice = Some(format!("Could not start {}", choice.name)),
-                }
+                // A script that cannot start says so in its tab.
+                let view = this.spawn_run_terminal(&worktree.path, &id, &launch, cx);
+                let pane = this.run_panes.entry(worktree.path.clone()).or_default();
+                pane.tabs.push(RunTab { id: id.clone(), label: choice.name, launch, view });
+                pane.active = Some(id);
+                pane.visible = true;
+                this.save_layout(cx);
                 cx.notify();
             });
         })
@@ -372,14 +369,16 @@ impl AppView {
         tab_id: &str,
         launch: &Launch,
         cx: &mut Context<Self>,
-    ) -> Option<Entity<TerminalView>> {
+    ) -> Entity<TerminalView> {
         let options = SpawnOptions {
             command: launch.command.clone(),
             env: launch.env.clone().into_iter().collect(),
             cwd: Some(PathBuf::from(&launch.cwd)),
             ..Default::default()
         };
-        let (terminal, events) = Terminal::spawn(options, TermSize::new(120, 14)).ok()?;
+        // Started off this thread; a tab closed by then starts nothing.
+        let (terminal, events, pending) = Terminal::spawn_deferred(options, TermSize::new(120, 14));
+        cx.background_executor().spawn(async move { pending.start() }).detach();
         let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
         let (worktree, tab_id) = (worktree.to_owned(), tab_id.to_owned());
         cx.subscribe(&view, move |this, view, event: &TerminalViewEvent, cx| {
@@ -392,7 +391,7 @@ impl AppView {
             }
         })
         .detach();
-        Some(view)
+        view
     }
 
     fn run_tab(&self, worktree: &str, tab_id: &str) -> Option<&RunTab> {
@@ -433,7 +432,7 @@ impl AppView {
             .run_panes
             .get_mut(worktree)
             .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id));
-        if let (Some(tab), Some(view)) = (tab, view) {
+        if let Some(tab) = tab {
             // Dropping the old terminal ends the old run.
             tab.view = view;
         }

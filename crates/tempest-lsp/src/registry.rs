@@ -242,6 +242,16 @@ impl Inner {
     }
 }
 
+/// The document snapshot sent atomically with a request in
+/// [`Registry::request_with_text`].
+#[derive(Clone, Copy, Debug)]
+pub struct DocumentSnapshot<'a> {
+    pub workspace_path: &'a str,
+    pub uri: &'a str,
+    pub language_id: &'a str,
+    pub text: &'a str,
+}
+
 /// The running servers. Clones share them.
 #[derive(Clone)]
 pub struct Registry {
@@ -466,6 +476,53 @@ impl Registry {
     ) -> Option<Result<Value, RequestError>> {
         let process = self.ready_process(workspace_path, language_id)?;
         Some(process.call(method, params, timeout))
+    }
+
+    /// Update `uri` to `text` and enqueue `method` with `params` under the
+    /// same lock so no other `didChange` can slip between the snapshot and
+    /// the request. If `still_current` returns `false` once the lock is held,
+    /// nothing is sent and `None` is returned. Waiting for the reply happens
+    /// after releasing the lock.
+    pub fn request_with_text(
+        &self,
+        snapshot: DocumentSnapshot<'_>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        still_current: impl FnOnce() -> bool,
+    ) -> Option<Result<Value, RequestError>> {
+        let request = {
+            let recipe = self.recipe(snapshot.language_id)?;
+            let mut servers = self.inner.servers.lock().unwrap();
+            if !still_current() {
+                return None;
+            }
+            let entry = servers.get_mut(&entry_id(snapshot.workspace_path, recipe))?;
+            if !matches!(entry.status, Status::Ready | Status::Indexing) {
+                return None;
+            }
+            let process = entry.process.as_ref()?.clone();
+            if entry.documents.get(snapshot.uri).is_some_and(|doc| doc.text != snapshot.text) {
+                let next_version =
+                    entry.documents.get(snapshot.uri).map_or(1, |doc| doc.version + 1);
+                if let Some(version) =
+                    entry.documents.update(snapshot.uri, next_version, snapshot.text)
+                {
+                    process.notify(
+                        "textDocument/didChange",
+                        json!({
+                            "textDocument": { "uri": snapshot.uri, "version": version },
+                            "contentChanges": [{ "text": snapshot.text }],
+                        }),
+                    );
+                }
+            }
+            match process.request(method, params) {
+                Ok(request) => request,
+                Err(error) => return Some(Err(error)),
+            }
+        };
+        Some(request.wait(timeout))
     }
 
     /// What a server has logged, or why it failed before it could log.

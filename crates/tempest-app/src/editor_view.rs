@@ -1,10 +1,12 @@
 //! The built-in editor: one file in a tab, for looking at code and making
 //! small changes. Reading and writing the file happen off the main thread.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{
@@ -27,6 +29,7 @@ use tempest_core::line_changes::LineChange;
 use tempest_core::vim;
 
 use serde_json::Value;
+use tempest_lsp::edits::{EditHunk, diff_hunks, map_offset};
 
 use crate::lsp::{DocumentSync, LspContext, LspFormat, Provider, file_uri, uri_path};
 use crate::theme;
@@ -75,7 +78,7 @@ fn import_at_rope_offset(text: &Rope, offset: usize) -> Option<import_links::Doc
 struct ImportDefinitionProvider {
     file_path: PathBuf,
     inner: Option<Rc<Provider>>,
-    edit_revision: Rc<Cell<u64>>,
+    edit_revision: Arc<AtomicU64>,
     last_import_uri: Rc<RefCell<Option<String>>>,
 }
 
@@ -92,7 +95,7 @@ impl DefinitionProvider for ImportDefinitionProvider {
             let inner = self.inner.clone();
             let rope = text.clone();
             let edit_revision = self.edit_revision.clone();
-            let start_revision = edit_revision.get();
+            let start_revision = edit_revision.load(Ordering::Acquire);
             let last_import_uri = self.last_import_uri.clone();
             return window.spawn(cx, async move |cx| {
                 let resolved =
@@ -119,7 +122,7 @@ impl DefinitionProvider for ImportDefinitionProvider {
                     }
                 }
                 // Do not flush a stale Rope to LSP if the buffer changed during resolution.
-                if edit_revision.get() != start_revision {
+                if edit_revision.load(Ordering::Acquire) != start_revision {
                     return Ok(Vec::new());
                 }
                 *last_import_uri.borrow_mut() = None;
@@ -271,17 +274,22 @@ pub struct EditorView {
     /// Set by `on_paste` right before the editor inserts clipboard text so
     /// `after_edits` knows the incoming edit is a paste.
     pending_paste: bool,
+    /// Set by `capture_action` on Undo/Redo right before the editor replays
+    /// history so `after_edits` does not treat reinserted characters as typing.
+    pending_history_replay: bool,
     /// Set right before a programmatic `replace_all` (formatting or rename)
     /// so its resulting `InputEditsEvent` does not re-trigger auto-formatting.
     ignore_next_edit: bool,
+    /// Monotonic edit counter shared with in-flight formatting workers and
+    /// delayed import fallbacks so stale requests skip `didChange` and stale
+    /// results are never applied even if the user edits and undoes back to
+    /// the same bytes.
+    edit_revision: Arc<AtomicU64>,
     /// Something to tell the user that is not a failure, until the next change.
     said: Option<String>,
     /// Last known cursor, selection and scroll position; also holds the
     /// initial restored state until the editor has painted once.
     last_view_state: Option<EditorViewState>,
-    /// Incremented on every buffer mutation so delayed import fallbacks
-    /// never flush a stale Rope snapshot to the language server.
-    edit_revision: Rc<Cell<u64>>,
     /// Monotonic counter for Cmd+click import resolutions, so an older
     /// slow resolution never overrides a newer click.
     import_click_gen: u64,
@@ -544,10 +552,11 @@ impl EditorView {
             signature_triggers: None,
             on_type_triggers: None,
             pending_paste: false,
+            pending_history_replay: false,
             ignore_next_edit: false,
+            edit_revision: Arc::new(AtomicU64::new(0)),
             said: None,
             last_view_state: if line.is_some_and(|l| l > 0) { None } else { initial_view_state },
-            edit_revision: Rc::new(Cell::new(0)),
             import_click_gen: 0,
             focus: cx.focus_handle(),
             _changes: None,
@@ -600,7 +609,6 @@ impl EditorView {
                 return;
             }
             this.text_revision = this.text_revision.wrapping_add(1);
-            this.edit_revision.set(this.edit_revision.get().wrapping_add(1));
             this.said = None;
             this.revealed_first = true;
             this.clear_gutter_hover(cx);
@@ -846,25 +854,26 @@ impl EditorView {
                 let (Ok(text), Content::Ready(state)) = (text, &this.content) else {
                     return;
                 };
-                let mut replaced = false;
+                let changed = state.read(cx).value().as_ref() != text;
+                if changed {
+                    this.bump_revision();
+                }
                 state.update(cx, |state, cx| {
-                    if state.value().as_ref() == text {
+                    if !changed {
                         return;
                     }
-                    replaced = true;
                     let saved = capture_view_state(state);
                     let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
                     if let Some(sync) = &this.sync {
                         sync.replaced(&text);
                     }
                     state.set_value(text, window, cx);
-                    this.edit_revision.set(this.edit_revision.get().wrapping_add(1));
                     apply_view_state(state, &saved, cx);
                     if focused {
                         state.focus(window, cx);
                     }
                 });
-                if replaced {
+                if changed {
                     this.text_revision = this.text_revision.wrapping_add(1);
                 }
                 this.changed_on_disk = false;
@@ -954,14 +963,36 @@ impl EditorView {
     }
 
     /// Whether this editor (or one of its inputs) currently holds focus.
+    #[allow(dead_code)]
     pub fn has_focus(&self, window: &Window, cx: &gpui_kit::App) -> bool {
         self.focus.contains_focused(window, cx)
+    }
+
+    /// Whether keyboard focus is directly inside the document's text input
+    /// (not in Find/Replace or an inline picker/rename popup).
+    pub fn is_text_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        if self.has_open_popup() {
+            return false;
+        }
+        matches!(
+            &self.content,
+            Content::Ready(state)
+                if gpui_kit::Focusable::focus_handle(state.read(cx), cx).is_focused(window)
+        )
     }
 
     /// Whether an inline editor popup (references/symbols picker or rename box)
     /// is currently open and taking the keyboard.
     pub fn has_open_popup(&self) -> bool {
         self.picker.is_some() || self.rename.is_some()
+    }
+
+    fn current_revision(&self) -> u64 {
+        self.edit_revision.load(Ordering::Acquire)
+    }
+
+    fn bump_revision(&self) -> u64 {
+        self.edit_revision.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Run one of the editor's registry commands. Returns whether it matched.
@@ -996,16 +1027,17 @@ impl EditorView {
     }
 
     /// Tidy and format `text` as the settings ask, off the main thread.
-    /// Returns the text to keep and, if a formatter failed, why.
+    /// Returns the text to keep, minimal edit hunks from the input, and, if a
+    /// formatter failed, why.
     fn prepared(
         text: String,
         path: &Path,
         settings: Option<&FormatSettings>,
         lsp: Option<&LspFormat>,
         on_save: bool,
-    ) -> (String, Option<String>) {
+    ) -> (String, Vec<EditHunk>, Option<String>) {
         let Some(settings) = settings else {
-            return (text, None);
+            return (text, Vec::new(), None);
         };
         let file = path.to_string_lossy();
         let language = infer_language(&file);
@@ -1017,6 +1049,7 @@ impl EditorView {
             path,
             Some(worktree),
         );
+        let before = text.clone();
         let mut text = text;
         if on_save {
             text = formatters::tidy_whitespace(
@@ -1025,7 +1058,8 @@ impl EditorView {
                 resolved.insert_final_newline,
             );
             if !resolved.format_on_save {
-                return (text, None);
+                let hunks = if text != before { diff_hunks(&before, &text) } else { Vec::new() };
+                return (text, hunks, None);
             }
         }
         let style = editorconfig::resolve(path, Some(worktree));
@@ -1044,16 +1078,39 @@ impl EditorView {
         let by_server = |text: String| match lsp {
             Some(lsp) => {
                 match lsp.format(&text, context.tab_size, context.insert_spaces, timeout) {
-                    Ok(Some(formatted)) => (formatted, None),
-                    Ok(None) => (text, None),
-                    Err(message) => (text, Some(message)),
+                    Ok(Some((formatted, hunks))) => {
+                        let hunks = if on_save && text != before {
+                            diff_hunks(&before, &formatted)
+                        } else {
+                            hunks
+                        };
+                        (formatted, hunks, None)
+                    }
+                    Ok(None) => {
+                        let hunks = if on_save && text != before {
+                            diff_hunks(&before, &text)
+                        } else {
+                            Vec::new()
+                        };
+                        (text, hunks, None)
+                    }
+                    Err(message) => {
+                        let hunks = if on_save && text != before {
+                            diff_hunks(&before, &text)
+                        } else {
+                            Vec::new()
+                        };
+                        (text, hunks, Some(message))
+                    }
                 }
             }
-            None => (text, Some("LSP formatting is not available".to_owned())),
+            None => (text, Vec::new(), Some("LSP formatting is not available".to_owned())),
         };
         if resolved.forced_provider.as_deref() == Some("lsp") {
             if !lsp.is_some_and(LspFormat::available) {
-                return (text, Some(format!("LSP doesn't apply to this {language} file")));
+                let hunks =
+                    if on_save && text != before { diff_hunks(&before, &text) } else { Vec::new() };
+                return (text, hunks, Some(format!("LSP doesn't apply to this {language} file")));
             }
             return by_server(text.clone());
         }
@@ -1063,9 +1120,17 @@ impl EditorView {
             resolved.forced_provider.as_deref(),
             timeout,
         );
+        let fallback_hunks =
+            |out: &str| if out != before { diff_hunks(&before, out) } else { Vec::new() };
         match outcome.result {
-            FormatResult::FullText(formatted) => (formatted, None),
-            FormatResult::Noop => (text, None),
+            FormatResult::FullText(formatted) => {
+                let hunks = fallback_hunks(&formatted);
+                (formatted, hunks, None)
+            }
+            FormatResult::Noop => {
+                let hunks = fallback_hunks(&text);
+                (text, hunks, None)
+            }
             // No external formatter is this file's: try its language server.
             FormatResult::Error(_)
                 if outcome.formatter.is_none()
@@ -1075,8 +1140,14 @@ impl EditorView {
                 by_server(text.clone())
             }
             // On save, having no formatter for a language is not worth a message.
-            FormatResult::Error(_) if on_save && outcome.formatter.is_none() => (text, None),
-            FormatResult::Error(message) => (text, Some(message)),
+            FormatResult::Error(_) if on_save && outcome.formatter.is_none() => {
+                let hunks = fallback_hunks(&text);
+                (text, hunks, None)
+            }
+            FormatResult::Error(message) => {
+                let hunks = fallback_hunks(&text);
+                (text, hunks, Some(message))
+            }
         }
     }
 
@@ -1085,31 +1156,30 @@ impl EditorView {
         let Content::Ready(state) = &self.content else {
             return;
         };
+        let changed = state.read(cx).value().as_ref() != text;
+        if changed {
+            self.bump_revision();
+        }
         if let Some(sync) = &self.sync {
             sync.replaced(text);
+        }
+        if !changed {
+            return;
         }
         // Offsets Vim remembers mean nothing in the new text.
         if let Some(vim) = &mut self.vim {
             vim.interrupt();
         }
-        let mut changed = false;
         state.update(cx, |state, cx| {
-            if state.value().as_ref() == text {
-                return;
-            }
-            changed = true;
             let saved = capture_view_state(state);
             let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
             state.set_value(text.to_owned(), window, cx);
-            self.edit_revision.set(self.edit_revision.get().wrapping_add(1));
             apply_view_state(state, &saved, cx);
             if focused {
                 state.focus(window, cx);
             }
         });
-        if changed {
-            self.text_revision = self.text_revision.wrapping_add(1);
-        }
+        self.text_revision = self.text_revision.wrapping_add(1);
     }
 
     /// Write the text back to its file, tidied and formatted first if the
@@ -1119,9 +1189,10 @@ impl EditorView {
             return Task::ready(false);
         };
         let original = state.read(cx).value().to_string();
+        let revision = self.current_revision();
         let path = self.path.clone();
         let settings = self.format.clone();
-        let lsp = self.sync.as_ref().map(|sync| sync.format_handle());
+        let lsp = self.sync.as_ref().map(|sync| sync.format_handle(None));
         let saving = self.saving.clone();
         let conflicts = self.conflicts;
         cx.spawn_in(window, async move |this, cx| {
@@ -1137,11 +1208,10 @@ impl EditorView {
             if seen != conflicts {
                 return false;
             }
-            let before = original.clone();
             let (text, note, written) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (text, note) =
+                    let (text, _, note) =
                         Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), true);
                     // Changed by someone else since we last looked (while
                     // formatting, say): theirs is not to be written over
@@ -1164,13 +1234,13 @@ impl EditorView {
                         this.disk = written;
                         this.changed_on_disk = false;
                         // What was typed while the save ran stays, and stays unsaved.
-                        let current = match &this.content {
-                            Content::Ready(state) => state.read(cx).value().to_string(),
-                            _ => String::new(),
-                        };
-                        if current == before {
+                        if this.current_revision() == revision {
                             this.replace_text(&text, window, cx);
                             this.dirty = false;
+                        } else {
+                            // Save-time formatting may have sent a temporary snapshot
+                            // to the server; restore the authoritative live buffer.
+                            this.schedule_sync(cx);
                         }
                         this.refresh_baseline(cx);
                         cx.emit(EditorViewEvent::DirtyChanged);
@@ -1184,10 +1254,12 @@ impl EditorView {
                             "Not saved: the file was changed on disk. Save again to keep yours."
                                 .to_owned(),
                         );
+                        this.schedule_sync(cx);
                         false
                     }
                     Err(SaveError::Io(error)) => {
                         this.notice = Some(format!("Could not save: {error}"));
+                        this.schedule_sync(cx);
                         false
                     }
                 };
@@ -1199,30 +1271,35 @@ impl EditorView {
     }
 
     /// Format the text with the project's formatter, without saving.
+    /// Applied as one undoable step, preserving the live cursor/selection.
     pub fn format_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Content::Ready(state) = &self.content else {
             return;
         };
         let original = state.read(cx).value().to_string();
+        let revision = self.current_revision();
         let path = self.path.clone();
         let settings = self.format.clone();
-        let lsp = self.sync.as_ref().map(|sync| sync.format_handle());
+        let lsp = self
+            .sync
+            .as_ref()
+            .map(|sync| sync.format_handle(Some((self.edit_revision.clone(), revision))));
         cx.spawn_in(window, async move |this, cx| {
             let before = original.clone();
-            let (text, note) = cx
+            let (text, hunks, note) = cx
                 .background_executor()
                 .spawn(async move {
                     Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), false)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.current_revision() != revision {
+                    this.schedule_sync(cx);
+                    return;
+                }
                 this.notice = note;
-                let unchanged = matches!(&this.content, Content::Ready(state) if state.read(cx).value().as_ref() == before);
-                if unchanged && text != before {
-                    this.replace_text(&text, window, cx);
-                    if !std::mem::replace(&mut this.dirty, true) {
-                        cx.emit(EditorViewEvent::DirtyChanged);
-                    }
+                if text != before {
+                    this.apply_formatted_text(&text, &[hunks], None, window, cx);
                 }
                 cx.notify();
             });
@@ -1230,19 +1307,18 @@ impl EditorView {
         .detach();
     }
 
-    /// Format `range` (bytes of `text`) off the main thread. Range formatting
-    /// only uses a provider that supports ranges (the language server); it
-    /// never falls back to whole-document external formatters, matching
-    /// tempest2's `FormatterRegistry::pickRange`.
-    fn prepared_range(
+    /// Format one or more disjoint byte `ranges` (sorted ascending) off the
+    /// main thread. Range formatting only uses a provider that supports ranges
+    /// (the language server); it never falls back to whole-document external
+    /// formatters, matching tempest2's `FormatterRegistry::pickRange`.
+    fn prepared_ranges(
         text: String,
-        range: Range<usize>,
-        cursor: usize,
+        ranges: &[Range<usize>],
         path: &Path,
         settings: Option<&FormatSettings>,
         lsp: Option<&LspFormat>,
         quiet: bool,
-    ) -> (String, usize, Option<String>) {
+    ) -> (String, Vec<Vec<EditHunk>>, Option<String>) {
         let file = path.to_string_lossy();
         let language = infer_language(&file);
         let worktree = settings.map(|s| Path::new(&s.worktree_path));
@@ -1256,19 +1332,36 @@ impl EditorView {
         let tab_size = style.indent_size.or(style.tab_width).unwrap_or(4);
         let insert_spaces = style.indent_style != Some(editorconfig::IndentStyle::Tab);
         let timeout = if quiet { resolved.timeout } else { FORMAT_TIMEOUT };
-        let error = |message: String| (text.clone(), cursor, (!quiet).then_some(message));
+        let error = |message: String| (text.clone(), Vec::new(), (!quiet).then_some(message));
 
-        let by_server = |lsp: &LspFormat| match lsp.format_range(
-            &text,
-            range.clone(),
-            cursor,
-            tab_size,
-            insert_spaces,
-            timeout,
-        ) {
-            Ok(Some((formatted, new_cursor))) => (formatted, new_cursor, None),
-            Ok(None) => (text.clone(), cursor, None),
-            Err(message) => (text.clone(), cursor, (!quiet).then_some(message)),
+        let by_server = |lsp: &LspFormat| {
+            let mut current = text.clone();
+            let mut passes: Vec<Vec<EditHunk>> = Vec::new();
+            let mut remaining = ranges.to_vec();
+            // Format from the end backwards so earlier ranges keep their offsets
+            // (and map any earlier range if a server touched earlier text).
+            while let Some(range) = remaining.pop() {
+                if !lsp.is_current() {
+                    return (text.clone(), Vec::new(), None);
+                }
+                let start = floor_char_boundary(&current, range.start.min(current.len()));
+                let end = floor_char_boundary(&current, range.end.min(current.len()));
+                match lsp.format_range(&current, start..end, tab_size, insert_spaces, timeout) {
+                    Ok(Some((formatted, hunks))) => {
+                        for earlier in &mut remaining {
+                            earlier.start = map_offset(earlier.start, &hunks);
+                            earlier.end = map_offset(earlier.end, &hunks);
+                        }
+                        current = formatted;
+                        passes.push(hunks);
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        return (text.clone(), Vec::new(), (!quiet).then_some(message));
+                    }
+                }
+            }
+            (current, passes, None)
         };
 
         match resolved.forced_provider.as_deref() {
@@ -1320,14 +1413,15 @@ impl EditorView {
             (state.value().to_string(), state.selected_range())
         };
         let range = if selected.is_empty() { line_range(&text, selected.start) } else { selected };
-        self.format_range(range, false, window, cx);
+        self.format_ranges(vec![range], None, false, window, cx);
     }
 
-    /// Format a byte range of the buffer off the main thread. When `quiet` is
-    /// true (format on paste), unavailability or errors are ignored silently.
-    fn format_range(
+    /// Format one or more disjoint byte ranges off the main thread. When `quiet`
+    /// is true (format on paste), unavailability or errors are ignored silently.
+    fn format_ranges(
         &mut self,
-        range: Range<usize>,
+        ranges: Vec<Range<usize>>,
+        paste_carets: Option<Vec<usize>>,
         quiet: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1335,22 +1429,26 @@ impl EditorView {
         let Content::Ready(state) = &self.content else {
             return;
         };
-        let (original, cursor) = {
-            let state = state.read(cx);
-            (state.value().to_string(), state.cursor())
-        };
+        if ranges.is_empty() {
+            return;
+        }
+        let multi_range = ranges.len() > 1;
+        let original = state.read(cx).value().to_string();
+        let revision = self.current_revision();
         let path = self.path.clone();
         let settings = self.format.clone();
-        let lsp = self.sync.as_ref().map(|sync| sync.synced_format_handle(&original));
+        let lsp = self
+            .sync
+            .as_ref()
+            .map(|sync| sync.format_handle(Some((self.edit_revision.clone(), revision))));
         cx.spawn_in(window, async move |this, cx| {
             let before = original.clone();
-            let (text, new_cursor, note) = cx
+            let (text, passes, note) = cx
                 .background_executor()
                 .spawn(async move {
-                    Self::prepared_range(
+                    Self::prepared_ranges(
                         original,
-                        range,
-                        cursor,
+                        &ranges,
                         &path,
                         settings.as_ref(),
                         lsp.as_ref(),
@@ -1359,12 +1457,19 @@ impl EditorView {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.current_revision() != revision {
+                    this.schedule_sync(cx);
+                    return;
+                }
                 if !quiet {
                     this.notice = note;
                 }
-                let unchanged = matches!(&this.content, Content::Ready(state) if state.read(cx).value().as_ref() == before);
-                if unchanged && text != before {
-                    this.apply_formatted_text(&text, new_cursor, window, cx);
+                if text != before {
+                    this.apply_formatted_text(&text, &passes, paste_carets.as_deref(), window, cx);
+                } else if multi_range {
+                    // An aborted multi-range pass may have sent an intermediate
+                    // snapshot to the server; restore the live buffer.
+                    this.schedule_sync(cx);
                 }
                 cx.notify();
             });
@@ -1384,7 +1489,12 @@ impl EditorView {
             return;
         };
         let original = state.read(cx).value().to_string();
-        let Some(lsp) = self.sync.as_ref().map(|sync| sync.synced_format_handle(&original)) else {
+        let revision = self.current_revision();
+        let Some(lsp) = self
+            .sync
+            .as_ref()
+            .map(|sync| sync.format_handle(Some((self.edit_revision.clone(), revision))))
+        else {
             return;
         };
         let path = self.path.clone();
@@ -1412,15 +1522,18 @@ impl EditorView {
                     lsp.format_on_type(&original, offset, ch, tab_size, insert_spaces, timeout)
                 })
                 .await;
-            if let Ok(Some((text, new_cursor))) = formatted {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    let unchanged = matches!(&this.content, Content::Ready(state) if state.read(cx).value().as_ref() == before);
-                    if unchanged && text != before {
-                        this.apply_formatted_text(&text, new_cursor, window, cx);
-                        cx.notify();
-                    }
-                });
-            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.current_revision() != revision {
+                    this.schedule_sync(cx);
+                    return;
+                }
+                if let Ok(Some((text, hunks))) = formatted
+                    && text != before
+                {
+                    this.apply_formatted_text(&text, &[hunks], None, window, cx);
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -1433,6 +1546,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let pasted = std::mem::take(&mut self.pending_paste);
+        let history_replay = std::mem::take(&mut self.pending_history_replay);
         if std::mem::take(&mut self.ignore_next_edit) {
             return;
         }
@@ -1440,12 +1554,19 @@ impl EditorView {
         if edits.is_empty() {
             return;
         }
+        self.bump_revision();
+        if history_replay {
+            return;
+        }
         let resolved = self.resolved_formatting();
         if pasted {
-            if resolved.format_on_paste
-                && let Some(range) = pasted_range(edits)
-            {
-                self.format_range(range, true, window, cx);
+            if resolved.format_on_paste {
+                let ranges = pasted_ranges(edits);
+                if !ranges.is_empty() {
+                    let carets = (ranges.len() > 1)
+                        .then(|| ranges.iter().map(|range| range.end).collect::<Vec<_>>());
+                    self.format_ranges(ranges, carets, true, window, cx);
+                }
             }
             return;
         }
@@ -1459,20 +1580,25 @@ impl EditorView {
         if !matches!(resolved.forced_provider.as_deref(), None | Some("lsp")) {
             return;
         }
-        if let Some((ch, offset)) = typed_trigger_char(edits)
+        let Content::Ready(state) = &self.content else {
+            return;
+        };
+        let cursor = state.read(cx).cursor();
+        if let Some((ch, offset)) = typed_trigger_char(edits, cursor)
             && self.on_type_triggers().contains(&ch)
         {
             self.format_on_type(offset, ch, window, cx);
         }
     }
 
-    /// Put formatted text in the editor as one undoable step, placing the
-    /// cursor at `new_cursor` (a byte offset) without leaving Vim Insert mode
-    /// or re-triggering auto-formatting.
+    /// Put formatted text in the editor as one undoable step, mapping live
+    /// cursor/selection (or multi-cursor paste carets) through `hunk_passes`
+    /// without leaving Vim Insert mode or re-triggering auto-formatting.
     fn apply_formatted_text(
         &mut self,
         text: &str,
-        new_cursor: usize,
+        hunk_passes: &[Vec<EditHunk>],
+        paste_carets: Option<&[usize]>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1487,17 +1613,36 @@ impl EditorView {
         {
             vim.interrupt();
         }
+        self.bump_revision();
         self.ignore_next_edit = true;
-        let clamped = floor_char_boundary(text, new_cursor.min(text.len()));
         state.update(cx, |state, cx| {
-            let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
+            let live_range = state.selected_range();
+            let live_reversed = state.is_selection_reversed();
             state.replace_all(text.to_owned(), window, cx);
-            let position = state.text().offset_to_position(clamped);
-            if focused {
-                state.set_cursor_position(position, window, cx);
-            } else {
-                state.set_selected_range(clamped..clamped, cx);
+            let map = |offset: usize| {
+                let mapped = map_offset_passes(offset, hunk_passes);
+                floor_char_boundary(text, mapped.min(text.len()))
+            };
+            // For multi-cursor paste, restore every mapped caret so secondary
+            // cursors survive formatting, unless the user moved away meanwhile.
+            if let Some(carets) = paste_carets.filter(|c| c.len() > 1)
+                && live_range.is_empty()
+                && carets.contains(&live_range.start)
+            {
+                let active = map(live_range.start);
+                state.set_selected_range(active..active, cx);
+                for &caret in carets {
+                    let mapped = map(caret);
+                    if mapped != active {
+                        state.add_selection(mapped..mapped, cx);
+                    }
+                }
+                return;
             }
+            let new_start = map(live_range.start);
+            let new_end = map(live_range.end);
+            let (start, end) = (new_start.min(new_end), new_start.max(new_end));
+            state.set_selected_range_with_direction(start..end, live_reversed && start < end, cx);
         });
     }
 
@@ -1514,6 +1659,7 @@ impl EditorView {
         if let Some(vim) = &mut self.vim {
             vim.interrupt();
         }
+        self.bump_revision();
         self.ignore_next_edit = true;
         state.update(cx, |state, cx| {
             let cursor = state.cursor_position();
@@ -1526,9 +1672,6 @@ impl EditorView {
                 let at = state.text().position_to_offset(&cursor);
                 state.set_selected_range(at..at, cx);
             }
-            // Replacing the text says nothing of it; say it, so that the
-            // file is marked unsaved and the server is told.
-            cx.emit(InputEvent::Change);
         });
     }
 
@@ -1561,7 +1704,7 @@ impl EditorView {
         cx.stop_propagation();
         self.import_click_gen = self.import_click_gen.wrapping_add(1);
         let click_gen = self.import_click_gen;
-        let start_revision = self.edit_revision.get();
+        let start_revision = self.current_revision();
         let file_path = self.path.clone();
         let fallback_sync = self.sync.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -1584,8 +1727,7 @@ impl EditorView {
             let Ok(Some(task)) = this.update_in(cx, |this, window, cx| {
                 // Revalidate both click recency and document revision before
                 // asking LSP, so we never flush a stale buffer or jump on an old click.
-                if this.import_click_gen != click_gen || this.edit_revision.get() != start_revision
-                {
+                if this.import_click_gen != click_gen || this.current_revision() != start_revision {
                     return None;
                 }
                 let Content::Ready(state) = &this.content else {
@@ -1748,17 +1890,25 @@ impl Render for EditorView {
                                 this.clear_gutter_hover(cx);
                             }
                         }))
-                        .child(
-                            Editor::new(state).h_full().appearance(false).on_paste(
-                                move |clipboard, _, cx| {
-                                    if clipboard.text().is_some_and(|text| !text.is_empty()) {
-                                        let _ =
-                                            view.update(cx, |this, _| this.pending_paste = true);
-                                    }
-                                    false
-                                },
-                            ),
-                        )
+                        .child(Editor::new(state).h_full().appearance(false).on_paste(
+                            move |clipboard, _, cx| {
+                                if clipboard.text().is_some_and(|text| !text.is_empty()) {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.pending_paste = true;
+                                        let weak = cx.weak_entity();
+                                        // Clear after the current effect cycle in case paste is a no-op.
+                                        cx.defer(move |cx| {
+                                            cx.defer(move |cx| {
+                                                let _ = weak.update(cx, |this, _| {
+                                                    this.pending_paste = false;
+                                                });
+                                            });
+                                        });
+                                    });
+                                }
+                                false
+                            },
+                        ))
                         .into_any_element()
                 }
             },
@@ -1767,6 +1917,17 @@ impl Render for EditorView {
         let rename = self.render_rename(cx);
         let signature = self.render_signature(cx);
         let gutter_hover = self.render_gutter_hover();
+        let mark_history_replay = |this: &mut Self, cx: &mut Context<Self>| {
+            this.pending_history_replay = true;
+            let weak = cx.weak_entity();
+            // Two-stage defer outlives `InputEditsEvent` emitted by the action,
+            // while still resetting the flag when the undo/redo stack is empty.
+            cx.defer(move |cx| {
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, _| this.pending_history_replay = false);
+                });
+            });
+        };
         div()
             .size_full()
             .relative()
@@ -1774,6 +1935,8 @@ impl Render for EditorView {
             .flex_col()
             .track_focus(&self.focus)
             .capture_any_mouse_down(cx.listener(Self::mouse_down))
+            .capture_action(cx.listener(move |this, _: &Undo, _, cx| mark_history_replay(this, cx)))
+            .capture_action(cx.listener(move |this, _: &Redo, _, cx| mark_history_replay(this, cx)))
             .capture_key_down(cx.listener(Self::key_down))
             .bg(theme::pane_background(false))
             .children(session_header)
@@ -1875,28 +2038,55 @@ fn line_range(text: &str, offset: usize) -> Range<usize> {
     start..end
 }
 
-/// The bounding byte range in the final document of the text inserted by a
-/// paste's incremental edits.
-fn pasted_range(edits: &[(InputEdit, Rope)]) -> Option<Range<usize>> {
-    let (first, _) = edits.first()?;
-    let mut start = first.start_byte;
-    let mut end = first.new_end_byte;
-    for (edit, _) in &edits[1..] {
-        let delta = edit.new_end_byte as isize - edit.old_end_byte as isize;
-        if edit.start_byte <= start {
-            start = edit.start_byte;
-        }
-        if edit.old_end_byte <= end {
-            end = (end as isize + delta).max(0) as usize;
-        }
-        end = end.max(edit.new_end_byte);
+/// Map a byte offset through one or more sequential formatting passes.
+fn map_offset_passes(mut offset: usize, passes: &[Vec<EditHunk>]) -> usize {
+    for hunks in passes {
+        offset = map_offset(offset, hunks);
     }
-    (start < end).then_some(start..end)
+    offset
 }
 
-/// When an edit batch is a single typed character (or Enter plus auto-indent),
-/// returns that character and the cursor byte offset right after the edit.
-fn typed_trigger_char(edits: &[(InputEdit, Rope)]) -> Option<(char, usize)> {
+/// The disjoint byte ranges in the final document of the text inserted by a
+/// paste's incremental edits, sorted ascending by start offset.
+fn pasted_ranges(edits: &[(InputEdit, Rope)]) -> Vec<Range<usize>> {
+    let mut spans: Vec<Range<usize>> = Vec::with_capacity(edits.len());
+    for (edit, _) in edits {
+        let delta = edit.new_end_byte as isize - edit.old_end_byte as isize;
+        for span in &mut spans {
+            if edit.old_end_byte <= span.start {
+                span.start = (span.start as isize + delta).max(0) as usize;
+                span.end = (span.end as isize + delta).max(0) as usize;
+            } else if edit.start_byte < span.end {
+                span.start = span.start.min(edit.start_byte);
+                let old_end = span.end.max(edit.old_end_byte);
+                span.end = ((old_end as isize + delta).max(span.start as isize)) as usize;
+            }
+        }
+        if edit.new_end_byte > edit.start_byte {
+            spans.push(edit.start_byte..edit.new_end_byte);
+        }
+    }
+    spans.sort_by_key(|span| (span.start, span.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if span.is_empty() {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && span.start <= last.end
+        {
+            last.end = last.end.max(span.end);
+        } else {
+            merged.push(span);
+        }
+    }
+    merged
+}
+
+/// When an edit batch is a single typed character (or Enter plus auto-indent,
+/// including splitting matched braces across two newlines), returns that
+/// character and the cursor byte offset right after the edit.
+fn typed_trigger_char(edits: &[(InputEdit, Rope)], cursor: usize) -> Option<(char, usize)> {
     if edits.len() != 1 {
         return None;
     }
@@ -1911,9 +2101,21 @@ fn typed_trigger_char(edits: &[(InputEdit, Rope)]) -> Option<(char, usize)> {
     if rest.is_empty() {
         return Some((first, edit.new_end_byte));
     }
-    // Pressing Enter in an indented block inserts `\n` followed by indentation.
-    if first == '\n' && rest.chars().all(|c| c == ' ' || c == '\t') {
-        return Some(('\n', edit.new_end_byte));
+    // Pressing Enter inserts `\n` plus indentation, or `\n{inner}\n{indent}`
+    // when splitting matched braces (where the post-edit caret sits on the
+    // middle line inside `edit.start_byte..=edit.new_end_byte`).
+    if first == '\n'
+        && rest.matches('\n').count() <= 1
+        && rest.chars().all(|c| matches!(c, ' ' | '\t' | '\n'))
+    {
+        let at = if cursor > edit.start_byte && cursor <= edit.new_end_byte {
+            cursor
+        } else if !rest.contains('\n') {
+            edit.new_end_byte
+        } else {
+            return None;
+        };
+        return Some(('\n', at));
     }
     None
 }
@@ -2013,22 +2215,20 @@ mod tests {
         };
 
         // No settings: the text is written as it is.
-        assert_eq!(
-            EditorView::prepared(untidy.clone(), &file, None, None, true),
-            (untidy.clone(), None)
-        );
+        let (text, _, note) = EditorView::prepared(untidy.clone(), &file, None, None, true);
+        assert_eq!((text, note), (untidy.clone(), None));
         // Whitespace only.
-        let (text, note) =
+        let (text, _, note) =
             EditorView::prepared(untidy.clone(), &file, Some(&settings(false)), None, true);
         assert_eq!((text.as_str(), note), ("fn  a( ){ }\n", None));
         // Formatting too, where rustfmt is installed.
         let has_rustfmt = PathResolver::default().resolve("rustfmt", None).is_ok();
         if has_rustfmt {
-            let (text, note) =
+            let (text, _, note) =
                 EditorView::prepared(untidy.clone(), &file, Some(&settings(true)), None, true);
             assert_eq!((text.as_str(), note), ("fn a() {}\n", None));
             // Asked for outright, a format ignores the save actions.
-            let (text, _) = EditorView::prepared(
+            let (text, _, _) = EditorView::prepared(
                 "fn  b( ){ }".into(),
                 &file,
                 Some(&settings(false)),
@@ -2037,18 +2237,17 @@ mod tests {
             );
             assert_eq!(text, "fn b() {}\n");
             // Code that does not parse is left alone, and the reason given.
-            let (text, note) =
+            let (text, _, note) =
                 EditorView::prepared("fn {".into(), &file, Some(&settings(true)), None, true);
             assert_eq!(text, "fn {\n");
             assert!(note.unwrap().starts_with("rustfmt failed: "));
         }
         // A language with no formatter saves quietly, but says so when asked.
         let plain = dir.join("notes.txt");
-        assert_eq!(
-            EditorView::prepared("x".into(), &plain, Some(&settings(true)), None, true),
-            ("x\n".into(), None)
-        );
-        let (_, note) =
+        let (text, _, note) =
+            EditorView::prepared("x".into(), &plain, Some(&settings(true)), None, true);
+        assert_eq!((text, note), ("x\n".into(), None));
+        let (_, _, note) =
             EditorView::prepared("x".into(), &plain, Some(&settings(true)), None, false);
         assert_eq!(note.as_deref(), Some("No formatter available for plaintext."));
         let _ = std::fs::remove_dir(&dir);
@@ -2343,37 +2542,39 @@ mod tests {
             worktree_path: ws.to_string_lossy().into_owned(),
         };
 
+        let span = 0..10;
+        let spans = std::slice::from_ref(&span);
+
         // Even with Prettier configured and installed, range formatting does
         // not fall back to whole-document Prettier.
-        let (text, cursor, note) = EditorView::prepared_range(
+        let (text, passes, note) = EditorView::prepared_ranges(
             "const x=1;\n".into(),
-            0..10,
-            10,
+            spans,
             &file,
             Some(&make_settings(None)),
             None,
             false,
         );
-        assert_eq!((text.as_str(), cursor), ("const x=1;\n", 10));
+        assert_eq!(text.as_str(), "const x=1;\n");
+        assert!(passes.is_empty());
         assert_eq!(note.as_deref(), Some("No range formatter available for typescript."));
 
         // Quiet mode (format on paste) leaves text untouched and reports no error banner.
-        let (text, cursor, note) = EditorView::prepared_range(
+        let (text, passes, note) = EditorView::prepared_ranges(
             "const x=1;\n".into(),
-            0..10,
-            10,
+            spans,
             &file,
             Some(&make_settings(None)),
             None,
             true,
         );
-        assert_eq!((text.as_str(), cursor, note), ("const x=1;\n", 10, None));
+        assert_eq!((text.as_str(), note), ("const x=1;\n", None));
+        assert!(passes.is_empty());
 
         // Forcing an external formatter that applies explains it cannot format ranges.
-        let (_, _, note) = EditorView::prepared_range(
+        let (_, _, note) = EditorView::prepared_ranges(
             "const x=1;\n".into(),
-            0..10,
-            10,
+            spans,
             &file,
             Some(&make_settings(Some("prettier"))),
             None,
@@ -2382,10 +2583,9 @@ mod tests {
         assert_eq!(note.as_deref(), Some("Prettier does not support range formatting."));
 
         // Forcing LSP without a server explains LSP doesn't apply.
-        let (_, _, note) = EditorView::prepared_range(
+        let (_, _, note) = EditorView::prepared_ranges(
             "const x=1;\n".into(),
-            0..10,
-            10,
+            spans,
             &file,
             Some(&make_settings(Some("lsp"))),
             None,
@@ -2394,10 +2594,9 @@ mod tests {
         assert_eq!(note.as_deref(), Some("LSP doesn't apply to this typescript file"));
 
         // Forcing an unknown formatter reports it is not registered.
-        let (_, _, note) = EditorView::prepared_range(
+        let (_, _, note) = EditorView::prepared_ranges(
             "const x=1;\n".into(),
-            0..10,
-            10,
+            spans,
             &file,
             Some(&make_settings(Some("no-such-formatter"))),
             None,
@@ -2424,16 +2623,22 @@ mod tests {
             new_end_position: gpui_kit::component::input::Point::new(0, 0),
         };
         let rope = Rope::from("let x=1;");
-        assert_eq!(typed_trigger_char(&[(edit(7, 7, 8), rope.clone())]), Some((';', 8)));
+        assert_eq!(typed_trigger_char(&[(edit(7, 7, 8), rope.clone())], 8), Some((';', 8)));
         let indented = Rope::from("{\n    ");
-        assert_eq!(typed_trigger_char(&[(edit(1, 1, 6), indented)]), Some(('\n', 6)));
+        assert_eq!(typed_trigger_char(&[(edit(1, 1, 6), indented)], 6), Some(('\n', 6)));
+        // Enter between matched braces inserts `\n    \n` with caret on the middle line.
+        let split_braces = Rope::from("{\n    \n}");
+        assert_eq!(typed_trigger_char(&[(edit(1, 1, 7), split_braces)], 6), Some(('\n', 6)));
         let multi = Rope::from("hello");
-        assert_eq!(typed_trigger_char(&[(edit(0, 0, 5), multi)]), None);
-        assert_eq!(typed_trigger_char(&[(edit(0, 1, 0), Rope::from(""))]), None);
+        assert_eq!(typed_trigger_char(&[(edit(0, 0, 5), multi)], 5), None);
+        assert_eq!(typed_trigger_char(&[(edit(0, 1, 0), Rope::from(""))], 0), None);
 
-        // Multi-cursor paste bounding span (applied high-to-low).
-        let after1 = Rope::from("a\nYYb\n");
-        let after2 = Rope::from("XXa\nYYb\n");
-        assert_eq!(pasted_range(&[(edit(2, 2, 4), after1), (edit(0, 0, 2), after2)]), Some(0..6));
+        // Multi-cursor paste tracks each inserted span independently (applied high-to-low).
+        let after1 = Rope::from("a\nmiddle\nYYb\n");
+        let after2 = Rope::from("XXa\nmiddle\nYYb\n");
+        assert_eq!(
+            pasted_ranges(&[(edit(9, 9, 11), after1), (edit(0, 0, 2), after2)]),
+            vec![0..2, 11..13]
+        );
     }
 }

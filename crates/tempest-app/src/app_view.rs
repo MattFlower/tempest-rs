@@ -2019,8 +2019,7 @@ impl AppView {
         let Some(chord) = chord_from_event(event) else {
             return;
         };
-        let in_editor =
-            self.active_editor(window, cx).is_some_and(|editor| !editor.read(cx).has_open_popup());
+        let in_editor = self.active_editor(window, cx).is_some();
         match self.keymap.press_in(&chord, in_editor) {
             KeyOutcome::Unbound => {}
             KeyOutcome::Aborted => cx.stop_propagation(),
@@ -2046,10 +2045,17 @@ impl AppView {
         }
     }
 
-    /// The built-in editor that currently holds keyboard focus, if the
-    /// worktree's panes are showing.
+    /// The built-in editor whose document text currently holds keyboard focus,
+    /// if no modal or overlay is covering the worktree's panes.
     fn active_editor(&self, window: &Window, cx: &gpui_kit::App) -> Option<Entity<EditorView>> {
-        if self.code_review_open || self.worktree_manager.is_some() {
+        if self.about.is_some()
+            || self.dialog.is_some()
+            || self.settings_open
+            || self.palette.is_some()
+            || self.find.is_some()
+            || self.code_review_open
+            || self.worktree_manager.is_some()
+        {
             return None;
         }
         if self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) {
@@ -2059,20 +2065,30 @@ impl AppView {
             .current_pane()
             .and_then(|pane| pane.selected_tab())
             .and_then(|tab| self.editors.get(&tab.id).cloned());
-        if let Some(editor) = pane_editor.filter(|editor| editor.read(cx).has_focus(window, cx)) {
+        if let Some(editor) =
+            pane_editor.filter(|editor| editor.read(cx).is_text_focused(window, cx))
+        {
             return Some(editor);
         }
-        self.editors.values().find(|editor| editor.read(cx).has_focus(window, cx)).cloned()
+        self.editors.values().find(|editor| editor.read(cx).is_text_focused(window, cx)).cloned()
     }
 
     /// The editor an editor command should act on: the focused one, or else
-    /// the current pane's active editor tab (for palette / menu invocations).
+    /// the current pane's active editor tab (for palette / menu invocations),
+    /// unless a modal or overlay is open.
     fn target_editor(&self, window: &Window, cx: &gpui_kit::App) -> Option<Entity<EditorView>> {
+        if self.about.is_some()
+            || self.dialog.is_some()
+            || self.settings_open
+            || self.palette.is_some()
+            || self.find.is_some()
+            || self.code_review_open
+            || self.worktree_manager.is_some()
+        {
+            return None;
+        }
         if let Some(editor) = self.active_editor(window, cx) {
             return Some(editor);
-        }
-        if self.code_review_open || self.worktree_manager.is_some() {
-            return None;
         }
         if self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) {
             return None;

@@ -205,15 +205,24 @@ pub enum KeyOutcome {
     Aborted,
 }
 
+/// One resolved entry in a [`Keymap`], remembering whether it came from an
+/// explicit user override so explicit overrides always beat defaults across
+/// global and editor scopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Binding {
+    id: &'static str,
+    overridden: bool,
+}
+
 /// Keystroke lookup tables. When a chord is both a binding of its own and
 /// the start of a sequence, the sequence wins. Editor commands are kept apart
 /// so their keys pass through untouched to terminals and other panes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keymap {
-    exact: HashMap<String, &'static str>,
-    prefix: HashMap<String, HashMap<String, &'static str>>,
-    editor_exact: HashMap<String, &'static str>,
-    editor_prefix: HashMap<String, HashMap<String, &'static str>>,
+    exact: HashMap<String, Binding>,
+    prefix: HashMap<String, HashMap<String, Binding>>,
+    editor_exact: HashMap<String, Binding>,
+    editor_prefix: HashMap<String, HashMap<String, Binding>>,
     pending: Option<String>,
 }
 
@@ -221,9 +230,11 @@ impl Keymap {
     pub fn new(overrides: Option<&KeybindingOverrides>) -> Self {
         let mut keymap = Keymap::default();
         for command in COMMANDS {
+            let overridden = overrides.is_some_and(|overrides| overrides.contains_key(command.id));
             let Some(stroke) = effective_keystroke_for(command.id, overrides) else {
                 continue;
             };
+            let binding = Binding { id: command.id, overridden };
             let (exact, prefix) = if command.category == CommandCategory::Editor {
                 (&mut keymap.editor_exact, &mut keymap.editor_prefix)
             } else {
@@ -233,15 +244,33 @@ impl Keymap {
             // two chords are not supported.
             match parse_keystroke(stroke).as_slice() {
                 [only] => {
-                    exact.insert(only.clone(), command.id);
+                    exact.insert(only.clone(), binding);
                 }
                 [first, second] => {
-                    prefix.entry(first.clone()).or_default().insert(second.clone(), command.id);
+                    prefix.entry(first.clone()).or_default().insert(second.clone(), binding);
                 }
                 _ => {}
             }
         }
         keymap
+    }
+
+    /// Pick between an editor binding and a global binding when inside an
+    /// editor: an explicit user override always beats a default; on a tie,
+    /// the editor binding wins.
+    fn pick(editor: Option<Binding>, global: Option<Binding>) -> Option<&'static str> {
+        match (editor, global) {
+            (Some(ed), Some(gl)) => {
+                if gl.overridden && !ed.overridden {
+                    Some(gl.id)
+                } else {
+                    Some(ed.id)
+                }
+            }
+            (Some(ed), None) => Some(ed.id),
+            (None, Some(gl)) => Some(gl.id),
+            (None, None) => None,
+        }
     }
 
     /// The first chord waiting for its second, if any.
@@ -264,33 +293,42 @@ impl Keymap {
     /// is true; otherwise their keys (and prefixes) pass through unbound.
     pub fn press_in(&mut self, chord: &str, in_editor: bool) -> KeyOutcome {
         if let Some(first) = self.pending.take() {
-            let editor_hit = in_editor
-                .then(|| self.editor_prefix.get(&first).and_then(|seconds| seconds.get(chord)))
-                .flatten();
-            if let Some(id) = editor_hit {
-                return KeyOutcome::Run(id);
-            }
-            if let Some(seconds) = self.prefix.get(&first) {
-                return match seconds.get(chord) {
+            let global_seconds = self.prefix.get(&first);
+            let editor_seconds = in_editor.then(|| self.editor_prefix.get(&first)).flatten();
+            if global_seconds.is_none() && editor_seconds.is_none() {
+                // Focus left the editor while an editor-only prefix was
+                // pending; drop it and handle this chord normally.
+            } else {
+                let chosen = Self::pick(
+                    editor_seconds.and_then(|s| s.get(chord)).copied(),
+                    global_seconds.and_then(|s| s.get(chord)).copied(),
+                );
+                return match chosen {
                     Some(id) => KeyOutcome::Run(id),
                     None => KeyOutcome::Aborted,
                 };
             }
-            if in_editor {
-                return KeyOutcome::Aborted;
-            }
-            // Focus left the editor while an editor-only prefix was pending;
-            // drop it and handle this chord normally.
         }
-        if self.prefix.contains_key(chord) || (in_editor && self.editor_prefix.contains_key(chord))
-        {
+        // An explicit global override on a single chord takes precedence over
+        // an editor-only default prefix on that same chord.
+        let global_prefix = self.prefix.contains_key(chord);
+        let editor_prefix = in_editor
+            && self.editor_prefix.get(chord).is_some_and(|seconds| {
+                let any_overridden = seconds.values().any(|b| b.overridden);
+                let blocked_by_global_override =
+                    self.exact.get(chord).is_some_and(|b| b.overridden && !any_overridden);
+                !blocked_by_global_override
+            });
+        if global_prefix || editor_prefix {
             self.pending = Some(chord.to_owned());
             return KeyOutcome::Pending;
         }
-        if in_editor && let Some(id) = self.editor_exact.get(chord) {
-            return KeyOutcome::Run(id);
-        }
-        match self.exact.get(chord) {
+        let chosen = if in_editor {
+            Self::pick(self.editor_exact.get(chord).copied(), self.exact.get(chord).copied())
+        } else {
+            self.exact.get(chord).map(|b| b.id)
+        };
+        match chosen {
             Some(id) => KeyOutcome::Run(id),
             None => KeyOutcome::Unbound,
         }
@@ -422,5 +460,12 @@ mod tests {
         assert_eq!(keymap.press_in("cmd+alt+r", false), KeyOutcome::Unbound);
         assert_eq!(keymap.press_in("cmd+alt+r", true), KeyOutcome::Run("editor.rename"));
         assert_eq!(keymap.press_in("shift+f12", true), KeyOutcome::Unbound);
+
+        // An explicit global override on a key that an editor command claims
+        // by default wins even while focused inside an editor.
+        let global_on_f2 = overrides(&[("split-pane", Some("f2"))]);
+        let mut keymap = Keymap::new(Some(&global_on_f2));
+        assert_eq!(keymap.press_in("f2", false), KeyOutcome::Run("split-pane"));
+        assert_eq!(keymap.press_in("f2", true), KeyOutcome::Run("split-pane"));
     }
 }

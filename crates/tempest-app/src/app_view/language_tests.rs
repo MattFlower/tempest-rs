@@ -169,3 +169,43 @@ fn editor_language_and_formatting_keys_use_keymap_and_rebind(cx: &mut TestAppCon
 
     registry.stop_all_and_wait();
 }
+
+#[gpui_kit::test]
+fn editor_shortcuts_yield_to_find_bar_and_modals(cx: &mut TestAppContext) {
+    let (scratch, view, cx) = app_on_repo(cx);
+    let Some(registry) = crate::lsp::testing::fake_registry(&scratch.config) else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    view.update(cx, |app, _| app.lsp = Some(registry.clone()));
+
+    let file = format!("{}/sample.txt", scratch.worktree);
+    std::fs::write(&file, "def alpha\n").unwrap();
+    let editor = open(&view, &file, cx);
+    editor.update(cx, |editor, cx| editor.set_cursor(5, cx));
+
+    // Opening the editor's Find bar moves focus out of the document text, so
+    // editor-scoped shortcuts like F2 must not fire Rename.
+    cx.simulate_keystrokes("cmd-f");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("f2");
+    cx.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    cx.run_until_parked();
+    assert!(!editor.read_with(cx, |editor, _| editor.asking_new_name()));
+
+    // Closing Find and opening a modal (Settings) blocks menu/command dispatch
+    // to the editor behind it.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    view.update_in(cx, |app, window, cx| {
+        app.run_command("open-settings", window, cx);
+        app.run_command("editor.rename", window, cx);
+    });
+    cx.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    cx.run_until_parked();
+    assert!(!editor.read_with(cx, |editor, _| editor.asking_new_name()));
+
+    registry.stop_all_and_wait();
+}

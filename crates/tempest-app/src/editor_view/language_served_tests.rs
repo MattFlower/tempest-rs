@@ -667,6 +667,48 @@ fn format_on_paste_formats_only_the_pasted_range(cx: &mut TestAppContext) {
     // One undo reverts the format; a second reverts the paste.
     cx.simulate_keystrokes("cmd-z");
     assert_eq!(text_of(&view, cx), "keep\nhere: pasted bit\nkeep\n");
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text_of(&view, cx), "keep\nhere: \nkeep\n");
+
+    // Multi-cursor paste formats only the pasted spans, leaves intervening
+    // text untouched, and keeps every caret active.
+    let (multi, cx) = served.window_with_settings(
+        cx,
+        "multi.txt",
+        "top: \nuntouched middle\nbottom: \n",
+        Some(super::super::FormatSettings {
+            config: AppConfig {
+                formatting: Some(FormattingConfig {
+                    format_on_paste: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            repo: None,
+            worktree_path: served.root.to_string_lossy().into_owned(),
+        }),
+    );
+    multi.update(cx, |view, cx| {
+        if let Content::Ready(state) = &view.content {
+            state.update(cx, |state, cx| {
+                state.set_selected_range(5..5, cx);
+                state.add_selection(31..31, cx);
+            });
+        }
+    });
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("bit".into()));
+    cx.simulate_keystrokes("cmd-v");
+    eventually(cx, "both pasted spans are formatted independently", |cx| {
+        text_of(&multi, cx) == "top: BIT\nuntouched middle\nbottom: BIT\n"
+    });
+    // Both carets survived formatting: typing inserts at both lines.
+    cx.simulate_input("!");
+    assert_eq!(text_of(&multi, cx), "top: BIT!\nuntouched middle\nbottom: BIT!\n");
+    // Undo reverts the `!` typing, then the formatting in one step.
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text_of(&multi, cx), "top: BIT\nuntouched middle\nbottom: BIT\n");
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text_of(&multi, cx), "top: bit\nuntouched middle\nbottom: bit\n");
 
     // With formatOnPaste off (default), pasting leaves the text alone.
     let (plain, cx) = served.window(cx, "b.txt", "before ");
@@ -732,4 +774,79 @@ fn format_on_type_formats_on_triggers_and_keeps_cursor_and_vim_insert(cx: &mut T
     );
     cx.simulate_input("!");
     assert_eq!(text_of(&vim_view, cx), "a = 2;!");
+}
+
+#[gpui_kit::test]
+fn undo_and_redo_do_not_trigger_on_type_formatting(cx: &mut TestAppContext) {
+    use tempest_core::config::{AppConfig, FormattingConfig};
+
+    let Some(served) = served() else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let settings = super::super::FormatSettings {
+        config: AppConfig {
+            formatting: Some(FormattingConfig { format_on_type: Some(true), ..Default::default() }),
+            ..Default::default()
+        },
+        repo: None,
+        worktree_path: served.root.to_string_lossy().into_owned(),
+    };
+    let (view, cx) = served.window_with_settings(cx, "a.txt", "a=1;", Some(settings));
+
+    // Undoing on an empty stack must not suppress a subsequent real trigger.
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+
+    // Delete `;`, then undo to reinsert `;` via history replay: on-type
+    // formatting must not fire, and the redo stack must stay intact.
+    cursor_to(&view, 4, cx);
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(text_of(&view, cx), "a=1");
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(120));
+    cx.run_until_parked();
+    assert_eq!(text_of(&view, cx), "a=1;");
+
+    // Redo still works because no extra formatting undo step was pushed.
+    cx.simulate_keystrokes("cmd-shift-z");
+    assert_eq!(text_of(&view, cx), "a=1");
+
+    // Now typing `;` for real triggers on-type formatting.
+    cx.simulate_input(";");
+    eventually(cx, "real typed semicolon still formats", |cx| text_of(&view, cx) == "a = 1;");
+}
+
+#[gpui_kit::test]
+fn format_document_is_undoable_and_preserves_live_selection(cx: &mut TestAppContext) {
+    use tempest_core::config::AppConfig;
+
+    let Some(served) = served() else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let settings = super::super::FormatSettings {
+        config: AppConfig::default(),
+        repo: None,
+        worktree_path: served.root.to_string_lossy().into_owned(),
+    };
+    let (view, cx) =
+        served.window_with_settings(cx, "a.txt", "first line\nsecond line\n", Some(settings));
+    view.update(cx, |view, cx| {
+        if let Content::Ready(state) = &view.content {
+            state.update(cx, |state, cx| state.set_selected_range(11..17, cx));
+        }
+    });
+    run(&view, "editor.format-document", cx);
+    eventually(cx, "document is formatted", |cx| text_of(&view, cx) == "FIRST LINE\nsecond line\n");
+    // Live selection on the untouched second line is preserved.
+    let selected = view.read_with(cx, |view, cx| match &view.content {
+        Content::Ready(state) => state.read(cx).selected_text().to_string(),
+        _ => String::new(),
+    });
+    assert_eq!(selected, "second");
+    // Format Document is undoable in one step.
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text_of(&view, cx), "first line\nsecond line\n");
 }

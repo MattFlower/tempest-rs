@@ -7,6 +7,8 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -17,7 +19,8 @@ use gpui_kit::component::input::{
 use gpui_kit::{App, Task, Window};
 use lsp_types::{CompletionContext, CompletionResponse, Hover, Location, LocationLink};
 use serde_json::{Value, json};
-use tempest_lsp::registry::{Registry, RegistryEvents, ServerState};
+use tempest_lsp::edits::EditHunk;
+use tempest_lsp::registry::{DocumentSnapshot, Registry, RegistryEvents, ServerState};
 
 /// Whether any character of the text takes two UTF-16 units: only then do
 /// a server's columns and the editor's differ.
@@ -153,35 +156,17 @@ impl DocumentSync {
     }
 
     /// What a background thread needs to ask the server to format this
-    /// document. The server is first sent the exact text to format, so the
-    /// version is reserved here, and the editor's own text is sent again
-    /// at the next flush.
-    pub fn format_handle(&self) -> LspFormat {
-        let version = self.version.get() + 1;
-        self.version.set(version);
-        self.stale.set(true);
+    /// document. The snapshot and formatting request are enqueued atomically
+    /// on the background thread (no UI-thread serialization); when `revision`
+    /// is given, a stale worker skips sending `didChange` if the editor has
+    /// already moved on.
+    pub fn format_handle(&self, revision: Option<(Arc<AtomicU64>, u64)>) -> LspFormat {
         LspFormat {
             registry: self.registry.clone(),
             workspace_path: self.workspace_path.clone(),
             uri: self.uri.clone(),
             language_id: self.language_id.clone(),
-            version: Some(version),
-        }
-    }
-
-    /// As [`Self::format_handle`], for formatting the editor's current text
-    /// directly (range formatting, format on paste and on type): sends the
-    /// current text to the server immediately so the request sees the latest
-    /// edit even when called from `InputEditsEvent` (before `InputEvent::Change`).
-    pub fn synced_format_handle(&self, text: &str) -> LspFormat {
-        self.stale.set(true);
-        self.flush(text);
-        LspFormat {
-            registry: self.registry.clone(),
-            workspace_path: self.workspace_path.clone(),
-            uri: self.uri.clone(),
-            language_id: self.language_id.clone(),
-            version: None,
+            revision,
         }
     }
 
@@ -532,10 +517,9 @@ pub struct LspFormat {
     workspace_path: String,
     uri: String,
     language_id: String,
-    /// When set, `textDocument/didChange` is sent with this version before
-    /// the request (needed when the caller modified the text before formatting,
-    /// e.g. save-time whitespace tidying). `None` when already flushed.
-    version: Option<i64>,
+    /// When set, checked under the registry lock before publishing `didChange`
+    /// so a delayed worker cannot overwrite a newer editor snapshot on the server.
+    revision: Option<(Arc<AtomicU64>, u64)>,
 }
 
 impl LspFormat {
@@ -559,16 +543,46 @@ impl LspFormat {
             })
     }
 
-    fn sync_if_needed(&self, text: &str) {
-        if let Some(version) = self.version {
-            self.registry.did_change(
-                &self.workspace_path,
-                &self.uri,
-                &self.language_id,
-                version,
-                text,
-            );
+    /// Whether the document revision this handle was created for is still
+    /// current in the editor.
+    pub fn is_current(&self) -> bool {
+        self.revision
+            .as_ref()
+            .is_none_or(|(latest, expected)| latest.load(Ordering::Acquire) == *expected)
+    }
+
+    /// Atomically publish `text` and send a formatting request under one
+    /// registry lock. Returns `Ok(None)` if the revision is already stale or
+    /// the server returned no edits.
+    fn request_edits(
+        &self,
+        text: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<Option<(String, Vec<EditHunk>)>, String> {
+        let snapshot = DocumentSnapshot {
+            workspace_path: &self.workspace_path,
+            uri: &self.uri,
+            language_id: &self.language_id,
+            text,
+        };
+        let answer =
+            match self
+                .registry
+                .request_with_text(snapshot, method, params, timeout, || self.is_current())
+            {
+                None if !self.is_current() => return Ok(None),
+                None => return Err(format!("{label} is not available")),
+                Some(answer) => answer.map_err(|error| format!("{label} failed: {error}"))?,
+            };
+        if answer.is_null() || answer.as_array().is_some_and(Vec::is_empty) {
+            return Ok(None);
         }
+        let (formatted, hunks) = tempest_lsp::edits::apply_text_edits_with_hunks(text, &answer)
+            .ok_or_else(|| format!("{label} failed: the server's edits could not be applied"))?;
+        Ok((formatted != text).then_some((formatted, hunks)))
     }
 
     /// Have the server format `text`. `Ok(None)` when it has nothing to change.
@@ -578,45 +592,24 @@ impl LspFormat {
         tab_size: u32,
         insert_spaces: bool,
         timeout: Duration,
-    ) -> Result<Option<String>, String> {
-        // The server formats the text it has; make that this text.
-        self.sync_if_needed(text);
+    ) -> Result<Option<(String, Vec<EditHunk>)>, String> {
         let params = json!({
             "textDocument": { "uri": self.uri },
             "options": { "tabSize": tab_size, "insertSpaces": insert_spaces },
         });
-        let answer = self
-            .registry
-            .request(
-                &self.workspace_path,
-                &self.language_id,
-                "textDocument/formatting",
-                params,
-                timeout,
-            )
-            .ok_or("LSP formatting is not available")?
-            .map_err(|error| format!("LSP formatting failed: {error}"))?;
-        if answer.is_null() || answer.as_array().is_some_and(Vec::is_empty) {
-            return Ok(None);
-        }
-        let formatted = tempest_lsp::edits::apply_text_edits(text, &answer)
-            .ok_or("LSP formatting failed: the server's edits could not be applied")?;
-        Ok((formatted != text).then_some(formatted))
+        self.request_edits(text, "textDocument/formatting", params, timeout, "LSP formatting")
     }
 
     /// Have the server format the byte `range` of `text`, returning the new
-    /// text and the cursor's adjusted byte offset. `Ok(None)` when nothing
-    /// changes.
+    /// text and minimal edit hunks. `Ok(None)` when nothing changes.
     pub fn format_range(
         &self,
         text: &str,
         range: std::ops::Range<usize>,
-        cursor: usize,
         tab_size: u32,
         insert_spaces: bool,
         timeout: Duration,
-    ) -> Result<Option<(String, usize)>, String> {
-        self.sync_if_needed(text);
+    ) -> Result<Option<(String, Vec<EditHunk>)>, String> {
         let params = json!({
             "textDocument": { "uri": self.uri },
             "range": {
@@ -625,29 +618,17 @@ impl LspFormat {
             },
             "options": { "tabSize": tab_size, "insertSpaces": insert_spaces },
         });
-        let answer = self
-            .registry
-            .request(
-                &self.workspace_path,
-                &self.language_id,
-                "textDocument/rangeFormatting",
-                params,
-                timeout,
-            )
-            .ok_or("LSP range formatting is not available")?
-            .map_err(|error| format!("LSP range formatting failed: {error}"))?;
-        if answer.is_null() || answer.as_array().is_some_and(Vec::is_empty) {
-            return Ok(None);
-        }
-        let (formatted, new_cursor) =
-            tempest_lsp::edits::apply_text_edits_with_cursor(text, &answer, cursor)
-                .ok_or("LSP range formatting failed: the server's edits could not be applied")?;
-        Ok((formatted != text).then_some((formatted, new_cursor)))
+        self.request_edits(
+            text,
+            "textDocument/rangeFormatting",
+            params,
+            timeout,
+            "LSP range formatting",
+        )
     }
 
-    /// Have the server format after typing `ch` at byte `offset` (also the
-    /// cursor position), returning the new text and the cursor's adjusted byte
-    /// offset.
+    /// Have the server format after typing `ch` at byte `offset`, returning
+    /// the new text and minimal edit hunks.
     pub fn format_on_type(
         &self,
         text: &str,
@@ -656,32 +637,20 @@ impl LspFormat {
         tab_size: u32,
         insert_spaces: bool,
         timeout: Duration,
-    ) -> Result<Option<(String, usize)>, String> {
-        self.sync_if_needed(text);
+    ) -> Result<Option<(String, Vec<EditHunk>)>, String> {
         let params = json!({
             "textDocument": { "uri": self.uri },
             "position": position_at(text, offset),
             "ch": ch.to_string(),
             "options": { "tabSize": tab_size, "insertSpaces": insert_spaces },
         });
-        let answer = self
-            .registry
-            .request(
-                &self.workspace_path,
-                &self.language_id,
-                "textDocument/onTypeFormatting",
-                params,
-                timeout,
-            )
-            .ok_or("LSP on-type formatting is not available")?
-            .map_err(|error| format!("LSP on-type formatting failed: {error}"))?;
-        if answer.is_null() || answer.as_array().is_some_and(Vec::is_empty) {
-            return Ok(None);
-        }
-        let (formatted, new_cursor) =
-            tempest_lsp::edits::apply_text_edits_with_cursor(text, &answer, offset)
-                .ok_or("LSP on-type formatting failed: the server's edits could not be applied")?;
-        Ok((formatted != text).then_some((formatted, new_cursor)))
+        self.request_edits(
+            text,
+            "textDocument/onTypeFormatting",
+            params,
+            timeout,
+            "LSP on-type formatting",
+        )
     }
 }
 

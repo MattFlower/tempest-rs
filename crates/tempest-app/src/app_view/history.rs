@@ -129,14 +129,32 @@ impl AppView {
                 .session
                 .as_ref()
                 .and_then(|session| session.pr_state(&path))
-                .map(|pr| pr.pr_url.clone()),
-            pr: self.pr_details.get(&path).and_then(|(_, detail)| detail.clone()),
+                .map(|pr| super::pr_watch::pr_key(&pr.pr_url)),
+            branch: self.sidebar_info.get(&path).and_then(|info| info.bookmark_name.clone()),
+            diff: self.sidebar_info.get(&path).and_then(|info| info.diff_stats),
+            statuses: self
+                .pr_statuses
+                .iter()
+                .filter_map(|(url, (_, detail))| Some((url.clone(), detail.clone()?)))
+                .collect(),
+            watches: self.pr_watch.prs.clone(),
             browser_urls,
         };
         if let Some(tab_id) = tab.map(|tab| tab.id.clone()) {
             self.session_panel_tabs.insert(path, tab_id);
         }
         Some(target)
+    }
+
+    /// The terminal of the agent tab the Session panel is about, if any.
+    pub(super) fn session_panel_agent_terminal(&self) -> Option<String> {
+        let (path, tree) = self.current_tree()?;
+        let tab_id = self.session_panel_tabs.get(path)?;
+        tree.all_panes()
+            .into_iter()
+            .flat_map(|pane| &pane.tabs)
+            .find(|tab| &tab.id == tab_id)
+            .and_then(|tab| tab.terminal_id.clone())
     }
 
     /// Make the Session panel when it is first shown, and keep it on the
@@ -164,28 +182,27 @@ impl AppView {
                     &panel,
                     window,
                     |this, _, event: &SessionPanelEvent, window, cx| match event {
-                        SessionPanelEvent::OpenFile(file) => {
-                            this.open_file(file, None, None, window, cx)
-                        }
                         SessionPanelEvent::OpenUrl(url) => {
                             this.open_in_browser_tab(&url.clone(), window, cx)
                         }
-                        SessionPanelEvent::OpenOrUpdatePr => this.open_or_update_pr(window, cx),
-                        SessionPanelEvent::ViewPr => this.view_pr_in_browser(window, cx),
-                        SessionPanelEvent::ReviewPr => this.open_review_pr(window, cx),
-                        SessionPanelEvent::LinkPr => {
-                            let Some(worktree) = this.selected.clone() else {
-                                return;
-                            };
-                            let url = cx.new(|cx| {
-                                gpui_kit::component::input::InputState::new(window, cx)
-                                    .placeholder("https://github.com/owner/repo/pull/12")
-                            });
-                            this.open_dialog(
-                                super::dialogs::Dialog::LinkPr { worktree, url },
-                                window,
-                                cx,
-                            );
+                        SessionPanelEvent::OpenExternally(url) => cx.open_url(url),
+                        SessionPanelEvent::CreatePr { draft } => {
+                            this.open_pr_dialog(*draft, window, cx)
+                        }
+                        SessionPanelEvent::PushPr => this.open_or_update_pr(false, window, cx),
+                        SessionPanelEvent::LinkPr => this.open_link_pr(window, cx),
+                        SessionPanelEvent::ViewChanges(url) => {
+                            this.view_pr_changes(&url.clone(), window, cx)
+                        }
+                        SessionPanelEvent::SetWatch { url, option, on } => {
+                            this.set_pr_watch_option(&url.clone(), *option, *on, window, cx)
+                        }
+                        SessionPanelEvent::SetDraft { url, draft } => {
+                            this.set_pr_draft(&url.clone(), *draft, window, cx)
+                        }
+                        SessionPanelEvent::Dismiss(url) => this.dismiss_pr(&url.clone(), cx),
+                        SessionPanelEvent::Listed { worktree_path, urls } => {
+                            this.panel_prs.insert(worktree_path.clone(), urls.clone());
                         }
                     },
                 )

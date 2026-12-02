@@ -164,6 +164,17 @@ pub fn parse_review_target(text: &str) -> Option<(Option<String>, u64)> {
     parse_pr_reference(text).map(|(owner, repo, number)| (Some(format!("{owner}/{repo}")), number))
 }
 
+/// The one address a pull request is known by, however it was written:
+/// GitHub's names are not case sensitive.
+pub fn canonical_pr_url(text: &str) -> Option<String> {
+    let (owner, repo, number) = parse_pr_reference(text)?;
+    Some(format!(
+        "https://github.com/{}/{}/pull/{number}",
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    ))
+}
+
 /// A pull request named by its address or as `owner/repo#12`.
 pub fn parse_pr_reference(text: &str) -> Option<(String, String, u64)> {
     let text = text.trim();
@@ -252,7 +263,7 @@ pub fn normalize_reviewer(login: &str) -> Option<String> {
 
 // --- Running gh ---
 
-fn gh(tools: &Tools, args: &[&str]) -> Result<Output, String> {
+pub(super) fn gh(tools: &Tools, args: &[&str]) -> Result<Output, String> {
     tools
         .gh
         .output_with_env(args, &home_dir(), &[("GH_PROMPT_DISABLED", "1"), ("NO_COLOR", "1")])
@@ -260,7 +271,7 @@ fn gh(tools: &Tools, args: &[&str]) -> Result<Output, String> {
 }
 
 /// What gh said went wrong.
-fn gh_error(output: &Output, fallback: &str) -> String {
+pub(super) fn gh_error(output: &Output, fallback: &str) -> String {
     [output.stderr.trim(), output.stdout.trim()]
         .into_iter()
         .find(|text| !text.is_empty())
@@ -598,6 +609,20 @@ pub fn fetch_detail(
     repo: &str,
     number: u64,
 ) -> Result<Detail, String> {
+    let mut detail = fetch_bare_detail(tools, owner, repo, number)?;
+    detail.viewer_login = viewer_login(tools);
+    detail.local = find_local(tools, repos, &detail);
+    Ok(detail)
+}
+
+/// What GitHub says about one pull request, in one `gh` call: without
+/// who is signed in or where it is checked out.
+pub fn fetch_bare_detail(
+    tools: &Tools,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Detail, String> {
     if let Some(invalid) = invalid_ref(owner, repo, number) {
         return Err(invalid.to_owned());
     }
@@ -607,11 +632,8 @@ pub fn fetch_detail(
     if output.code != 0 {
         return Err(gh_error(&output, &format!("Could not load {slug}#{number}")));
     }
-    let mut detail = parse_detail(&output.stdout, owner, repo)
-        .ok_or_else(|| "Could not parse pull request data from gh.".to_owned())?;
-    detail.viewer_login = viewer_login(tools);
-    detail.local = find_local(tools, repos, &detail);
-    Ok(detail)
+    parse_detail(&output.stdout, owner, repo)
+        .ok_or_else(|| "Could not parse pull request data from gh.".to_owned())
 }
 
 /// A pull request's whole diff, as `git diff` writes one.
@@ -822,6 +844,16 @@ pub fn mark_ready(tools: &Tools, owner: &str, repo: &str, number: u64) -> Result
         &pr_args("ready", owner, repo, number),
         "Could not mark the pull request ready for review.",
     )
+}
+
+/// Put a pull request back into draft.
+pub fn mark_draft(tools: &Tools, owner: &str, repo: &str, number: u64) -> Result<(), String> {
+    if let Some(invalid) = invalid_ref(owner, repo, number) {
+        return Err(invalid.to_owned());
+    }
+    let mut args = pr_args("ready", owner, repo, number);
+    args.push("--undo".to_owned());
+    action(tools, &args, "Could not convert the pull request to a draft.")
 }
 
 /// Ask a user or a team for a review.

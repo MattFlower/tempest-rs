@@ -779,65 +779,7 @@ impl AppView {
                 let dialog_id = state.id;
                 state.busy = true;
                 state.error = None;
-                // Its terminals go first, so nothing is running inside the
-                // directory while it is removed.
-                self.forget_worktree(&worktree.path);
-                cx.spawn_in(window, async move |this, cx| {
-                    let archived = {
-                        let worktree = worktree.clone();
-                        cx.background_executor()
-                            .spawn(async move {
-                                let mut manager = manager.lock();
-                                let archived = manager.archive_worktree_deleting_branch(
-                                    &worktree.id,
-                                    expected_branch.as_deref(),
-                                )?;
-                                let repo_id =
-                                    tempest_core::worktree::stable_id(&worktree.repo_path);
-                                let worktrees = manager.worktrees(&repo_id);
-                                Ok::<_, VcsError>((repo_id, worktrees, archived))
-                            })
-                            .await
-                    };
-                    let _ = this.update_in(cx, |this, window, cx| match archived {
-                        Ok((repo_id, worktrees, archived)) => {
-                            this.worktrees.insert(repo_id, worktrees);
-                            let same_dialog =
-                                this.dialog.as_ref().is_some_and(|state| state.id == dialog_id);
-                            if same_dialog {
-                                this.dialog = None;
-                            }
-                            if this.selected.as_deref() == Some(worktree.path.as_str()) {
-                                this.selected = None;
-                                let next = this
-                                    .worktrees
-                                    .values()
-                                    .flatten()
-                                    .next()
-                                    .map(|ws| ws.path.clone());
-                                if let Some(next) = next {
-                                    this.select_worktree(&next, window, cx);
-                                }
-                            }
-                            if let Some(error) = archived.branch_delete_error {
-                                this.notice = Some(error);
-                            }
-                            if same_dialog {
-                                this.focus_current_tab(window, cx);
-                            }
-                            cx.notify();
-                        }
-                        Err(error) => {
-                            if this.dialog.as_ref().is_some_and(|state| state.id == dialog_id) {
-                                this.fail_dialog(error.0, cx);
-                            } else {
-                                this.notice = Some(error.0);
-                                cx.notify();
-                            }
-                        }
-                    });
-                })
-                .detach();
+                self.archive_worktree_now(worktree, expected_branch, Some(dialog_id), window, cx);
             }
         }
         cx.notify();
@@ -863,6 +805,77 @@ impl AppView {
             session.migrate_worktree_path(old_path, new_path);
         }
         self.schedule_save(cx);
+    }
+
+    /// Archive a worktree: stop its terminals, remove it, and delete
+    /// `expected_branch` if given. A dialog that asked for it (by id) is
+    /// closed, or shows what went wrong.
+    pub(super) fn archive_worktree_now(
+        &mut self,
+        worktree: Worktree,
+        expected_branch: Option<String>,
+        dialog_id: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(manager) = self.manager.clone() else {
+            return;
+        };
+        // Its terminals go first, so nothing is running inside the
+        // directory while it is removed.
+        self.forget_worktree(&worktree.path);
+        cx.spawn_in(window, async move |this, cx| {
+            let archived = {
+                let worktree = worktree.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let mut manager = manager.lock();
+                        let archived = manager.archive_worktree_deleting_branch(
+                            &worktree.id,
+                            expected_branch.as_deref(),
+                        )?;
+                        let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
+                        let worktrees = manager.worktrees(&repo_id);
+                        Ok::<_, VcsError>((repo_id, worktrees, archived))
+                    })
+                    .await
+            };
+            let _ = this.update_in(cx, |this, window, cx| match archived {
+                Ok((repo_id, worktrees, archived)) => {
+                    this.worktrees.insert(repo_id, worktrees);
+                    let same_dialog =
+                        this.dialog.as_ref().is_some_and(|state| Some(state.id) == dialog_id);
+                    if same_dialog {
+                        this.dialog = None;
+                    }
+                    if this.selected.as_deref() == Some(worktree.path.as_str()) {
+                        this.selected = None;
+                        let next =
+                            this.worktrees.values().flatten().next().map(|ws| ws.path.clone());
+                        if let Some(next) = next {
+                            this.select_worktree(&next, window, cx);
+                        }
+                    }
+                    if let Some(error) = archived.branch_delete_error {
+                        this.notice = Some(error);
+                    }
+                    if same_dialog {
+                        this.focus_current_tab(window, cx);
+                    }
+                    cx.notify();
+                }
+                Err(error) => {
+                    if this.dialog.as_ref().is_some_and(|state| Some(state.id) == dialog_id) {
+                        this.fail_dialog(error.0, cx);
+                    } else {
+                        this.notice = Some(error.0);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Drop everything held for a worktree, ending its terminals.

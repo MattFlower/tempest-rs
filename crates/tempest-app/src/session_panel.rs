@@ -13,6 +13,8 @@ use gpui_kit::{AnyElement, Context, EventEmitter, Hsla, SharedString, Window, di
 use parking_lot::Mutex;
 use tempest_core::attention::elapsed;
 use tempest_core::config::home_dir;
+use tempest_core::pr::review::{CheckState, Detail, DetailState};
+use tempest_core::pr::watch::Watch;
 use tempest_core::time::{now_ms, parse_iso8601};
 use tempest_history::insights::service::{AgentKind, Insights, Request, Service};
 use tempest_history::insights::{ArtifactKind, ContextKey, SourceKind};
@@ -23,19 +25,37 @@ use crate::theme;
 pub(crate) const WIDTH: f32 = 300.;
 const POLL: Duration = Duration::from_secs(3);
 
+#[derive(Clone, Debug)]
 pub enum SessionPanelEvent {
-    /// Open this file (an absolute path) in the editor.
-    OpenFile(String),
-    /// Open this address in a browser.
+    /// Open this address in a browser tab.
     OpenUrl(String),
-    /// Open a pull request for the worktree, or push to the one it has.
-    OpenOrUpdatePr,
-    /// Show the worktree's pull request in a browser.
-    ViewPr,
+    /// Open this address in the system's browser.
+    OpenExternally(String),
+    /// Ask what a new pull request should say.
+    CreatePr { draft: bool },
+    /// Push the work to the worktree's pull request.
+    PushPr,
     /// Ask for the address of a pull request that is the worktree's.
     LinkPr,
-    /// Ask which pull request to check out into a worktree of its own.
-    ReviewPr,
+    /// Show a pull request's changes in Code Review.
+    ViewChanges(String),
+    /// Turn one of a pull request's watch options on or off.
+    SetWatch { url: String, option: WatchOption, on: bool },
+    /// Convert a pull request to a draft, or mark it ready for review.
+    SetDraft { url: String, draft: bool },
+    /// Leave a pull request out of the list.
+    Dismiss(String),
+    /// The pull requests the session opened, newest first, so that the
+    /// app keeps up with them.
+    Listed { worktree_path: String, urls: Vec<String> },
+}
+
+/// Which of a pull request's watch options a menu item is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchOption {
+    AutoFix,
+    MergeWhenReady,
+    AutoArchive,
 }
 
 /// The agent tab the panel is about.
@@ -46,8 +66,13 @@ pub struct Target {
     pub label: String,
     /// The pull request opened from the worktree, if one was.
     pub pr_url: Option<String>,
-    /// What GitHub says about the pull request of the worktree's branch.
-    pub pr: Option<tempest_core::pr::detail::PrDetail>,
+    /// The worktree's branch (or bookmark), and its changes from the trunk.
+    pub branch: Option<String>,
+    pub diff: Option<tempest_core::vcs::DiffStats>,
+    /// What GitHub last said about each pull request, by address.
+    pub statuses: std::collections::BTreeMap<String, Detail>,
+    /// What each pull request is watched for, by address.
+    pub watches: std::collections::BTreeMap<String, Watch>,
     /// The web pages open in the worktree's browser tabs: address and label.
     pub browser_urls: Vec<(String, String)>,
 }
@@ -61,6 +86,28 @@ pub struct SessionPanel {
     insights: Option<Insights>,
     /// Counts requests, so an answer about another tab is ignored.
     request: u64,
+    /// Every pull request is listed, not only the first few.
+    show_all_prs: bool,
+}
+
+/// How many pull requests are listed before "Show more".
+pub(crate) const PRS_SHOWN: usize = 4;
+
+/// A pull request's address as statuses and watches are kept under it.
+fn canonical(url: &str) -> String {
+    tempest_core::pr::review::canonical_pr_url(url).unwrap_or_else(|| url.to_owned())
+}
+
+/// The pull requests a session opened, newest first, each once.
+fn session_prs(insights: &Insights) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for pr in insights.pull_requests.iter().rev() {
+        let url = canonical(&pr.url);
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
 }
 
 impl EventEmitter<SessionPanelEvent> for SessionPanel {}
@@ -148,6 +195,7 @@ impl SessionPanel {
             target: None,
             insights: None,
             request: 0,
+            show_all_prs: false,
         }
     }
 
@@ -174,6 +222,7 @@ impl SessionPanel {
             return;
         };
         let (history, service) = (self.history.clone(), self.service.clone());
+        let worktree_path = target.request.workspace_path.clone();
         cx.spawn(async move |this, cx| {
             let insights = cx
                 .background_executor()
@@ -181,7 +230,12 @@ impl SessionPanel {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.request == request && this.insights.as_ref() != Some(&insights) {
+                    let urls = session_prs(&insights);
+                    let listed = this.insights.as_ref().map(session_prs);
                     this.insights = Some(insights);
+                    if listed.as_ref() != Some(&urls) {
+                        cx.emit(SessionPanelEvent::Listed { worktree_path, urls });
+                    }
                     cx.notify();
                 }
             });
@@ -319,6 +373,306 @@ impl SessionPanel {
             .child(legend)
     }
 
+    /// The pull requests listed: the worktree's own, then those the
+    /// session opened, newest first; none that were dismissed.
+    fn listed_prs(&self, insights: &Insights) -> Vec<String> {
+        let target = self.target.as_ref();
+        let own = target.and_then(|t| t.pr_url.as_deref()).map(canonical);
+        let mut urls: Vec<String> = Vec::new();
+        for url in own.into_iter().chain(session_prs(insights)) {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+        let dismissed = |url: &String| {
+            target.and_then(|t| t.watches.get(url)).is_some_and(|watch| watch.dismissed)
+        };
+        urls.retain(|url| !dismissed(url));
+        urls
+    }
+
+    /// The worktree's changes in one line, what can be done with them,
+    /// and the pull requests.
+    fn render_changes(&self, insights: &Insights, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::button::{Button, DropdownButton};
+        use gpui_kit::component::menu::PopupMenuItem;
+        use gpui_kit::component::{Icon, Sizable as _};
+
+        let Some(target) = &self.target else {
+            return div().into_any_element();
+        };
+        let mut section = div().child(Self::section("Changes", None));
+        let view = cx.entity().downgrade();
+        // Whether the worktree's own pull request is one more can be pushed to.
+        let open_pr = target.pr_url.as_ref().is_some_and(|url| {
+            target
+                .statuses
+                .get(url)
+                .is_none_or(|detail| matches!(detail.state, DetailState::Open | DetailState::Draft))
+        });
+        let emit = move |event: fn() -> SessionPanelEvent| {
+            let view = view.clone();
+            move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
+                let view = view.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = view.update(cx, |_, cx| cx.emit(event()));
+                });
+            }
+        };
+        let main = if open_pr {
+            Button::new("panel-push-pr").label("Push").tooltip("Push to the pull request")
+        } else {
+            Button::new("panel-create-pr").label("Create PR")
+        };
+        let main = main.on_click(emit(if open_pr {
+            || SessionPanelEvent::PushPr
+        } else {
+            || SessionPanelEvent::CreatePr { draft: false }
+        }));
+        let menu_emit = emit.clone();
+        let split = DropdownButton::new("panel-pr-actions").small().button(main).dropdown_menu(
+            move |menu, _, _| {
+                menu.item(
+                    PopupMenuItem::new("Create PR…")
+                        .on_click(menu_emit(|| SessionPanelEvent::CreatePr { draft: false })),
+                )
+                .item(
+                    PopupMenuItem::new("Create Draft PR…")
+                        .on_click(menu_emit(|| SessionPanelEvent::CreatePr { draft: true })),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Link Existing PR…")
+                        .on_click(menu_emit(|| SessionPanelEvent::LinkPr)),
+                )
+            },
+        );
+        let stats = target.diff.filter(|diff| diff.files_changed > 0);
+        let branch = target.branch.clone().unwrap_or_else(|| "No branch".to_owned());
+        section = section.child(
+            div()
+                .debug_selector(|| "panel-changes-summary".to_owned())
+                .px_3()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(12.))
+                .child(
+                    Icon::new(IconName::FileDiff).with_size(px(14.)).text_color(theme::overlay()),
+                )
+                .child(
+                    div().flex_1().min_w_0().truncate().text_color(theme::subtext()).child(branch),
+                )
+                .when_some(stats, |row, stats| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_color(theme::green())
+                            .child(format!("+{}", stats.additions)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme::red())
+                            .child(format!("−{}", stats.deletions)),
+                    )
+                })
+                .child(div().flex_none().child(split)),
+        );
+
+        let urls = self.listed_prs(insights);
+        let shown = if self.show_all_prs { urls.len() } else { urls.len().min(PRS_SHOWN) };
+        for (index, url) in urls.iter().take(shown).enumerate() {
+            section = section.child(self.render_pr_row(index, url, insights, cx));
+        }
+        if urls.len() > PRS_SHOWN {
+            let more = self.show_all_prs;
+            section = section.child(
+                div()
+                    .id("panel-prs-more")
+                    .debug_selector(|| "panel-prs-more".to_owned())
+                    .px_3()
+                    .py_1()
+                    .text_size(px(12.))
+                    .text_color(theme::overlay())
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme::text()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_all_prs = !this.show_all_prs;
+                        cx.notify();
+                    }))
+                    .child(if more { "Show fewer" } else { "Show more" }),
+            );
+        }
+        section.into_any_element()
+    }
+
+    fn render_pr_row(
+        &self,
+        index: usize,
+        url: &str,
+        insights: &Insights,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+        use gpui_kit::component::{Icon, Sizable as _};
+
+        let target = self.target.as_ref().expect("rows are drawn for a target");
+        let detail = target.statuses.get(url);
+        let watch = target.watches.get(url).cloned().unwrap_or_default();
+        let (owner_repo, number) = match tempest_core::pr::review::parse_pr_reference(url) {
+            Some((owner, repo, number)) => (format!("{owner}/{repo}"), number),
+            None => (url.to_owned(), 0),
+        };
+        let _ = insights;
+        let state = detail.map(|detail| detail.state);
+        let color = match state {
+            Some(DetailState::Open) => theme::green(),
+            Some(DetailState::Draft) | None => theme::overlay(),
+            Some(DetailState::Merged) => theme::mauve(),
+            Some(DetailState::Closed) => theme::red(),
+        };
+        let title = detail
+            .map(|detail| detail.title.clone())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| owner_repo.clone());
+        // Under the title: the number, and how the checks stand.
+        let mut facts: Vec<(String, Hsla)> = vec![(format!("#{number}"), theme::overlay())];
+        if let Some(detail) = detail {
+            let count =
+                |state: CheckState| detail.checks.iter().filter(|c| c.state == state).count();
+            match state {
+                Some(DetailState::Merged) => facts.push(("merged".into(), theme::mauve())),
+                Some(DetailState::Closed) => facts.push(("closed".into(), theme::red())),
+                Some(DetailState::Draft) => facts.push(("draft".into(), theme::overlay())),
+                _ => {}
+            }
+            if matches!(state, Some(DetailState::Open | DetailState::Draft)) {
+                let (failed, pending) = (count(CheckState::Failure), count(CheckState::Pending));
+                if failed > 0 {
+                    facts.push((format!("{failed} failing"), theme::red()));
+                } else if pending > 0 {
+                    facts.push((format!("{pending} running"), theme::yellow()));
+                } else if !detail.checks.is_empty() {
+                    facts.push(("checks pass".into(), theme::green()));
+                }
+            }
+        }
+        let watching: Vec<&str> = [
+            (watch.auto_fix, "auto-fix"),
+            (watch.merge_when_ready, "auto-merge"),
+            (watch.auto_archive, "auto-archive"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        if !watching.is_empty() {
+            facts.push((watching.join(" · "), theme::blue()));
+        }
+        let mut second = div().flex().gap_1p5().text_size(px(11.));
+        for (text, color) in facts {
+            second = second.child(div().text_color(color).child(text));
+        }
+
+        let view = cx.entity().downgrade();
+        let menu_url = url.to_owned();
+        let is_draft = state == Some(DetailState::Draft);
+        let is_open = matches!(state, Some(DetailState::Open | DetailState::Draft) | None);
+        let more = Button::new(SharedString::from(format!("pr-menu-{index}")))
+            .ghost()
+            .xsmall()
+            .icon(IconName::Ellipsis)
+            .dropdown_menu(move |menu, _, _| {
+                let item = |label: &str, event: SessionPanelEvent| {
+                    let (view, event) = (view.clone(), std::rc::Rc::new(event));
+                    PopupMenuItem::new(label.to_owned()).on_click(move |_, window, cx| {
+                        let (view, event) = (view.clone(), event.clone());
+                        // After the menu has closed and given focus back.
+                        window.defer(cx, move |_, cx| {
+                            let _ = view.update(cx, |_, cx| cx.emit(event.as_ref().clone()));
+                        });
+                    })
+                };
+                let url = menu_url.clone();
+                let toggle = |label: &str, option: WatchOption, on: bool| {
+                    item(label, SessionPanelEvent::SetWatch { url: url.clone(), option, on: !on })
+                        .checked(on)
+                        // A done one can still be turned off.
+                        .disabled(!is_open && !on)
+                };
+                let copy = {
+                    let url = url.clone();
+                    PopupMenuItem::new("Copy link").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url.clone()))
+                    })
+                };
+                menu.item(item("Open on GitHub", SessionPanelEvent::OpenExternally(url.clone())))
+                    .item(copy)
+                    .separator()
+                    .item(item("View changes", SessionPanelEvent::ViewChanges(url.clone())))
+                    .separator()
+                    .item(toggle("Auto-fix", WatchOption::AutoFix, watch.auto_fix))
+                    .item(toggle(
+                        "Merge when ready",
+                        WatchOption::MergeWhenReady,
+                        watch.merge_when_ready,
+                    ))
+                    .item(toggle(
+                        "Auto-archive on merge or close",
+                        WatchOption::AutoArchive,
+                        watch.auto_archive,
+                    ))
+                    .separator()
+                    .item(
+                        item(
+                            if is_draft { "Ready for review" } else { "Convert to draft" },
+                            SessionPanelEvent::SetDraft { url: url.clone(), draft: !is_draft },
+                        )
+                        .disabled(state.is_none() || !is_open),
+                    )
+                    .separator()
+                    .item(item("Dismiss", SessionPanelEvent::Dismiss(url.clone())))
+            });
+
+        let open = url.to_owned();
+        div()
+            .id(SharedString::from(format!("pr-row-{index}")))
+            .debug_selector(move || format!("pr-row-{index}"))
+            .mx_1()
+            .px_2()
+            .py_1()
+            .flex()
+            .items_start()
+            .gap_2()
+            .rounded_sm()
+            .text_size(px(12.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::surface0()))
+            .on_click(
+                cx.listener(move |_, _, _, cx| cx.emit(SessionPanelEvent::OpenUrl(open.clone()))),
+            )
+            .child(
+                div().pt(px(2.)).flex_none().child(
+                    Icon::new(IconName::GitPullRequest).with_size(px(14.)).text_color(color),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(title))
+                    .child(second),
+            )
+            .child(div().flex_none().child(more))
+            .into_any_element()
+    }
+
     fn render_body(&self, insights: &Insights, cx: &mut Context<Self>) -> AnyElement {
         let home = home_dir().to_string_lossy().into_owned();
         let now = now_ms();
@@ -351,55 +705,12 @@ impl SessionPanel {
             ));
         }
         body = body.child(environment);
-        // The context window and the changes are an agent's.
-        let has_agent = insights.agent_kind.is_some();
-        if has_agent {
-            body = body.child(Self::render_context(insights)).child(self.folding_section(
-                "Changes",
-                insights.files.len(),
-                cx,
-            ));
+        // The context window is an agent's.
+        if insights.agent_kind.is_some() {
+            body = body.child(Self::render_context(insights));
         }
+        body = body.child(self.render_changes(insights, cx));
         let folded = |title: &str| self.folded.contains(title);
-        if has_agent && insights.files.is_empty() && !folded("Changes") {
-            body = body.child(Self::empty("No files changed"));
-        }
-        for file in insights.files.iter().filter(|_| !folded("Changes")) {
-            let path = file.path.clone();
-            let shown = display_path(&file.path, &insights.cwd, &home);
-            let (name, dir) =
-                shown.rsplit_once('/').map_or((shown.as_str(), ""), |(dir, name)| (name, dir));
-            body = body.child(
-                Self::row(format!("changed-{}", file.path))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(SessionPanelEvent::OpenFile(path.clone()))
-                    }))
-                    .child(div().flex_none().max_w(px(150.)).truncate().child(name.to_owned()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(theme::overlay())
-                            .child(dir.to_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.))
-                            .text_color(theme::green())
-                            .child(format!("+{}", file.added)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.))
-                            .text_color(theme::red())
-                            .child(format!("−{}", file.removed)),
-                    ),
-            );
-        }
 
         // Artifacts
         if !insights.artifacts.is_empty() {
@@ -442,137 +753,6 @@ impl SessionPanel {
             }
             body = body.child(row);
         }
-
-        // Pull requests: the one opened from this worktree, and those the
-        // session opened itself.
-        let worktree_pr = self.target.as_ref().and_then(|target| target.pr_url.clone());
-        body = body.child(Self::section("Pull Requests", None));
-        let detail = self.target.as_ref().and_then(|target| target.pr.clone());
-        if let Some(detail) = &detail {
-            use tempest_core::pr::detail::PrState;
-            let (state, color) = match detail.state {
-                PrState::Open => ("Open", theme::green()),
-                PrState::Draft => ("Draft", theme::overlay()),
-                PrState::Merged => ("Merged", theme::mauve()),
-                PrState::Closed => ("Closed", theme::red()),
-            };
-            let open = detail.url.clone();
-            body = body.child(
-                Self::row("worktree-pr".into())
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(SessionPanelEvent::OpenUrl(open.clone()))
-                    }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(theme::blue())
-                            .child(format!("#{}", detail.number)),
-                    )
-                    .child(div().flex_1().truncate().child(detail.title.clone()))
-                    .child(div().flex_none().text_size(px(11.)).text_color(color).child(state)),
-            );
-            // Checks, reviews and threads, when there are any.
-            let mut facts: Vec<(String, Hsla)> = Vec::new();
-            if detail.checks_failed > 0 {
-                facts.push((format!("{} failing", detail.checks_failed), theme::red()));
-            }
-            if detail.checks_passed > 0 {
-                facts.push((format!("{} passing", detail.checks_passed), theme::green()));
-            }
-            if detail.reviews.changes_requested > 0 {
-                facts.push((
-                    format!("{} changes requested", detail.reviews.changes_requested),
-                    theme::red(),
-                ));
-            }
-            if detail.reviews.approved > 0 {
-                facts.push((format!("{} approved", detail.reviews.approved), theme::green()));
-            }
-            let open_threads = detail.comments.no_response + detail.comments.unresolved;
-            if open_threads > 0 {
-                facts.push((format!("{open_threads} open threads"), theme::subtext()));
-            }
-            if !facts.is_empty() {
-                let mut line = div().px_3().pb_1().flex().flex_wrap().gap_2().text_size(px(11.));
-                for (text, color) in facts {
-                    line = line.child(div().text_color(color).child(text));
-                }
-                body = body.child(line);
-            }
-        } else if let Some(url) = &worktree_pr {
-            let (_, rest) = url_label(url);
-            let open = url.clone();
-            body = body.child(
-                Self::row("worktree-pr".into())
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(SessionPanelEvent::OpenUrl(open.clone()))
-                    }))
-                    .child(div().flex_none().text_color(theme::blue()).child("this worktree"))
-                    .child(div().flex_1().truncate().text_color(theme::subtext()).child(rest)),
-            );
-        }
-        // The address of the worktree's own, to say which of the
-        // session's it is.
-        let linked = detail.as_ref().map(|detail| &detail.url).or(worktree_pr.as_ref());
-        for pull_request in &insights.pull_requests {
-            let url = pull_request.url.clone();
-            let is_linked = linked == Some(&pull_request.url);
-            body = body.child(
-                Self::row(format!("pr-{}", pull_request.url))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(SessionPanelEvent::OpenUrl(url.clone()))
-                    }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(theme::blue())
-                            .child(format!("#{}", pull_request.number)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_color(theme::subtext())
-                            .child(pull_request.repo.clone()),
-                    )
-                    .when(is_linked, |row| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(11.))
-                                .text_color(theme::overlay())
-                                .child("linked"),
-                        )
-                    }),
-            );
-        }
-        // What can be done about them, under the list, on as many lines
-        // as the panel's width needs.
-        let action = |id: &'static str, label: &'static str, event: fn() -> SessionPanelEvent| {
-            crate::vcs_view::button(id, label)
-                .debug_selector(move || id.to_owned())
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
-        };
-        let has_pr = worktree_pr.is_some() || self.target.as_ref().is_some_and(|t| t.pr.is_some());
-        body = body.child(
-            div()
-                .px_3()
-                .pt_1p5()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .child(action(
-                    "panel-open-pr",
-                    if has_pr { "Update PR" } else { "Open PR…" },
-                    || SessionPanelEvent::OpenOrUpdatePr,
-                ))
-                .child(action("panel-view-pr", "View", || SessionPanelEvent::ViewPr))
-                .child(action("panel-link-pr", "Link…", || SessionPanelEvent::LinkPr))
-                .child(action("panel-review-pr", "Review…", || SessionPanelEvent::ReviewPr)),
-        );
 
         // Sources: what the session searched for and fetched, and the
         // pages open in the worktree's browser tabs.
@@ -777,7 +957,14 @@ mod tests {
             },
             label: "ws".into(),
             pr_url: Some(linked.clone()),
-            pr: None,
+            branch: Some("feature".into()),
+            diff: None,
+            statuses: Default::default(),
+            watches: [(
+                "https://github.com/o/r/pull/9".to_owned(),
+                Watch { dismissed: true, ..Watch::default() },
+            )]
+            .into(),
             browser_urls: vec![("https://bun.sh/docs".into(), "Docs".into())],
         };
         panel.update(cx, |panel, cx| panel.set_target(Some(target), cx));
@@ -791,33 +978,53 @@ mod tests {
                 count: 1,
                 last_at: None,
             }];
-            insights.pull_requests =
-                vec![PullRequest { url: linked.clone(), repo: "o/r".into(), number: 12 }];
+            insights.pull_requests = vec![
+                PullRequest { url: linked.clone(), repo: "o/r".into(), number: 12 },
+                PullRequest {
+                    url: "https://github.com/o/r/pull/9".into(),
+                    repo: "o/r".into(),
+                    number: 9,
+                },
+                PullRequest {
+                    url: "https://github.com/o/r/pull/14".into(),
+                    repo: "o/r".into(),
+                    number: 14,
+                },
+            ];
             cx.notify();
         });
         cx.run_until_parked();
 
         let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let (seen, reviews) = (opened.clone(), std::rc::Rc::new(std::cell::Cell::new(0)));
-        let asked = reviews.clone();
+        let seen = opened.clone();
         cx.update(|_, cx| {
-            cx.subscribe(&panel, move |_, event: &SessionPanelEvent, _| match event {
-                SessionPanelEvent::OpenUrl(url) => seen.borrow_mut().push(url.clone()),
-                SessionPanelEvent::ReviewPr => asked.set(asked.get() + 1),
-                _ => {}
+            cx.subscribe(&panel, move |_, event: &SessionPanelEvent, _| {
+                if let SessionPanelEvent::OpenUrl(url) = event {
+                    seen.borrow_mut().push(url.clone())
+                }
             })
             .detach();
         });
-        // A search is run again in a browser; a page that is open is gone to.
-        for name in ["source-0", "browser-source-0", "panel-review-pr"] {
+        // The worktree's own pull request first, then the session's newest;
+        // the dismissed one is left out, and the same one is not listed twice.
+        let listed =
+            panel.read_with(cx, |panel, _| panel.listed_prs(panel.insights.as_ref().unwrap()));
+        assert_eq!(listed, [linked.as_str(), "https://github.com/o/r/pull/14"]);
+        assert!(cx.debug_bounds("pr-row-2").is_none());
+        // A search is run again in a browser; a page that is open is gone
+        // to; a pull request is shown.
+        for name in ["source-0", "browser-source-0", "pr-row-1"] {
             let at = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is drawn")).center();
             cx.simulate_click(at, Modifiers::default());
         }
         assert_eq!(
             *opened.borrow(),
-            ["https://www.google.com/search?q=gpui%20list%20%26%20scroll", "https://bun.sh/docs"]
+            [
+                "https://www.google.com/search?q=gpui%20list%20%26%20scroll",
+                "https://bun.sh/docs",
+                "https://github.com/o/r/pull/14"
+            ]
         );
-        assert_eq!(reviews.get(), 1);
 
         // Folded away, neither kind of source is drawn; the count stays.
         panel.update(cx, |panel, cx| {

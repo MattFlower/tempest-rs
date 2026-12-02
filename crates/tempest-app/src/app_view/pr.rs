@@ -31,7 +31,7 @@ impl AppView {
         Some((worktree, vcs))
     }
 
-    fn pr_tools(&self) -> Tools {
+    pub(super) fn pr_tools(&self) -> Tools {
         Tools::new(&self.config, &PathResolver::default())
     }
 
@@ -73,14 +73,34 @@ impl AppView {
         self.open_dialog(Dialog::ReviewPr { repo_id, number }, window, cx);
     }
 
-    /// Push to the worktree's pull request if it has one; otherwise ask
-    /// what a new one should say.
-    pub(super) fn open_or_update_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ask for the address of a pull request that is to be the worktree's.
+    pub(super) fn open_link_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(worktree) = self.selected.clone() else {
+            return;
+        };
+        let url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("https://github.com/owner/repo/pull/12")
+        });
+        self.open_dialog(Dialog::LinkPr { worktree, url }, window, cx);
+    }
+
+    /// Push to the worktree's pull request if it has one that is still
+    /// open; otherwise ask what a new one should say (a draft or not).
+    pub(super) fn open_or_update_pr(
+        &mut self,
+        draft: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((worktree, vcs)) = self.pr_worktree() else {
             return;
         };
-        let known =
-            self.session.as_ref().and_then(|session| session.pr_state(&worktree.path)).cloned();
+        let known = self
+            .session
+            .as_ref()
+            .and_then(|session| session.pr_state(&worktree.path))
+            .filter(|known| !self.pr_is_done(&known.pr_url))
+            .cloned();
         let tools = self.pr_tools();
         let path = PathBuf::from(&worktree.path);
         if let Some(known) = known {
@@ -104,6 +124,21 @@ impl AppView {
             cx.notify();
             return;
         }
+        self.open_pr_dialog(draft, window, cx);
+    }
+
+    /// Ask what a new pull request for the worktree should say.
+    pub(super) fn open_pr_dialog(
+        &mut self,
+        draft: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((worktree, vcs)) = self.pr_worktree() else {
+            return;
+        };
+        let tools = self.pr_tools();
+        let path = PathBuf::from(&worktree.path);
         let bookmark = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. my-feature"));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("PR title"));
         let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("PR description"));
@@ -113,7 +148,7 @@ impl AppView {
             bookmark: bookmark.clone(),
             title: title.clone(),
             body: body.clone(),
-            draft: true,
+            draft,
             uncommitted: 0,
         };
         self.open_dialog(dialog, window, cx);
@@ -227,9 +262,15 @@ impl AppView {
             let _ = this.update(cx, |this, cx| {
                 // A pull request found this way is the worktree's from now
                 // on, so that Update PR pushes to it.
-                let known =
-                    this.session.as_ref().is_some_and(|s| s.pr_state(&worktree.path).is_some());
-                if let (Some((detail, head)), false) = (&detail, known) {
+                let known = this
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.pr_state(&worktree.path))
+                    .map(|known| known.pr_url.clone());
+                if let Some((detail, head)) = &detail
+                    && known.as_deref() != Some(detail.url.as_str())
+                    && known.as_deref().is_none_or(|url| this.pr_is_done(url))
+                {
                     let bookmark_name = (vcs == VcsType::Jj).then(|| head.clone());
                     let pr = OpenPrState { bookmark_name, pr_url: detail.url.clone() };
                     this.remember_pr(&worktree.path, pr, cx);
@@ -324,11 +365,15 @@ impl AppView {
         }
         let repos = self.local_repos();
         let newly_shown = !std::mem::replace(&mut self.code_review_shown, true);
+        let pending = self.pending_review.take();
         match &self.code_review {
             Some(view) => view.update(cx, |view, cx| {
                 view.set_repos(repos, cx);
                 if newly_shown {
                     view.shown(cx);
+                }
+                if let Some(pr) = pending {
+                    view.open_changes(pr, cx);
                 }
             }),
             None => {
@@ -365,6 +410,9 @@ impl AppView {
                     }
                 })
                 .detach();
+                if let Some(pr) = pending {
+                    view.update(cx, |view, cx| view.open_changes(pr, cx));
+                }
                 self.code_review = Some(view);
             }
         }
@@ -518,20 +566,20 @@ fn prepare_question(prepare: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Modifiers, TestAppContext};
+    use gpui_kit::TestAppContext;
 
     use super::super::test_support::{app_on_repo, eventually};
     use super::*;
 
     #[gpui_kit::test]
-    fn the_session_panel_asks_which_pull_request_to_review(cx: &mut TestAppContext) {
+    fn the_palette_asks_which_pull_request_to_review(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
+        // The Session panel sums the worktree's changes up instead.
         view.update_in(cx, |app, window, cx| app.run_command("session-panel.toggle", window, cx));
-        eventually(cx, "the panel shows its pull request actions", |cx| {
-            cx.debug_bounds("panel-review-pr").is_some()
+        eventually(cx, "the panel sums up the changes", |cx| {
+            cx.debug_bounds("panel-changes-summary").is_some()
         });
-        let button = cx.debug_bounds("panel-review-pr").unwrap().center();
-        cx.simulate_click(button, Modifiers::default());
+        view.update_in(cx, |app, window, cx| app.run_command("pr.review", window, cx));
         cx.run_until_parked();
         let repo_id = view.read_with(cx, |app, _| app.repos[0].id.clone());
         view.read_with(cx, |app, _| {

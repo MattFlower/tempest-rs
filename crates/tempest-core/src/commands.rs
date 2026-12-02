@@ -142,6 +142,10 @@ pub const COMMANDS: &[Command] = &[
     command("open-workspace-claude-settings", "Open Worktree Claude Settings", Claude, None, true),
     command("open-repo-in-browser", "Open Repo in Browser", Github, None, true),
     command("view-pr-in-browser", "View PR in Browser", Github, None, true),
+    // Not in tempest2, where these were buttons in the Session panel.
+    command("pr.create", "Create Pull Request…", Github, None, true),
+    command("pr.link", "Link Existing Pull Request…", Github, None, true),
+    command("pr.review", "Check Out Pull Request for Review…", Github, None, true),
     command("toggle-sidebar", "Toggle Sidebar", App, None, false),
     // tempest2 opens its Settings from the app menu alone.
     command("open-settings", "Settings…", App, Some("cmd+,"), false),

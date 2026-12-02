@@ -350,6 +350,8 @@ pub struct AppView {
     /// How browser picks reach agents, when not through herdr-core (a
     /// test's stand-in).
     pick_post: Option<Arc<dyn browser::AgentPost>>,
+    /// How downloaded files are opened or revealed (a test's stand-in).
+    download_opener: Option<Arc<dyn browser::DownloadOpener>>,
     /// The core's address for each, to match its events to them.
     hosted_addresses: HashMap<String, String>,
     config: AppConfig,
@@ -447,6 +449,8 @@ pub struct AppView {
     pages_to_show: Vec<(String, String, String)>,
     /// Browser tabs' pages, by tab id.
     browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
+    /// The session's browser downloads, shared by every browser tab.
+    browser_downloads: Entity<tempest_core::browser::DownloadHistory>,
     /// The Chat History view, shared by every history tab.
     history_view: Option<Entity<crate::history_view::HistoryView>>,
     /// The Code Review view, made the first time it is shown.
@@ -627,6 +631,7 @@ impl AppView {
             reconnecting: false,
             hosted: HashMap::new(),
             pick_post: None,
+            download_opener: None,
             hosted_addresses: HashMap::new(),
             config: AppConfig::default(),
             paths,
@@ -685,6 +690,7 @@ impl AppView {
             insights_service,
             pages_to_show: Vec::new(),
             browsers: HashMap::new(),
+            browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
             history_view: None,
             code_review: None,
             code_review_open: false,

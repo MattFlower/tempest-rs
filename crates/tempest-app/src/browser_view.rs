@@ -15,14 +15,16 @@ use futures::StreamExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, EventEmitter, Focusable, KeyBinding, KeyDownEvent, Window, actions, div, px,
+    Context, Entity, EventEmitter, Focusable, KeyBinding, KeyDownEvent, Subscription, Window,
+    actions, div, px,
 };
 use tempest_core::browser::pick::{
     Attachments, PICKER_SCRIPT, Pick, PickMessage, STOP_PICKER_SCRIPT, expired_captures,
     format_pick, is_capture_file,
 };
 use tempest_core::browser::{
-    DownloadPlace, DownloadPlaces, classify_failure, failure_page, opens_in_pane, path_for_display,
+    ContextMenuAction, DownloadEntry, DownloadHistory, DownloadPlace, DownloadPlaces,
+    DownloadStatus, PaneKind, classify_failure, failure_page, opens_in_pane, path_for_display,
 };
 use tempest_core::markdown::{
     CLEAR_MARKDOWN_SELECTION_SCRIPT, MARKDOWN_SELECTION_SCRIPT, MarkdownSelection,
@@ -33,7 +35,7 @@ use tempest_core::url_utils::{host_of, is_navigable, resolve_omnibox_input};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable, Selectable, Sizable};
+use gpui_kit::component::{Disableable, Icon, Selectable, Sizable};
 use tempest_core::bookmarks::{Bookmark, Bookmarks, normalize_url};
 
 use crate::theme;
@@ -133,6 +135,10 @@ pub(crate) enum PageEvent {
         url: String,
         is_main_frame: bool,
     },
+    /// Plain Escape in the page, not handled by the page itself or the picker.
+    Escape,
+    /// A Tempest item chosen from the page's context menu.
+    ContextAction(ContextMenuAction),
 }
 
 /// The answer a download waits for: where to save, or `None` to give up.
@@ -178,6 +184,11 @@ pub enum BrowserViewEvent {
     OpenExternally(String),
     /// Open a link clicked inside a viewer in a new browser tab.
     OpenInTab(String),
+    /// Open this address in a new browser tab in the same pane.
+    OpenInNewTab(String),
+    /// Open a downloaded file inside `root`, or reveal it in Finder when
+    /// `reveal` is true.
+    OpenDownloadedFile { root: PathBuf, name: String, reveal: bool },
     /// Open the file a viewer shows in the editor.
     EditFile(String),
     /// The Send bar opened: it wants the agents a pick may go to
@@ -300,7 +311,12 @@ pub struct BrowserView {
     /// Where downloads are saved, and where each one under way is going.
     /// The places are held among all panes until each download ends.
     downloads_dir: PathBuf,
-    downloads: HashMap<usize, DownloadPlace>,
+    downloads: HashMap<usize, (u64, DownloadPlace)>,
+    /// The downloads list, shared across browser tabs when wired by the app.
+    download_history: Entity<DownloadHistory>,
+    downloads_observer: Option<Subscription>,
+    /// Whether the Downloads list under the toolbar is open.
+    downloads_open: bool,
     /// Set when this is a viewer of a file rather than a browser.
     viewer: Option<Viewer>,
     /// How much larger or smaller than life the page is shown.
@@ -393,6 +409,8 @@ impl BrowserView {
         let downloads_dir = std::env::var_os("TEMPEST_DOWNLOADS_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| tempest_core::config::home_dir().join("Downloads"));
+        let download_history = cx.new(|_| DownloadHistory::default());
+        let downloads_observer = Some(cx.observe(&download_history, |_, _, cx| cx.notify()));
         let mut view = Self {
             page,
             address,
@@ -402,6 +420,9 @@ impl BrowserView {
             navigation,
             downloads_dir,
             downloads: HashMap::new(),
+            download_history,
+            downloads_observer,
+            downloads_open: false,
             viewer: None,
             zoom: 1.,
             find: None,
@@ -433,6 +454,13 @@ impl BrowserView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::new("", window, cx);
+        if let Some(page) = &view.page {
+            page.set_pane_kind(if markdown {
+                PaneKind::MarkdownViewer
+            } else {
+                PaneKind::ImageViewer
+            });
+        }
         let name = tempest_core::worktree::stable_id(&file.to_string_lossy());
         let preview = previews.join(format!("{name}.html"));
         if markdown {
@@ -673,6 +701,59 @@ impl BrowserView {
                     self.on_markdown_selection(message, window, cx);
                 }
             }
+            PageEvent::Escape => {
+                if self.find.is_some() {
+                    self.close_find(window, cx);
+                }
+            }
+            PageEvent::ContextAction(action) => match action {
+                ContextMenuAction::OpenLinkInNewTab(url) => {
+                    if is_navigable(&url) {
+                        cx.emit(BrowserViewEvent::OpenInNewTab(url));
+                    }
+                }
+                ContextMenuAction::OpenLinkInDefaultBrowser(url) => {
+                    if is_navigable(&url) {
+                        cx.emit(BrowserViewEvent::OpenExternally(url));
+                    }
+                }
+                ContextMenuAction::FindInPage => {
+                    if self.can_find() {
+                        self.open_find(window, cx);
+                    }
+                }
+                ContextMenuAction::PickElement => {
+                    if self.viewer.is_none() && !self.picking {
+                        self.toggle_pick(window, cx);
+                    }
+                }
+                ContextMenuAction::CopyPageUrl(url) => {
+                    let address = if url.is_empty() { self.state.url.clone() } else { url };
+                    if !address.is_empty() {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(address));
+                        cx.emit(BrowserViewEvent::Notice("Copied page address.".to_owned()));
+                    }
+                }
+                ContextMenuAction::OpenInDefaultBrowser(url) => {
+                    let address = if url.is_empty() { self.state.url.clone() } else { url };
+                    if !address.is_empty() && is_navigable(&address) {
+                        cx.emit(BrowserViewEvent::OpenExternally(address));
+                    }
+                }
+                ContextMenuAction::ShowDownloads => {
+                    if self.viewer.is_none() {
+                        self.downloads_open = true;
+                        cx.notify();
+                    }
+                }
+                ContextMenuAction::EditFile => {
+                    if let Some(viewer) = self.viewer.as_ref().filter(|viewer| viewer.markdown) {
+                        cx.emit(BrowserViewEvent::EditFile(
+                            viewer.file.to_string_lossy().into_owned(),
+                        ));
+                    }
+                }
+            },
             PageEvent::NewWindow { url, from, request } => {
                 // There is no window to give it: it opens where it is.
                 if opens_in_pane(&url, &from) {
@@ -683,7 +764,11 @@ impl BrowserView {
                 self.place_download(id, suggested, reply, cx);
             }
             PageEvent::DownloadFinished(id) => {
-                if let Some(place) = self.downloads.remove(&id) {
+                if let Some((entry_id, place)) = self.downloads.remove(&id) {
+                    self.download_history.update(cx, |history, cx| {
+                        history.finish(entry_id);
+                        cx.notify();
+                    });
                     let path = place.path();
                     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     let folder = path.parent().unwrap_or(path);
@@ -692,7 +777,11 @@ impl BrowserView {
                 }
             }
             PageEvent::DownloadFailed { id, detail } => {
-                if let Some(place) = self.downloads.remove(&id) {
+                if let Some((entry_id, place)) = self.downloads.remove(&id) {
+                    self.download_history.update(cx, |history, cx| {
+                        history.fail(entry_id, detail.clone());
+                        cx.notify();
+                    });
                     let name =
                         place.path().file_name().unwrap_or_default().to_string_lossy().into_owned();
                     cx.emit(BrowserViewEvent::Notice(format!(
@@ -701,6 +790,50 @@ impl BrowserView {
                 }
             }
         }
+    }
+
+    /// Share the app's download list with this browser pane so every tab sees
+    /// every download.
+    pub fn set_downloads(&mut self, history: Entity<DownloadHistory>, cx: &mut Context<Self>) {
+        self.downloads_observer = Some(cx.observe(&history, |_, _, cx| cx.notify()));
+        self.download_history = history;
+        cx.notify();
+    }
+
+    /// Settle any downloads still in progress when this tab is closed so they
+    /// are never stranded as permanently in-progress in the shared list.
+    pub fn cancel_active_downloads(&mut self, cx: &mut Context<Self>) {
+        if self.downloads.is_empty() {
+            return;
+        }
+        let active: Vec<u64> = self.downloads.drain().map(|(_, (entry_id, _))| entry_id).collect();
+        self.download_history.update(cx, |history, cx| {
+            for entry_id in active {
+                history.fail(entry_id, "Tab closed.".to_owned());
+            }
+            cx.notify();
+        });
+    }
+
+    /// Re-read a finished download entry by ID and ask the app to open or reveal it.
+    fn open_download(&mut self, entry_id: u64, reveal: bool, cx: &mut Context<Self>) {
+        let target = self.download_history.read(cx).get(entry_id).and_then(|entry| {
+            (entry.status == DownloadStatus::Finished)
+                .then(|| Some((entry.root.clone()?, entry.name.clone())))
+                .flatten()
+        });
+        if let Some((root, name)) = target {
+            cx.emit(BrowserViewEvent::OpenDownloadedFile { root, name, reveal });
+        }
+    }
+
+    /// Show or hide the Downloads panel under the toolbar.
+    fn toggle_downloads(&mut self, cx: &mut Context<Self>) {
+        if self.viewer.is_some() {
+            return;
+        }
+        self.downloads_open = !self.downloads_open;
+        cx.notify();
     }
 
     /// Choose where a download is saved: in the downloads folder, under a
@@ -730,14 +863,24 @@ impl BrowserView {
                 .await;
             let placed = this.update(cx, |this, cx| {
                 let Some(place) = place else {
+                    let detail = format!("{} cannot be written to.", dir.display());
+                    this.download_history.update(cx, |history, cx| {
+                        history.record_failed(&suggested, detail.clone());
+                        cx.notify();
+                    });
                     cx.emit(BrowserViewEvent::Notice(format!(
-                        "Could not download “{suggested}”: {} cannot be written to.",
-                        dir.display()
+                        "Could not download “{suggested}”: {detail}"
                     )));
                     return None;
                 };
                 let path = place.path().to_owned();
-                this.downloads.insert(id, place);
+                let entry_id = this.download_history.update(cx, |history, cx| {
+                    let entry_id = history.start(dir.clone(), &path);
+                    cx.notify();
+                    entry_id
+                });
+                let entry_id = entry_id?;
+                this.downloads.insert(id, (entry_id, place));
                 Some(path)
             });
             // Dropped unanswered when the pane has gone, which gives up
@@ -1450,6 +1593,11 @@ impl Render for BrowserView {
         let bookmarks = self.bookmarks.clone();
         let (list_view, more_view) = (view.clone(), view.clone());
         let zoom = self.zoom;
+        let (downloads_entries, downloads_active, downloads_completed) = {
+            let history = self.download_history.read(cx);
+            (history.entries().to_vec(), history.has_in_progress(), history.has_completed())
+        };
+        let show_downloads_button = !downloads_entries.is_empty() || self.downloads_open;
         let toolbar = div()
             .h(px(34.))
             .flex_none()
@@ -1540,6 +1688,13 @@ impl Render for BrowserView {
                     .disabled(self.state.url.is_empty())
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_pick(window, cx))),
             )
+            .when(show_downloads_button, |toolbar| {
+                toolbar.child(
+                    tool("browser-downloads", IconName::Download, "Downloads")
+                        .selected(self.downloads_open || downloads_active)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_downloads(cx))),
+                )
+            })
             .child(tool("browser-more", IconName::Ellipsis, "More").dropdown_menu(
                 move |menu, _, _| {
                     let act = |label: String,
@@ -1560,6 +1715,7 @@ impl Render for BrowserView {
                     menu.item(act("Find in Page…".to_owned(), |this, window, cx| {
                         this.open_find(window, cx)
                     }))
+                    .item(act("Downloads".to_owned(), |this, _, cx| this.toggle_downloads(cx)))
                     .when(bookmarked, |menu| {
                         menu.item(act("Rename Bookmark…".to_owned(), |this, window, cx| {
                             this.open_rename(window, cx)
@@ -1662,6 +1818,8 @@ impl Render for BrowserView {
             .as_ref()
             .zip(self.viewer.as_ref().filter(|v| v.markdown))
             .map(|(bar, viewer)| self.render_markdown_ask_bar(bar, &viewer.file, cx));
+        let downloads_panel = (self.viewer.is_none() && self.downloads_open)
+            .then(|| self.render_downloads_panel(&downloads_entries, downloads_completed, cx));
         // A viewer has the file's name where a browser has its toolbar.
         let toolbar = match &self.viewer {
             None => toolbar,
@@ -1764,12 +1922,35 @@ impl Render for BrowserView {
                 cx.listener(|this, _: &FocusAddress, window, cx| this.focus_address(window, cx)),
             )
             .on_action(cx.listener(|this, _: &TogglePick, window, cx| this.toggle_pick(window, cx)))
-            // Escape gives up picking when the pane, not the page, has the
-            // keyboard; in the page the picker hears it itself.
+            // Escape puts away whichever bar or mode is active when the pane
+            // has the keyboard; in the page, `PageEvent::Escape` handles find
+            // and the picker hears Escape itself.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.picking && event.keystroke.key == "escape" {
-                    this.stop_pick(window, cx);
-                    cx.stop_propagation();
+                let plain = !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.shift;
+                if plain && event.keystroke.key == "escape" {
+                    if this.picking {
+                        this.stop_pick(window, cx);
+                        cx.stop_propagation();
+                    } else if this.pick_bar.is_some() {
+                        this.close_pick_bar(window, cx);
+                        cx.stop_propagation();
+                    } else if this.renaming.is_some() {
+                        this.renaming = None;
+                        this.focus(window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.find.is_some() {
+                        this.close_find(window, cx);
+                        cx.stop_propagation();
+                    } else if this.downloads_open {
+                        this.downloads_open = false;
+                        this.focus(window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .child(toolbar)
@@ -1777,6 +1958,7 @@ impl Render for BrowserView {
             .children(rename_bar)
             .children(pick_bar)
             .children(markdown_ask_bar)
+            .children(downloads_panel)
             .child(div().flex_1().overflow_hidden().child(body))
     }
 }
@@ -2037,10 +2219,198 @@ impl BrowserView {
             }))
             .into_any_element()
     }
+
+    /// The Downloads list under the toolbar: what was saved (or is being saved,
+    /// or failed), where it went, and Open / Reveal in Finder for finished files.
+    fn render_downloads_panel(
+        &self,
+        entries: &[DownloadEntry],
+        has_completed: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let home = tempest_core::config::home_dir();
+        let heading = if entries.is_empty() {
+            "Downloads".to_owned()
+        } else {
+            format!("Downloads ({})", entries.len())
+        };
+        let header = div()
+            .h(px(28.))
+            .flex_none()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme::surface0())
+            .text_size(px(11.))
+            .child(div().text_color(theme::subtext()).child(heading))
+            .child(div().flex_1())
+            .when(has_completed, |bar| {
+                bar.child(
+                    Button::new("browser-downloads-clear")
+                        .ghost()
+                        .xsmall()
+                        .label("Clear")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.download_history.update(cx, |history, cx| {
+                                history.clear_completed();
+                                cx.notify();
+                            });
+                        })),
+                )
+            })
+            .child(
+                Button::new("browser-downloads-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::X)
+                    .tooltip("Close")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.downloads_open = false;
+                        this.focus(window, cx);
+                        cx.notify();
+                    })),
+            );
+        let body = if entries.is_empty() {
+            div()
+                .py_3()
+                .px_3()
+                .text_size(px(12.))
+                .text_color(theme::overlay())
+                .child("No downloads yet.")
+                .into_any_element()
+        } else {
+            let mut list = div()
+                .id("browser-downloads-list")
+                .overflow_y_scroll()
+                .max_h(px(184.))
+                .flex()
+                .flex_col();
+            for entry in entries {
+                let (icon, icon_color) = match &entry.status {
+                    DownloadStatus::InProgress => (IconName::Download, theme::blue()),
+                    DownloadStatus::Finished => (IconName::Check, theme::green()),
+                    DownloadStatus::Failed(_) => (IconName::CircleAlert, theme::red()),
+                };
+                let folder = entry.folder_for_display(&home);
+                let (subtitle, subtitle_color) = match &entry.status {
+                    DownloadStatus::InProgress => (
+                        match &folder {
+                            Some(folder) => format!("Downloading to {folder}\u{2026}"),
+                            None => "Downloading\u{2026}".to_owned(),
+                        },
+                        theme::overlay(),
+                    ),
+                    DownloadStatus::Finished => (folder.unwrap_or_default(), theme::overlay()),
+                    DownloadStatus::Failed(detail) => (format!("Failed: {detail}"), theme::red()),
+                };
+                let is_finished = entry.status == DownloadStatus::Finished && entry.root.is_some();
+                let removable = entry.status != DownloadStatus::InProgress;
+                let entry_id = entry.id;
+                let row = div()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(theme::surface0())
+                    .child(Icon::new(icon).with_size(px(13.)).text_color(icon_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text())
+                                    .child(entry.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(subtitle_color)
+                                    .child(subtitle),
+                            ),
+                    )
+                    .when(is_finished, |row| {
+                        row.child(
+                            Button::new(("browser-download-open", entry_id))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ExternalLink)
+                                .tooltip("Open")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_download(entry_id, false, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("browser-download-reveal", entry_id))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::FolderOpen)
+                                .tooltip("Reveal in Finder")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_download(entry_id, true, cx);
+                                })),
+                        )
+                    })
+                    .when(removable, |row| {
+                        row.child(
+                            Button::new(("browser-download-remove", entry_id))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::X)
+                                .tooltip("Remove")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.download_history.update(cx, |history, cx| {
+                                        history.remove(entry_id);
+                                        cx.notify();
+                                    });
+                                })),
+                        )
+                    });
+                list = list.child(row);
+            }
+            list.into_any_element()
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(theme::mantle())
+            .border_b_1()
+            .border_color(theme::surface0())
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
 impl BrowserView {
+    pub(crate) fn downloads_is_open(&self) -> bool {
+        self.downloads_open
+    }
+
+    pub(crate) fn download_entries(&self, cx: &gpui_kit::App) -> Vec<DownloadEntry> {
+        self.download_history.read(cx).entries().to_vec()
+    }
+
+    pub(crate) fn open_download_for_test(
+        &mut self,
+        entry_id: u64,
+        reveal: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_download(entry_id, reveal, cx);
+    }
+
     pub(crate) fn is_picking(&self) -> bool {
         self.picking
     }
@@ -2195,10 +2565,12 @@ mod tests {
 #[cfg(target_os = "macos")]
 mod native {
     use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
     use std::ffi::{CStr, CString, c_char};
     use std::path::Path;
     use std::ptr::NonNull;
     use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
     use block2::Block;
     use block2::RcBlock;
@@ -2207,12 +2579,16 @@ mod native {
     use gpui_kit::{AnyElement, App, Focusable as _, NativeView, Window};
     use objc2::encode::{Encode, Encoding};
     use objc2::rc::{Allocated, Retained};
-    use objc2::runtime::{AnyObject, Bool, NSObject};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, NSObject, Sel};
     use objc2::{
         DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel,
     };
-    use tempest_core::browser::pick::{CONTENT_WORLD, MESSAGE_HANDLER, PickMessage, Rect};
-    use tempest_core::browser::{is_download, page_may_go_to};
+    use tempest_core::browser::pick::{CONTENT_WORLD, MESSAGE_HANDLER, Rect};
+    use tempest_core::browser::{
+        ContextHit, ContextMenuAction, ContextMenuInput, ContextMenuItem, MAX_BRIDGE_MESSAGE_BYTES,
+        PAGE_BRIDGE_SCRIPT, PageScriptMessage, PaneKind, WK_COPY_IMAGE, WK_OPEN_IMAGE_NEW_WINDOW,
+        WK_OPEN_LINK, WK_OPEN_LINK_NEW_WINDOW, is_download, page_may_go_to, plan_context_menu,
+    };
     use tempest_core::markdown::{SelectionMessage, is_same_document_url};
 
     use super::{DownloadReply, PageEvent, PageState};
@@ -2305,6 +2681,9 @@ mod native {
     const ALLOW: isize = 1;
     const DOWNLOAD: isize = 2;
 
+    /// Maximum age of a right-click DOM hit accepted when WebKit opens a menu.
+    const CONTEXT_HIT_MAX_AGE: Duration = Duration::from_millis(500);
+
     struct Ivars {
         events: UnboundedSender<PageEvent>,
         /// How many navigations have begun; the pane counts in it too.
@@ -2314,6 +2693,112 @@ mod native {
         /// The navigation that began last. It is kept, so that no other
         /// can be mistaken for it by being put where it was.
         latest: RefCell<Option<Retained<AnyObject>>>,
+        /// Non-owning identity of the owning `WKWebView`, used only for
+        /// pointer-equality checks on incoming `WKScriptMessage`s.
+        web_view_id: Cell<*const AnyObject>,
+        /// Whether this page is a browser tab, a markdown viewer, or an image viewer.
+        pane_kind: Cell<PaneKind>,
+        /// What the last trusted right-click landed on, with its arrival time.
+        last_context: RefCell<Option<(ContextHit, Instant)>>,
+        /// Monotonic tag counter for custom `NSMenuItem`s so an item retained
+        /// across a later menu customization can never dispatch a newer action.
+        next_menu_tag: Cell<isize>,
+        /// Actions of the Tempest items currently in the open context menu,
+        /// keyed by each `NSMenuItem`'s unique `tag`.
+        menu_actions: RefCell<HashMap<isize, ContextMenuAction>>,
+    }
+
+    /// A `WKWebView` subclass whose `willOpenMenu:withEvent:` lets our delegate
+    /// tailor WebKit's native context menu before it opens.
+    fn web_view_class() -> &'static AnyClass {
+        static CLASS: std::sync::OnceLock<&'static AnyClass> = std::sync::OnceLock::new();
+        CLASS.get_or_init(|| {
+            if let Some(existing) = AnyClass::get(c"TempestWebView") {
+                return existing;
+            }
+            let mut builder = ClassBuilder::new(c"TempestWebView", class!(WKWebView))
+                .expect("TempestWebView class can be allocated");
+            extern "C-unwind" fn will_open_menu(
+                this: &AnyObject,
+                _cmd: Sel,
+                menu: *mut AnyObject,
+                event: *mut AnyObject,
+            ) {
+                // SAFETY: `this` is a live TempestWebView (subclass of WKWebView),
+                // `menu` is a live NSMenu, and `event` is a live NSEvent.
+                // Any Rust panic is caught here so we never unwind across AppKit.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    let _: () = msg_send![
+                        super(this, class!(WKWebView)),
+                        willOpenMenu: menu,
+                        withEvent: event
+                    ];
+                    let delegate: *mut AnyObject = msg_send![this, UIDelegate];
+                    if !delegate.is_null() {
+                        let responds: Bool = msg_send![
+                            delegate,
+                            respondsToSelector: sel!(tempestWebView:customizeMenu:withEvent:)
+                        ];
+                        if responds.as_bool() {
+                            let _: () = msg_send![
+                                delegate,
+                                tempestWebView: this,
+                                customizeMenu: menu,
+                                withEvent: event
+                            ];
+                        }
+                    }
+                }));
+            }
+            // SAFETY: `willOpenMenu:withEvent:` has signature `void(id, id)` on NSView.
+            unsafe {
+                builder.add_method(
+                    sel!(willOpenMenu:withEvent:),
+                    will_open_menu as extern "C-unwind" fn(_, Sel, *mut AnyObject, *mut AnyObject),
+                );
+            }
+            builder.register()
+        })
+    }
+
+    /// Remove any leading, consecutive, or trailing separator items from an `NSMenu`.
+    ///
+    /// # Safety
+    /// `menu` must be a live `NSMenu` on the main thread.
+    unsafe fn clean_menu_separators(menu: *mut AnyObject) {
+        unsafe {
+            let mut index: isize = 0;
+            let mut prev_was_separator = true;
+            loop {
+                let count: isize = msg_send![menu, numberOfItems];
+                if index >= count {
+                    break;
+                }
+                let item: *mut AnyObject = msg_send![menu, itemAtIndex: index];
+                let is_sep: Bool =
+                    if item.is_null() { Bool::NO } else { msg_send![item, isSeparatorItem] };
+                if is_sep.as_bool() && prev_was_separator {
+                    let _: () = msg_send![menu, removeItemAtIndex: index];
+                    continue;
+                }
+                prev_was_separator = is_sep.as_bool();
+                index += 1;
+            }
+            loop {
+                let count: isize = msg_send![menu, numberOfItems];
+                if count <= 0 {
+                    break;
+                }
+                let last: *mut AnyObject = msg_send![menu, itemAtIndex: count - 1];
+                let is_sep: Bool =
+                    if last.is_null() { Bool::NO } else { msg_send![last, isSeparatorItem] };
+                if is_sep.as_bool() {
+                    let _: () = msg_send![menu, removeItemAtIndex: count - 1];
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     define_class!(
@@ -2375,6 +2860,9 @@ mod native {
 
             #[unsafe(method(webView:didCommitNavigation:))]
             fn committed(&self, _: *mut AnyObject, _: *mut AnyObject) {
+                if let Ok(mut context) = self.ivars().last_context.try_borrow_mut() {
+                    context.take();
+                }
                 self.tell(PageEvent::Committed);
             }
 
@@ -2568,53 +3056,217 @@ mod native {
                 self.tell(PageEvent::DownloadFinished(download as usize));
             }
 
-            /// The picker or markdown selection watcher posted JSON text.
-            /// Only a script in the pane's own content world can reach this
-            /// handler; oversized payloads and non-strings are ignored.
+            /// Scripts in the pane's own content world post JSON here: picks,
+            /// markdown selection updates, trusted plain Escape for closing
+            /// the find bar, and trusted right-click hit info. Page scripts
+            /// cannot reach this handler.
             #[unsafe(method(userContentController:didReceiveScriptMessage:))]
             fn script_message(&self, _: *mut AnyObject, message: *mut AnyObject) {
-                const MAX_MESSAGE_UNITS: usize = 262_144;
-                if message.is_null() {
-                    return;
-                }
-                // SAFETY: `message` is a live WKScriptMessage; its body is
-                // checked to be a bounded NSString before copying, and its
-                // `frameInfo` gives WebKit's own frame provenance.
-                let (text, is_main_frame, frame_url) = unsafe {
-                    let body: *mut AnyObject = msg_send![message, body];
-                    let string: Bool = if body.is_null() {
-                        Bool::NO
-                    } else {
-                        msg_send![body, isKindOfClass: class!(NSString)]
-                    };
-                    if !string.as_bool() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if message.is_null() {
                         return;
                     }
-                    let units: usize = msg_send![body, length];
-                    if units > MAX_MESSAGE_UNITS {
+                    // SAFETY: `message` is a live WKScriptMessage; verify its
+                    // originating web view, bound the NSString length before
+                    // copying, and read WebKit's own frame provenance.
+                    let (text, is_main_frame, frame_url) = unsafe {
+                        let expected = self.ivars().web_view_id.get();
+                        let sender_view: *mut AnyObject = msg_send![message, webView];
+                        if expected.is_null() || !std::ptr::eq(sender_view.cast_const(), expected) {
+                            return;
+                        }
+                        let body: *mut AnyObject = msg_send![message, body];
+                        let string: Bool = if body.is_null() {
+                            Bool::NO
+                        } else {
+                            msg_send![body, isKindOfClass: class!(NSString)]
+                        };
+                        if !string.as_bool() {
+                            return;
+                        }
+                        let utf16_len: usize = msg_send![body, length];
+                        if utf16_len > MAX_BRIDGE_MESSAGE_BYTES {
+                            return;
+                        }
+                        let frame_info: *mut AnyObject = msg_send![message, frameInfo];
+                        let (is_main_frame, frame_url) = if frame_info.is_null() {
+                            (false, String::new())
+                        } else {
+                            let main: Bool = msg_send![frame_info, isMainFrame];
+                            let request: *mut AnyObject = msg_send![frame_info, request];
+                            let url: *mut AnyObject = if request.is_null() {
+                                std::ptr::null_mut()
+                            } else {
+                                msg_send![request, URL]
+                            };
+                            (main.as_bool(), address_of(url))
+                        };
+                        (text_of(body), is_main_frame, frame_url)
+                    };
+                    match PageScriptMessage::parse(&text) {
+                        Some(PageScriptMessage::Pick(pick)) => self.tell(PageEvent::Picked(pick)),
+                        Some(PageScriptMessage::Escape) => self.tell(PageEvent::Escape),
+                        Some(PageScriptMessage::Context(mut hit)) => {
+                            hit.frame_url = frame_url;
+                            if let Ok(mut slot) = self.ivars().last_context.try_borrow_mut() {
+                                *slot = Some((hit, Instant::now()));
+                            }
+                        }
+                        None => {
+                            if let Some(selection) = SelectionMessage::parse(&text) {
+                                self.tell(PageEvent::MarkdownSelection {
+                                    message: selection,
+                                    url: frame_url,
+                                    is_main_frame,
+                                });
+                            }
+                        }
+                    }
+                }));
+            }
+
+            /// Called from `TempestWebView`'s `willOpenMenu:withEvent:` to
+            /// tailor WebKit's native context menu before it opens.
+            #[unsafe(method(tempestWebView:customizeMenu:withEvent:))]
+            fn customize_menu(
+                &self,
+                web_view: *mut AnyObject,
+                menu: *mut AnyObject,
+                _: *mut AnyObject,
+            ) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if web_view.is_null() || menu.is_null() {
                         return;
                     }
-                    let frame_info: *mut AnyObject = msg_send![message, frameInfo];
-                    let (is_main_frame, frame_url) = if frame_info.is_null() {
-                        (false, String::new())
-                    } else {
-                        let main: Bool = msg_send![frame_info, isMainFrame];
-                        let request: *mut AnyObject = msg_send![frame_info, request];
-                        let url: *mut AnyObject =
-                            if request.is_null() { request } else { msg_send![request, URL] };
-                        (main.as_bool(), address_of(url))
-                    };
-                    (text_of(body), is_main_frame, frame_url)
-                };
-                if let Some(pick) = PickMessage::parse(&text) {
-                    self.tell(PageEvent::Picked(pick));
-                } else if let Some(selection) = SelectionMessage::parse(&text) {
-                    self.tell(PageEvent::MarkdownSelection {
-                        message: selection,
-                        url: frame_url,
-                        is_main_frame,
-                    });
-                }
+                    // SAFETY: `web_view` is a live WKWebView and `menu` is a live
+                    // NSMenu on the main thread.
+                    unsafe {
+                        let count: isize = msg_send![menu, numberOfItems];
+                        let mut ids = Vec::with_capacity(count.max(0) as usize);
+                        for index in 0..count {
+                            let item: *mut AnyObject = msg_send![menu, itemAtIndex: index];
+                            let id: *mut AnyObject = if item.is_null() {
+                                std::ptr::null_mut()
+                            } else {
+                                msg_send![item, identifier]
+                            };
+                            ids.push(text_of(id));
+                        }
+                        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                        let url_obj: *mut AnyObject = msg_send![web_view, URL];
+                        let page_url = address_of(url_obj);
+                        let hit = self
+                            .ivars()
+                            .last_context
+                            .try_borrow_mut()
+                            .ok()
+                            .and_then(|mut slot| slot.take())
+                            .filter(|(_, at)| at.elapsed() <= CONTEXT_HIT_MAX_AGE)
+                            .map(|(hit, _)| hit)
+                            .unwrap_or_default();
+                        let plan = plan_context_menu(&ContextMenuInput {
+                            kind: self.ivars().pane_kind.get(),
+                            page_url: &page_url,
+                            webkit_identifiers: &id_refs,
+                            hit: &hit,
+                        });
+
+                        if let Ok(mut actions) = self.ivars().menu_actions.try_borrow_mut() {
+                            actions.clear();
+                        }
+
+                        if !plan.link_items.is_empty() {
+                            let anchor = ids
+                                .iter()
+                                .position(|id| id == WK_OPEN_LINK_NEW_WINDOW)
+                                .or_else(|| {
+                                    ids.iter().position(|id| id == WK_OPEN_LINK).map(|i| i + 1)
+                                })
+                                .unwrap_or(0);
+                            for (offset, item) in plan.link_items.into_iter().enumerate() {
+                                if let Some(menu_item) = self.make_menu_item(item) {
+                                    let at = (anchor + offset) as isize;
+                                    let _: () =
+                                        msg_send![menu, insertItem: &*menu_item, atIndex: at];
+                                }
+                            }
+                        }
+
+                        if !plan.image_items.is_empty() {
+                            let cur_count: isize = msg_send![menu, numberOfItems];
+                            let mut anchor = 0isize;
+                            for index in 0..cur_count {
+                                let item: *mut AnyObject = msg_send![menu, itemAtIndex: index];
+                                let id: *mut AnyObject = msg_send![item, identifier];
+                                let text = text_of(id);
+                                if text == WK_OPEN_IMAGE_NEW_WINDOW || text == WK_COPY_IMAGE {
+                                    anchor = index;
+                                    break;
+                                }
+                            }
+                            for (offset, item) in plan.image_items.into_iter().enumerate() {
+                                if let Some(menu_item) = self.make_menu_item(item) {
+                                    let at = anchor + offset as isize;
+                                    let _: () =
+                                        msg_send![menu, insertItem: &*menu_item, atIndex: at];
+                                }
+                            }
+                        }
+
+                        // Remove WebKit items that do not apply (walk backwards so
+                        // earlier indices stay valid).
+                        let cur_count: isize = msg_send![menu, numberOfItems];
+                        for index in (0..cur_count).rev() {
+                            let item: *mut AnyObject = msg_send![menu, itemAtIndex: index];
+                            if item.is_null() {
+                                continue;
+                            }
+                            let id: *mut AnyObject = msg_send![item, identifier];
+                            let text = text_of(id);
+                            if plan.remove_identifiers.iter().any(|remove| *remove == text) {
+                                let _: () = msg_send![menu, removeItemAtIndex: index];
+                            }
+                        }
+
+                        if !plan.tail_items.is_empty() {
+                            let cur_count: isize = msg_send![menu, numberOfItems];
+                            if cur_count > 0 {
+                                let sep: *mut AnyObject =
+                                    msg_send![class!(NSMenuItem), separatorItem];
+                                let _: () = msg_send![menu, addItem: sep];
+                            }
+                            for item in plan.tail_items {
+                                if let Some(menu_item) = self.make_menu_item(item) {
+                                    let _: () = msg_send![menu, addItem: &*menu_item];
+                                }
+                            }
+                        }
+
+                        clean_menu_separators(menu);
+                    }
+                }));
+            }
+
+            /// Invoked when the user picks one of Tempest's items from the
+            /// web view's context menu.
+            #[unsafe(method(tempestContextAction:))]
+            fn context_action(&self, sender: *mut AnyObject) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if sender.is_null() {
+                        return;
+                    }
+                    // SAFETY: `sender` is a live NSMenuItem whose tag keys `menu_actions`.
+                    let tag: isize = unsafe { msg_send![sender, tag] };
+                    let action = self
+                        .ivars()
+                        .menu_actions
+                        .try_borrow()
+                        .ok()
+                        .and_then(|actions| actions.get(&tag).cloned());
+                    if let Some(action) = action {
+                        self.tell(PageEvent::ContextAction(action));
+                    }
+                }));
             }
 
             #[unsafe(method(download:didFailWithError:resumeData:))]
@@ -2651,9 +3303,40 @@ mod native {
                 navigations,
                 markdown_preview_url,
                 latest,
+                web_view_id: Cell::new(std::ptr::null()),
+                pane_kind: Cell::new(PaneKind::Browser),
+                last_context: RefCell::new(None),
+                next_menu_tag: Cell::new(1),
+                menu_actions: RefCell::new(HashMap::new()),
             });
             // SAFETY: NSObject's `init`, on the object just allocated.
             unsafe { msg_send![super(this), init] }
+        }
+
+        fn make_menu_item(&self, item: ContextMenuItem) -> Option<Retained<AnyObject>> {
+            let title = ns_string(item.title)?;
+            let key = ns_string("")?;
+            let tag = {
+                let mut actions = self.ivars().menu_actions.try_borrow_mut().ok()?;
+                let tag = self.ivars().next_menu_tag.get();
+                self.ivars().next_menu_tag.set(tag.wrapping_add(1).max(1));
+                actions.insert(tag, item.action);
+                tag
+            };
+            // SAFETY: AppKit `NSMenuItem` creation on the main thread; `self`
+            // outlives the web view and its menu.
+            unsafe {
+                let alloc: Allocated<AnyObject> = msg_send![class!(NSMenuItem), alloc];
+                let menu_item: Retained<AnyObject> = msg_send![
+                    alloc,
+                    initWithTitle: &*title,
+                    action: sel!(tempestContextAction:),
+                    keyEquivalent: &*key
+                ];
+                let _: () = msg_send![&*menu_item, setTarget: self];
+                let _: () = msg_send![&*menu_item, setTag: tag];
+                Some(menu_item)
+            }
         }
 
         /// Pass an event to the pane. One that cannot be delivered (the
@@ -2735,7 +3418,19 @@ mod native {
                     contentWorld: &*world,
                     name: &*handler_name
                 ];
-                let allocated: Allocated<AnyObject> = msg_send![class!(WKWebView), alloc];
+                if let Some(source) = ns_string(PAGE_BRIDGE_SCRIPT) {
+                    let script_alloc: Allocated<AnyObject> = msg_send![class!(WKUserScript), alloc];
+                    // 0 = WKUserScriptInjectionTimeAtDocumentStart.
+                    let script: Retained<AnyObject> = msg_send![
+                        script_alloc,
+                        initWithSource: &*source,
+                        injectionTime: 0isize,
+                        forMainFrameOnly: Bool::NO,
+                        inContentWorld: &*world
+                    ];
+                    let _: () = msg_send![content, addUserScript: &*script];
+                }
+                let allocated: Allocated<AnyObject> = msg_send![web_view_class(), alloc];
                 let zero = CgRect { x: 0., y: 0., width: 0., height: 0. };
                 let web_view: Retained<AnyObject> =
                     msg_send![allocated, initWithFrame: zero, configuration: &*configuration];
@@ -2757,6 +3452,7 @@ mod native {
             view.reserve_action::<super::Reload>();
             view.reserve_action::<super::FocusAddress>();
             view.reserve_action::<super::TogglePick>();
+            delegate.ivars().web_view_id.set(Retained::as_ptr(&web_view));
             // SAFETY: WebKit calls on the main thread, on the view just
             // made. Both delegates are held weakly; `Page` keeps the
             // object. Two fingers swiped sideways go back and forward, as
@@ -2772,6 +3468,10 @@ mod native {
 
         pub fn element(&self) -> AnyElement {
             self.view.clone().into_any_element()
+        }
+
+        pub fn set_pane_kind(&self, kind: PaneKind) {
+            self.delegate.ivars().pane_kind.set(kind);
         }
 
         /// Give the page the keyboard.
@@ -2953,6 +3653,10 @@ mod native {
         /// The handler goes with the page, so that nothing the page posts
         /// after this reaches a pane that has gone.
         fn drop(&mut self) {
+            self.delegate.ivars().web_view_id.set(std::ptr::null());
+            if let Ok(mut actions) = self.delegate.ivars().menu_actions.try_borrow_mut() {
+                actions.clear();
+            }
             let Some(name) = ns_string(MESSAGE_HANDLER) else {
                 return;
             };
@@ -3002,6 +3706,7 @@ mod native {
         pub fn element(&self) -> AnyElement {
             gpui_kit::div().into_any_element()
         }
+        pub fn set_pane_kind(&self, _: tempest_core::browser::PaneKind) {}
         pub fn focus(&self, _: &mut Window, _: &mut App) {}
         pub fn load(&self, _: &str) {}
         pub fn show_html(&self, _: &str, _: &str) {}

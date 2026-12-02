@@ -1744,6 +1744,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         match event {
+            TerminalViewEvent::Exited(_) => {}
             TerminalViewEvent::CloseRequested => {
                 let Some((path, pane_id, tab_id)) = self.locate_terminal(terminal_id) else {
                     return;
@@ -1979,12 +1980,9 @@ impl AppView {
         }
         if self.dialog.is_some() {
             // A dialog sits above settings and takes the keyboard; only its own keys do anything.
-            match event.keystroke.key.as_str() {
-                "escape" => self.close_dialog(window, cx),
-                "enter" => self.submit_dialog(window, cx),
-                _ => return,
+            if self.dialog_key(event, window, cx) {
+                cx.stop_propagation();
             }
-            cx.stop_propagation();
             return;
         }
         if self.settings_open {

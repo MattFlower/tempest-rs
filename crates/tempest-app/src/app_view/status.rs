@@ -87,6 +87,7 @@ impl AppView {
         let service = self.subscription_service.clone();
         let cache = self.paths.subscription_usage_file();
         let config = self.config.clone();
+        let trace = self.perf_trace.clone();
         cx.spawn(async move |this, cx| {
             let begun = {
                 let service = service.clone();
@@ -109,12 +110,20 @@ impl AppView {
             // Each provider is asked and answered for on its own: one
             // that is slow, or stuck, holds up nobody else.
             for provider in due {
-                let (service, config, this) = (service.clone(), config.clone(), this.clone());
+                let (service, config, this, trace) =
+                    (service.clone(), config.clone(), this.clone(), trace.clone());
                 cx.spawn(async move |cx| {
                     let shown = cx
                         .background_executor()
                         .spawn(async move {
-                            let outcome = probe_with_deadline(provider, &config, force);
+                            let details = [
+                                ("provider", serde_json::json!(provider.display_name())),
+                                ("force", serde_json::json!(force)),
+                            ];
+                            let outcome =
+                                trace.measure_sync("subscription.probe", Some(&details), || {
+                                    probe_with_deadline(provider, &config, force)
+                                });
                             let now = tempest_core::time::now_ms();
                             let mut slot = service.lock();
                             let service = slot.as_mut()?;

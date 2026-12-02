@@ -53,9 +53,13 @@ impl AppView {
         let servers_were_on = self.config.lsp_disabled != Some(true);
         let was_light = self.config.theme == Some(tempest_core::config::Theme::Light);
         let updates_were = (self.config.check_for_updates, self.config.install_updates_on_quit);
+        let perf_was = self.config.performance_logging.clone();
         change(&mut self.config);
         if updates_were != (self.config.check_for_updates, self.config.install_updates_on_quit) {
             self.update_settings_changed(cx);
+        }
+        if perf_was != self.config.performance_logging {
+            self.sync_perf_trace(cx);
         }
         let is_light = self.config.theme == Some(tempest_core::config::Theme::Light);
         if was_light != is_light {
@@ -84,6 +88,30 @@ impl AppView {
         self.save_config(cx);
     }
 
+    /// Apply `performanceLogging` settings to the background performance tracer
+    /// and start or stop the main-thread stall monitor accordingly.
+    pub(super) fn sync_perf_trace(&mut self, cx: &mut Context<Self>) {
+        self.perf_trace.configure(self.config.performance_logging.as_ref());
+        if self.perf_trace.is_enabled() && self.live {
+            if self.perf_monitor.is_none() {
+                let trace = self.perf_trace.clone();
+                self.perf_monitor = Some(cx.spawn(async move |_this, cx| {
+                    let interval = tempest_core::perf_trace::MONITOR_INTERVAL;
+                    let mut expected = std::time::Instant::now() + interval;
+                    loop {
+                        cx.background_executor().timer(interval).await;
+                        let now = std::time::Instant::now();
+                        let lag_ms = now.saturating_duration_since(expected).as_millis() as u64;
+                        expected = now + interval;
+                        trace.record_event_loop_lag(lag_ms);
+                    }
+                }));
+            }
+        } else {
+            self.perf_monitor = None;
+        }
+    }
+
     /// Write the settings as they now stand. One write at a time: two at
     /// once could finish in the wrong order and leave the older on disk.
     fn save_config(&mut self, cx: &mut Context<Self>) {
@@ -94,11 +122,14 @@ impl AppView {
         let (Some(manager), config) = (self.manager.clone(), self.config.clone()) else {
             return;
         };
+        let trace = self.perf_trace.clone();
         self.saving_config = true;
         cx.spawn(async move |this, cx| {
             let saved = cx
                 .background_executor()
-                .spawn(async move { manager.lock().save_config(config) })
+                .spawn(async move {
+                    trace.measure_result("config.save", None, || manager.lock().save_config(config))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.saving_config = false;
@@ -1817,6 +1848,12 @@ mod tests {
                         "eventLoopLagThresholdMs": 400
                     })
             })
+        });
+        // Enabling background performance logging actually records to perf/backend.jsonl.
+        let perf_log = scratch.config.join("perf/backend.jsonl");
+        eventually(cx, "perf/backend.jsonl records configuration", |_| {
+            std::fs::read_to_string(&perf_log)
+                .is_ok_and(|text| text.contains(r#""type":"perfLoggingConfigured""#))
         });
 
         // Search inside Settings finds both per-language formatters and diagnostics.

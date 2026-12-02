@@ -149,6 +149,8 @@ fn a_crash_fails_what_was_waiting_and_is_reported() {
     });
     assert_eq!(error.1.as_deref(), Some("Server exited unexpectedly (code 3)"));
     assert_eq!(server.status(), Status::Error);
+    // Once reaped it has no process id, so nothing samples its memory.
+    assert_eq!(server.pid(), None);
 }
 
 #[test]

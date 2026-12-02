@@ -425,6 +425,11 @@ pub struct AppView {
     lsp: Option<tempest_lsp::registry::Registry>,
     /// Each server's state as last reported, by server id.
     lsp_states: BTreeMap<String, tempest_lsp::registry::ServerState>,
+    /// Each running server's resident memory as last sampled and as shown
+    /// ("—" when its process had gone), by server id.
+    lsp_memory: HashMap<String, String>,
+    /// The loop that samples it; replacing it ends the one before.
+    lsp_memory_sampler: Option<Task<()>>,
     /// The built-in editors of open editor tabs, by tab id.
     editors: HashMap<String, Entity<EditorView>>,
     /// Saved cursor, selection and scroll state per file path, kept in `layout.json`.
@@ -687,6 +692,8 @@ impl AppView {
             refocus: false,
             lsp: None,
             lsp_states: BTreeMap::new(),
+            lsp_memory: HashMap::new(),
+            lsp_memory_sampler: None,
             editors: HashMap::new(),
             editor_view_states: BTreeMap::new(),
             editor_view_order: Vec::new(),
@@ -2759,6 +2766,7 @@ impl AppView {
             tempest_lsp::recipes::recipe_for_language(tempest_core::files::infer_language(path))?;
         let id = format!("{worktree_path}::{}", recipe.name);
         let state = self.lsp_states.get(&id)?;
+        let memory = self.lsp_memory.get(&id).cloned();
         let (word, color) = match state.status {
             Status::Installing => ("installing…", theme::blue()),
             Status::Starting => ("starting…", theme::blue()),
@@ -2789,6 +2797,16 @@ impl AppView {
                 .bg(theme::crust())
                 .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
                 .child(format!("{} {word}", state.server_name))
+                .children(memory.map(|shown| {
+                    div()
+                        .id(SharedString::from(format!("lsp-memory-{}", tab.id)))
+                        .font_family("Menlo")
+                        .child(shown)
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new("Resident memory")
+                                .build(window, cx)
+                        })
+                }))
                 .child(
                     div()
                         .flex_1()
@@ -2843,7 +2861,11 @@ impl AppView {
             while let Some(notice) = heard.next().await {
                 let alive = this.update(cx, |this, cx| match notice {
                     LspNotice::State(state) => {
-                        if state.status == tempest_lsp::server::Status::Stopped {
+                        use tempest_lsp::server::Status;
+                        if !matches!(state.status, Status::Ready | Status::Indexing) {
+                            this.lsp_memory.remove(&state.id);
+                        }
+                        if state.status == Status::Stopped {
                             this.lsp_states.remove(&state.id);
                         } else {
                             this.lsp_states.insert(state.id.clone(), state);
@@ -2868,6 +2890,72 @@ impl AppView {
             }
         })
         .detach();
+        self.sample_lsp_memory(cx);
+    }
+
+    /// Every couple of seconds, ask `ps` how much memory each running
+    /// server of the worktree in front holds (off this thread), and redraw
+    /// only when a figure as shown has changed. Those are the servers the
+    /// editor's strip and the status bar's card can show; with none,
+    /// nothing is run.
+    fn sample_lsp_memory(&mut self, cx: &mut Context<Self>) {
+        let (Some(registry), perf_trace) = (self.lsp.clone(), self.perf_trace.clone()) else {
+            return;
+        };
+        self.lsp_memory_sampler = Some(cx.spawn(async move |this, cx| {
+            use tempest_lsp::{memory, server::Status};
+            let up = |status: Status| matches!(status, Status::Ready | Status::Indexing);
+            loop {
+                cx.background_executor().timer(memory::SAMPLE_INTERVAL).await;
+                // The servers that are up in the worktree in front.
+                let Ok(wanted) = this.update(cx, |this, _| {
+                    let worktree = this.selected.clone();
+                    this.lsp_states
+                        .values()
+                        .filter(|state| Some(&state.workspace_path) == worktree.as_ref())
+                        .filter(|state| up(state.status))
+                        .map(|state| state.id.clone())
+                        .collect::<std::collections::HashSet<_>>()
+                }) else {
+                    return;
+                };
+                let sampled: HashMap<String, String> = if wanted.is_empty() {
+                    HashMap::new()
+                } else {
+                    let (registry, perf_trace) = (registry.clone(), perf_trace.clone());
+                    cx.background_executor()
+                        .spawn(async move {
+                            perf_trace.measure_sync("lsp.memorySample", None, || {
+                                let live: Vec<_> = registry
+                                    .live_pids()
+                                    .into_iter()
+                                    .filter(|(id, _)| wanted.contains(id))
+                                    .collect();
+                                memory::sample_pids(&live)
+                                    .into_iter()
+                                    .map(|sample| {
+                                        (sample.server_id, memory::format_rss(sample.rss_bytes))
+                                    })
+                                    .collect()
+                            })
+                        })
+                        .await
+                };
+                let alive = this.update(cx, |this, cx| {
+                    // A server restarted while `ps` ran is not shown the
+                    // old process's figure.
+                    let mut sampled = sampled;
+                    sampled.retain(|id, _| this.lsp_states.get(id).is_some_and(|s| up(s.status)));
+                    if sampled != this.lsp_memory {
+                        this.lsp_memory = sampled;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        }));
     }
 
     /// Make sure every editor tab on screen has its editor, and let go of

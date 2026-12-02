@@ -118,7 +118,6 @@ struct Inner {
     /// them, so that a server that has stopped reading stalls no one.
     outbox: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
     child: Mutex<Option<Child>>,
-    pid: Option<u32>,
     next_id: AtomicI64,
     pending: Mutex<HashMap<i64, mpsc::Sender<Answer>>>,
     capabilities: Mutex<Option<Value>>,
@@ -347,7 +346,6 @@ impl ServerProcess {
             name: name.clone(),
             events,
             outbox: Mutex::new(outbox),
-            pid: Some(child.id()),
             child: Mutex::new(Some(child)),
             next_id: AtomicI64::new(1),
             pending: Mutex::new(HashMap::new()),
@@ -444,8 +442,10 @@ impl ServerProcess {
         *self.inner.status.lock().unwrap()
     }
 
+    /// The server's process id while its process is running: `None` once
+    /// it has been reaped, when the number may already belong to another.
     pub fn pid(&self) -> Option<u32> {
-        self.inner.pid
+        self.inner.child.lock().unwrap().as_ref().map(Child::id)
     }
 
     /// What the server said it can do, from its answer to `initialize`.

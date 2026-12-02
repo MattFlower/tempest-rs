@@ -356,6 +356,8 @@ pub struct AppView {
     tab_errors: HashMap<String, String>,
     /// Decides what to announce about the agents.
     attention: Attention,
+    #[cfg(test)]
+    performed_effects: Vec<tempest_core::attention::Effect>,
     /// When the attention system is next due a wake-up, if one is set.
     attention_tick_at: Option<u64>,
     /// What the attention system was last told is on screen.
@@ -606,6 +608,8 @@ impl AppView {
                 .filter(|hook| hook.is_file()),
             tab_errors: HashMap::new(),
             attention: Attention::new(),
+            #[cfg(test)]
+            performed_effects: Vec::new(),
             attention_tick_at: None,
             seen_visibility: None,
             started: Instant::now(),
@@ -807,6 +811,22 @@ impl AppView {
             // tab resumes its conversation: not while the earlier
             // Tempest's daemon may still be running that same one.
             self.offer_to_stop_previous_sessions(previous, first, window, cx);
+        }
+
+        if self.live {
+            // Reconcile any banners macOS Notification Center kept from before
+            // a restart: withdraw dead or already-seen ones, and adopt the
+            // rest so viewing their tab withdraws them later.
+            cx.spawn(async move |this, cx| {
+                let delivered = crate::native::delivered_notifications().await;
+                if delivered.is_empty() {
+                    return;
+                }
+                let _ = this.update(cx, |this, cx| {
+                    this.reconcile_delivered_notifications(delivered, cx);
+                });
+            })
+            .detach();
         }
 
         // Keep the sidebar's branch names and diff counts fresh, and notice
@@ -1174,7 +1194,7 @@ impl AppView {
                 .unwrap_or_else(|| new_worktree_tree(self.config.default_pane_kind)),
         };
         self.trees.insert(path.to_owned(), tree);
-        self.drop_closed_terminals();
+        self.drop_closed_terminals(cx);
         self.save_tree(path, cx);
         self.save_scrollback(cx);
     }
@@ -1247,14 +1267,14 @@ impl AppView {
             return;
         };
         self.trees.insert(path.clone(), tree);
-        self.drop_closed_terminals();
+        self.drop_closed_terminals(cx);
         self.save_tree(&path, cx);
         self.focus_current_tab(window, cx);
         cx.notify();
     }
 
     /// Let go of terminals whose tabs are gone, which ends their processes.
-    fn drop_closed_terminals(&mut self) {
+    fn drop_closed_terminals(&mut self, cx: &mut Context<Self>) {
         let open: std::collections::HashSet<&str> = self
             .trees
             .values()
@@ -1269,6 +1289,7 @@ impl AppView {
         if closed.is_empty() {
             return;
         }
+        self.forget_terminals(&closed, cx);
         // A hosted terminal outlives its view, so closing its tab has to
         // end it explicitly. Off this thread: it is a round trip to the core.
         if let Some(host) = self.host.clone() {
@@ -1431,11 +1452,9 @@ impl AppView {
     }
 
     /// Hosted terminals that are not on screen need no emulator here: the
-    /// core keeps their screens and repaints on attach. Let their views go.
+    /// core keeps their screens and repaints on attach. Let their views go,
+    /// and tell the attention system which terminals are on screen.
     fn release_hidden_terminals(&mut self, window_active: bool, cx: &mut Context<Self>) {
-        if self.host.is_none() {
-            return;
-        }
         let visible: HashSet<&str> = match self.current_tree() {
             // Code Review covers every pane, the Worktree Manager and the
             // Git view the worktree's.
@@ -1451,12 +1470,13 @@ impl AppView {
             }
             None => HashSet::new(),
         };
-        let visible: Vec<String> = visible.into_iter().map(str::to_owned).collect();
-        self.terminals.retain(|id, _| visible.contains(id));
-        if window_active {
-            self.mark_seen(&visible);
+        let mut visible: Vec<String> = visible.into_iter().map(str::to_owned).collect();
+        if self.host.is_some() {
+            self.terminals.retain(|id, _| visible.contains(id));
+            if window_active {
+                self.mark_seen(&visible);
+            }
         }
-        let mut visible = visible;
         visible.sort();
         self.attention_visibility(window_active, &visible, cx);
     }
@@ -1637,7 +1657,7 @@ impl AppView {
                     let tree = tree_without_tab(tree, &pane_id, &tab_id);
                     self.trees.insert(path.clone(), tree);
                     self.progress.remove(terminal_id);
-                    self.drop_closed_terminals();
+                    self.drop_closed_terminals(cx);
                     self.save_tree(&path, cx);
                     // Focus moves on the next render, which has the window.
                     self.refocus = true;

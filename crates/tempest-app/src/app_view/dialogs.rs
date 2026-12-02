@@ -891,7 +891,7 @@ impl AppView {
         }
         // Its terminals go first, so nothing is running inside the
         // directory while it is removed.
-        self.forget_worktree(&worktree.path);
+        self.forget_worktree(&worktree.path, cx);
         cx.spawn_in(window, async move |this, cx| {
             let archived = {
                 let worktree = worktree.clone();
@@ -950,13 +950,13 @@ impl AppView {
     }
 
     /// Drop everything held for a worktree, ending its terminals.
-    fn forget_worktree(&mut self, path: &str) {
+    fn forget_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
         self.trees.remove(path);
         self.forget_run_pane(path);
         self.focused_panes.remove(path);
         self.maximized_panes.remove(path);
         self.sidebar_info.remove(path);
-        self.drop_closed_terminals();
+        self.drop_closed_terminals(cx);
     }
 
     // --- Rendering ---

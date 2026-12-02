@@ -201,6 +201,81 @@ pub fn request_notification_permission() {
 #[cfg(not(target_os = "macos"))]
 pub fn request_notification_permission() {}
 
+/// The identifiers of notifications currently sitting in macOS Notification
+/// Center (delivered or pending), so startup can adopt or withdraw banners
+/// left over from an earlier run. Runs off the main thread; returns empty
+/// outside an app bundle or on other platforms.
+#[cfg(target_os = "macos")]
+pub async fn delivered_notifications() -> Vec<String> {
+    use std::ptr::NonNull;
+    use std::sync::Mutex;
+
+    use block2::RcBlock;
+    use futures::channel::oneshot;
+    use objc2_foundation::NSArray;
+    use objc2_user_notifications::{
+        UNNotification, UNNotificationRequest, UNUserNotificationCenter,
+    };
+
+    if route() != Route::Centre {
+        return Vec::new();
+    }
+    let (delivered_tx, delivered_rx) = oneshot::channel::<Vec<String>>();
+    let (pending_tx, pending_rx) = oneshot::channel::<Vec<String>>();
+    let spawned =
+        std::thread::Builder::new().name("notification-delivered".into()).spawn(move || {
+            objc2::rc::autoreleasepool(|_| {
+                let center = UNUserNotificationCenter::currentNotificationCenter();
+
+                let tx = Mutex::new(Some(delivered_tx));
+                let delivered_block =
+                    RcBlock::new(move |notifications: NonNull<NSArray<UNNotification>>| {
+                        // SAFETY: macOS passes a valid NSArray<UNNotification> for the
+                        // length of the completion handler.
+                        let array = unsafe { notifications.as_ref() };
+                        let ids: Vec<String> = array
+                            .iter()
+                            .map(|notification| notification.request().identifier().to_string())
+                            .collect();
+                        if let Some(tx) = tx.lock().ok().and_then(|mut slot| slot.take()) {
+                            let _ = tx.send(ids);
+                        }
+                    });
+                center.getDeliveredNotificationsWithCompletionHandler(&delivered_block);
+
+                let tx = Mutex::new(Some(pending_tx));
+                let pending_block =
+                    RcBlock::new(move |requests: NonNull<NSArray<UNNotificationRequest>>| {
+                        // SAFETY: macOS passes a valid NSArray<UNNotificationRequest> for the
+                        // length of the completion handler.
+                        let array = unsafe { requests.as_ref() };
+                        let ids: Vec<String> =
+                            array.iter().map(|request| request.identifier().to_string()).collect();
+                        if let Some(tx) = tx.lock().ok().and_then(|mut slot| slot.take()) {
+                            let _ = tx.send(ids);
+                        }
+                    });
+                center.getPendingNotificationRequestsWithCompletionHandler(&pending_block);
+            });
+        });
+    if let Err(error) = spawned {
+        eprintln!("tempest: could not inspect delivered notifications: {error}");
+        return Vec::new();
+    }
+    let mut ids = delivered_rx.await.unwrap_or_default();
+    for id in pending_rx.await.unwrap_or_default() {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+#[cfg(not(target_os = "macos"))]
+pub async fn delivered_notifications() -> Vec<String> {
+    Vec::new()
+}
+
 /// Show a notification banner. `identifier` names it: a newer one with
 /// the same identifier replaces it, [`withdraw_notification`] takes it
 /// back, and a click on it is reported with it.
@@ -297,6 +372,7 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert_eq!(route(), Route::Osascript);
         }
+        assert!(futures::executor::block_on(delivered_notifications()).is_empty());
     }
 
     #[test]

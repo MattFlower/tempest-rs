@@ -138,6 +138,8 @@ pub struct Attention {
     records: HashMap<String, Record>,
     /// Notifications waiting out their debounce: what for, and when due.
     pending: HashMap<String, (Waiting, u64)>,
+    /// OSC 9/99 banners currently on screen, by terminal id.
+    osc_delivered: HashMap<String, Vec<String>>,
     window_focused: bool,
     visible: HashSet<String>,
     last_sound: Option<u64>,
@@ -211,6 +213,23 @@ impl Attention {
         }
     }
 
+    fn withdraw_osc(&mut self, terminal_id: &str, effects: &mut Vec<Effect>) {
+        if let Some(identifiers) = self.osc_delivered.remove(terminal_id) {
+            for identifier in identifiers {
+                effects.push(Effect::Withdraw(identifier));
+            }
+        }
+    }
+
+    /// Remember an OSC 9/99 banner posted for `terminal_id` so it is
+    /// withdrawn once the tab is seen or closed.
+    pub fn record_osc_delivered(&mut self, terminal_id: &str, identifier: String) {
+        let delivered = self.osc_delivered.entry(terminal_id.to_owned()).or_default();
+        if !delivered.contains(&identifier) {
+            delivered.push(identifier);
+        }
+    }
+
     fn badge(&mut self, config: &ResolvedNotificationsConfig, effects: &mut Vec<Effect>) {
         let count = self
             .records
@@ -227,7 +246,9 @@ impl Attention {
     }
 
     /// Record what a terminal's agent is doing now. `None` means it reports
-    /// nothing (or is gone), which forgets it.
+    /// no agent activity (for example a plain shell or Pi), which clears any
+    /// agent record while keeping any live OSC 9/99 banners until the tab is
+    /// seen or closed.
     pub fn observe(
         &mut self,
         terminal_id: &str,
@@ -237,7 +258,13 @@ impl Attention {
         config: &ResolvedNotificationsConfig,
     ) -> Vec<Effect> {
         let Some(mut state) = state else {
-            return self.forget(terminal_id, config);
+            let mut effects = Vec::new();
+            self.pending.remove(terminal_id);
+            if let Some(mut record) = self.records.remove(terminal_id) {
+                Self::withdraw(&mut record, &mut effects);
+            }
+            self.badge(config, &mut effects);
+            return effects;
         };
         let mut effects = Vec::new();
         let looking = self.is_looking_at(terminal_id);
@@ -330,6 +357,7 @@ impl Attention {
         if let Some(mut record) = self.records.remove(terminal_id) {
             Self::withdraw(&mut record, &mut effects);
         }
+        self.withdraw_osc(terminal_id, &mut effects);
         self.badge(config, &mut effects);
         effects
     }
@@ -340,9 +368,43 @@ impl Attention {
         alive: &HashSet<String>,
         config: &ResolvedNotificationsConfig,
     ) -> Vec<Effect> {
-        let gone: Vec<String> =
-            self.records.keys().filter(|id| !alive.contains(*id)).cloned().collect();
+        let mut gone: Vec<String> = self
+            .records
+            .keys()
+            .chain(self.osc_delivered.keys())
+            .filter(|id| !alive.contains(*id))
+            .cloned()
+            .collect();
+        gone.sort();
+        gone.dedup();
         gone.iter().flat_map(|id| self.forget(id, config)).collect()
+    }
+
+    fn see_terminal(&mut self, terminal_id: &str, now: u64, effects: &mut Vec<Effect>) {
+        self.pending.remove(terminal_id);
+        if let Some(record) = self.records.get_mut(terminal_id) {
+            Self::withdraw(record, effects);
+            if record.state == Activity::DoneUnseen {
+                record.state = Activity::Idle;
+                record.since = now;
+                record.notified = None;
+            }
+        }
+        self.withdraw_osc(terminal_id, effects);
+    }
+
+    /// Explicitly mark one terminal as seen, cancelling any pending
+    /// announcement and withdrawing both agent and OSC 9/99 banners.
+    pub fn mark_seen(
+        &mut self,
+        terminal_id: &str,
+        now: u64,
+        config: &ResolvedNotificationsConfig,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        self.see_terminal(terminal_id, now, &mut effects);
+        self.badge(config, &mut effects);
+        effects
     }
 
     /// Which terminals are on screen, and whether the window has focus.
@@ -360,18 +422,77 @@ impl Attention {
         if !window_focused {
             return effects;
         }
-        for id in &self.visible {
-            self.pending.remove(id);
-            if let Some(record) = self.records.get_mut(id) {
-                Self::withdraw(record, &mut effects);
-                if record.state == Activity::DoneUnseen {
-                    record.state = Activity::Idle;
-                    record.since = now;
-                    record.notified = None;
-                }
-            }
+        let mut seen: Vec<String> = self.visible.iter().cloned().collect();
+        seen.sort();
+        for id in &seen {
+            self.see_terminal(id, now, &mut effects);
         }
         self.badge(config, &mut effects);
+        effects
+    }
+
+    /// Reconcile banners already sitting in the system notification centre
+    /// (left over from before a restart) against what is alive and waiting now.
+    ///
+    /// - Non-terminal banners (such as `tempest-sessions-kept`) are ignored.
+    /// - Banners already tracked by this run are left untouched.
+    /// - Leftover agent banners are adopted if the agent is alive, still
+    ///   waiting, and not currently being looked at; otherwise withdrawn.
+    /// - Leftover OSC 9/99 banners are adopted if their terminal is alive
+    ///   and not currently being looked at; otherwise withdrawn.
+    pub fn reconcile_delivered<I, S>(
+        &mut self,
+        delivered: I,
+        alive: &HashSet<String>,
+    ) -> Vec<Effect>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut effects = Vec::new();
+        for identifier in delivered {
+            let identifier: String = identifier.into();
+            match parse_notification(&identifier) {
+                Some(NotificationKind::Attention(terminal_id)) => {
+                    if self
+                        .records
+                        .get(terminal_id)
+                        .is_some_and(|record| record.delivered.as_deref() == Some(&identifier))
+                    {
+                        continue;
+                    }
+                    let looking = self.is_looking_at(terminal_id);
+                    let still_waiting = alive.contains(terminal_id)
+                        && self
+                            .records
+                            .get(terminal_id)
+                            .is_some_and(|record| record.state.is_waiting());
+                    if still_waiting && !looking {
+                        if let Some(record) = self.records.get_mut(terminal_id) {
+                            record.delivered = Some(identifier);
+                        }
+                    } else {
+                        effects.push(Effect::Withdraw(identifier));
+                    }
+                }
+                Some(NotificationKind::Osc(terminal_id)) => {
+                    if self
+                        .osc_delivered
+                        .get(terminal_id)
+                        .is_some_and(|list| list.contains(&identifier))
+                    {
+                        continue;
+                    }
+                    if alive.contains(terminal_id) && !self.is_looking_at(terminal_id) {
+                        let terminal_id = terminal_id.to_owned();
+                        self.record_osc_delivered(&terminal_id, identifier);
+                    } else {
+                        effects.push(Effect::Withdraw(identifier));
+                    }
+                }
+                None => {}
+            }
+        }
         effects
     }
 
@@ -483,8 +604,10 @@ impl Attention {
         {
             return Vec::new();
         }
+        let identifier = self.terminal_notification_identifier(terminal_id, now);
+        self.record_osc_delivered(terminal_id, identifier.clone());
         let mut effects = vec![Effect::Notify(Notification {
-            identifier: self.terminal_notification_identifier(terminal_id, now),
+            identifier,
             title: if title.is_empty() { "Terminal notification".into() } else { title.to_owned() },
             body: body.unwrap_or_default().to_owned(),
             worktree_path: subject.worktree_path.clone(),
@@ -498,11 +621,15 @@ impl Attention {
 const ATTENTION_PREFIX: &str = "tempest-attention-";
 const OSC_PREFIX: &str = "tempest-osc-";
 
-/// The terminal a notification posted by [`Attention`] is about, from its
-/// identifier, so that clicking the banner can bring that tab forward.
-pub fn notification_terminal(identifier: &str) -> Option<&str> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotificationKind<'a> {
+    Attention(&'a str),
+    Osc(&'a str),
+}
+
+fn parse_notification(identifier: &str) -> Option<NotificationKind<'_>> {
     if let Some(id) = identifier.strip_prefix(ATTENTION_PREFIX) {
-        return Some(id).filter(|id| !id.is_empty());
+        return (!id.is_empty()).then_some(NotificationKind::Attention(id));
     }
     // `{terminal}-{now}-{count}`: the last two parts are numbers, and the
     // terminal id may itself hold dashes.
@@ -512,7 +639,15 @@ pub fn notification_terminal(identifier: &str) -> Option<&str> {
     let now = parts.next()?;
     let id = parts.next()?;
     let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    (numeric(count) && numeric(now) && !id.is_empty()).then_some(id)
+    (numeric(count) && numeric(now) && !id.is_empty()).then_some(NotificationKind::Osc(id))
+}
+
+/// The terminal a notification posted by [`Attention`] is about, from its
+/// identifier, so that clicking the banner can bring that tab forward.
+pub fn notification_terminal(identifier: &str) -> Option<&str> {
+    match parse_notification(identifier)? {
+        NotificationKind::Attention(id) | NotificationKind::Osc(id) => Some(id),
+    }
 }
 
 /// What quitting would interrupt, as a sentence fragment: "2 agents are
@@ -866,6 +1001,173 @@ mod tests {
             ..config()
         };
         assert!(post("shell", false, &muted).is_empty());
+    }
+
+    #[test]
+    fn osc_banners_are_withdrawn_when_their_tab_is_seen_or_closed() {
+        let mut attention = Attention::new();
+        let shell = Subject { kind: "shell".into(), ..subject() };
+        attention.set_visibility(false, ["shell-1".to_owned()], 0, &config());
+
+        let first = notification(&attention.terminal_notification(
+            "shell-1",
+            &shell,
+            false,
+            ("Build", Some("step 1")),
+            10,
+            &config(),
+        ))
+        .unwrap()
+        .identifier
+        .clone();
+        let second = notification(&attention.terminal_notification(
+            "shell-1",
+            &shell,
+            false,
+            ("Build", Some("step 2")),
+            20,
+            &config(),
+        ))
+        .unwrap()
+        .identifier
+        .clone();
+        let other = notification(&attention.terminal_notification(
+            "shell-2",
+            &shell,
+            false,
+            ("Tests", None),
+            30,
+            &config(),
+        ))
+        .unwrap()
+        .identifier
+        .clone();
+
+        // Observing no agent activity on a live plain shell keeps its OSC banners.
+        assert_eq!(attention.observe("shell-1", shell.clone(), None, 35, &config()), []);
+        // Staying unfocused does not withdraw banners even for the visible tab.
+        assert_eq!(attention.set_visibility(false, ["shell-1".to_owned()], 40, &config()), []);
+
+        // Focusing the window withdraws every OSC banner for the visible tab, not others.
+        assert_eq!(
+            attention.set_visibility(true, ["shell-1".to_owned()], 50, &config()),
+            [Effect::Withdraw(first), Effect::Withdraw(second)]
+        );
+        // Looking at it again does not withdraw them a second time.
+        assert_eq!(attention.set_visibility(true, ["shell-1".to_owned()], 60, &config()), []);
+
+        // Closing or losing a terminal withdraws its OSC banners too.
+        let alive = HashSet::from(["shell-1".to_owned()]);
+        assert_eq!(attention.retain(&alive, &config()), [Effect::Withdraw(other)]);
+
+        // Explicit `mark_seen` withdraws both agent and OSC banners for a terminal.
+        let third = notification(&attention.terminal_notification(
+            "shell-1",
+            &shell,
+            false,
+            ("Done", None),
+            70,
+            &config(),
+        ))
+        .unwrap()
+        .identifier
+        .clone();
+        assert_eq!(attention.mark_seen("shell-1", 80, &config()), [Effect::Withdraw(third)]);
+    }
+
+    #[test]
+    fn leftover_banners_from_before_a_restart_are_reconciled() {
+        let mut attention = Attention::new();
+        attention.set_visibility(
+            true,
+            ["seen-agent".to_owned(), "seen-shell".to_owned()],
+            0,
+            &config(),
+        );
+
+        // Populate live agents as launch does from herdr-core's snapshot.
+        attention.observe("waiting-done", subject(), Some(DoneUnseen), 0, &config());
+        attention.observe("waiting-prompt", subject(), Some(NeedsInput), 0, &config());
+        attention.observe("working-agent", subject(), Some(Working), 0, &config());
+        attention.observe("seen-agent", subject(), Some(DoneUnseen), 0, &config());
+
+        // Also post one fresh OSC banner from THIS run on the currently visible shell:
+        // reconciling startup banners must not withdraw a banner this run just posted.
+        let shell = Subject { kind: "shell".into(), ..subject() };
+        let fresh_osc = notification(&attention.terminal_notification(
+            "seen-shell",
+            &shell,
+            false,
+            ("Just now", None),
+            10,
+            &config(),
+        ))
+        .unwrap()
+        .identifier
+        .clone();
+
+        let alive = HashSet::from([
+            "waiting-done".to_owned(),
+            "waiting-prompt".to_owned(),
+            "working-agent".to_owned(),
+            "seen-agent".to_owned(),
+            "seen-shell".to_owned(),
+            "bg-shell".to_owned(),
+        ]);
+
+        let delivered = [
+            "tempest-sessions-kept",
+            "tempest-earlier-sessions",
+            "tempest-attention-dead-agent",
+            "tempest-attention-working-agent",
+            "tempest-attention-seen-agent",
+            "tempest-attention-waiting-done",
+            "tempest-attention-waiting-prompt",
+            "tempest-osc-dead-shell-100-1",
+            "tempest-osc-seen-shell-100-1",
+            fresh_osc.as_str(),
+            "tempest-osc-bg-shell-200-1",
+            "tempest-osc-bg-shell-200-2",
+        ];
+
+        let effects = attention.reconcile_delivered(delivered, &alive);
+        assert_eq!(
+            effects,
+            [
+                Effect::Withdraw("tempest-attention-dead-agent".into()),
+                Effect::Withdraw("tempest-attention-working-agent".into()),
+                Effect::Withdraw("tempest-attention-seen-agent".into()),
+                Effect::Withdraw("tempest-osc-dead-shell-100-1".into()),
+                Effect::Withdraw("tempest-osc-seen-shell-100-1".into()),
+            ]
+        );
+
+        // Adopted leftover banners stay until their tab is seen or state changes.
+        let effects = attention.set_visibility(true, ["waiting-done".to_owned()], 20, &config());
+        assert_eq!(
+            effects,
+            [Effect::Withdraw("tempest-attention-waiting-done".into()), Effect::Badge("1".into())]
+        );
+
+        // Answering or resuming the waiting prompt withdraws its adopted banner.
+        let effects = attention.observe("waiting-prompt", subject(), Some(Working), 30, &config());
+        assert_eq!(
+            effects,
+            [Effect::Withdraw("tempest-attention-waiting-prompt".into()), Effect::Badge("".into()),]
+        );
+
+        // Switching to the background shell withdraws both adopted OSC banners.
+        let effects = attention.set_visibility(true, ["bg-shell".to_owned()], 40, &config());
+        assert_eq!(
+            effects,
+            [
+                Effect::Withdraw("tempest-osc-bg-shell-200-1".into()),
+                Effect::Withdraw("tempest-osc-bg-shell-200-2".into()),
+            ]
+        );
+
+        // And the fresh OSC banner from this run is still tracked until seen again / forgotten.
+        assert_eq!(attention.forget("seen-shell", &config()), [Effect::Withdraw(fresh_osc)]);
     }
 
     #[test]

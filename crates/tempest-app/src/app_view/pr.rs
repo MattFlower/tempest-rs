@@ -607,7 +607,9 @@ fn prepare_question(prepare: &str) -> Option<String> {
 struct HeadMoved;
 
 /// What `fetch` finds for the head a worktree is on, with that head; but
-/// only if the head is still that once `fetch` has answered.
+/// only if the head is still that once `fetch` has answered. Finding
+/// nothing counts too: kept, it would hide the next branch's pull request
+/// until it is asked about again.
 fn for_head_still_there<T>(
     head: impl Fn() -> Option<String>,
     fetch: impl FnOnce(&str) -> Option<T>,
@@ -615,13 +617,11 @@ fn for_head_still_there<T>(
     let Some(before) = head() else {
         return Ok(None);
     };
-    let Some(found) = fetch(&before) else {
-        return Ok(None);
-    };
+    let found = fetch(&before);
     if head().as_deref() != Some(before.as_str()) {
         return Err(HeadMoved);
     }
-    Ok(Some((found, before)))
+    Ok(found.map(|found| (found, before)))
 }
 
 #[cfg(test)]
@@ -648,7 +648,16 @@ mod tests {
             },
         );
         assert_eq!(found, Err(HeadMoved));
-        // On no branch, or nothing found: nothing, and no second look.
+        // Nothing found for a branch left meanwhile is not kept either.
+        let found = for_head_still_there(
+            || Some(head.borrow().to_string()),
+            |_| {
+                *head.borrow_mut() = "third";
+                None::<u8>
+            },
+        );
+        assert_eq!(found, Err(HeadMoved));
+        // On no branch, or nothing found for the one it is still on: nothing.
         assert_eq!(for_head_still_there(|| None, |_| Some(1)), Ok(None));
         assert_eq!(for_head_still_there(|| Some("x".into()), |_| None::<u8>), Ok(None));
     }

@@ -123,6 +123,11 @@ struct Inner {
     capabilities: Mutex<Option<Value>>,
     status: Mutex<Status>,
     log: Mutex<VecDeque<String>>,
+    /// Why the server was ended, when it was for failing; its exit then
+    /// says that rather than that it exited.
+    failure: Mutex<Option<String>>,
+    /// Itself, for work handed to another thread.
+    this: std::sync::Weak<Inner>,
 }
 
 impl Inner {
@@ -135,6 +140,19 @@ impl Inner {
             *current = status;
         }
         self.events.status(status, error);
+    }
+
+    /// Starting becomes ready, and is said; any other status is left.
+    fn become_ready(&self) -> bool {
+        {
+            let mut current = self.status.lock().unwrap();
+            if *current != Status::Starting {
+                return false;
+            }
+            *current = Status::Ready;
+        }
+        self.events.status(Status::Ready, None);
+        true
     }
 
     fn append_log(&self, line: &str) {
@@ -165,11 +183,21 @@ impl Inner {
                 *outbox = None;
                 drop(outbox);
                 let why = format!("{} stopped reading its messages and was ended", self.name);
-                self.append_log(&why);
-                self.set_status(Status::Error, Some(why.clone()));
-                if let Some(child) = self.child.lock().unwrap().as_mut() {
-                    let _ = child.kill();
-                }
+                *self.failure.lock().unwrap() = Some(why.clone());
+                // Said and ended from a thread of its own: the caller may
+                // hold the registry's lock, which saying it takes.
+                let inner = self.this.upgrade();
+                let reason = why.clone();
+                let _ = std::thread::Builder::new().name("lsp-stuck".into()).spawn(move || {
+                    let Some(inner) = inner else {
+                        return;
+                    };
+                    inner.append_log(&reason);
+                    inner.set_status(Status::Error, Some(reason));
+                    if let Some(child) = inner.child.lock().unwrap().as_mut() {
+                        let _ = child.kill();
+                    }
+                });
                 Err(RequestError::NotRunning(why))
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -246,10 +274,10 @@ impl Inner {
                 .send(Err(RequestError::NotRunning(format!("Server exited with code {code}"))));
         }
         if *self.status.lock().unwrap() != Status::Stopped {
-            self.set_status(
-                Status::Error,
-                Some(format!("Server exited unexpectedly (code {code})")),
-            );
+            let failure = self.failure.lock().unwrap().clone();
+            let why =
+                failure.unwrap_or_else(|| format!("Server exited unexpectedly (code {code})"));
+            self.set_status(Status::Error, Some(why));
         }
     }
 }
@@ -355,7 +383,7 @@ impl ServerProcess {
             std::thread::spawn(move || write_messages(pipe, messages));
             outbox
         });
-        let inner = Arc::new(Inner {
+        let inner = Arc::new_cyclic(|this| Inner {
             name: name.clone(),
             events,
             outbox: Mutex::new(outbox),
@@ -365,6 +393,8 @@ impl ServerProcess {
             capabilities: Mutex::new(None),
             status: Mutex::new(Status::Starting),
             log: Mutex::new(VecDeque::new()),
+            failure: Mutex::new(None),
+            this: this.clone(),
         });
 
         live().lock().unwrap().push(Arc::downgrade(&inner));
@@ -439,7 +469,14 @@ impl ServerProcess {
                 let capabilities = result.get("capabilities").cloned().unwrap_or_else(|| json!({}));
                 *server.inner.capabilities.lock().unwrap() = Some(capabilities);
                 server.notify("initialized", json!({}));
-                server.inner.set_status(Status::Ready, None);
+                // Only from starting: one that failed or ended meanwhile
+                // is not ready.
+                if !server.inner.become_ready() {
+                    let message = server.inner.failure.lock().unwrap().clone();
+                    let message = message.unwrap_or_else(|| format!("{name} ended while starting"));
+                    server.kill();
+                    return Err(message);
+                }
                 Ok(server)
             }
             Err(error) => {

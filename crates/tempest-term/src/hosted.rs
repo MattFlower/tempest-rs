@@ -229,17 +229,22 @@ impl SessionHost {
         backend: &HcBackend,
         feeder: &Feeder,
     ) -> Result<(), HcError> {
-        // Held from the look for the terminal until it has been started.
+        // Held from the look for the terminal until it has been started,
+        // and not while waiting for a machine: a view waiting behind
+        // another waits only for one look and one start.
         let lock = start_lock(&spec.terminal_id);
-        let starting = lock.lock();
-        let existing = match &spec.machine {
-            None => self.find(&spec.terminal_id)?,
+        let (existing, starting) = match &spec.machine {
+            None => {
+                let starting = lock.lock();
+                (self.find(&spec.terminal_id)?, starting)
+            }
             Some(machine) => loop {
                 // Until the machine answers, nothing is known about what
                 // runs there: starting the program now could start it twice.
                 if !self.await_machine(machine, backend, feeder)? {
                     return Ok(());
                 }
+                let starting = lock.lock();
                 // And the answer that says the terminal is not there must
                 // itself show the machine connected: one that dropped, or
                 // was slow, between the two questions is left out of it.
@@ -248,8 +253,9 @@ impl SessionHost {
                 let (mut found, machines) = self.client.list_with_machines(&labels)?;
                 if machines.iter().any(|known| known.name == *machine && known.is_connected()) {
                     found.sort_by_key(|terminal| !terminal.is_live());
-                    break found.into_iter().next();
+                    break (found.into_iter().next(), starting);
                 }
+                drop(starting);
             },
         };
         let terminal = match existing {
@@ -324,6 +330,10 @@ impl SessionHost {
     ) -> Result<bool, HcError> {
         let mut said: Option<String> = None;
         loop {
+            // A view gone already asks nothing more.
+            if backend.0.lock().released {
+                return Ok(false);
+            }
             let machines = self.client.machines()?;
             let Some(found) = machines.into_iter().find(|known| known.name == machine) else {
                 return Err(HcError::Refused {
@@ -346,9 +356,6 @@ impl SessionHost {
                 said = Some(saying);
             }
             std::thread::sleep(std::time::Duration::from_millis(1000));
-            if backend.0.lock().released {
-                return Ok(false);
-            }
         }
     }
 

@@ -448,33 +448,8 @@ impl CodeActionProvider for Provider {
                 Some(answer) => serde_json::from_value(answer.await?).unwrap_or(action),
                 None => action,
             };
-            let Some(edit) = action.edit else {
-                return Ok(());
-            };
-            // All of it is in this document, or none of it is done.
-            if !only_this_document(&edit, &own) {
-                return Ok(());
-            }
-            let edits = edits_for(&edit, &own);
-            let refused = state.update_in(cx, |state, window, cx| {
-                let text = state.text().to_string();
-                // The places it names are in the text it was asked about:
-                // typed in since, the text is another, and is left alone.
-                if text != asked_about {
-                    return Err("Not changed: the text was changed meanwhile.".to_owned());
-                }
-                let changed = with_edits(&text, &edits)?;
-                if changed != text {
-                    let cursor = state.cursor_position();
-                    state.set_value(changed, window, cx);
-                    state.set_cursor_position(cursor, window, cx);
-                    // Setting the text says nothing of it; say it, so that
-                    // the file is marked unsaved and the server is told.
-                    cx.emit(gpui_kit::component::input::InputEvent::Change);
-                }
-                Ok(())
-            })?;
-            if let Err(why) = refused {
+            let made = make_action_edit(action.edit, &own, asked_about, &state, cx).await;
+            if let Err(why) = made {
                 if let Some(refused) = refused_to.borrow().as_ref() {
                     cx.update(|_, cx| refused(why.clone(), cx))?;
                 }
@@ -483,6 +458,52 @@ impl CodeActionProvider for Provider {
             Ok(())
         })
     }
+}
+
+/// Make a code action's edit to the document, or say why it was not made.
+/// The new text is worked out off the main thread, from the text the
+/// actions were asked about; it replaces the editor's only if that is
+/// still the text there.
+async fn make_action_edit(
+    edit: Option<lsp_types::WorkspaceEdit>,
+    own: &str,
+    asked_about: String,
+    state: &gpui_kit::Entity<EditorState>,
+    cx: &mut gpui_kit::AsyncWindowContext,
+) -> Result<(), String> {
+    let Some(edit) = edit else {
+        return Ok(());
+    };
+    // All of it is in this document, or none of it is done: half of a
+    // change is worse than none.
+    if !only_this_document(&edit, own) {
+        return Err("Not changed: the action would also change other files.".to_owned());
+    }
+    let edits = edits_for(&edit, own);
+    let changed = cx
+        .background_executor()
+        .spawn(
+            async move { with_edits(&asked_about, &edits).map(|changed| (asked_about, changed)) },
+        )
+        .await;
+    let (before, changed) = changed?;
+    let updated = state.update_in(cx, |state, window, cx| {
+        // The places it names are in the text it was asked about: typed in
+        // since, the text is another, and is left alone.
+        if *state.text() != before {
+            return Err("Not changed: the text was changed meanwhile.".to_owned());
+        }
+        if changed != before {
+            let cursor = state.cursor_position();
+            state.set_value(changed, window, cx);
+            state.set_cursor_position(cursor, window, cx);
+            // Setting the text says nothing of it; say it, so that the
+            // file is marked unsaved and the server is told.
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        }
+        Ok(())
+    });
+    updated.map_err(|_| "Not changed: the editor was closed.".to_owned())?
 }
 
 impl Drop for DocumentSync {

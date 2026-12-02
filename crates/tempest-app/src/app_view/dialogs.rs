@@ -913,27 +913,51 @@ impl AppView {
                 self.start_script(worktree, choice, parameters, cx);
             }
             Dialog::NewEntry { dir, folder, name } => {
-                let (dir, folder) = (std::path::PathBuf::from(dir), *folder);
+                let (dir_str, folder) = (dir.clone(), *folder);
                 let name = name.read(cx).value().trim().to_owned();
+                let host_target = tempest_core::hosts::parse_host_path(&dir_str)
+                    .map(|(machine, there)| (machine.to_owned(), there.to_owned()));
+                let host = self.host.clone();
+                let worktree = self.selected.clone();
                 state.busy = true;
                 state.error = None;
                 cx.spawn_in(window, async move |this, cx| {
-                    let made = cx
+                    let is_host = host_target.is_some();
+                    let dir_path = std::path::PathBuf::from(&dir_str);
+                    let made: Result<String, tempest_core::file_tree::FsError> = cx
                         .background_executor()
                         .spawn(async move {
-                            if folder {
-                                tempest_core::file_tree::create_directory(&dir, &name)
-                            } else {
-                                tempest_core::file_tree::create_file(&dir, &name)
+                            if let Some((machine, remote_dir)) = host_target {
+                                let Some(host) = host else {
+                                    return Err(tempest_core::file_tree::FsError::Other(
+                                        "herdr-core is not running".to_owned(),
+                                    ));
+                                };
+                                let fs =
+                                    crate::host_fs::HostFs::new(host.client().clone(), machine);
+                                return if folder {
+                                    fs.create_directory(&remote_dir, &name)
+                                } else {
+                                    fs.create_file(&remote_dir, &name)
+                                };
                             }
+                            let made = if folder {
+                                tempest_core::file_tree::create_directory(&dir_path, &name)
+                            } else {
+                                tempest_core::file_tree::create_file(&dir_path, &name)
+                            };
+                            made.map(|path| path.to_string_lossy().into_owned())
                         })
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| match made {
                         Ok(path) => {
                             this.close_dialog(window, cx);
+                            if is_host && let Some(root) = worktree.as_deref() {
+                                this.refresh_directory(root, &dir_str, cx);
+                            }
                             // A new file is opened, to be written in.
                             if !folder {
-                                this.open_file(&path.to_string_lossy(), None, None, window, cx);
+                                this.open_file(&path, None, None, window, cx);
                             }
                         }
                         Err(error) => this.fail_dialog(error.to_string(), cx),
@@ -2105,7 +2129,7 @@ impl AppView {
                 (format!("Run {}", choice.name).into(), body.into_any_element(), "Run")
             }
             Dialog::NewEntry { dir, folder, name } => {
-                let shown = dir.rsplit('/').next().unwrap_or(dir).to_owned();
+                let shown = dir.rsplit('/').find(|part| !part.is_empty()).unwrap_or(dir).to_owned();
                 let body = div()
                     .flex()
                     .flex_col()

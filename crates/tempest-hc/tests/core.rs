@@ -482,3 +482,75 @@ fn a_machine_that_cannot_be_reached_keeps_its_terminals_for_later() {
     attachment.write(b"hello\n");
     read_until(&stream, "got hello");
 }
+
+#[test]
+fn exec_argv_and_file_read_write_work_on_another_machine() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(scratch) = Scratch::start("files") else {
+        return;
+    };
+    let client = &scratch.client;
+    let far = Far::new("files");
+    client.add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+    wait_for("the machine connects", || {
+        client
+            .machines()
+            .unwrap()
+            .iter()
+            .any(|machine| machine.name == "box" && machine.is_connected())
+    });
+
+    // exec_argv passes arguments verbatim without a shell, and feeds stdin.
+    let ran = client
+        .exec_argv(
+            Some("box"),
+            &["/bin/sh", "-c", "printf '%s|%s|' \"$1\" \"$2\"; cat", "_", "it's $HOME", "[1]"],
+            Some("/tmp"),
+            &BTreeMap::new(),
+            Some(b"from-stdin"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    assert!(ran.succeeded());
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "it's $HOME|[1]|from-stdin");
+
+    // file.read and file.write work through symlinks and preserve modes.
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("run.sh");
+    let link = dir.path().join("link.sh");
+    let empty = dir.path().join("empty.txt");
+    let binary = dir.path().join("blob.bin");
+    std::fs::write(&script, "old\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&script, &link).unwrap();
+    std::fs::write(&empty, "").unwrap();
+    std::fs::write(&binary, [0u8, 1, 2, 0xff]).unwrap();
+
+    let read = client.file_read(Some("box"), &link.to_string_lossy(), None).unwrap();
+    assert_eq!(read.text, "old\n");
+    assert!(!read.is_truncated());
+
+    let read_empty = client.file_read(Some("box"), &empty.to_string_lossy(), None).unwrap();
+    assert_eq!(read_empty.text, "");
+    assert!(!read_empty.is_truncated());
+
+    assert_eq!(
+        client.file_read(Some("box"), &binary.to_string_lossy(), None).unwrap_err().kind(),
+        Some("not_text")
+    );
+    assert_eq!(
+        client
+            .file_read(Some("box"), &dir.path().join("missing").to_string_lossy(), None)
+            .unwrap_err()
+            .kind(),
+        Some("not_found")
+    );
+
+    let written =
+        client.file_write(Some("box"), &link.to_string_lossy(), None, b"new\nline2\n").unwrap();
+    assert_eq!(written, 10);
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(&script).unwrap(), "new\nline2\n");
+    assert_eq!(script.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+}

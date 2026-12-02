@@ -16,6 +16,7 @@ use crate::agents::{
     antigravity_args_override_settings, antigravity_remote_trust_settings, shell_quote,
 };
 use crate::config::{Paths, write_atomic};
+use crate::file_tree::{self, DEFAULT_IGNORED_DIRS, DirEntry};
 
 const PREFIX: &str = "ssh://";
 
@@ -51,6 +52,209 @@ pub fn parse_host_path(path: &str) -> Option<(&str, &str)> {
     let slash = rest.find('/')?;
     let (machine, absolute) = rest.split_at(slash);
     is_machine_name(machine).then_some((machine, absolute))
+}
+
+/// Join a relative path onto an absolute path on a remote machine, handling
+/// `/` without doubling slashes.
+pub fn join_remote_path(dir: &str, relative: &str) -> String {
+    let relative = relative.trim_start_matches('/');
+    if relative.is_empty() {
+        return dir.to_owned();
+    }
+    if dir == "/" || dir.ends_with('/') {
+        format!("{dir}{relative}")
+    } else {
+        format!("{dir}/{relative}")
+    }
+}
+
+/// Join a relative path onto a host path (`ssh://machine/dir`), handling
+/// the root `ssh://machine/` without doubling slashes.
+pub fn join_host_path(base: &str, relative: &str) -> String {
+    let relative = relative.trim_start_matches('/');
+    if relative.is_empty() {
+        return base.to_owned();
+    }
+    if base.ends_with('/') { format!("{base}{relative}") } else { format!("{base}/{relative}") }
+}
+
+/// The relative path of `full` inside a host worktree `root`, rejecting
+/// empty paths, different machines, or `..` components.
+pub fn host_relative_path<'a>(root: &str, full: &'a str) -> Option<&'a str> {
+    let (root_machine, root_dir) = parse_host_path(root)?;
+    let (full_machine, full_path) = parse_host_path(full)?;
+    if root_machine != full_machine {
+        return None;
+    }
+    let relative = if root_dir == "/" {
+        full_path.strip_prefix('/')?
+    } else {
+        let trimmed = root_dir.trim_end_matches('/');
+        full_path.strip_prefix(trimmed)?.strip_prefix('/')?
+    };
+    if relative.is_empty() || relative.split('/').any(|part| part.is_empty() || part == "..") {
+        return None;
+    }
+    Some(relative)
+}
+
+/// The parent directory of a host path (`ssh://box/a/b` -> `ssh://box/a`,
+/// `ssh://box/a` -> `ssh://box/`). `None` for the root `ssh://box/` or a
+/// local path.
+pub fn host_parent_dir(path: &str) -> Option<String> {
+    let (machine, remote) = parse_host_path(path)?;
+    let trimmed = remote.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let slash = trimmed.rfind('/')?;
+    let parent = if slash == 0 { "/" } else { &trimmed[..slash] };
+    host_path(machine, parent)
+}
+
+/// The command that opens a file in a terminal editor on another machine
+/// through its login shell. Returns `None` for local GUI editors (`code`,
+/// `zed`) that cannot run over SSH, so the caller can fall back to the
+/// built-in editor.
+pub fn remote_editor_command(
+    editor: &str,
+    remote_path: &str,
+    line: Option<u32>,
+) -> Option<Vec<String>> {
+    if matches!(editor, "code" | "zed") {
+        return None;
+    }
+    let line = line.filter(|line| *line > 0);
+    let args = match (editor, line) {
+        ("hx", Some(line)) => vec![format!("{remote_path}:{line}")],
+        (_, Some(line)) => vec![format!("+{line}"), remote_path.to_owned()],
+        (_, None) => vec![remote_path.to_owned()],
+    };
+    Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), login_line(editor, &args)])
+}
+
+/// POSIX `/bin/sh` script (`$1` = directory) that lists entries as NUL-terminated
+/// `<d|l|f>\t<name>` records. Exit codes: 2 not found, 3 not a directory, 4
+/// permission denied.
+pub const LIST_DIR_SCRIPT: &str = "\
+if [ ! -e \"$1\" ]; then exit 2; fi
+if [ ! -d \"$1\" ]; then exit 3; fi
+if [ ! -r \"$1\" ]; then exit 4; fi
+cd -- \"$1\" || exit 4
+for f in .* *; do
+  [ \"$f\" = \".\" ] || [ \"$f\" = \"..\" ] && continue
+  [ -e \"$f\" ] || [ -L \"$f\" ] || continue
+  if [ -L \"$f\" ]; then t=l
+  elif [ -d \"$f\" ]; then t=d
+  else t=f
+  fi
+  printf '%s\\t%s\\0' \"$t\" \"$f\"
+done";
+
+/// POSIX `/bin/sh` script (`$1` = file) that prints a change stamp
+/// (`mtime:size:inode`), following symlinks, on both Linux and macOS/BSD.
+pub const STAT_SCRIPT: &str = "\
+[ -e \"$1\" ] || exit 2
+stat -L -c '%Y:%s:%i' \"$1\" 2>/dev/null || stat -L -f '%m:%z:%i' \"$1\" 2>/dev/null";
+
+/// POSIX `/bin/sh` script (`$1` = parent dir, `$2` = full target path) that
+/// creates a new empty file without clobbering. Exit codes: 2 parent missing,
+/// 17 already exists.
+pub const CREATE_FILE_SCRIPT: &str = "\
+[ -d \"$1\" ] || exit 2
+[ ! -e \"$2\" ] && [ ! -L \"$2\" ] || exit 17
+(set -C; : > \"$2\")";
+
+/// POSIX `/bin/sh` script (`$1` = parent dir, `$2` = full target path) that
+/// creates a new directory. Exit codes: 2 parent missing, 17 already exists.
+pub const CREATE_DIR_SCRIPT: &str = "\
+[ -d \"$1\" ] || exit 2
+[ ! -e \"$2\" ] && [ ! -L \"$2\" ] || exit 17
+mkdir -- \"$2\"";
+
+/// POSIX `/bin/sh` script (`$1` = file path) that exits 13 if the target
+/// exists and is not writable by the user.
+pub const CHECK_WRITABLE_SCRIPT: &str = "\
+if [ -e \"$1\" ] && [ ! -w \"$1\" ]; then exit 13; fi";
+
+/// POSIX `/bin/sh` script (run with cwd = worktree) that lists files as
+/// NUL-terminated relative paths for "Go to File".
+pub const LIST_FILES_SCRIPT: &str = "\
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git ls-files -z --cached --others --exclude-standard
+else
+  find . \\( -name node_modules -o -name .git -o -name .jj -o -name dist -o -name build \
+    -o -name .next -o -name .cache -o -name .turbo -o -name coverage -o -name __pycache__ \
+    -o -name .venv -o -name target -o -name .idea -o -name .vscode \\) -prune \
+    -o -type f -print0
+fi";
+
+/// Parse NUL-terminated paths (such as `git check-ignore -z` output).
+pub fn parse_nul_paths(raw: &[u8]) -> HashSet<String> {
+    raw.split(|&byte| byte == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).trim_start_matches("./").to_owned())
+        .collect()
+}
+
+/// Parse the output of [`LIST_DIR_SCRIPT`] into sorted [`DirEntry`] rows
+/// whose `full_path` is a host path under `dir_host_path`. `ignored` holds
+/// entry names matched by `.gitignore` (relative to `dir_host_path`).
+pub fn parse_remote_dir_listing(
+    raw: &[u8],
+    dir_host_path: &str,
+    ignored: &HashSet<String>,
+) -> Vec<DirEntry> {
+    let mut entries = Vec::new();
+    for record in raw.split(|&byte| byte == 0) {
+        let Some(tab) = record.iter().position(|&byte| byte == b'\t') else {
+            continue;
+        };
+        let kind = &record[..tab];
+        let name = String::from_utf8_lossy(&record[tab + 1..]).into_owned();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let is_symlink = kind == b"l";
+        let is_directory = kind == b"d";
+        let by_default = is_directory && DEFAULT_IGNORED_DIRS.contains(&name.as_str());
+        let by_rule = ignored.contains(&name);
+        entries.push(DirEntry {
+            full_path: join_host_path(dir_host_path, &name),
+            name,
+            is_directory,
+            is_symlink,
+            is_ignored: by_default || by_rule,
+        });
+    }
+    file_tree::sort_entries(&mut entries);
+    entries
+}
+
+/// Parse NUL-terminated relative paths from [`LIST_FILES_SCRIPT`] into a
+/// sorted list capped at `max_files`, skipping default ignored directories.
+pub fn parse_remote_file_list(raw: &[u8], max_files: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for slice in raw.split(|&byte| byte == 0) {
+        if slice.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(slice);
+        let rel = text.strip_prefix("./").unwrap_or(&text);
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.split('/').any(|part| DEFAULT_IGNORED_DIRS.contains(&part) || part == "..")
+        {
+            continue;
+        }
+        if seen.insert(rel.to_owned()) {
+            files.push(rel.to_owned());
+        }
+    }
+    files.sort();
+    files.truncate(max_files);
+    files
 }
 
 /// The name to give a machine reached by `target` (`me@build.example.com:2222`
@@ -596,5 +800,169 @@ mod tests {
         let hosts = ssh_config_hosts(&home.path().join(".ssh/config"), home.path());
         assert_eq!(hosts, ["a", "ok"]);
         assert!(ssh_config_hosts(&home.path().join("none"), home.path()).is_empty());
+    }
+
+    #[test]
+    fn host_paths_join_split_and_guard_against_traversal() {
+        assert_eq!(join_remote_path("/srv/app", "src/main.rs"), "/srv/app/src/main.rs");
+        assert_eq!(join_remote_path("/srv/app/", "src/main.rs"), "/srv/app/src/main.rs");
+        assert_eq!(join_remote_path("/", "etc/hosts"), "/etc/hosts");
+        assert_eq!(join_remote_path("/srv/app", ""), "/srv/app");
+
+        assert_eq!(join_host_path("ssh://box/srv/app", "a.rs"), "ssh://box/srv/app/a.rs");
+        assert_eq!(join_host_path("ssh://box/", "a.rs"), "ssh://box/a.rs");
+
+        assert_eq!(
+            host_relative_path("ssh://box/srv/app", "ssh://box/srv/app/src/a.rs"),
+            Some("src/a.rs")
+        );
+        assert_eq!(host_relative_path("ssh://box/", "ssh://box/etc/hosts"), Some("etc/hosts"));
+        assert_eq!(host_relative_path("ssh://box/srv/app", "ssh://box/srv/app"), None);
+        assert_eq!(host_relative_path("ssh://box/srv/app", "ssh://box/srv/app2/a.rs"), None);
+        assert_eq!(host_relative_path("ssh://box/srv/app", "ssh://other/srv/app/a.rs"), None);
+        assert_eq!(host_relative_path("ssh://box/srv/app", "ssh://box/srv/app/../etc"), None);
+
+        assert_eq!(host_parent_dir("ssh://box/srv/app/a.rs").as_deref(), Some("ssh://box/srv/app"));
+        assert_eq!(host_parent_dir("ssh://box/a.rs").as_deref(), Some("ssh://box/"));
+        assert_eq!(host_parent_dir("ssh://box/"), None);
+        assert_eq!(host_parent_dir("/local/path"), None);
+    }
+
+    #[test]
+    fn remote_editor_commands_use_login_shell_and_skip_local_gui_editors() {
+        assert_eq!(
+            remote_editor_command("nvim", "/srv/app/a.rs", Some(42)).unwrap()[2],
+            login_line("nvim", &["+42".into(), "/srv/app/a.rs".into()])
+        );
+        assert_eq!(
+            remote_editor_command("hx", "/srv/app/a.rs", Some(7)).unwrap()[2],
+            login_line("hx", &["/srv/app/a.rs:7".into()])
+        );
+        assert_eq!(
+            remote_editor_command("vim", "/srv/app/a.rs", None).unwrap()[2],
+            login_line("vim", &["/srv/app/a.rs".into()])
+        );
+        assert_eq!(remote_editor_command("code", "/srv/app/a.rs", None), None);
+        assert_eq!(remote_editor_command("zed", "/srv/app/a.rs", None), None);
+    }
+
+    #[test]
+    fn remote_posix_scripts_list_stat_and_create_entries() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+        std::fs::write(dir.path().join(".env"), "k=v\n").unwrap();
+        std::fs::write(dir.path().join("Alpha.md"), "hi\n").unwrap();
+        std::fs::write(dir.path().join("beta.log"), "x\n").unwrap();
+        std::fs::write(dir.path().join("a\tb.txt"), "tab\n").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("src"), dir.path().join("link")).unwrap();
+
+        let run = |script: &str, args: &[&str]| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", script, "_"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+
+        let listed = run(LIST_DIR_SCRIPT, &[&dir.path().to_string_lossy()]);
+        assert_eq!(listed.status.code(), Some(0));
+        let ignored = HashSet::from(["beta.log".to_owned()]);
+        let entries = parse_remote_dir_listing(&listed.stdout, "ssh://box/srv/app", &ignored);
+        let names: Vec<String> = entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}{}{}{}",
+                    e.name,
+                    if e.is_directory { "/" } else { "" },
+                    if e.is_symlink { "@" } else { "" },
+                    if e.is_ignored { " (ignored)" } else { "" }
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "node_modules/ (ignored)",
+                "src/",
+                ".env",
+                "a\tb.txt",
+                "Alpha.md",
+                "beta.log (ignored)",
+                "link@",
+            ]
+        );
+        assert_eq!(entries[1].full_path, "ssh://box/srv/app/src");
+
+        assert_eq!(
+            run(LIST_DIR_SCRIPT, &[&dir.path().join("gone").to_string_lossy()]).status.code(),
+            Some(2)
+        );
+        assert_eq!(
+            run(LIST_DIR_SCRIPT, &[&dir.path().join("Alpha.md").to_string_lossy()]).status.code(),
+            Some(3)
+        );
+
+        // STAT_SCRIPT changes when a file is replaced atomically (new inode).
+        let target = dir.path().join("Alpha.md");
+        let s1 = run(STAT_SCRIPT, &[&target.to_string_lossy()]);
+        assert_eq!(s1.status.code(), Some(0));
+        let stamp1 = String::from_utf8_lossy(&s1.stdout).trim().to_owned();
+        assert!(!stamp1.is_empty());
+        let tmp = dir.path().join("Alpha.md.tmp");
+        std::fs::write(&tmp, "hi\n").unwrap();
+        std::fs::rename(&tmp, &target).unwrap();
+        let s2 = run(STAT_SCRIPT, &[&target.to_string_lossy()]);
+        let stamp2 = String::from_utf8_lossy(&s2.stdout).trim().to_owned();
+        assert_ne!(stamp1, stamp2, "atomic replacement must change the stamp");
+
+        // CREATE_FILE_SCRIPT and CREATE_DIR_SCRIPT.
+        let new_file = dir.path().join("created.txt");
+        assert_eq!(
+            run(CREATE_FILE_SCRIPT, &[&dir.path().to_string_lossy(), &new_file.to_string_lossy()])
+                .status
+                .code(),
+            Some(0)
+        );
+        assert!(new_file.is_file());
+        assert_eq!(
+            run(CREATE_FILE_SCRIPT, &[&dir.path().to_string_lossy(), &new_file.to_string_lossy()])
+                .status
+                .code(),
+            Some(17)
+        );
+        let new_dir = dir.path().join("subdir");
+        assert_eq!(
+            run(CREATE_DIR_SCRIPT, &[&dir.path().to_string_lossy(), &new_dir.to_string_lossy()])
+                .status
+                .code(),
+            Some(0)
+        );
+        assert!(new_dir.is_dir());
+
+        // CHECK_WRITABLE_SCRIPT refuses read-only files.
+        std::fs::set_permissions(&new_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(
+            run(CHECK_WRITABLE_SCRIPT, &[&new_file.to_string_lossy()]).status.code(),
+            Some(13)
+        );
+        std::fs::set_permissions(&new_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            run(CHECK_WRITABLE_SCRIPT, &[&new_file.to_string_lossy()]).status.code(),
+            Some(0)
+        );
+
+        // LIST_FILES_SCRIPT outside a git repo prunes ignored dirs.
+        let found = std::process::Command::new("/bin/sh")
+            .args(["-c", LIST_FILES_SCRIPT])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(found.status.code(), Some(0));
+        let files = parse_remote_file_list(&found.stdout, 100);
+        assert!(files.contains(&"Alpha.md".to_owned()), "{files:?}");
+        assert!(!files.iter().any(|f| f.contains("node_modules")), "{files:?}");
     }
 }

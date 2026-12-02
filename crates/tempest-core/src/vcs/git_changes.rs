@@ -4,9 +4,9 @@
 //! Every function runs `git` and blocks.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::{Tool, VcsError};
+use super::{Output, Tool, VcsError};
 use crate::files::infer_language;
 use crate::pane::DiffScope;
 
@@ -182,15 +182,60 @@ pub fn parse_name_status(output: &str) -> Vec<ScopedFile> {
 /// merge, a rebase. `Err` carries what git said went wrong.
 pub type OpResult = Result<String, String>;
 
-/// Git for one working copy.
+/// Where git runs and where working-copy files are read or removed.
+/// Implemented for a local worktree ([`LocalGit`]) and for a folder on an
+/// SSH host reached through herdr-core.
+pub trait GitHost: Send + Sync {
+    fn run_git(&self, args: &[&str]) -> Result<Output, VcsError>;
+    fn read_file(&self, relative: &str) -> Option<String>;
+    fn remove_file(&self, relative: &str) -> Result<(), VcsError>;
+}
+
+/// A local working copy backed by a `git` binary and the local filesystem.
+#[derive(Clone, Debug)]
+pub struct LocalGit {
+    tool: Tool,
+    worktree: PathBuf,
+}
+
+impl LocalGit {
+    pub fn new(tool: Tool, worktree: PathBuf) -> Self {
+        Self { tool, worktree }
+    }
+}
+
+impl GitHost for LocalGit {
+    fn run_git(&self, args: &[&str]) -> Result<Output, VcsError> {
+        self.tool.output(args, &self.worktree)
+    }
+
+    fn read_file(&self, relative: &str) -> Option<String> {
+        std::fs::read_to_string(self.worktree.join(relative)).ok()
+    }
+
+    fn remove_file(&self, relative: &str) -> Result<(), VcsError> {
+        let _ = std::fs::remove_file(self.worktree.join(relative));
+        Ok(())
+    }
+}
+
+enum Backend<'a> {
+    Local { tool: &'a Tool, worktree: &'a Path },
+    Host(&'a dyn GitHost),
+}
+
+/// Git for one working copy, local or on another machine.
 pub struct GitChanges<'a> {
-    tool: &'a Tool,
-    worktree: &'a Path,
+    backend: Backend<'a>,
 }
 
 impl<'a> GitChanges<'a> {
     pub fn new(tool: &'a Tool, worktree: &'a Path) -> Self {
-        Self { tool, worktree }
+        Self { backend: Backend::Local { tool, worktree } }
+    }
+
+    pub fn on_host(host: &'a dyn GitHost) -> Self {
+        Self { backend: Backend::Host(host) }
     }
 
     fn output(&self, args: &[&str]) -> Result<super::Output, VcsError> {
@@ -199,7 +244,30 @@ impl<'a> GitChanges<'a> {
         let mut full =
             vec!["--literal-pathspecs", "-c", "color.ui=never", "-c", "core.quotePath=false"];
         full.extend_from_slice(args);
-        self.tool.output(&full, self.worktree)
+        match self.backend {
+            Backend::Local { tool, worktree } => tool.output(&full, worktree),
+            Backend::Host(host) => host.run_git(&full),
+        }
+    }
+
+    fn read_working_file(&self, relative: &str) -> String {
+        match self.backend {
+            Backend::Local { worktree, .. } => {
+                std::fs::read_to_string(worktree.join(relative)).unwrap_or_default()
+            }
+            Backend::Host(host) => host.read_file(relative).unwrap_or_default(),
+        }
+    }
+
+    fn remove_working_file(&self, relative: &str) {
+        match self.backend {
+            Backend::Local { worktree, .. } => {
+                let _ = std::fs::remove_file(worktree.join(relative));
+            }
+            Backend::Host(host) => {
+                let _ = host.remove_file(relative);
+            }
+        }
     }
 
     fn run(&self, args: &[&str]) -> Result<String, VcsError> {
@@ -304,7 +372,7 @@ impl<'a> GitChanges<'a> {
         }
         self.with_paths(&["checkout", "HEAD"], &committed)?;
         for path in untracked.iter().chain(&added) {
-            let _ = std::fs::remove_file(self.worktree.join(path));
+            self.remove_working_file(path);
         }
         Ok(())
     }
@@ -363,7 +431,7 @@ impl<'a> GitChanges<'a> {
                 (self.show(&format!("HEAD:{file_path}")), self.show(&format!(":{file_path}")));
             return self.diff_of(file_path, original, modified);
         }
-        let modified = std::fs::read_to_string(self.worktree.join(file_path)).unwrap_or_default();
+        let modified = self.read_working_file(file_path);
         let original = self
             .run(&["show", &format!(":{file_path}")])
             .or_else(|_| self.run(&["show", &format!("HEAD:{file_path}")]))

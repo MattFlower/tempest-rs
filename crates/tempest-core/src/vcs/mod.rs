@@ -149,7 +149,7 @@ pub struct Tool {
 }
 
 /// The result of a command that ran to completion.
-pub(crate) struct Output {
+pub struct Output {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
@@ -302,6 +302,17 @@ impl Tool {
     }
 }
 
+/// Interpret a `git show` or `jj file show` result for [`committed_content`].
+/// `Some("")` means the file does not exist in the commit (it is new).
+pub fn parse_committed_output(code: i32, stdout: String, stderr: &str) -> Option<String> {
+    if code == 0 {
+        return Some(stdout);
+    }
+    // Not in the commit: the whole file is new.
+    let absent = ["does not exist in", "exists on disk, but not in", "No such path"];
+    absent.iter().any(|marker| stderr.contains(marker)).then(String::new)
+}
+
 /// A file as it was in the last commit, for showing what has changed in
 /// it since. `Some("")` for a file the commit does not have (it is new);
 /// `None` when the file is in no repository or the version control tool
@@ -328,12 +339,7 @@ pub fn committed_content(
     };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = tool.output(&args, dir).ok()?;
-    if output.code == 0 {
-        return Some(output.stdout);
-    }
-    // Not in the commit: the whole file is new.
-    let absent = ["does not exist in", "exists on disk, but not in", "No such path"];
-    absent.iter().any(|marker| output.stderr.contains(marker)).then(String::new)
+    parse_committed_output(output.code, output.stdout, &output.stderr)
 }
 
 /// Read the totals from the last line of `diff --stat` output, e.g.

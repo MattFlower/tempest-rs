@@ -31,6 +31,7 @@ use tempest_core::vim;
 use serde_json::Value;
 use tempest_lsp::edits::{EditHunk, diff_hunks, map_offset};
 
+use crate::host_fs::HostFs;
 use crate::lsp::{DocumentSync, LspContext, LspFormat, Provider, file_uri, uri_path};
 use crate::theme;
 
@@ -57,6 +58,8 @@ const FORMAT_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum EditorViewEvent {
     /// The file gained or lost unsaved changes.
     DirtyChanged,
+    /// The file was written successfully.
+    Saved,
     /// Cursor, selection or scroll position moved.
     ViewStateChanged,
     /// Go to Definition or an import link led to another file.
@@ -191,6 +194,65 @@ fn apply_view_state(
     state.set_scroll_y_f64(-view_state.scroll_top, cx);
 }
 
+#[derive(Clone)]
+pub(super) enum FileStore {
+    Local(PathBuf),
+    Remote { host: HostFs, remote_path: String },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum FileStamp {
+    Local(SystemTime),
+    Remote(String),
+}
+
+impl FileStore {
+    fn read(&self) -> Result<String, String> {
+        match self {
+            FileStore::Local(path) => read(path),
+            FileStore::Remote { host, remote_path } => host.read_file(remote_path),
+        }
+    }
+
+    fn stamp(&self) -> Option<FileStamp> {
+        match self {
+            FileStore::Local(path) => modified(path).map(FileStamp::Local),
+            FileStore::Remote { host, remote_path } => {
+                host.file_stamp(remote_path).map(FileStamp::Remote)
+            }
+        }
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<Option<FileStamp>, String> {
+        match self {
+            FileStore::Local(path) => write_in_place(path, bytes)
+                .map(|()| modified(path).map(FileStamp::Local))
+                .map_err(|error| error.to_string()),
+            FileStore::Remote { host, remote_path } => host
+                .write_file(remote_path, bytes)
+                .map(|()| host.file_stamp(remote_path).map(FileStamp::Remote)),
+        }
+    }
+
+    fn canonical(&self) -> Option<PathBuf> {
+        match self {
+            FileStore::Local(path) => std::fs::canonicalize(path).ok(),
+            FileStore::Remote { .. } => None,
+        }
+    }
+
+    fn poll_interval(&self) -> Duration {
+        match self {
+            FileStore::Local(_) => DISK_CHECK,
+            FileStore::Remote { .. } => REMOTE_DISK_CHECK,
+        }
+    }
+
+    fn is_remote(&self) -> bool {
+        matches!(self, FileStore::Remote { .. })
+    }
+}
+
 enum Content {
     Loading,
     Failed(String),
@@ -199,6 +261,7 @@ enum Content {
 
 pub struct EditorView {
     path: PathBuf,
+    store: FileStore,
     content: Content,
     dirty: bool,
     /// Why the last save or format failed, shown until the next one works.
@@ -206,7 +269,7 @@ pub struct EditorView {
     /// The settings that decide how the file is formatted.
     format: Option<FormatSettings>,
     /// When the file was last written, as of our last read or save of it.
-    disk: Option<SystemTime>,
+    disk: Option<FileStamp>,
     /// The file changed on disk while there were unsaved changes here.
     changed_on_disk: bool,
     /// Held by the save that is running; the next waits for it.
@@ -332,12 +395,14 @@ const SYNC_DELAY: Duration = Duration::from_millis(150);
 /// How often an open file is checked for changes made elsewhere: an agent
 /// in the next pane, usually.
 const DISK_CHECK: Duration = Duration::from_secs(1);
+/// How often an open file on an SSH host is checked for remote changes.
+const REMOTE_DISK_CHECK: Duration = Duration::from_secs(3);
 
 /// Why a save did not happen.
 enum SaveError {
-    /// The file is not as we last saw it; it was changed at this time.
-    ChangedOnDisk(Option<SystemTime>),
-    Io(std::io::Error),
+    /// The file is not as we last saw it; it was changed at this stamp.
+    ChangedOnDisk(Option<FileStamp>),
+    Write(String),
 }
 
 /// Write a file's new contents where the file really is: through a link
@@ -469,6 +534,100 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let store = FileStore::Local(path.clone());
+        Self::with_store(path, store, line, view_state, lsp, format, session_baseline, window, cx)
+    }
+
+    /// Open a file on an SSH host through herdr-core.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_remote(
+        host_path: String,
+        host: HostFs,
+        remote_path: String,
+        line: Option<u32>,
+        view_state: Option<EditorViewState>,
+        format: Option<FormatSettings>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let store = FileStore::Remote { host, remote_path };
+        Self::with_store(
+            PathBuf::from(host_path),
+            store,
+            line,
+            view_state,
+            None,
+            format,
+            None,
+            window,
+            cx,
+        )
+    }
+
+    /// An editor that immediately shows an error (for example, a host file
+    /// opened while herdr-core is not running).
+    pub fn failed(path: PathBuf, error: String, cx: &mut Context<Self>) -> Self {
+        Self {
+            store: FileStore::Local(path.clone()),
+            path,
+            content: Content::Failed(error),
+            dirty: false,
+            notice: None,
+            vim: None,
+            format: None,
+            disk: None,
+            changed_on_disk: false,
+            saving: Default::default(),
+            conflicts: 0,
+            lsp: None,
+            sync: None,
+            sync_scheduled: false,
+            session_baseline: None,
+            baseline: changes::BaselineState::None,
+            baseline_request: 0,
+            changes_request: 0,
+            diff_request: 0,
+            hover_request: 0,
+            text_revision: 0,
+            line_changes: Vec::new(),
+            changes: (0, 0),
+            gutter: GutterDecorationCollection::default(),
+            ruler: OverviewRulerDecorationCollection::default(),
+            line_tint: None,
+            reveal_first: false,
+            revealed_first: false,
+            gutter_hover: None,
+            diff_view: None,
+            marks_scheduled: false,
+            canonical: None,
+            picker: None,
+            rename: None,
+            signature: None,
+            signature_asked: 0,
+            signature_at: (0, 0),
+            signature_triggers: None,
+            said: None,
+            last_view_state: None,
+            edit_revision: Rc::new(Cell::new(0)),
+            import_click_gen: 0,
+            focus: cx.focus_handle(),
+            _changes: None,
+            _moves: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_store(
+        path: PathBuf,
+        store: FileStore,
+        line: Option<u32>,
+        view_state: Option<EditorViewState>,
+        lsp: Option<LspContext>,
+        format: Option<FormatSettings>,
+        session_baseline: Option<SessionBaselineContext>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let reveal_first = session_baseline.is_some() && line.is_none();
         let initial_baseline = if session_baseline.is_some() {
             changes::BaselineState::Loading
@@ -477,15 +636,13 @@ impl EditorView {
         };
         let initial_view_state =
             if reveal_first { None } else { view_state.map(EditorViewState::sanitized) };
-        let file = path.clone();
         let restored = initial_view_state.clone();
+        let backing = store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let reading = file.clone();
+            let reading = backing.clone();
             let (text, written, canonical) = cx
                 .background_executor()
-                .spawn(async move {
-                    (read(&reading), modified(&reading), std::fs::canonicalize(&reading).ok())
-                })
+                .spawn(async move { (reading.read(), reading.stamp(), reading.canonical()) })
                 .await;
             let opened = this.update_in(cx, |this, window, cx| {
                 this.disk = written;
@@ -495,12 +652,12 @@ impl EditorView {
             if opened.is_err() {
                 return;
             }
+            let interval = backing.poll_interval();
             // Then watch for changes made elsewhere, for as long as the tab lives.
             loop {
-                cx.background_executor().timer(DISK_CHECK).await;
-                let checking = file.clone();
-                let written =
-                    cx.background_executor().spawn(async move { modified(&checking) }).await;
+                cx.background_executor().timer(interval).await;
+                let checking = backing.clone();
+                let written = cx.background_executor().spawn(async move { checking.stamp() }).await;
                 let alive =
                     this.update_in(cx, |this, window, cx| this.disk_checked(written, window, cx));
                 if alive.is_err() {
@@ -511,6 +668,7 @@ impl EditorView {
         .detach();
         Self {
             path,
+            store,
             content: Content::Loading,
             dirty: false,
             notice: None,
@@ -653,7 +811,7 @@ impl EditorView {
             }));
         }
         let lsp_provider = self.sync.as_ref().map(|sync| Rc::new(Provider(sync.clone())));
-        let has_imports = import_links::supports_import_links(&path);
+        let has_imports = !self.store.is_remote() && import_links::supports_import_links(&path);
         if lsp_provider.is_some() || has_imports {
             let own_uri =
                 self.sync.as_ref().map(|sync| sync.uri.clone()).unwrap_or_else(|| file_uri(&path));
@@ -816,7 +974,7 @@ impl EditorView {
     /// and let the user choose.
     fn disk_checked(
         &mut self,
-        written: Option<SystemTime>,
+        written: Option<FileStamp>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -847,9 +1005,10 @@ impl EditorView {
             Content::Ready(state) => state.read(cx).value().to_string(),
             _ => String::new(),
         };
-        let path = self.path.clone();
+        let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let text = cx.background_executor().spawn(async move { read(&path) }).await;
+            let (text, stamp) =
+                cx.background_executor().spawn(async move { (store.read(), store.stamp()) }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // Typed in while the file was being read: what was typed
                 // stays, and the user is asked, as for any unsaved change.
@@ -865,6 +1024,9 @@ impl EditorView {
                 let (Ok(text), Content::Ready(state)) = (text, &this.content) else {
                     return;
                 };
+                if stamp.is_some() {
+                    this.disk = stamp;
+                }
                 let changed = state.read(cx).value().as_ref() != text;
                 if changed {
                     this.bump_revision();
@@ -963,6 +1125,33 @@ impl EditorView {
             }
         }
         self.last_view_state.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_for_test(&self, cx: &gpui_kit::App) -> Option<String> {
+        match &self.content {
+            Content::Ready(state) => Some(state.read(cx).value().to_string()),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_text_for_test(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Content::Ready(state) = &self.content {
+            state.update(cx, |state, cx| state.set_value(text.to_owned(), window, cx));
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_conflict_for_test(&self) -> bool {
+        self.changed_on_disk
     }
 
     /// Where keyboard focus goes for this tab.
@@ -1202,6 +1391,7 @@ impl EditorView {
         let original = state.read(cx).value().to_string();
         let revision = self.current_revision();
         let path = self.path.clone();
+        let store = self.store.clone();
         let settings = self.format.clone();
         let lsp = self.sync.as_ref().map(|sync| sync.format_handle(None));
         let saving = self.saving.clone();
@@ -1213,7 +1403,8 @@ impl EditorView {
             // A save asked for before a change on disk was found must not
             // go ahead once it has been: only one asked for after, by
             // someone who has been told, writes over it.
-            let Ok((known, seen)) = this.update(cx, |this, _| (this.disk, this.conflicts)) else {
+            let Ok((known, seen)) = this.update(cx, |this, _| (this.disk.clone(), this.conflicts))
+            else {
                 return false;
             };
             if seen != conflicts {
@@ -1222,18 +1413,34 @@ impl EditorView {
             let (text, note, written) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (text, _, note) =
-                        Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), true);
+                    let (text, note) = if store.is_remote() {
+                        // On a host, apply in-memory whitespace save actions
+                        // only; local external formatters cannot run there.
+                        let text = match settings
+                            .as_ref()
+                            .and_then(|s| s.config.editor_save_actions.as_ref())
+                        {
+                            Some(actions) => formatters::tidy_whitespace(
+                                &original,
+                                actions.trim_trailing_whitespace == Some(true),
+                                actions.insert_final_newline == Some(true),
+                            ),
+                            None => original,
+                        };
+                        (text, None)
+                    } else {
+                        let (text, _, note) =
+                            Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), true);
+                        (text, note)
+                    };
                     // Changed by someone else since we last looked (while
                     // formatting, say): theirs is not to be written over
                     // unseen.
-                    let now = modified(&path);
+                    let now = store.stamp();
                     if now.is_some() && known.is_some() && now != known {
                         return (text, note, Err(SaveError::ChangedOnDisk(now)));
                     }
-                    let written = write_in_place(&path, text.as_bytes())
-                        .map(|()| modified(&path))
-                        .map_err(SaveError::Io);
+                    let written = store.write(text.as_bytes()).map_err(SaveError::Write);
                     (text, note, written)
                 })
                 .await;
@@ -1255,6 +1462,7 @@ impl EditorView {
                         }
                         this.refresh_baseline(cx);
                         cx.emit(EditorViewEvent::DirtyChanged);
+                        cx.emit(EditorViewEvent::Saved);
                         true
                     }
                     Err(SaveError::ChangedOnDisk(now)) => {
@@ -1268,7 +1476,7 @@ impl EditorView {
                         this.schedule_sync(cx);
                         false
                     }
-                    Err(SaveError::Io(error)) => {
+                    Err(SaveError::Write(error)) => {
                         this.notice = Some(format!("Could not save: {error}"));
                         this.schedule_sync(cx);
                         false
@@ -1284,6 +1492,12 @@ impl EditorView {
     /// Format the text with the project's formatter, without saving.
     /// Applied as one undoable step, preserving the live cursor/selection.
     pub fn format_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.is_remote() {
+            self.notice =
+                Some("Formatting is not available for files on another machine.".to_owned());
+            cx.notify();
+            return;
+        }
         let Content::Ready(state) = &self.content else {
             return;
         };

@@ -581,6 +581,7 @@ fn client_capabilities() -> Value {
             "executeCommand": { "dynamicRegistration": false },
             "formatting": { "dynamicRegistration": false },
             "rangeFormatting": { "dynamicRegistration": false },
+            "onTypeFormatting": { "dynamicRegistration": false },
         },
         "workspace": {
             "workspaceFolders": true,

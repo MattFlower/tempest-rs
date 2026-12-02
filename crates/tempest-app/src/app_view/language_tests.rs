@@ -81,3 +81,91 @@ fn references_and_rename_work_across_tabs(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(&second).unwrap(), "more\nsee beta\n");
     registry.stop_all_and_wait();
 }
+
+#[gpui_kit::test]
+fn editor_language_and_formatting_keys_use_keymap_and_rebind(cx: &mut TestAppContext) {
+    use tempest_core::commands::{COMMANDS, CommandCategory, Keymap};
+
+    let (scratch, view, cx) = app_on_repo(cx);
+    let Some(registry) = crate::lsp::testing::fake_registry(&scratch.config) else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    view.update(cx, |app, _| app.lsp = Some(registry.clone()));
+
+    // All editor commands are registered under Editor and available.
+    for id in [
+        "editor.find-references",
+        "editor.rename",
+        "editor.go-to-symbol",
+        "editor.signature-help",
+        "editor.format-document",
+        "editor.format-selection",
+    ] {
+        let cmd = COMMANDS.iter().find(|c| c.id == id).expect(id);
+        assert_eq!(cmd.category, CommandCategory::Editor);
+        assert!(super::AVAILABLE_COMMANDS.contains(&id), "{id} not available");
+    }
+
+    let file = format!("{}/sample.txt", scratch.worktree);
+    std::fs::write(&file, "def alpha\ncall(1, 2)\nsecond line\n").unwrap();
+    let editor = open(&view, &file, cx);
+
+    // ⌘⇧O opens Go to Symbol through AppView's keymap.
+    cx.simulate_keystrokes("cmd-shift-o");
+    eventually(cx, "symbols are listed", |cx| {
+        editor.read_with(cx, |editor, cx| editor.picker_labels(cx)) == ["alpha"]
+    });
+    cx.simulate_keystrokes("escape");
+
+    // ⌃⇧Space asks for signature help inside `call(1, 2)`.
+    editor.update(cx, |editor, cx| editor.set_cursor(18, cx));
+    cx.simulate_keystrokes("ctrl-shift-space");
+    eventually(cx, "signature help is shown", |cx| {
+        editor.read_with(cx, |editor, _| editor.shown_signature().is_some())
+    });
+    cx.simulate_keystrokes("escape");
+
+    // ⌘⌥⇧F formats only the selected range ("second").
+    editor.update(cx, |editor, cx| editor.set_selected_range_for_test(21..27, cx));
+    cx.simulate_keystrokes("cmd-alt-shift-f");
+    eventually(cx, "selection is formatted", |cx| {
+        editor.read_with(cx, |editor, cx| editor.text(cx)) == "def alpha\ncall(1, 2)\nSECOND line\n"
+    });
+
+    // ⌥⇧F formats the document (uppercases the first line).
+    cx.simulate_keystrokes("alt-shift-f");
+    eventually(cx, "document is formatted", |cx| {
+        editor.read_with(cx, |editor, cx| editor.text(cx)) == "DEF ALPHA\ncall(1, 2)\nSECOND line\n"
+    });
+
+    // Rebinding Rename to cmd+alt+r and unbinding Find References takes effect.
+    view.update(cx, |app, _| {
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("editor.rename".to_owned(), Some("cmd+alt+r".to_owned()));
+        overrides.insert("editor.find-references".to_owned(), None);
+        app.keybinding_overrides = Some(overrides);
+        app.keymap = Keymap::new(app.keybinding_overrides.as_ref());
+    });
+    editor.update(cx, |editor, cx| editor.set_cursor(5, cx));
+    // Old F2 no longer opens rename.
+    cx.simulate_keystrokes("f2");
+    cx.run_until_parked();
+    assert!(!editor.read_with(cx, |editor, _| editor.asking_new_name()));
+    // Unbound ⇧F12 no longer opens references.
+    cx.simulate_keystrokes("shift-f12");
+    cx.run_until_parked();
+    assert!(editor.read_with(cx, |editor, cx| editor.picker_labels(cx)).is_empty());
+    // Rebound cmd+alt+r opens rename.
+    cx.simulate_keystrokes("cmd-alt-r");
+    eventually(cx, "rebound shortcut opens rename", |cx| {
+        editor.read_with(cx, |editor, _| editor.asking_new_name())
+    });
+    cx.simulate_keystrokes("escape");
+
+    // Keymap help opens cleanly with the Editor section.
+    view.update_in(cx, |app, window, cx| app.run_command("help.keymap", window, cx));
+    cx.run_until_parked();
+
+    registry.stop_all_and_wait();
+}

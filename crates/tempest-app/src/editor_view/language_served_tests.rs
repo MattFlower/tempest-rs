@@ -76,11 +76,23 @@ impl Served {
         name: &str,
         contents: &str,
     ) -> (Entity<EditorView>, &'a mut VisualTestContext) {
+        self.window_with_settings(cx, name, contents, None)
+    }
+
+    /// As [`Self::window`], with explicit formatting settings.
+    fn window_with_settings<'a>(
+        &self,
+        cx: &'a mut TestAppContext,
+        name: &str,
+        contents: &str,
+        settings: Option<super::super::FormatSettings>,
+    ) -> (Entity<EditorView>, &'a mut VisualTestContext) {
         cx.executor().allow_parking();
         cx.update(gpui_kit::init);
         let (path, lsp) = (self.file(name, contents), self.lsp());
-        let (view, cx) = cx
-            .add_window_view(|window, cx| EditorView::new(path, None, None, lsp, None, window, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            EditorView::new(path, None, None, lsp, settings, window, cx)
+        });
         ready(&view, true, cx);
         view.update_in(cx, |view, window, cx| view.focus(window, cx));
         cx.run_until_parked();
@@ -145,6 +157,10 @@ fn labels(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<String> 
     view.read_with(cx, |view, cx| view.picker_labels(cx))
 }
 
+fn run(view: &Entity<EditorView>, command_id: &str, cx: &mut VisualTestContext) {
+    assert!(view.update_in(cx, |view, window, cx| view.run_command(command_id, window, cx)));
+}
+
 #[gpui_kit::test]
 fn references_are_listed_and_lead_to_their_places(cx: &mut TestAppContext) {
     let Some(served) = served() else {
@@ -167,14 +183,14 @@ fn references_are_listed_and_lead_to_their_places(cx: &mut TestAppContext) {
 
     // On a space between names there is nothing to find, and it says so.
     cursor_to(&view, 6, cx);
-    cx.simulate_keystrokes("shift-f12");
+    run(&view, "editor.find-references", cx);
     eventually(cx, "it says there are none", |cx| {
         view.read_with(cx, |view, _| view.said.as_deref() == Some("No references found."))
     });
 
     // On `beta`: every use, this file's first, each with its line.
     cursor_to(&view, 9, cx);
-    cx.simulate_keystrokes("shift-f12");
+    run(&view, "editor.find-references", cx);
     eventually(cx, "the references are listed", |cx| !labels(&view, cx).is_empty());
     assert_eq!(labels(&view, cx), ["a.txt:1", "a.txt:2", "b.txt:1"]);
     let details: Vec<String> = view.read_with(cx, |view, _| {
@@ -189,7 +205,7 @@ fn references_are_listed_and_lead_to_their_places(cx: &mut TestAppContext) {
     assert!(opened.borrow().is_empty());
 
     // Typing narrows the list; the one in the other file opens that file.
-    cx.simulate_keystrokes("shift-f12");
+    run(&view, "editor.find-references", cx);
     eventually(cx, "the references are listed again", |cx| !labels(&view, cx).is_empty());
     cx.simulate_input("b.t");
     assert_eq!(labels(&view, cx), ["b.txt:1"]);
@@ -197,7 +213,7 @@ fn references_are_listed_and_lead_to_their_places(cx: &mut TestAppContext) {
     assert_eq!(*opened.borrow(), [(other.to_string_lossy().into_owned(), Some(1))]);
 
     // Escape puts the list away and changes nothing.
-    cx.simulate_keystrokes("shift-f12");
+    run(&view, "editor.find-references", cx);
     eventually(cx, "the references are listed a third time", |cx| !labels(&view, cx).is_empty());
     cx.simulate_keystrokes("escape");
     assert!(view.read_with(cx, |view, _| view.picker.is_none()));
@@ -211,7 +227,7 @@ fn the_symbols_of_a_file_are_listed_to_jump_to(cx: &mut TestAppContext) {
         return;
     };
     let (view, cx) = served.window(cx, "a.txt", "def one\n  def inner\ntext\ndef two\n");
-    cx.simulate_keystrokes("cmd-shift-o");
+    run(&view, "editor.go-to-symbol", cx);
     eventually(cx, "the symbols are listed", |cx| !labels(&view, cx).is_empty());
     assert_eq!(labels(&view, cx), ["one", "inner", "two"]);
     let inner = view.read_with(cx, |view, _| view.picker.as_ref().unwrap().rows[1].clone());
@@ -253,7 +269,7 @@ fn the_signature_follows_the_arguments_as_they_are_typed(cx: &mut TestAppContext
     cx.run_until_parked();
     assert_eq!(shown(&view, cx), None);
     // Asked for by hand, it is back; and gone once the call is closed.
-    cx.simulate_keystrokes("ctrl-shift-space");
+    run(&view, "editor.signature-help", cx);
     eventually(cx, "it is shown when asked for", |cx| shown(&view, cx) == on("second"));
     cursor_to(&view, 0, cx);
     cx.simulate_keystrokes("right");
@@ -280,7 +296,7 @@ fn a_rename_reaches_open_editors_and_files_on_disk(cx: &mut TestAppContext) {
 
     // Where there is no name the server refuses, and nothing is asked.
     cursor_to(&view, 4, cx);
-    cx.simulate_keystrokes("f2");
+    run(&view, "editor.rename", cx);
     eventually(cx, "it says it cannot", |cx| {
         said(&view, cx).0.as_deref() == Some("This cannot be renamed.")
     });
@@ -288,7 +304,7 @@ fn a_rename_reaches_open_editors_and_files_on_disk(cx: &mut TestAppContext) {
 
     // On the name: asked with the name as it is; Escape leaves all as it was.
     cursor_to(&view, 1, cx);
-    cx.simulate_keystrokes("f2");
+    run(&view, "editor.rename", cx);
     eventually(cx, "the new name is asked for", |cx| asking(&view, cx).is_some());
     assert_eq!(asking(&view, cx).as_deref(), Some("old"));
     cx.simulate_keystrokes("escape");
@@ -296,7 +312,7 @@ fn a_rename_reaches_open_editors_and_files_on_disk(cx: &mut TestAppContext) {
     assert_eq!(text_of(&view, cx), "old - one\nuse old\n");
 
     // A rename the server would do by moving a file is refused whole.
-    cx.simulate_keystrokes("f2");
+    run(&view, "editor.rename", cx);
     eventually(cx, "the new name is asked for again", |cx| asking(&view, cx).is_some());
     cx.simulate_input("moved");
     cx.simulate_keystrokes("enter");
@@ -308,7 +324,7 @@ fn a_rename_reaches_open_editors_and_files_on_disk(cx: &mut TestAppContext) {
     assert_eq!(text_of(&view, cx), "old - one\nuse old\n");
 
     // The real thing: this editor, the one behind, and the file no one has open.
-    cx.simulate_keystrokes("f2");
+    run(&view, "editor.rename", cx);
     eventually(cx, "the new name is asked for a third time", |cx| asking(&view, cx).is_some());
     cx.simulate_input("fresh");
     cx.simulate_keystrokes("enter");
@@ -346,7 +362,7 @@ fn a_rename_reaches_open_editors_and_files_on_disk(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(unseen.read_with(cx, |view, _| view.is_dirty()));
     cursor_to(&view, 1, cx);
-    cx.simulate_keystrokes("f2");
+    run(&view, "editor.rename", cx);
     eventually(cx, "the new name is asked for a fourth time", |cx| asking(&view, cx).is_some());
     cx.simulate_input("last");
     cx.simulate_keystrokes("enter");
@@ -360,7 +376,7 @@ fn a_rename_reaches_open_editors_and_files_on_disk(cx: &mut TestAppContext) {
     assert_eq!(served.on_disk("c.txt"), "fresh three\n");
 }
 
-/// Rename the name at a byte of the text, by the keys, and return what is
+/// Rename the name at a byte of the text, and return what is
 /// said of it: that it was done, or why it was not.
 fn rename_by_keys(
     view: &Entity<EditorView>,
@@ -370,7 +386,7 @@ fn rename_by_keys(
 ) -> (Option<String>, Option<String>) {
     view.update(cx, |view, _| (view.said, view.notice) = (None, None));
     cursor_to(view, at, cx);
-    cx.simulate_keystrokes("f2");
+    run(view, "editor.rename", cx);
     eventually(cx, "the new name is asked for", |cx| {
         view.read_with(cx, |view, _| view.rename.is_some())
     });
@@ -586,7 +602,134 @@ fn a_file_in_two_tabs_is_still_followed_when_one_is_closed(cx: &mut TestAppConte
     // The tab that is left is typed in; its server hears of it.
     cursor_to(&view, 8, cx);
     cx.simulate_input("def two\n");
-    cx.simulate_keystrokes("cmd-shift-o");
+    run(&view, "editor.go-to-symbol", cx);
     eventually(cx, "the symbols are listed", |cx| !labels(&view, cx).is_empty());
     assert_eq!(labels(&view, cx), ["one", "two"]);
+}
+
+#[gpui_kit::test]
+fn range_formatting_formats_only_the_selection_or_current_line(cx: &mut TestAppContext) {
+    let Some(served) = served() else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let (view, cx) = served.window(cx, "a.txt", "first line\nsecond line\nthird line\n");
+    // Select only "second" on line 2 (bytes 11..17).
+    view.update(cx, |view, cx| {
+        if let Content::Ready(state) = &view.content {
+            state.update(cx, |state, cx| state.set_selected_range(11..17, cx));
+        }
+    });
+    run(&view, "editor.format-selection", cx);
+    eventually(cx, "the selection is formatted", |cx| {
+        text_of(&view, cx) == "first line\nSECOND line\nthird line\n"
+    });
+    assert!(view.read_with(cx, |view, _| view.is_dirty()));
+    // Undoable in one step.
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text_of(&view, cx), "first line\nsecond line\nthird line\n");
+
+    // Empty selection formats the current line only.
+    cursor_to(&view, 2, cx);
+    run(&view, "editor.format-selection", cx);
+    eventually(cx, "the current line is formatted", |cx| {
+        text_of(&view, cx) == "FIRST LINE\nsecond line\nthird line\n"
+    });
+}
+
+#[gpui_kit::test]
+fn format_on_paste_formats_only_the_pasted_range(cx: &mut TestAppContext) {
+    use tempest_core::config::{AppConfig, FormattingConfig};
+
+    let Some(served) = served() else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let settings = super::super::FormatSettings {
+        config: AppConfig {
+            formatting: Some(FormattingConfig {
+                format_on_paste: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        repo: None,
+        worktree_path: served.root.to_string_lossy().into_owned(),
+    };
+    let (view, cx) =
+        served.window_with_settings(cx, "a.txt", "keep\nhere: \nkeep\n", Some(settings));
+    cursor_to(&view, 11, cx);
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("pasted bit".into()));
+    cx.simulate_keystrokes("cmd-v");
+    eventually(cx, "the pasted range is formatted", |cx| {
+        text_of(&view, cx) == "keep\nhere: PASTED BIT\nkeep\n"
+    });
+    // One undo reverts the format; a second reverts the paste.
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text_of(&view, cx), "keep\nhere: pasted bit\nkeep\n");
+
+    // With formatOnPaste off (default), pasting leaves the text alone.
+    let (plain, cx) = served.window(cx, "b.txt", "before ");
+    cursor_to(&plain, 7, cx);
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("raw".into()));
+    cx.simulate_keystrokes("cmd-v");
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(text_of(&plain, cx), "before raw");
+}
+
+#[gpui_kit::test]
+fn format_on_type_formats_on_triggers_and_keeps_cursor_and_vim_insert(cx: &mut TestAppContext) {
+    use tempest_core::config::{AppConfig, FormattingConfig};
+
+    let Some(served) = served() else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    // An .editorconfig sets indent_size = 2 to verify newline on-type options.
+    served.file(".editorconfig", "root = true\n[*]\nindent_size = 2\n");
+    let settings = |vim: bool| super::super::FormatSettings {
+        config: AppConfig {
+            monaco_vim_mode: vim.then_some(true),
+            formatting: Some(FormattingConfig { format_on_type: Some(true), ..Default::default() }),
+            ..Default::default()
+        },
+        repo: None,
+        worktree_path: served.root.to_string_lossy().into_owned(),
+    };
+
+    let (view, cx) = served.window_with_settings(cx, "a.txt", "", Some(settings(false)));
+    cx.simulate_input("let x=1");
+    cx.run_until_parked();
+    assert_eq!(text_of(&view, cx), "let x=1", "non-trigger leaves text as typed");
+
+    // Typing `;` triggers onTypeFormatting, adding spaces around `=` and
+    // advancing the cursor past `;`.
+    cx.simulate_input(";");
+    eventually(cx, "on-type formatting ran on `;`", |cx| text_of(&view, cx) == "let x = 1;");
+    cx.simulate_input(" ok");
+    assert_eq!(text_of(&view, cx), "let x = 1; ok");
+
+    // Pressing Enter triggers `\n` formatting with the .editorconfig indent_size.
+    cx.simulate_keystrokes("enter");
+    eventually(cx, "on-type formatting indented the new line", |cx| {
+        text_of(&view, cx) == "let x = 1; ok\n  "
+    });
+    cx.simulate_input("y");
+    assert_eq!(text_of(&view, cx), "let x = 1; ok\n  y");
+
+    // In Vim Insert mode, format-on-type runs and keeps Insert mode active.
+    let (vim_view, cx) = served.window_with_settings(cx, "b.txt", "", Some(settings(true)));
+    cx.simulate_keystrokes("i");
+    cx.simulate_input("a=2;");
+    eventually(cx, "on-type formatting ran in vim insert mode", |cx| {
+        text_of(&vim_view, cx) == "a = 2;"
+    });
+    assert_eq!(
+        vim_view.read_with(cx, |view, _| view.vim.as_ref().map(|v| v.mode())),
+        Some(tempest_core::vim::Mode::Insert)
+    );
+    cx.simulate_input("!");
+    assert_eq!(text_of(&vim_view, cx), "a = 2;!");
 }

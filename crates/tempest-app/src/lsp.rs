@@ -165,7 +165,23 @@ impl DocumentSync {
             workspace_path: self.workspace_path.clone(),
             uri: self.uri.clone(),
             language_id: self.language_id.clone(),
-            version,
+            version: Some(version),
+        }
+    }
+
+    /// As [`Self::format_handle`], for formatting the editor's current text
+    /// directly (range formatting, format on paste and on type): sends the
+    /// current text to the server immediately so the request sees the latest
+    /// edit even when called from `InputEditsEvent` (before `InputEvent::Change`).
+    pub fn synced_format_handle(&self, text: &str) -> LspFormat {
+        self.stale.set(true);
+        self.flush(text);
+        LspFormat {
+            registry: self.registry.clone(),
+            workspace_path: self.workspace_path.clone(),
+            uri: self.uri.clone(),
+            language_id: self.language_id.clone(),
+            version: None,
         }
     }
 
@@ -516,7 +532,10 @@ pub struct LspFormat {
     workspace_path: String,
     uri: String,
     language_id: String,
-    version: i64,
+    /// When set, `textDocument/didChange` is sent with this version before
+    /// the request (needed when the caller modified the text before formatting,
+    /// e.g. save-time whitespace tidying). `None` when already flushed.
+    version: Option<i64>,
 }
 
 impl LspFormat {
@@ -530,6 +549,28 @@ impl LspFormat {
             })
     }
 
+    /// Whether a server is running for the document and says it formats ranges.
+    pub fn available_range(&self) -> bool {
+        self.registry
+            .ready_process(&self.workspace_path, &self.language_id)
+            .and_then(|process| process.capabilities())
+            .is_some_and(|capabilities| {
+                tempest_lsp::edits::advertises_formatting(&capabilities, true)
+            })
+    }
+
+    fn sync_if_needed(&self, text: &str) {
+        if let Some(version) = self.version {
+            self.registry.did_change(
+                &self.workspace_path,
+                &self.uri,
+                &self.language_id,
+                version,
+                text,
+            );
+        }
+    }
+
     /// Have the server format `text`. `Ok(None)` when it has nothing to change.
     pub fn format(
         &self,
@@ -539,13 +580,7 @@ impl LspFormat {
         timeout: Duration,
     ) -> Result<Option<String>, String> {
         // The server formats the text it has; make that this text.
-        self.registry.did_change(
-            &self.workspace_path,
-            &self.uri,
-            &self.language_id,
-            self.version,
-            text,
-        );
+        self.sync_if_needed(text);
         let params = json!({
             "textDocument": { "uri": self.uri },
             "options": { "tabSize": tab_size, "insertSpaces": insert_spaces },
@@ -567,6 +602,86 @@ impl LspFormat {
         let formatted = tempest_lsp::edits::apply_text_edits(text, &answer)
             .ok_or("LSP formatting failed: the server's edits could not be applied")?;
         Ok((formatted != text).then_some(formatted))
+    }
+
+    /// Have the server format the byte `range` of `text`, returning the new
+    /// text and the cursor's adjusted byte offset. `Ok(None)` when nothing
+    /// changes.
+    pub fn format_range(
+        &self,
+        text: &str,
+        range: std::ops::Range<usize>,
+        cursor: usize,
+        tab_size: u32,
+        insert_spaces: bool,
+        timeout: Duration,
+    ) -> Result<Option<(String, usize)>, String> {
+        self.sync_if_needed(text);
+        let params = json!({
+            "textDocument": { "uri": self.uri },
+            "range": {
+                "start": position_at(text, range.start),
+                "end": position_at(text, range.end),
+            },
+            "options": { "tabSize": tab_size, "insertSpaces": insert_spaces },
+        });
+        let answer = self
+            .registry
+            .request(
+                &self.workspace_path,
+                &self.language_id,
+                "textDocument/rangeFormatting",
+                params,
+                timeout,
+            )
+            .ok_or("LSP range formatting is not available")?
+            .map_err(|error| format!("LSP range formatting failed: {error}"))?;
+        if answer.is_null() || answer.as_array().is_some_and(Vec::is_empty) {
+            return Ok(None);
+        }
+        let (formatted, new_cursor) =
+            tempest_lsp::edits::apply_text_edits_with_cursor(text, &answer, cursor)
+                .ok_or("LSP range formatting failed: the server's edits could not be applied")?;
+        Ok((formatted != text).then_some((formatted, new_cursor)))
+    }
+
+    /// Have the server format after typing `ch` at byte `offset` (also the
+    /// cursor position), returning the new text and the cursor's adjusted byte
+    /// offset.
+    pub fn format_on_type(
+        &self,
+        text: &str,
+        offset: usize,
+        ch: char,
+        tab_size: u32,
+        insert_spaces: bool,
+        timeout: Duration,
+    ) -> Result<Option<(String, usize)>, String> {
+        self.sync_if_needed(text);
+        let params = json!({
+            "textDocument": { "uri": self.uri },
+            "position": position_at(text, offset),
+            "ch": ch.to_string(),
+            "options": { "tabSize": tab_size, "insertSpaces": insert_spaces },
+        });
+        let answer = self
+            .registry
+            .request(
+                &self.workspace_path,
+                &self.language_id,
+                "textDocument/onTypeFormatting",
+                params,
+                timeout,
+            )
+            .ok_or("LSP on-type formatting is not available")?
+            .map_err(|error| format!("LSP on-type formatting failed: {error}"))?;
+        if answer.is_null() || answer.as_array().is_some_and(Vec::is_empty) {
+            return Ok(None);
+        }
+        let (formatted, new_cursor) =
+            tempest_lsp::edits::apply_text_edits_with_cursor(text, &answer, offset)
+                .ok_or("LSP on-type formatting failed: the server's edits could not be applied")?;
+        Ok((formatted != text).then_some((formatted, new_cursor)))
     }
 }
 

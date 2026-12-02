@@ -2,14 +2,15 @@
 //! small changes. Reading and writing the file happen off the main thread.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{
-    DefinitionProvider, Editor, EditorState, GutterDecorationCollection, InputEvent, InputHit,
-    InputHitArea, LineDecorationCollection, OverviewRulerDecorationCollection, Position, Rope,
-    RopeExt,
+    DefinitionProvider, Editor, EditorState, GutterDecorationCollection, InputEdit,
+    InputEditsEvent, InputEvent, InputHit, InputHitArea, LineDecorationCollection,
+    OverviewRulerDecorationCollection, Position, Rope, RopeExt,
 };
 use gpui_kit::component::input::{GoToDefinition, Redo, Search, Undo};
 use gpui_kit::{
@@ -264,6 +265,15 @@ pub struct EditorView {
     /// The characters after which the server is asked for one; `None`
     /// until the server has said.
     signature_triggers: Option<Vec<char>>,
+    /// The characters after which the server formats as the user types;
+    /// `None` until the server has said.
+    on_type_triggers: Option<Vec<char>>,
+    /// Set by `on_paste` right before the editor inserts clipboard text so
+    /// `after_edits` knows the incoming edit is a paste.
+    pending_paste: bool,
+    /// Set right before a programmatic `replace_all` (formatting or rename)
+    /// so its resulting `InputEditsEvent` does not re-trigger auto-formatting.
+    ignore_next_edit: bool,
     /// Something to tell the user that is not a failure, until the next change.
     said: Option<String>,
     /// Last known cursor, selection and scroll position; also holds the
@@ -277,6 +287,7 @@ pub struct EditorView {
     import_click_gen: u64,
     focus: FocusHandle,
     _changes: Option<Subscription>,
+    _edits: Option<Subscription>,
     _moves: Option<Subscription>,
 }
 
@@ -531,12 +542,16 @@ impl EditorView {
             signature_asked: 0,
             signature_at: (0, 0),
             signature_triggers: None,
+            on_type_triggers: None,
+            pending_paste: false,
+            ignore_next_edit: false,
             said: None,
             last_view_state: if line.is_some_and(|l| l > 0) { None } else { initial_view_state },
             edit_revision: Rc::new(Cell::new(0)),
             import_click_gen: 0,
             focus: cx.focus_handle(),
             _changes: None,
+            _edits: None,
             _moves: None,
         }
     }
@@ -598,6 +613,15 @@ impl EditorView {
                 cx.notify();
             }
         }));
+        // Incremental edit events carry the exact byte spans needed for
+        // format-on-paste and format-on-type.
+        self._edits = Some(cx.subscribe_in(
+            &state,
+            window,
+            |this, _, event: &InputEditsEvent, window, cx| {
+                this.after_edits(event, window, cx);
+            },
+        ));
         // The cursor moving or viewport scrolling notifies the editor state.
         self._moves = Some(cx.observe(&state, |this, state, cx| {
             this.signature_after_move(cx);
@@ -734,6 +758,8 @@ impl EditorView {
     /// and take down what it had said of it.
     pub fn detach_lsp(&mut self, cx: &mut Context<Self>) {
         self.lsp = None;
+        self.signature_triggers = None;
+        self.on_type_triggers = None;
         if self.sync.take().is_some() {
             self.set_diagnostics(&Value::Array(Vec::new()), cx);
         }
@@ -927,6 +953,48 @@ impl EditorView {
         }
     }
 
+    /// Whether this editor (or one of its inputs) currently holds focus.
+    pub fn has_focus(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+
+    /// Whether an inline editor popup (references/symbols picker or rename box)
+    /// is currently open and taking the keyboard.
+    pub fn has_open_popup(&self) -> bool {
+        self.picker.is_some() || self.rename.is_some()
+    }
+
+    /// Run one of the editor's registry commands. Returns whether it matched.
+    pub fn run_command(
+        &mut self,
+        command_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match command_id {
+            "editor.find-references" => self.find_references(window, cx),
+            "editor.rename" => self.start_rename(window, cx),
+            "editor.go-to-symbol" => self.show_symbols(window, cx),
+            "editor.signature-help" => self.trigger_signature_help(cx),
+            "editor.format-document" => self.format_document(window, cx),
+            "editor.format-selection" => self.format_selection(window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn resolved_formatting(&self) -> formatters::ResolvedFormatting {
+        let Some(settings) = &self.format else {
+            return formatters::ResolvedFormatting::default();
+        };
+        let file = self.path.to_string_lossy();
+        formatters::resolve_formatting(
+            &settings.config,
+            settings.repo.as_ref(),
+            infer_language(&file),
+        )
+    }
+
     /// Tidy and format `text` as the settings ask, off the main thread.
     /// Returns the text to keep and, if a formatter failed, why.
     fn prepared(
@@ -984,6 +1052,9 @@ impl EditorView {
             None => (text, Some("LSP formatting is not available".to_owned())),
         };
         if resolved.forced_provider.as_deref() == Some("lsp") {
+            if !lsp.is_some_and(LspFormat::available) {
+                return (text, Some(format!("LSP doesn't apply to this {language} file")));
+            }
             return by_server(text.clone());
         }
         let search_path = PathResolver::default().search_path().to_owned();
@@ -1159,20 +1230,292 @@ impl EditorView {
         .detach();
     }
 
+    /// Format `range` (bytes of `text`) off the main thread. Range formatting
+    /// only uses a provider that supports ranges (the language server); it
+    /// never falls back to whole-document external formatters, matching
+    /// tempest2's `FormatterRegistry::pickRange`.
+    fn prepared_range(
+        text: String,
+        range: Range<usize>,
+        cursor: usize,
+        path: &Path,
+        settings: Option<&FormatSettings>,
+        lsp: Option<&LspFormat>,
+        quiet: bool,
+    ) -> (String, usize, Option<String>) {
+        let file = path.to_string_lossy();
+        let language = infer_language(&file);
+        let worktree = settings.map(|s| Path::new(&s.worktree_path));
+        let resolved = match settings {
+            Some(s) => {
+                formatters::resolve_for_file(&s.config, s.repo.as_ref(), language, path, worktree)
+            }
+            None => formatters::ResolvedFormatting::default(),
+        };
+        let style = editorconfig::resolve(path, worktree);
+        let tab_size = style.indent_size.or(style.tab_width).unwrap_or(4);
+        let insert_spaces = style.indent_style != Some(editorconfig::IndentStyle::Tab);
+        let timeout = if quiet { resolved.timeout } else { FORMAT_TIMEOUT };
+        let error = |message: String| (text.clone(), cursor, (!quiet).then_some(message));
+
+        let by_server = |lsp: &LspFormat| match lsp.format_range(
+            &text,
+            range.clone(),
+            cursor,
+            tab_size,
+            insert_spaces,
+            timeout,
+        ) {
+            Ok(Some((formatted, new_cursor))) => (formatted, new_cursor, None),
+            Ok(None) => (text.clone(), cursor, None),
+            Err(message) => (text.clone(), cursor, (!quiet).then_some(message)),
+        };
+
+        match resolved.forced_provider.as_deref() {
+            Some("lsp") => match lsp {
+                Some(lsp) if lsp.available_range() => by_server(lsp),
+                Some(lsp) if lsp.available() => {
+                    error("LSP range formatting is not available".to_owned())
+                }
+                _ => error(format!("LSP doesn't apply to this {language} file")),
+            },
+            Some(id) => {
+                let Some(provider) =
+                    formatters::PROVIDERS.iter().find(|provider| provider.id == id)
+                else {
+                    return error(format!("Configured formatter '{id}' is not registered."));
+                };
+                let context = FormatContext {
+                    file_path: &file,
+                    worktree_path: settings.map(|s| s.worktree_path.as_str()),
+                    language_id: language,
+                    content: &text,
+                    tab_size,
+                    insert_spaces,
+                };
+                let search_path = PathResolver::default().search_path().to_owned();
+                if !Formatters::new(search_path).applies(provider, &context) {
+                    return error(format!(
+                        "{} doesn't apply to this {language} file. {}",
+                        provider.display_name, provider.install_hint
+                    ));
+                }
+                error(format!("{} does not support range formatting.", provider.display_name))
+            }
+            None => match lsp {
+                Some(lsp) if lsp.available_range() => by_server(lsp),
+                _ => error(format!("No range formatter available for {language}.")),
+            },
+        }
+    }
+
+    /// Format the selected text (or the current line when nothing is selected)
+    /// through a range-capable formatter (the language server).
+    pub fn format_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Content::Ready(state) = &self.content else {
+            return;
+        };
+        let (text, selected) = {
+            let state = state.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let range = if selected.is_empty() { line_range(&text, selected.start) } else { selected };
+        self.format_range(range, false, window, cx);
+    }
+
+    /// Format a byte range of the buffer off the main thread. When `quiet` is
+    /// true (format on paste), unavailability or errors are ignored silently.
+    fn format_range(
+        &mut self,
+        range: Range<usize>,
+        quiet: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Content::Ready(state) = &self.content else {
+            return;
+        };
+        let (original, cursor) = {
+            let state = state.read(cx);
+            (state.value().to_string(), state.cursor())
+        };
+        let path = self.path.clone();
+        let settings = self.format.clone();
+        let lsp = self.sync.as_ref().map(|sync| sync.synced_format_handle(&original));
+        cx.spawn_in(window, async move |this, cx| {
+            let before = original.clone();
+            let (text, new_cursor, note) = cx
+                .background_executor()
+                .spawn(async move {
+                    Self::prepared_range(
+                        original,
+                        range,
+                        cursor,
+                        &path,
+                        settings.as_ref(),
+                        lsp.as_ref(),
+                        quiet,
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !quiet {
+                    this.notice = note;
+                }
+                let unchanged = matches!(&this.content, Content::Ready(state) if state.read(cx).value().as_ref() == before);
+                if unchanged && text != before {
+                    this.apply_formatted_text(&text, new_cursor, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Ask the language server to format after a trigger character was typed.
+    fn format_on_type(
+        &mut self,
+        offset: usize,
+        ch: char,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Content::Ready(state) = &self.content else {
+            return;
+        };
+        let original = state.read(cx).value().to_string();
+        let Some(lsp) = self.sync.as_ref().map(|sync| sync.synced_format_handle(&original)) else {
+            return;
+        };
+        let path = self.path.clone();
+        let settings = self.format.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let before = original.clone();
+            let formatted = cx
+                .background_executor()
+                .spawn(async move {
+                    let worktree = settings.as_ref().map(|s| Path::new(&s.worktree_path));
+                    let style = editorconfig::resolve(&path, worktree);
+                    let tab_size = style.indent_size.or(style.tab_width).unwrap_or(4);
+                    let insert_spaces = style.indent_style != Some(editorconfig::IndentStyle::Tab);
+                    let timeout = settings
+                        .as_ref()
+                        .map(|s| {
+                            formatters::resolve_formatting(
+                                &s.config,
+                                s.repo.as_ref(),
+                                infer_language(&path.to_string_lossy()),
+                            )
+                            .timeout
+                        })
+                        .unwrap_or_else(|| formatters::ResolvedFormatting::default().timeout);
+                    lsp.format_on_type(&original, offset, ch, tab_size, insert_spaces, timeout)
+                })
+                .await;
+            if let Ok(Some((text, new_cursor))) = formatted {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let unchanged = matches!(&this.content, Content::Ready(state) if state.read(cx).value().as_ref() == before);
+                    if unchanged && text != before {
+                        this.apply_formatted_text(&text, new_cursor, window, cx);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// React to incremental edits for format on paste and format on type.
+    fn after_edits(
+        &mut self,
+        event: &InputEditsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pasted = std::mem::take(&mut self.pending_paste);
+        if std::mem::take(&mut self.ignore_next_edit) {
+            return;
+        }
+        let edits = event.edits();
+        if edits.is_empty() {
+            return;
+        }
+        let resolved = self.resolved_formatting();
+        if pasted {
+            if resolved.format_on_paste
+                && let Some(range) = pasted_range(edits)
+            {
+                self.format_range(range, true, window, cx);
+            }
+            return;
+        }
+        if !resolved.format_on_type {
+            return;
+        }
+        // In Vim mode, only format on type while actively inserting text.
+        if self.vim.as_ref().is_some_and(|vim| vim.mode() != vim::Mode::Insert) {
+            return;
+        }
+        if !matches!(resolved.forced_provider.as_deref(), None | Some("lsp")) {
+            return;
+        }
+        if let Some((ch, offset)) = typed_trigger_char(edits)
+            && self.on_type_triggers().contains(&ch)
+        {
+            self.format_on_type(offset, ch, window, cx);
+        }
+    }
+
+    /// Put formatted text in the editor as one undoable step, placing the
+    /// cursor at `new_cursor` (a byte offset) without leaving Vim Insert mode
+    /// or re-triggering auto-formatting.
+    fn apply_formatted_text(
+        &mut self,
+        text: &str,
+        new_cursor: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Content::Ready(state) = &self.content else {
+            return;
+        };
+        if state.read(cx).value().as_ref() == text {
+            return;
+        }
+        if let Some(vim) = &mut self.vim
+            && vim.mode() != vim::Mode::Insert
+        {
+            vim.interrupt();
+        }
+        self.ignore_next_edit = true;
+        let clamped = floor_char_boundary(text, new_cursor.min(text.len()));
+        state.update(cx, |state, cx| {
+            let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
+            state.replace_all(text.to_owned(), window, cx);
+            let position = state.text().offset_to_position(clamped);
+            if focused {
+                state.set_cursor_position(position, window, cx);
+            } else {
+                state.set_selected_range(clamped..clamped, cx);
+            }
+        });
+    }
+
     /// Put in the editor a text a language server's change has made of
     /// its own: a step that can be undone, and leaves the file unsaved.
     fn apply_server_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Content::Ready(state) = &self.content else {
             return;
         };
+        if state.read(cx).value().as_ref() == text {
+            return;
+        }
         // Offsets Vim remembers mean nothing in the new text.
         if let Some(vim) = &mut self.vim {
             vim.interrupt();
         }
+        self.ignore_next_edit = true;
         state.update(cx, |state, cx| {
-            if state.value().as_ref() == text {
-                return;
-            }
             let cursor = state.cursor_position();
             let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
             state.replace_all(text.to_owned(), window, cx);
@@ -1294,12 +1637,6 @@ impl EditorView {
             self.save(window, cx).detach();
             cx.stop_propagation();
         }
-        // Shift+Option+F formats, as in most editors.
-        if keystroke.key == "f" && modifiers.shift && modifiers.alt && !modifiers.platform {
-            self.format_document(window, cx);
-            cx.stop_propagation();
-            return;
-        }
         if !modifiers.platform && !modifiers.alt && self.vim_key(event, window, cx) {
             cx.stop_propagation();
         }
@@ -1400,17 +1737,30 @@ impl Render for EditorView {
             None => match &self.content {
                 Content::Loading => message("Opening…".to_owned()),
                 Content::Failed(error) => message(error.clone()),
-                Content::Ready(state) => div()
-                    .id("editor-body")
-                    .size_full()
-                    .on_mouse_move(cx.listener(Self::editor_mouse_move))
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if !hovered {
-                            this.clear_gutter_hover(cx);
-                        }
-                    }))
-                    .child(Editor::new(state).h_full().appearance(false))
-                    .into_any_element(),
+                Content::Ready(state) => {
+                    let view = cx.weak_entity();
+                    div()
+                        .id("editor-body")
+                        .size_full()
+                        .on_mouse_move(cx.listener(Self::editor_mouse_move))
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if !hovered {
+                                this.clear_gutter_hover(cx);
+                            }
+                        }))
+                        .child(
+                            Editor::new(state).h_full().appearance(false).on_paste(
+                                move |clipboard, _, cx| {
+                                    if clipboard.text().is_some_and(|text| !text.is_empty()) {
+                                        let _ =
+                                            view.update(cx, |this, _| this.pending_paste = true);
+                                    }
+                                    false
+                                },
+                            ),
+                        )
+                        .into_any_element()
+                }
             },
         };
         let picker = self.render_picker(cx);
@@ -1504,6 +1854,68 @@ impl Render for EditorView {
             .children(signature)
             .children(gutter_hover)
     }
+}
+
+/// Largest valid UTF-8 character boundary at or before `index`.
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// The byte range of the line containing byte `offset`, without its trailing
+/// newline. Used by Format Selection when there is no selection.
+fn line_range(text: &str, offset: usize) -> Range<usize> {
+    let at = floor_char_boundary(text, offset);
+    let start = text[..at].rfind('\n').map_or(0, |nl| nl + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |nl| at + nl);
+    let end = if text[start..end].ends_with('\r') { end - 1 } else { end };
+    start..end
+}
+
+/// The bounding byte range in the final document of the text inserted by a
+/// paste's incremental edits.
+fn pasted_range(edits: &[(InputEdit, Rope)]) -> Option<Range<usize>> {
+    let (first, _) = edits.first()?;
+    let mut start = first.start_byte;
+    let mut end = first.new_end_byte;
+    for (edit, _) in &edits[1..] {
+        let delta = edit.new_end_byte as isize - edit.old_end_byte as isize;
+        if edit.start_byte <= start {
+            start = edit.start_byte;
+        }
+        if edit.old_end_byte <= end {
+            end = (end as isize + delta).max(0) as usize;
+        }
+        end = end.max(edit.new_end_byte);
+    }
+    (start < end).then_some(start..end)
+}
+
+/// When an edit batch is a single typed character (or Enter plus auto-indent),
+/// returns that character and the cursor byte offset right after the edit.
+fn typed_trigger_char(edits: &[(InputEdit, Rope)]) -> Option<(char, usize)> {
+    if edits.len() != 1 {
+        return None;
+    }
+    let (edit, rope) = &edits[0];
+    if edit.new_end_byte <= edit.start_byte {
+        return None;
+    }
+    let inserted = rope.slice(edit.start_byte..edit.new_end_byte).to_string();
+    let mut chars = inserted.chars();
+    let first = chars.next()?;
+    let rest = chars.as_str();
+    if rest.is_empty() {
+        return Some((first, edit.new_end_byte));
+    }
+    // Pressing Enter in an indented block inserts `\n` followed by indentation.
+    if first == '\n' && rest.chars().all(|c| c == ' ' || c == '\t') {
+        return Some(('\n', edit.new_end_byte));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1900,5 +2312,128 @@ mod tests {
         let origin = resolved[0].origin_selection_range.unwrap();
         assert_eq!(origin.start, Position::new(0, 24));
         assert_eq!(origin.end, Position::new(0, 32));
+    }
+
+    #[test]
+    fn range_formatting_never_falls_back_to_whole_document_external_formatters() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tempest_core::config::FormattingConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ts-range-prettier");
+        let bin = ws.join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(ws.join(".prettierrc"), "{}").unwrap();
+        let shim = bin.join("prettier");
+        std::fs::write(&shim, "#!/bin/sh\nprintf 'WHOLE DOCUMENT\\n'\n").unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = ws.join("src/foo.ts");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "const x=1;\n").unwrap();
+
+        let make_settings = |forced: Option<&str>| FormatSettings {
+            config: AppConfig {
+                formatting: Some(FormattingConfig {
+                    default_formatter: forced.map(str::to_owned),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            repo: None,
+            worktree_path: ws.to_string_lossy().into_owned(),
+        };
+
+        // Even with Prettier configured and installed, range formatting does
+        // not fall back to whole-document Prettier.
+        let (text, cursor, note) = EditorView::prepared_range(
+            "const x=1;\n".into(),
+            0..10,
+            10,
+            &file,
+            Some(&make_settings(None)),
+            None,
+            false,
+        );
+        assert_eq!((text.as_str(), cursor), ("const x=1;\n", 10));
+        assert_eq!(note.as_deref(), Some("No range formatter available for typescript."));
+
+        // Quiet mode (format on paste) leaves text untouched and reports no error banner.
+        let (text, cursor, note) = EditorView::prepared_range(
+            "const x=1;\n".into(),
+            0..10,
+            10,
+            &file,
+            Some(&make_settings(None)),
+            None,
+            true,
+        );
+        assert_eq!((text.as_str(), cursor, note), ("const x=1;\n", 10, None));
+
+        // Forcing an external formatter that applies explains it cannot format ranges.
+        let (_, _, note) = EditorView::prepared_range(
+            "const x=1;\n".into(),
+            0..10,
+            10,
+            &file,
+            Some(&make_settings(Some("prettier"))),
+            None,
+            false,
+        );
+        assert_eq!(note.as_deref(), Some("Prettier does not support range formatting."));
+
+        // Forcing LSP without a server explains LSP doesn't apply.
+        let (_, _, note) = EditorView::prepared_range(
+            "const x=1;\n".into(),
+            0..10,
+            10,
+            &file,
+            Some(&make_settings(Some("lsp"))),
+            None,
+            false,
+        );
+        assert_eq!(note.as_deref(), Some("LSP doesn't apply to this typescript file"));
+
+        // Forcing an unknown formatter reports it is not registered.
+        let (_, _, note) = EditorView::prepared_range(
+            "const x=1;\n".into(),
+            0..10,
+            10,
+            &file,
+            Some(&make_settings(Some("no-such-formatter"))),
+            None,
+            false,
+        );
+        assert_eq!(
+            note.as_deref(),
+            Some("Configured formatter 'no-such-formatter' is not registered.")
+        );
+    }
+
+    #[test]
+    fn range_and_trigger_helpers() {
+        assert_eq!(line_range("first\nsecond\r\nthird", 0), 0..5);
+        assert_eq!(line_range("first\nsecond\r\nthird", 8), 6..12);
+        assert_eq!(line_range("first\nsecond\r\nthird", 16), 14..19);
+
+        let edit = |start, old_end, new_end| InputEdit {
+            start_byte: start,
+            old_end_byte: old_end,
+            new_end_byte: new_end,
+            start_position: gpui_kit::component::input::Point::new(0, 0),
+            old_end_position: gpui_kit::component::input::Point::new(0, 0),
+            new_end_position: gpui_kit::component::input::Point::new(0, 0),
+        };
+        let rope = Rope::from("let x=1;");
+        assert_eq!(typed_trigger_char(&[(edit(7, 7, 8), rope.clone())]), Some((';', 8)));
+        let indented = Rope::from("{\n    ");
+        assert_eq!(typed_trigger_char(&[(edit(1, 1, 6), indented)]), Some(('\n', 6)));
+        let multi = Rope::from("hello");
+        assert_eq!(typed_trigger_char(&[(edit(0, 0, 5), multi)]), None);
+        assert_eq!(typed_trigger_char(&[(edit(0, 1, 0), Rope::from(""))]), None);
+
+        // Multi-cursor paste bounding span (applied high-to-low).
+        let after1 = Rope::from("a\nYYb\n");
+        let after2 = Rope::from("XXa\nYYb\n");
+        assert_eq!(pasted_range(&[(edit(2, 2, 4), after1), (edit(0, 0, 2), after2)]), Some(0..6));
     }
 }

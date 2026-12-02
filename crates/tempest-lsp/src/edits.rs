@@ -71,6 +71,16 @@ pub fn advertises_formatting(capabilities: &Value, range: bool) -> bool {
 /// edits, two of them overlap, or one starts or ends inside a character,
 /// in which case nothing should be changed.
 pub fn apply_text_edits(text: &str, edits: &Value) -> Option<String> {
+    apply_text_edits_with_cursor(text, edits, 0).map(|(out, _)| out)
+}
+
+/// As [`apply_text_edits`], and also maps a byte offset (`cursor`) in `text`
+/// to its corresponding byte offset in the edited text.
+pub fn apply_text_edits_with_cursor(
+    text: &str,
+    edits: &Value,
+    cursor: usize,
+) -> Option<(String, usize)> {
     let mut ranges: Vec<(usize, usize, &str)> = Vec::new();
     for edit in edits.as_array()? {
         let position = |end: &str| {
@@ -88,16 +98,47 @@ pub fn apply_text_edits(text: &str, edits: &Value) -> Option<String> {
     let mut order: Vec<usize> = (0..ranges.len()).collect();
     order.sort_by_key(|&index| (ranges[index].0, index));
     let mut out = text.to_owned();
+    let mut cursor = cursor.min(text.len());
     let mut limit = text.len();
     for &index in order.iter().rev() {
         let (start, end, new_text) = ranges[index];
         if end > limit {
             return None;
         }
+        // Shrink the edit's unchanged prefix and suffix when tracking the
+        // cursor so a whole-line or whole-document replacement keeps the
+        // cursor next to the same characters.
+        let (t_start, t_end, t_new) = trim_common(&out[start..end], new_text, start);
         out.replace_range(start..end, new_text);
+        if cursor >= t_end {
+            cursor = cursor - (t_end - t_start) + t_new.len();
+        } else if cursor > t_start {
+            cursor = t_start + t_new.len();
+        }
         limit = start;
     }
-    Some(out)
+    Some((out, cursor))
+}
+
+/// Strip matching UTF-8 prefix and suffix from `(old, new)` to find the
+/// minimal changed span starting at `base`.
+fn trim_common<'a>(old: &str, new: &'a str, base: usize) -> (usize, usize, &'a str) {
+    let prefix = old
+        .char_indices()
+        .zip(new.char_indices())
+        .take_while(|((_, a), (_, b))| a == b)
+        .last()
+        .map_or(0, |((i, a), _)| i + a.len_utf8());
+    let old_rest = &old[prefix..];
+    let new_rest = &new[prefix..];
+    let suffix = old_rest
+        .chars()
+        .rev()
+        .zip(new_rest.chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    (base + prefix, base + old.len() - suffix, &new[prefix..new.len() - suffix])
 }
 
 #[cfg(test)]
@@ -200,5 +241,36 @@ mod tests {
             true
         ));
         assert!(!advertises_formatting(&json!({}), false));
+    }
+
+    #[test]
+    fn cursor_follows_text_edits() {
+        // Spaces inserted before cursor on type: cursor stays after `;`.
+        let text = "let x=1;";
+        let edits = json!([edit((0, 5), (0, 5), " "), edit((0, 6), (0, 6), " ")]);
+        let (out, cursor) = apply_text_edits_with_cursor(text, &edits, text.len()).unwrap();
+        assert_eq!(out, "let x = 1;");
+        assert_eq!(cursor, out.len());
+
+        // Indentation inserted at the cursor after a newline: cursor lands after it.
+        let text = "{\n";
+        let edits = json!([edit((1, 0), (1, 0), "    ")]);
+        let (out, cursor) = apply_text_edits_with_cursor(text, &edits, 2).unwrap();
+        assert_eq!(out, "{\n    ");
+        assert_eq!(cursor, 6);
+
+        // Whole-document edit keeps the cursor next to the same characters.
+        let text = "let x=1;\nmore\n";
+        let whole = json!([edit((0, 0), (2, 0), "let x = 1;\nmore\n")]);
+        let (out, cursor) = apply_text_edits_with_cursor(text, &whole, 8).unwrap();
+        assert_eq!(out, "let x = 1;\nmore\n");
+        assert_eq!(&out[..cursor], "let x = 1;");
+
+        // Trailing spaces deleted after the cursor leave the cursor untouched.
+        let text = "x   \n";
+        let trim = json!([edit((0, 1), (0, 4), "")]);
+        let (out, cursor) = apply_text_edits_with_cursor(text, &trim, 1).unwrap();
+        assert_eq!(out, "x\n");
+        assert_eq!(cursor, 1);
     }
 }

@@ -1,6 +1,9 @@
 //! The browser pane's rules that need no page to be decided: what a
 //! failed navigation is called and what is shown for it, where a page may
-//! go, what is a download, and what a downloaded file is named.
+//! go, what is a download, and what a downloaded file is named. What is
+//! sent to an agent about a part of a page is in [`pick`].
+
+pub mod pick;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

@@ -139,6 +139,58 @@ fn worktree_name_from_path(path: &str) -> Option<String> {
 
 /// Input typed straight into a terminal needs its stream open; nothing
 /// that comes back is of interest.
+/// Hears a terminal's stream for whether the program has bracketed paste
+/// on: each piece says what it last set, if anything.
+struct ModeSniffer {
+    verdicts: std::sync::mpsc::Sender<Option<bool>>,
+    /// The end of the last piece, in case a sequence is split across two.
+    tail: Vec<u8>,
+}
+
+impl ModeSniffer {
+    fn new() -> (ModeSniffer, std::sync::mpsc::Receiver<Option<bool>>) {
+        let (verdicts, heard) = std::sync::mpsc::channel();
+        (ModeSniffer { verdicts, tail: Vec::new() }, heard)
+    }
+}
+
+impl AttachSink for ModeSniffer {
+    fn data(&mut self, bytes: &[u8]) {
+        let mut seen = std::mem::take(&mut self.tail);
+        seen.extend_from_slice(bytes);
+        let verdict = bracketed_paste_setting(&seen);
+        self.tail = seen[seen.len().saturating_sub(32)..].to_vec();
+        let _ = self.verdicts.send(verdict);
+    }
+    fn closed(&mut self, _reason: Value) {}
+}
+
+/// Whether the last mode change in `bytes` that names bracketed paste
+/// (DEC private mode 2004, alone or among others) turns it on or off.
+fn bracketed_paste_setting(bytes: &[u8]) -> Option<bool> {
+    let mut setting = None;
+    let mut at = 0;
+    while at + 2 < bytes.len() {
+        if bytes[at] != 0x1b || bytes[at + 1] != b'[' || bytes[at + 2] != b'?' {
+            at += 1;
+            continue;
+        }
+        let start = at + 3;
+        let mut end = start;
+        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b';') {
+            end += 1;
+        }
+        if end < bytes.len() && matches!(bytes[end], b'h' | b'l') {
+            let names = std::str::from_utf8(&bytes[start..end]).unwrap_or_default();
+            if names.split(';').any(|mode| mode == "2004") {
+                setting = Some(bytes[end] == b'h');
+            }
+        }
+        at = end.max(at + 1);
+    }
+    setting
+}
+
 struct Discard;
 
 impl AttachSink for Discard {
@@ -758,6 +810,76 @@ impl Control {
         })
     }
 
+    /// Paste text into an agent's prompt without submitting it, as the
+    /// user's own paste would: bracketed, so that its newlines are part of
+    /// the draft rather than Enter. The text is cleaned first. It is
+    /// refused for an agent at a permission prompt, and for a program that
+    /// has not asked for bracketed pastes (every agent Tempest launches
+    /// does), since there the text's newlines would submit it.
+    ///
+    /// The paste is not recorded in the inbox: it is not sent until the
+    /// user sends it, and what they send then is theirs.
+    pub fn paste(&mut self, target_id: &str, message: &str) -> Result<(), ControlError> {
+        let target = self.agent(target_id)?;
+        if !target.terminal.is_live() {
+            return Err(ControlError::new(
+                409,
+                "agent_not_running",
+                format!("Agent {} is not running", target.id),
+            ));
+        }
+        let text = sanitize_message(message);
+        if text.trim().is_empty() {
+            return Err(ControlError::bad_request("Nothing to paste"));
+        }
+        if target.activity() == ActivityLabel::NeedsInput {
+            return Err(ControlError::new(
+                409,
+                "agent_needs_input",
+                format!(
+                    "Agent {} is waiting at a prompt, so nothing was pasted into it.",
+                    target.id
+                ),
+            ));
+        }
+        let (sink, modes) = ModeSniffer::new();
+        let stream = self
+            .hc
+            .attach(
+                &target.terminal.address,
+                target.terminal.cols.max(1),
+                target.terminal.rows.max(1),
+                0,
+                Box::new(sink),
+            )
+            .map_err(hc_error)?;
+        // The repaint that opens the stream sets the program's modes; it
+        // may come in more than one piece.
+        let mut bracketed = None;
+        if let Ok(first) = modes.recv_timeout(Duration::from_secs(2)) {
+            bracketed = first.or(bracketed);
+            while let Ok(more) = modes.recv_timeout(Duration::from_millis(150)) {
+                bracketed = more.or(bracketed);
+            }
+        }
+        if bracketed != Some(true) {
+            stream.detach();
+            return Err(ControlError::new(
+                409,
+                "paste_unsupported",
+                format!(
+                    "Agent {} does not take bracketed pastes, so the text could not be put in its prompt without sending it.",
+                    target.id
+                ),
+            ));
+        }
+        stream.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+        // Let the bytes go out before the stream is closed behind them.
+        let _ = self.hc.get(&target.terminal.address);
+        stream.detach();
+        Ok(())
+    }
+
     /// Answer whoever last sent the caller a message, or else whoever
     /// launched it.
     pub fn reply(
@@ -996,7 +1118,7 @@ impl Control {
 
 #[cfg(test)]
 mod tests {
-    use super::Caller;
+    use super::{Caller, bracketed_paste_setting};
 
     #[test]
     fn the_caller_worktree_comes_from_either_name_of_the_variable() {
@@ -1013,5 +1135,16 @@ mod tests {
         let both = [("TEMPEST_WORKSPACE_PATH", "/old"), ("TEMPEST_WORKTREE_PATH", "/new")];
         assert_eq!(caller(&both).as_deref(), Some("/new"));
         assert_eq!(caller(&[]), None);
+    }
+
+    #[test]
+    fn bracketed_paste_is_read_from_the_last_mode_change_naming_it() {
+        assert_eq!(bracketed_paste_setting(b"plain text"), None);
+        assert_eq!(bracketed_paste_setting(b"\x1b[?2004h"), Some(true));
+        assert_eq!(bracketed_paste_setting(b"\x1b[?2004h then \x1b[?2004l"), Some(false));
+        // Among other modes, as a repaint may set them all at once.
+        assert_eq!(bracketed_paste_setting(b"\x1b[?1049;2004;25h\x1b[?25l"), Some(true));
+        assert_eq!(bracketed_paste_setting(b"\x1b[?20041h\x1b[?12004h"), None);
+        assert_eq!(bracketed_paste_setting(b"\x1b[?2004"), None);
     }
 }

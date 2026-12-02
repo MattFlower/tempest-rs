@@ -77,6 +77,8 @@ paths! {
     hook_socket => "hook.sock";
     pr_channel_socket => "pr-channel.sock";
     webpage_previews_dir => "webpage-previews";
+    /// Screenshots and full captures of what was picked in a browser pane.
+    browser_captures_dir => "browser-captures";
     mermaid_diagrams_dir => "mermaid-diagrams";
     markdown_previews_dir => "markdown-previews";
     /// Managed language servers.
@@ -109,6 +111,7 @@ mod tests {
             paths.hook_socket(),
             paths.pr_channel_socket(),
             paths.webpage_previews_dir(),
+            paths.browser_captures_dir(),
             paths.perf_log_file(),
         ] {
             assert!(path.starts_with("/data/tempest"), "{path:?}");

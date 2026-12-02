@@ -401,3 +401,61 @@ fn stopping_everything_spares_the_terminal_that_asked() {
     let left: Vec<_> = shell.sessions().unwrap().into_iter().map(|t| t.address).collect();
     assert_eq!(left, [before[0].address.clone()]);
 }
+
+/// Stand-ins that print what reaches them, byte for byte as `cat -v`
+/// shows it: one that asks for bracketed pastes, as every agent's prompt
+/// does, and one that does not.
+const PASTE_AGENT: &str =
+    "#!/bin/sh\nprintf '\\033[?2004h'\nstty -icanon -echo min 1\nexec cat -v\n";
+const PLAIN_AGENT: &str = "#!/bin/sh\nstty -icanon -echo min 1\nexec cat -v\n";
+
+impl Scratch {
+    /// Make `kind`'s program the script given.
+    fn use_agent(&self, kind: &str, script: &str) {
+        let program = self.dir.path().join(format!("{kind}-agent"));
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = self.dir.path().join("data").join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        config[format!("{kind}Path")] = serde_json::json!(program);
+        std::fs::write(&file, config.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn a_paste_is_bracketed_and_not_submitted() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    scratch.use_agent("claude", PASTE_AGENT);
+    scratch.use_agent("codex", PLAIN_AGENT);
+    let mut shell = scratch.control(None);
+    let pastes = launch(&mut shell, AgentKind::Claude, None);
+    let plain = launch(&mut shell, AgentKind::Codex, None);
+    // Refused until the program has started and asked for bracketed pastes.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Err(error) = shell.paste(&pastes, "first line\nsecond\x1b[201~ line") {
+        assert_eq!(error.code, "paste_unsupported");
+        assert!(Instant::now() < deadline, "the stand-in never asked for bracketed pastes");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let text = loop {
+        let text = shell.read(&pastes, 20).unwrap().text;
+        if text.contains("^[[201~") || Instant::now() > deadline {
+            break text;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // Wrapped in one paste, its own end-of-paste marker cleaned out, and
+    // no Enter after it.
+    assert!(text.contains("^[[200~first line\nsecond line^[[201~"), "{text}");
+    assert!(!text.contains("^M"), "{text}");
+    // Not a message, so not in the inbox.
+    assert!(shell.messages(Some(&pastes), None, false).unwrap().messages.is_empty());
+
+    // Where it would be typed as keys, its newlines would send it.
+    assert_eq!(code(shell.paste(&plain, "x\ny").unwrap_err()), "paste_unsupported");
+    assert_eq!(code(shell.paste(&pastes, " \n ").unwrap_err()), "bad_request");
+}

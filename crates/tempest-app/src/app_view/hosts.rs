@@ -849,7 +849,7 @@ impl AppView {
         self.save_host_folders(cx);
         self.trees.remove(path);
         self.focused_panes.remove(path);
-        self.drop_closed_terminals();
+        self.drop_closed_terminals(cx);
         if let Some(session) = &mut self.session {
             session.forget_worktree(path);
         }

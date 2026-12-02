@@ -220,7 +220,10 @@ struct Loaded {
     /// Saved terminal contents by the terminal id they were saved under.
     scrollback: HashMap<String, ScrollbackRecord>,
     host: Option<SessionHost>,
-    running: BTreeMap<String, HcTerminal>,
+    /// `Some` when the initial `host.hosted()` listing succeeded, `None` when
+    /// there is no host or that listing failed (so startup banner
+    /// reconciliation waits for `watch_session_host`'s snapshot).
+    running: Option<BTreeMap<String, HcTerminal>>,
     layout: layout::Layout,
     host_folders: tempest_core::hosts::HostFolders,
     /// Sessions an earlier Tempest's daemon still keeps.
@@ -273,7 +276,8 @@ fn load(paths: Paths, live: bool) -> Loaded {
     let core_missing =
         live && host.is_none() && PathResolver::default().resolve("hc", None).is_err();
     // What is still running from last time, by the terminal id its tab uses.
-    let running = host.as_ref().and_then(|host| host.hosted().ok()).unwrap_or_default();
+    // Keep `None` on error so startup knows the listing was not authoritative.
+    let running = host.as_ref().and_then(|host| host.hosted().ok());
     // Programs that ended and whose tabs are gone leave nothing worth keeping.
     if let Some(host) = &host {
         let referenced = session.terminal_ids();
@@ -356,6 +360,15 @@ pub struct AppView {
     tab_errors: HashMap<String, String>,
     /// Decides what to announce about the agents.
     attention: Attention,
+    /// True once `hosted` reflects an authoritative listing (or there is no
+    /// session host), so startup banner reconciliation will not treat a failed
+    /// initial listing as proof that every terminal died.
+    hosted_snapshot_ready: bool,
+    /// Startup banners waiting for an authoritative hosted snapshot before
+    /// reconciliation can run.
+    pending_delivered_reconcile: Option<Vec<tempest_core::attention::DeliveredBanner>>,
+    #[cfg(test)]
+    performed_effects: Vec<tempest_core::attention::Effect>,
     /// When the attention system is next due a wake-up, if one is set.
     attention_tick_at: Option<u64>,
     /// What the attention system was last told is on screen.
@@ -606,6 +619,10 @@ impl AppView {
                 .filter(|hook| hook.is_file()),
             tab_errors: HashMap::new(),
             attention: Attention::new(),
+            hosted_snapshot_ready: false,
+            pending_delivered_reconcile: None,
+            #[cfg(test)]
+            performed_effects: Vec::new(),
             attention_tick_at: None,
             seen_visibility: None,
             started: Instant::now(),
@@ -727,9 +744,24 @@ impl AppView {
         self.apply_layout(layout);
         self.host = host;
         // Known before anything is drawn, so a tab whose terminal is still
-        // running attaches to it rather than preparing to start it.
-        self.apply_hosted_snapshot(running.values().cloned().collect(), cx);
-        self.running = running;
+        // running attaches to it rather than preparing to start it. When the
+        // initial listing failed, keep `hosted_snapshot_ready = false` until
+        // `watch_session_host` delivers a real snapshot.
+        match (&self.host, running) {
+            (None, _) => {
+                self.hosted_snapshot_ready = true;
+                self.running = BTreeMap::new();
+            }
+            (Some(_), Some(running)) => {
+                self.hosted_snapshot_ready = true;
+                self.apply_hosted_snapshot(running.values().cloned().collect(), cx);
+                self.running = running;
+            }
+            (Some(_), None) => {
+                self.hosted_snapshot_ready = false;
+                self.running = BTreeMap::new();
+            }
+        }
         self.sessions_on_quit = manager.config().sessions_on_quit.unwrap_or(SessionsOnQuit::Keep);
         self.config = manager.config().clone();
         // The settings as loaded have the last word on the theme: on a
@@ -807,6 +839,20 @@ impl AppView {
             // tab resumes its conversation: not while the earlier
             // Tempest's daemon may still be running that same one.
             self.offer_to_stop_previous_sessions(previous, first, window, cx);
+        }
+
+        if self.live {
+            // Reconcile any banners macOS Notification Center kept from before
+            // a restart: withdraw dead or already-seen ones, and adopt the
+            // rest so viewing their tab withdraws them later. Always run even
+            // when empty so `Attention` drops its pre-reconcile tracking.
+            cx.spawn(async move |this, cx| {
+                let delivered = crate::native::delivered_notifications().await;
+                let _ = this.update(cx, |this, cx| {
+                    this.reconcile_delivered_notifications(delivered, cx);
+                });
+            })
+            .detach();
         }
 
         // Keep the sidebar's branch names and diff counts fresh, and notice
@@ -1174,7 +1220,7 @@ impl AppView {
                 .unwrap_or_else(|| new_worktree_tree(self.config.default_pane_kind)),
         };
         self.trees.insert(path.to_owned(), tree);
-        self.drop_closed_terminals();
+        self.drop_closed_terminals(cx);
         self.save_tree(path, cx);
         self.save_scrollback(cx);
     }
@@ -1247,14 +1293,14 @@ impl AppView {
             return;
         };
         self.trees.insert(path.clone(), tree);
-        self.drop_closed_terminals();
+        self.drop_closed_terminals(cx);
         self.save_tree(&path, cx);
         self.focus_current_tab(window, cx);
         cx.notify();
     }
 
     /// Let go of terminals whose tabs are gone, which ends their processes.
-    fn drop_closed_terminals(&mut self) {
+    fn drop_closed_terminals(&mut self, cx: &mut Context<Self>) {
         let open: std::collections::HashSet<&str> = self
             .trees
             .values()
@@ -1269,6 +1315,7 @@ impl AppView {
         if closed.is_empty() {
             return;
         }
+        self.forget_terminals(&closed, cx);
         // A hosted terminal outlives its view, so closing its tab has to
         // end it explicitly. Off this thread: it is a round trip to the core.
         if let Some(host) = self.host.clone() {
@@ -1431,11 +1478,9 @@ impl AppView {
     }
 
     /// Hosted terminals that are not on screen need no emulator here: the
-    /// core keeps their screens and repaints on attach. Let their views go.
+    /// core keeps their screens and repaints on attach. Let their views go,
+    /// and tell the attention system which terminals are on screen.
     fn release_hidden_terminals(&mut self, window_active: bool, cx: &mut Context<Self>) {
-        if self.host.is_none() {
-            return;
-        }
         let visible: HashSet<&str> = match self.current_tree() {
             // Code Review covers every pane, the Worktree Manager and the
             // Git view the worktree's.
@@ -1451,12 +1496,13 @@ impl AppView {
             }
             None => HashSet::new(),
         };
-        let visible: Vec<String> = visible.into_iter().map(str::to_owned).collect();
-        self.terminals.retain(|id, _| visible.contains(id));
-        if window_active {
-            self.mark_seen(&visible);
+        let mut visible: Vec<String> = visible.into_iter().map(str::to_owned).collect();
+        if self.host.is_some() {
+            self.terminals.retain(|id, _| visible.contains(id));
+            if window_active {
+                self.mark_seen(&visible);
+            }
         }
-        let mut visible = visible;
         visible.sort();
         self.attention_visibility(window_active, &visible, cx);
     }
@@ -1637,7 +1683,7 @@ impl AppView {
                     let tree = tree_without_tab(tree, &pane_id, &tab_id);
                     self.trees.insert(path.clone(), tree);
                     self.progress.remove(terminal_id);
-                    self.drop_closed_terminals();
+                    self.drop_closed_terminals(cx);
                     self.save_tree(&path, cx);
                     // Focus moves on the next render, which has the window.
                     self.refocus = true;

@@ -201,6 +201,108 @@ pub fn request_notification_permission() {
 #[cfg(not(target_os = "macos"))]
 pub fn request_notification_permission() {}
 
+/// The banners currently sitting in macOS Notification Center (pending, then
+/// delivered), so startup can adopt or withdraw banners left over from an
+/// earlier run. Pending requests are queried and awaited before delivered
+/// notifications so a request transitioning from pending to delivered cannot
+/// slip between the two snapshots. Runs off the main thread; returns empty
+/// outside an app bundle or on other platforms.
+#[cfg(target_os = "macos")]
+pub async fn delivered_notifications() -> Vec<tempest_core::attention::DeliveredBanner> {
+    use std::collections::HashSet;
+    use std::ptr::NonNull;
+    use std::sync::Mutex;
+
+    use block2::RcBlock;
+    use futures::channel::oneshot;
+    use objc2_foundation::NSArray;
+    use objc2_user_notifications::{
+        UNNotification, UNNotificationRequest, UNUserNotificationCenter,
+    };
+    use tempest_core::attention::DeliveredBanner;
+
+    if route() != Route::Centre {
+        return Vec::new();
+    }
+
+    let request_banner = |request: &UNNotificationRequest| {
+        let body = request.content().body().to_string();
+        DeliveredBanner::new(request.identifier().to_string(), (!body.is_empty()).then_some(body))
+    };
+
+    let (pending_tx, pending_rx) = oneshot::channel::<Vec<DeliveredBanner>>();
+    let spawned =
+        std::thread::Builder::new().name("notification-pending".into()).spawn(move || {
+            objc2::rc::autoreleasepool(|_| {
+                let center = UNUserNotificationCenter::currentNotificationCenter();
+                let tx = Mutex::new(Some(pending_tx));
+                let pending_block =
+                    RcBlock::new(move |requests: NonNull<NSArray<UNNotificationRequest>>| {
+                        // SAFETY: macOS passes a valid NSArray<UNNotificationRequest> for the
+                        // length of the completion handler.
+                        let array = unsafe { requests.as_ref() };
+                        let banners: Vec<DeliveredBanner> =
+                            array.iter().map(|request| request_banner(&request)).collect();
+                        if let Some(tx) = tx.lock().ok().and_then(|mut slot| slot.take()) {
+                            let _ = tx.send(banners);
+                        }
+                    });
+                center.getPendingNotificationRequestsWithCompletionHandler(&pending_block);
+            });
+        });
+    let pending = match spawned {
+        Ok(_) => pending_rx.await.unwrap_or_default(),
+        Err(error) => {
+            eprintln!("tempest: could not inspect pending notifications: {error}");
+            Vec::new()
+        }
+    };
+
+    let (delivered_tx, delivered_rx) = oneshot::channel::<Vec<DeliveredBanner>>();
+    let spawned =
+        std::thread::Builder::new().name("notification-delivered".into()).spawn(move || {
+            objc2::rc::autoreleasepool(|_| {
+                let center = UNUserNotificationCenter::currentNotificationCenter();
+                let tx = Mutex::new(Some(delivered_tx));
+                let delivered_block =
+                    RcBlock::new(move |notifications: NonNull<NSArray<UNNotification>>| {
+                        // SAFETY: macOS passes a valid NSArray<UNNotification> for the
+                        // length of the completion handler.
+                        let array = unsafe { notifications.as_ref() };
+                        let banners: Vec<DeliveredBanner> = array
+                            .iter()
+                            .map(|notification| request_banner(&notification.request()))
+                            .collect();
+                        if let Some(tx) = tx.lock().ok().and_then(|mut slot| slot.take()) {
+                            let _ = tx.send(banners);
+                        }
+                    });
+                center.getDeliveredNotificationsWithCompletionHandler(&delivered_block);
+            });
+        });
+    let delivered = match spawned {
+        Ok(_) => delivered_rx.await.unwrap_or_default(),
+        Err(error) => {
+            eprintln!("tempest: could not inspect delivered notifications: {error}");
+            Vec::new()
+        }
+    };
+
+    let mut seen = HashSet::new();
+    let mut combined = Vec::with_capacity(delivered.len() + pending.len());
+    for banner in delivered.into_iter().chain(pending) {
+        if seen.insert(banner.identifier.clone()) {
+            combined.push(banner);
+        }
+    }
+    combined
+}
+
+#[cfg(not(target_os = "macos"))]
+pub async fn delivered_notifications() -> Vec<tempest_core::attention::DeliveredBanner> {
+    Vec::new()
+}
+
 /// Show a notification banner. `identifier` names it: a newer one with
 /// the same identifier replaces it, [`withdraw_notification`] takes it
 /// back, and a click on it is reported with it.
@@ -273,13 +375,20 @@ fn sound_file(name: &str) -> Option<std::path::PathBuf> {
         .find(|file| file.is_file())
 }
 
-/// Play a system sound by name, such as "Glass".
+/// Play a system sound by name, such as "Glass". Both the file lookup and
+/// `afplay` run off the main thread.
 pub fn play_sound(name: &str) {
-    if let Some(file) = sound_file(name) {
-        let mut command = Command::new("/usr/bin/afplay");
-        command.arg(file);
-        run_detached(command);
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+        return;
     }
+    let name = name.to_owned();
+    std::thread::spawn(move || {
+        if let Some(file) = sound_file(&name) {
+            let mut command = Command::new("/usr/bin/afplay");
+            command.arg(file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let _ = command.status();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -297,6 +406,7 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert_eq!(route(), Route::Osascript);
         }
+        assert!(futures::executor::block_on(delivered_notifications()).is_empty());
     }
 
     #[test]

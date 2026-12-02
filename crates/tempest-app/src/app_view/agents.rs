@@ -13,7 +13,9 @@ use std::path::Path;
 use tempest_core::agents::{
     AGENT_ENV_SERVICE, AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust,
 };
-use tempest_core::attention::{Activity, Effect, Subject, describe_busy, elapsed, is_shell_name};
+use tempest_core::attention::{
+    Activity, DeliveredBanner, Effect, Subject, describe_busy, elapsed, is_shell_name,
+};
 use tempest_core::config::{AppConfig, NotificationsConfig, PathResolver, Paths, SessionsOnQuit};
 use tempest_core::files::editor_command;
 use tempest_core::pane::PaneTab;
@@ -171,7 +173,11 @@ impl AppView {
         for (id, session) in sessions {
             self.remember_session(&id, &session, cx);
         }
+        self.hosted_snapshot_ready = true;
         self.sync_attention(cx);
+        if let Some(pending) = self.pending_delivered_reconcile.take() {
+            self.reconcile_delivered_notifications(pending, cx);
+        }
         cx.notify();
     }
 
@@ -327,6 +333,11 @@ impl AppView {
     }
 
     fn perform(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.performed_effects.extend(effects.iter().cloned());
+        if !self.live {
+            return;
+        }
         for effect in effects {
             match effect {
                 Effect::Notify(notification) => native::post_notification(
@@ -366,6 +377,100 @@ impl AppView {
         .detach();
     }
 
+    /// Who is in an unhosted terminal, for OSC 9/99 notification policy.
+    fn unhosted_subject_of(&self, terminal_id: &str) -> Subject {
+        let located = self.trees.iter().find_map(|(path, tree)| {
+            tree.all_panes().into_iter().find_map(|pane| {
+                let tab =
+                    pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
+                Some((path.as_str(), tab))
+            })
+        });
+        let Some((worktree_path, tab)) = located else {
+            return Subject::default();
+        };
+        let worktree = self.worktrees.values().flatten().find(|ws| ws.path == worktree_path);
+        Subject {
+            worktree_path: worktree_path.to_owned(),
+            worktree_name: worktree.map(|worktree| worktree.name.clone()),
+            // Without herdr-core hooks cannot drive notifications, so never
+            // suppress OSC 9/99 as hook-covered.
+            kind: "shell".to_owned(),
+            label: Some(tab.label.clone()),
+        }
+    }
+
+    /// Forget terminals whose tabs closed, withdrawing their banners at once.
+    pub(super) fn forget_terminals(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        let config = self.notifications_config();
+        let mut effects = Vec::new();
+        for id in ids {
+            effects.extend(self.attention.forget(id, &config));
+        }
+        self.perform(effects, cx);
+        self.schedule_attention_tick(cx);
+    }
+
+    /// Reconcile banners already in the system notification centre (left over
+    /// from before a restart) against the terminals alive now.
+    pub(super) fn reconcile_delivered_notifications(
+        &mut self,
+        banners: Vec<DeliveredBanner>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.hosted_snapshot_ready {
+            self.pending_delivered_reconcile = Some(banners);
+            return;
+        }
+        let mut alive: std::collections::HashSet<String> =
+            if self.host.is_some() || !self.hosted.is_empty() {
+                self.hosted.keys().cloned().collect()
+            } else {
+                self.terminals.keys().cloned().collect()
+            };
+        // Terminals on SSH machines that herdr-core has not connected to yet
+        // are omitted from `host.hosted()` / `events.subscribe` by design, so
+        // keep their saved terminal IDs in `alive` rather than withdrawing
+        // banners prematurely.
+        let connected_machines: std::collections::HashSet<&str> = self
+            .machines
+            .iter()
+            .filter(|machine| machine.is_connected())
+            .map(|machine| machine.name.as_str())
+            .collect();
+        let mut keep_if_disconnected_host = |worktree: &str, terminal_id: &str| {
+            if let Some((machine, _)) = tempest_core::hosts::parse_host_path(worktree)
+                && !connected_machines.contains(machine)
+            {
+                alive.insert(terminal_id.to_owned());
+            }
+        };
+        for (worktree, tree) in &self.trees {
+            for pane in tree.all_panes() {
+                for tab in &pane.tabs {
+                    if let Some(id) = tab.terminal_id.as_deref() {
+                        keep_if_disconnected_host(worktree, id);
+                    }
+                }
+            }
+        }
+        if let Some(session) = &self.session {
+            for (worktree, state) in session.all_pane_states() {
+                for tab in state.tabs() {
+                    if let Some(id) = tab.terminal_id.as_deref() {
+                        keep_if_disconnected_host(worktree, id);
+                    }
+                }
+            }
+        }
+        let effects = self.attention.reconcile_delivered(banners, &alive);
+        self.perform(effects, cx);
+        self.schedule_attention_tick(cx);
+    }
+
     /// A program in a terminal asked for a notification.
     pub(super) fn terminal_notification(
         &mut self,
@@ -374,20 +479,10 @@ impl AppView {
         body: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let Some(hosted) = self.hosted.get(terminal_id) else {
-            // Not hosted: a plain local terminal.
-            let identifier =
-                self.attention.terminal_notification_identifier(terminal_id, self.now_ms());
-            native::post_notification(
-                &identifier,
-                if title.is_empty() { "Terminal notification" } else { title },
-                body.unwrap_or_default(),
-                cx,
-            );
-            return;
+        let (subject, hooks_active) = match self.hosted.get(terminal_id) {
+            Some(hosted) => (self.subject_of(terminal_id, hosted), hosted.state.is_some()),
+            None => (self.unhosted_subject_of(terminal_id), false),
         };
-        let subject = self.subject_of(terminal_id, hosted);
-        let hooks_active = hosted.state.is_some();
         let config = self.notifications_config();
         let effects = self.attention.terminal_notification(
             terminal_id,
@@ -419,6 +514,26 @@ impl AppView {
         cx.notify();
     }
 
+    /// Reveal a terminal tab by leaving overlays and Git/jj view and clearing
+    /// any conflicting pane maximization.
+    fn reveal_terminal_tab(
+        &mut self,
+        path: &str,
+        pane_id: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_code_review_open(false, window, cx);
+        self.worktree_manager = None;
+        self.vcs_mode.remove(path);
+        if self.maximized_panes.get(path).is_some_and(|maximized| maximized != pane_id) {
+            self.maximized_panes.remove(path);
+        }
+        self.select_worktree(path, window, cx);
+        self.select_tab(pane_id, tab_id, window, cx);
+    }
+
     /// Bring forward the tab `focus_request` names. Its worktree may not
     /// have been opened this run (a notification can be about any terminal
     /// herdr-core holds), and at launch, when the click on a banner is what
@@ -441,14 +556,19 @@ impl AppView {
         }
         match (found, worktree) {
             (Some((path, pane_id, tab_id)), _) => {
-                self.set_code_review_open(false, window, cx);
-                self.select_worktree(&path, window, cx);
-                self.select_tab(&pane_id, &tab_id, window, cx);
+                self.reveal_terminal_tab(&path, &pane_id, &tab_id, window, cx);
+                if window.is_window_active() {
+                    let config = self.notifications_config();
+                    let effects = self.attention.mark_seen(&terminal_id, self.now_ms(), &config);
+                    self.perform(effects, cx);
+                }
             }
             // The worktree is there, but no tab shows this terminal.
             (None, Some(path)) if self.trees.contains_key(&path) => {
                 self.set_code_review_open(false, window, cx);
-                self.select_worktree(&path, window, cx)
+                self.worktree_manager = None;
+                self.vcs_mode.remove(&path);
+                self.select_worktree(&path, window, cx);
             }
             (None, _) => {}
         }
@@ -470,6 +590,10 @@ impl AppView {
         };
         let identifier =
             self.attention.terminal_notification_identifier(&terminal_id, self.now_ms());
+        if let Some(evicted) = self.attention.record_osc_delivered(&terminal_id, identifier.clone())
+        {
+            self.perform(vec![evicted], cx);
+        }
         native::post_notification(&identifier, "Tempest", "A test notification: click it", cx);
     }
 
@@ -486,9 +610,7 @@ impl AppView {
         else {
             return;
         };
-        self.set_code_review_open(false, window, cx);
-        self.select_worktree(&path, window, cx);
-        self.select_tab(&pane_id, &tab_id, window, cx);
+        self.reveal_terminal_tab(&path, &pane_id, &tab_id, window, cx);
     }
 
     /// The sidebar's list of agents doing or wanting something, most
@@ -788,7 +910,7 @@ impl AppView {
             pane
         });
         self.trees.insert(worktree.clone(), tree);
-        self.drop_closed_terminals();
+        self.drop_closed_terminals(cx);
         self.save_tree(&worktree, cx);
         if wants_focus {
             self.focus_request = Some(terminal_id.to_owned());
@@ -1309,6 +1431,326 @@ mod tests {
             assert_eq!(panes[0].tabs.len(), 1);
             assert_eq!(panes[0].tabs[0].kind, PaneTabKind::Antigravity);
             assert_eq!(panes[0].tabs[0].terminal_id.as_deref(), Some("agent-antigravity-6"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn osc_banners_are_withdrawn_when_their_tab_is_seen_or_closed(cx: &mut TestAppContext) {
+        use tempest_core::attention::Effect;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let open = scratch.worktree.clone();
+
+        // Add two background shell tabs beside the initial selected shell tab.
+        let mut bg_seen = PaneTab::new(PaneTabKind::Shell, "Build");
+        bg_seen.terminal_id = Some("shell-seen".into());
+        let bg_seen_id = bg_seen.id.clone();
+
+        let mut bg_closed = PaneTab::new(PaneTabKind::Shell, "Tests");
+        bg_closed.terminal_id = Some("shell-closed".into());
+        let bg_closed_id = bg_closed.id.clone();
+
+        let pane_id = view.update_in(cx, |app, window, cx| {
+            window.activate_window();
+            let tree = app.trees.get(&open).unwrap().clone();
+            let pane_id = tree.all_panes()[0].id.clone();
+            let tree = tree.updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                pane.tabs.push(bg_seen.clone());
+                pane.tabs.push(bg_closed.clone());
+                pane
+            });
+            app.set_tree(tree, window, cx);
+            pane_id
+        });
+        cx.run_until_parked();
+
+        // Post OSC 9/99 notifications on both background tabs.
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.terminal_notification("shell-seen", "Build done", Some("ok"), cx);
+            app.terminal_notification("shell-closed", "Tests done", Some("ok"), cx);
+        });
+        let (seen_banner, closed_banner) = view.read_with(cx, |app, _| {
+            let posted: Vec<String> = app
+                .performed_effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n.identifier.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(posted.len(), 2);
+            (posted[0].clone(), posted[1].clone())
+        });
+
+        // Switching to `bg_seen` withdraws only its OSC banner.
+        view.update_in(cx, |app, window, cx| {
+            app.performed_effects.clear();
+            app.select_tab(&pane_id, &bg_seen_id, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.performed_effects.contains(&Effect::Withdraw(seen_banner.clone())),
+                "expected {seen_banner} to be withdrawn, got {:?}",
+                app.performed_effects
+            );
+            assert!(
+                !app.performed_effects.contains(&Effect::Withdraw(closed_banner.clone())),
+                "unseen tab's banner must remain"
+            );
+        });
+
+        // Closing `bg_closed` withdraws its OSC banner immediately.
+        view.update_in(cx, |app, window, cx| {
+            app.performed_effects.clear();
+            app.close_tab_now(&pane_id, &bg_closed_id, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.performed_effects.contains(&Effect::Withdraw(closed_banner.clone())),
+                "expected {closed_banner} to be withdrawn on close, got {:?}",
+                app.performed_effects
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn leftover_banners_from_before_restart_are_reconciled_and_withdrawn_on_focus(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::attention::{BODY_TURN_FINISHED, DeliveredBanner, Effect};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let sibling = scratch.repo.parent().unwrap().join("restart-ws");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling = sibling.to_string_lossy().into_owned();
+
+        // A waiting agent and a background shell still running in herdr-core
+        // across a restart.
+        let mut waiting_agent =
+            launched_terminal("t10", "agent-claude-10", &sibling, "claude", "Claude", false, 100);
+        waiting_agent.status =
+            Some(tempest_hc::Status { state: "idle".into(), ..Default::default() });
+        waiting_agent.turn = 2;
+        let bg_shell = launched_terminal("t11", "shell-11", &sibling, "shell", "Shell", false, 200);
+
+        view.update_in(cx, |app, window, cx| {
+            window.activate_window();
+            app.apply_hosted_snapshot(vec![waiting_agent.clone(), bg_shell.clone()], cx);
+            app.running.insert("agent-claude-10".to_owned(), waiting_agent);
+            app.running.insert("shell-11".to_owned(), bg_shell);
+            app.performed_effects.clear();
+            app.reconcile_delivered_notifications(
+                vec![
+                    DeliveredBanner::new("tempest-sessions-kept", None),
+                    DeliveredBanner::new(
+                        "tempest-attention-gone-99",
+                        Some(BODY_TURN_FINISHED.into()),
+                    ),
+                    DeliveredBanner::new("tempest-osc-gone-98-100-1", None),
+                    DeliveredBanner::new(
+                        "tempest-attention-agent-claude-10",
+                        Some(BODY_TURN_FINISHED.into()),
+                    ),
+                    DeliveredBanner::new("tempest-osc-shell-11-200-1", None),
+                ],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        // Dead banners are withdrawn immediately; live background ones wait.
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.performed_effects,
+                vec![
+                    Effect::Withdraw("tempest-attention-gone-99".into()),
+                    Effect::Withdraw("tempest-osc-gone-98-100-1".into()),
+                ]
+            );
+        });
+
+        // Focusing the waiting agent withdraws its adopted pre-restart banner.
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.focus_terminal("agent-claude-10".into(), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.performed_effects
+                    .contains(&Effect::Withdraw("tempest-attention-agent-claude-10".into())),
+                "expected adopted agent banner to be withdrawn, got {:?}",
+                app.performed_effects
+            );
+            assert!(
+                !app.performed_effects
+                    .contains(&Effect::Withdraw("tempest-osc-shell-11-200-1".into())),
+                "shell banner must stay until its tab is seen"
+            );
+        });
+
+        // Focusing the background shell withdraws its adopted pre-restart OSC banner.
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.focus_terminal("shell-11".into(), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.performed_effects
+                    .contains(&Effect::Withdraw("tempest-osc-shell-11-200-1".into())),
+                "expected adopted OSC banner to be withdrawn, got {:?}",
+                app.performed_effects
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn startup_reconciliation_waits_for_subscription_after_failed_initial_list(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::attention::{BODY_TURN_FINISHED, DeliveredBanner, Effect};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let sibling = scratch.repo.parent().unwrap().join("deferred-ws");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling = sibling.to_string_lossy().into_owned();
+
+        // Simulate a failed initial `host.hosted()` listing: Notification Center
+        // returns BEFORE `watch_session_host` delivers the real snapshot.
+        view.update_in(cx, |app, window, cx| {
+            window.activate_window();
+            app.hosted_snapshot_ready = false;
+            app.performed_effects.clear();
+            app.reconcile_delivered_notifications(
+                vec![
+                    DeliveredBanner::new(
+                        "tempest-attention-agent-live",
+                        Some(BODY_TURN_FINISHED.into()),
+                    ),
+                    DeliveredBanner::new(
+                        "tempest-attention-agent-dead",
+                        Some(BODY_TURN_FINISHED.into()),
+                    ),
+                ],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.performed_effects.is_empty(),
+                "must not withdraw banners before an authoritative snapshot arrives: {:?}",
+                app.performed_effects
+            );
+            assert!(app.pending_delivered_reconcile.is_some());
+        });
+
+        // Now the subscription snapshot arrives with `agent-live` still waiting.
+        let mut live_agent =
+            launched_terminal("t20", "agent-live", &sibling, "claude", "Claude", false, 100);
+        live_agent.status = Some(tempest_hc::Status { state: "idle".into(), ..Default::default() });
+        live_agent.turn = 3;
+        view.update(cx, |app, cx| {
+            app.running.insert("agent-live".to_owned(), live_agent.clone());
+            app.apply_hosted_snapshot(vec![live_agent], cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.pending_delivered_reconcile.is_none());
+            assert!(
+                app.performed_effects
+                    .contains(&Effect::Withdraw("tempest-attention-agent-dead".into()))
+            );
+            assert!(
+                !app.performed_effects
+                    .contains(&Effect::Withdraw("tempest-attention-agent-live".into()))
+            );
+        });
+
+        // Focusing `agent-live` withdraws its adopted banner.
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.focus_terminal("agent-live".into(), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.performed_effects
+                    .contains(&Effect::Withdraw("tempest-attention-agent-live".into()))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_banner_leaves_git_view_and_clears_other_pane_maximization(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::attention::Effect;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let open = scratch.worktree.clone();
+
+        // Build a two-pane split: left pane (maximized) and right pane (target shell).
+        let left_tab = PaneTab::new(PaneTabKind::Shell, "Left");
+        let left_pane = Pane::new(Some(left_tab));
+        let left_pane_id = left_pane.id.clone();
+
+        let mut right_tab = PaneTab::new(PaneTabKind::Shell, "Right");
+        right_tab.terminal_id = Some("shell-right".into());
+        let right_pane = Pane::new(Some(right_tab));
+
+        let split = PaneNode::Split {
+            id: "split-1".into(),
+            children: vec![PaneNode::Leaf(left_pane), PaneNode::Leaf(right_pane)],
+            ratios: vec![0.5, 0.5],
+        };
+
+        view.update_in(cx, |app, window, cx| {
+            window.activate_window();
+            app.set_tree(split, window, cx);
+            app.maximized_panes.insert(open.clone(), left_pane_id.clone());
+            app.vcs_mode.insert(open.clone());
+        });
+        cx.run_until_parked();
+
+        // Post an OSC banner on the hidden right pane while in Git view and maximized on left.
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.terminal_notification("shell-right", "Right build done", None, cx);
+        });
+        let banner_id = view.read_with(cx, |app, _| {
+            app.performed_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n.identifier.clone()),
+                    _ => None,
+                })
+                .expect("posted banner")
+        });
+
+        // Clicking the banner reveals the right pane: leaves Git view, clears
+        // maximization of the other pane, and withdraws the banner.
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.focus_terminal("shell-right".into(), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(!app.vcs_mode.contains(&open), "must leave Git view to reveal target tab");
+            assert!(
+                !app.maximized_panes.contains_key(&open),
+                "must clear conflicting maximization of another pane"
+            );
+            assert!(
+                app.performed_effects.contains(&Effect::Withdraw(banner_id.clone())),
+                "expected {banner_id} to be withdrawn once revealed, got {:?}",
+                app.performed_effects
+            );
         });
     }
 }

@@ -514,7 +514,7 @@ impl EditorView {
 
     // --- Keys ---
 
-    /// The keys of the lists and popups here, and those that open them.
+    /// The keys of the lists and popups here.
     /// Returns whether the key was taken.
     pub(super) fn language_key(
         &mut self,
@@ -522,9 +522,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let keystroke = &event.keystroke;
-        let modifiers = keystroke.modifiers;
-        let key = keystroke.key.as_str();
+        let key = event.keystroke.key.as_str();
         if self.picker.is_some() {
             match key {
                 "escape" => self.close_picker(window, cx),
@@ -543,23 +541,11 @@ impl EditorView {
             }
             return true;
         }
-        let plain = !modifiers.platform && !modifiers.alt && !modifiers.control;
-        match key {
-            "f2" if plain && !modifiers.shift => self.start_rename(window, cx),
-            "f12" if plain && modifiers.shift => self.find_references(window, cx),
-            "o" if modifiers.platform && modifiers.shift && !modifiers.alt => {
-                self.show_symbols(window, cx)
-            }
-            "space" if modifiers.control && modifiers.shift => self.ask_signature(None, true, cx),
-            _ => {
-                if self.signature.is_some() && key == "escape" {
-                    // Vim, if it is on, has its own use for the key too.
-                    self.hide_signature(cx);
-                }
-                return false;
-            }
+        if self.signature.is_some() && key == "escape" {
+            // Vim, if it is on, has its own use for the key too.
+            self.hide_signature(cx);
         }
-        true
+        false
     }
 
     // --- The list: references and symbols ---
@@ -900,6 +886,21 @@ impl EditorView {
         self.signature_triggers.as_deref().unwrap_or_default()
     }
 
+    /// The characters after which the server formats as the user types.
+    pub(super) fn on_type_triggers(&mut self) -> &[char] {
+        if self.on_type_triggers.is_none() {
+            let capabilities = self.sync.as_ref().and_then(|sync| sync.capabilities());
+            self.on_type_triggers = capabilities
+                .map(|capabilities| features::on_type_formatting_triggers(&capabilities));
+        }
+        self.on_type_triggers.as_deref().unwrap_or_default()
+    }
+
+    /// Show signature help at the cursor on explicit user request.
+    pub fn trigger_signature_help(&mut self, cx: &mut Context<Self>) {
+        self.ask_signature(None, true, cx);
+    }
+
     /// The text changed: ask for the signature if what was typed opens a
     /// call or moves to its next argument, or if one is being shown.
     pub(super) fn signature_after_change(&mut self, cx: &mut Context<Self>) {
@@ -1164,6 +1165,13 @@ impl EditorView {
         }
     }
 
+    /// Select a byte range of the text.
+    pub(crate) fn set_selected_range_for_test(&self, range: std::ops::Range<usize>, cx: &mut App) {
+        if let Content::Ready(state) = &self.content {
+            state.update(cx, |state, cx| state.set_selected_range(range, cx));
+        }
+    }
+
     /// The line the cursor is on, from 0.
     pub(crate) fn cursor_line(&self, cx: &App) -> Option<u32> {
         match &self.content {
@@ -1189,7 +1197,7 @@ impl EditorView {
         self.picker_matches(cx).iter().map(|index| picker.rows[*index].label.clone()).collect()
     }
 
-    pub(super) fn shown_signature(&self) -> Option<(String, Option<String>)> {
+    pub(crate) fn shown_signature(&self) -> Option<(String, Option<String>)> {
         self.signature.as_ref().map(|signature| {
             let parameter =
                 signature.parameter.clone().map(|range| signature.label[range].to_owned());

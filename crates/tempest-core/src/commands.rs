@@ -14,6 +14,7 @@ pub enum CommandCategory {
     Palette,
     Tabs,
     Panes,
+    Editor,
     View,
     Worktree,
     Repo,
@@ -25,10 +26,11 @@ pub enum CommandCategory {
 
 impl CommandCategory {
     /// Every category, in the order the keymap reference lists them.
-    pub const ALL: [CommandCategory; 10] = [
+    pub const ALL: [CommandCategory; 11] = [
         CommandCategory::Palette,
         CommandCategory::Tabs,
         CommandCategory::Panes,
+        CommandCategory::Editor,
         CommandCategory::View,
         CommandCategory::Worktree,
         CommandCategory::Repo,
@@ -44,6 +46,7 @@ impl CommandCategory {
             CommandCategory::Palette => "Palette",
             CommandCategory::Tabs => "Tabs",
             CommandCategory::Panes => "Panes",
+            CommandCategory::Editor => "Editor",
             CommandCategory::View => "View",
             CommandCategory::Worktree => "Worktree",
             CommandCategory::Repo => "Repository",
@@ -107,6 +110,14 @@ pub const COMMANDS: &[Command] = &[
     command("focus-right", "Focus Pane Right", Panes, Some("cmd+alt+right"), false),
     command("toggle-maximize", "Toggle Maximize Pane", Panes, Some("cmd+shift+enter"), false),
     command("reset-ratios", "Reset Pane Sizes", Panes, Some("cmd+shift+="), false),
+    // Editor language and formatting commands; active only when a built-in
+    // editor has the keyboard. tempest2 left these to Monaco.
+    command("editor.find-references", "Find References", Editor, Some("shift+f12"), false),
+    command("editor.rename", "Rename Symbol", Editor, Some("f2"), false),
+    command("editor.go-to-symbol", "Go to Symbol", Editor, Some("cmd+shift+o"), false),
+    command("editor.signature-help", "Signature Help", Editor, Some("ctrl+shift+space"), false),
+    command("editor.format-document", "Format Document", Editor, Some("alt+shift+f"), false),
+    command("editor.format-selection", "Format Selection", Editor, Some("cmd+alt+shift+f"), false),
     // This id and open-workspace-claude-settings predate the rename from
     // "Workspace" to "Worktree"; kept so custom keybindings survive.
     command("sidebar.workspaces", "Show Worktrees", View, Some("cmd+1"), false),
@@ -160,6 +171,12 @@ pub fn get_command(id: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|command| command.id == id)
 }
 
+/// Whether a command acts on the built-in editor and should only take its
+/// keybinding while an editor has focus.
+pub fn is_editor_command(id: &str) -> bool {
+    get_command(id).is_some_and(|command| command.category == CommandCategory::Editor)
+}
+
 /// User overrides: command id → keystroke, or `None` to unbind the default.
 pub type KeybindingOverrides = BTreeMap<String, Option<String>>;
 
@@ -188,12 +205,24 @@ pub enum KeyOutcome {
     Aborted,
 }
 
+/// One resolved entry in a [`Keymap`], remembering whether it came from an
+/// explicit user override so explicit overrides always beat defaults across
+/// global and editor scopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Binding {
+    id: &'static str,
+    overridden: bool,
+}
+
 /// Keystroke lookup tables. When a chord is both a binding of its own and
-/// the start of a sequence, the sequence wins.
+/// the start of a sequence, the sequence wins. Editor commands are kept apart
+/// so their keys pass through untouched to terminals and other panes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keymap {
-    exact: HashMap<String, &'static str>,
-    prefix: HashMap<String, HashMap<String, &'static str>>,
+    exact: HashMap<String, Binding>,
+    prefix: HashMap<String, HashMap<String, Binding>>,
+    editor_exact: HashMap<String, Binding>,
+    editor_prefix: HashMap<String, HashMap<String, Binding>>,
     pending: Option<String>,
 }
 
@@ -201,26 +230,47 @@ impl Keymap {
     pub fn new(overrides: Option<&KeybindingOverrides>) -> Self {
         let mut keymap = Keymap::default();
         for command in COMMANDS {
+            let overridden = overrides.is_some_and(|overrides| overrides.contains_key(command.id));
             let Some(stroke) = effective_keystroke_for(command.id, overrides) else {
                 continue;
+            };
+            let binding = Binding { id: command.id, overridden };
+            let (exact, prefix) = if command.category == CommandCategory::Editor {
+                (&mut keymap.editor_exact, &mut keymap.editor_prefix)
+            } else {
+                (&mut keymap.exact, &mut keymap.prefix)
             };
             // Later commands win a shared keystroke. Sequences longer than
             // two chords are not supported.
             match parse_keystroke(stroke).as_slice() {
                 [only] => {
-                    keymap.exact.insert(only.clone(), command.id);
+                    exact.insert(only.clone(), binding);
                 }
                 [first, second] => {
-                    keymap
-                        .prefix
-                        .entry(first.clone())
-                        .or_default()
-                        .insert(second.clone(), command.id);
+                    prefix.entry(first.clone()).or_default().insert(second.clone(), binding);
                 }
                 _ => {}
             }
         }
         keymap
+    }
+
+    /// Pick between an editor binding and a global binding when inside an
+    /// editor: an explicit user override always beats a default; on a tie,
+    /// the editor binding wins.
+    fn pick(editor: Option<Binding>, global: Option<Binding>) -> Option<&'static str> {
+        match (editor, global) {
+            (Some(ed), Some(gl)) => {
+                if gl.overridden && !ed.overridden {
+                    Some(gl.id)
+                } else {
+                    Some(ed.id)
+                }
+            }
+            (Some(ed), None) => Some(ed.id),
+            (None, Some(gl)) => Some(gl.id),
+            (None, None) => None,
+        }
     }
 
     /// The first chord waiting for its second, if any.
@@ -233,19 +283,52 @@ impl Keymap {
         self.pending = None;
     }
 
-    /// Feed one normalized chord.
+    /// Feed one normalized chord with every command eligible (including
+    /// editor commands).
     pub fn press(&mut self, chord: &str) -> KeyOutcome {
+        self.press_in(chord, true)
+    }
+
+    /// Feed one normalized chord. Editor commands match only when `in_editor`
+    /// is true; otherwise their keys (and prefixes) pass through unbound.
+    pub fn press_in(&mut self, chord: &str, in_editor: bool) -> KeyOutcome {
         if let Some(first) = self.pending.take() {
-            return match self.prefix.get(&first).and_then(|seconds| seconds.get(chord)) {
-                Some(id) => KeyOutcome::Run(id),
-                None => KeyOutcome::Aborted,
-            };
+            let global_seconds = self.prefix.get(&first);
+            let editor_seconds = in_editor.then(|| self.editor_prefix.get(&first)).flatten();
+            if global_seconds.is_none() && editor_seconds.is_none() {
+                // Focus left the editor while an editor-only prefix was
+                // pending; drop it and handle this chord normally.
+            } else {
+                let chosen = Self::pick(
+                    editor_seconds.and_then(|s| s.get(chord)).copied(),
+                    global_seconds.and_then(|s| s.get(chord)).copied(),
+                );
+                return match chosen {
+                    Some(id) => KeyOutcome::Run(id),
+                    None => KeyOutcome::Aborted,
+                };
+            }
         }
-        if self.prefix.contains_key(chord) {
+        // An explicit global override on a single chord takes precedence over
+        // an editor-only default prefix on that same chord.
+        let global_prefix = self.prefix.contains_key(chord);
+        let editor_prefix = in_editor
+            && self.editor_prefix.get(chord).is_some_and(|seconds| {
+                let any_overridden = seconds.values().any(|b| b.overridden);
+                let blocked_by_global_override =
+                    self.exact.get(chord).is_some_and(|b| b.overridden && !any_overridden);
+                !blocked_by_global_override
+            });
+        if global_prefix || editor_prefix {
             self.pending = Some(chord.to_owned());
             return KeyOutcome::Pending;
         }
-        match self.exact.get(chord) {
+        let chosen = if in_editor {
+            Self::pick(self.editor_exact.get(chord).copied(), self.exact.get(chord).copied())
+        } else {
+            self.exact.get(chord).map(|b| b.id)
+        };
+        match chosen {
             Some(id) => KeyOutcome::Run(id),
             None => KeyOutcome::Unbound,
         }
@@ -340,5 +423,49 @@ mod tests {
         assert_eq!(keymap.press("cmd+k"), KeyOutcome::Pending);
         keymap.clear_pending();
         assert_eq!(keymap.press("cmd+s"), KeyOutcome::Unbound);
+    }
+
+    #[test]
+    fn editor_commands_only_match_in_the_editor_and_can_be_rebound() {
+        let mut keymap = Keymap::new(None);
+        for (stroke, id) in [
+            ("shift+f12", "editor.find-references"),
+            ("f2", "editor.rename"),
+            ("cmd+shift+o", "editor.go-to-symbol"),
+            ("ctrl+shift+space", "editor.signature-help"),
+            ("alt+shift+f", "editor.format-document"),
+            ("cmd+alt+shift+f", "editor.format-selection"),
+        ] {
+            assert!(is_editor_command(id));
+            assert_eq!(keymap.press_in(stroke, false), KeyOutcome::Unbound, "{stroke} outside");
+            assert_eq!(keymap.press_in(stroke, true), KeyOutcome::Run(id), "{stroke} inside");
+        }
+        assert!(!is_editor_command("split-pane"));
+
+        // An editor-scoped two-chord override must not swallow its prefix outside an editor.
+        let chorded = overrides(&[("editor.format-selection", Some("cmd+k cmd+l"))]);
+        let mut chord_map = Keymap::new(Some(&chorded));
+        assert_eq!(chord_map.press_in("cmd+k", false), KeyOutcome::Unbound);
+        assert_eq!(chord_map.press_in("cmd+k", true), KeyOutcome::Pending);
+        assert_eq!(chord_map.press_in("cmd+l", true), KeyOutcome::Run("editor.format-selection"));
+        // Leaving the editor drops an editor-only pending prefix so global keys still work.
+        assert_eq!(chord_map.press_in("cmd+k", true), KeyOutcome::Pending);
+        assert_eq!(chord_map.press_in("cmd+d", false), KeyOutcome::Run("split-pane"));
+
+        // Rebinding and unbinding work through the same overrides table.
+        let custom =
+            overrides(&[("editor.rename", Some("cmd+alt+r")), ("editor.find-references", None)]);
+        let mut keymap = Keymap::new(Some(&custom));
+        assert_eq!(keymap.press_in("f2", true), KeyOutcome::Unbound);
+        assert_eq!(keymap.press_in("cmd+alt+r", false), KeyOutcome::Unbound);
+        assert_eq!(keymap.press_in("cmd+alt+r", true), KeyOutcome::Run("editor.rename"));
+        assert_eq!(keymap.press_in("shift+f12", true), KeyOutcome::Unbound);
+
+        // An explicit global override on a key that an editor command claims
+        // by default wins even while focused inside an editor.
+        let global_on_f2 = overrides(&[("split-pane", Some("f2"))]);
+        let mut keymap = Keymap::new(Some(&global_on_f2));
+        assert_eq!(keymap.press_in("f2", false), KeyOutcome::Run("split-pane"));
+        assert_eq!(keymap.press_in("f2", true), KeyOutcome::Run("split-pane"));
     }
 }

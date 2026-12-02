@@ -69,6 +69,7 @@ fn menus() -> Vec<Menu> {
     let rest = [
         group("Tabs", &[CommandCategory::Tabs]),
         group("Panes", &[CommandCategory::Panes]),
+        group("Editor", &[CommandCategory::Editor]),
         group("View", &[CommandCategory::View]),
         group(
             "Repository",

@@ -135,7 +135,10 @@ fn a_server_starts_on_first_open_and_follows_the_documents() {
 
     // Formatting: the server is sent the text, and its edits are applied to it.
     let process = registry.ready_process(WS, "fake").unwrap();
-    assert!(tempest_lsp::edits::advertises_formatting(&process.capabilities().unwrap(), false));
+    let capabilities = process.capabilities().unwrap();
+    assert!(tempest_lsp::edits::advertises_formatting(&capabilities, false));
+    assert!(tempest_lsp::edits::advertises_formatting(&capabilities, true));
+    assert_eq!(tempest_lsp::features::on_type_formatting_triggers(&capabilities), [';', '\n']);
     let text = "let héllo = 1;\nsecond\n";
     registry.did_change(WS, "file:///ws/app/a.fake", "fake", 3, text);
     let params = json!({ "textDocument": { "uri": "file:///ws/app/a.fake" }, "options": { "tabSize": 4, "insertSpaces": true } });
@@ -147,7 +150,44 @@ fn a_server_starts_on_first_open_and_follows_the_documents() {
         tempest_lsp::edits::apply_text_edits(text, &edits).unwrap(),
         "LET HÉLLO = 1;\nsecond\n"
     );
-    registry.did_change(WS, "file:///ws/app/a.fake", "fake", 4, "second");
+    // Range formatting touches only the requested span.
+    let range_params = json!({
+        "textDocument": { "uri": "file:///ws/app/a.fake" },
+        "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 6 } },
+        "options": { "tabSize": 4, "insertSpaces": true },
+    });
+    let range_edits = registry
+        .request(WS, "fake", "textDocument/rangeFormatting", range_params, Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tempest_lsp::edits::apply_text_edits(text, &range_edits).unwrap(),
+        "let héllo = 1;\nSECOND\n"
+    );
+    // On-type formatting formats on the advertised trigger character.
+    let typed = "let x=1;\n";
+    registry.did_change(WS, "file:///ws/app/a.fake", "fake", 4, typed);
+    let on_type_params = json!({
+        "textDocument": { "uri": "file:///ws/app/a.fake" },
+        "position": { "line": 0, "character": 8 },
+        "ch": ";",
+        "options": { "tabSize": 4, "insertSpaces": true },
+    });
+    let on_type_edits = registry
+        .request(
+            WS,
+            "fake",
+            "textDocument/onTypeFormatting",
+            on_type_params,
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tempest_lsp::edits::apply_text_edits(typed, &on_type_edits).unwrap(),
+        "let x = 1;\n"
+    );
+    registry.did_change(WS, "file:///ws/app/a.fake", "fake", 5, "second");
 
     // Another workspace gets a server of its own.
     registry.did_open("/ws/other", "file:///ws/other/c.fake", "fake", 1, "c");

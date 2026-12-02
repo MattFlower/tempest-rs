@@ -31,6 +31,29 @@ pub fn signature_triggers(capabilities: &Value) -> Vec<char> {
         .collect()
 }
 
+/// The characters after which a server formats as the user types, from
+/// `documentOnTypeFormattingProvider` in its capabilities.
+pub fn on_type_formatting_triggers(capabilities: &Value) -> Vec<char> {
+    let options = &capabilities["documentOnTypeFormattingProvider"];
+    let mut triggers = Vec::new();
+    if let Some(first) =
+        options["firstTriggerCharacter"].as_str().and_then(|text| text.chars().next())
+    {
+        triggers.push(first);
+    }
+    for more in options["moreTriggerCharacter"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str()?.chars().next())
+    {
+        if !triggers.contains(&more) {
+            triggers.push(more);
+        }
+    }
+    triggers
+}
+
 /// A line and a column, as the protocol counts them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position {
@@ -351,6 +374,16 @@ mod tests {
         assert!(!advertises(&capabilities, "inlayHintProvider"));
         assert_eq!(signature_triggers(&capabilities), ['(', ',', ')']);
         assert!(signature_triggers(&json!({ "signatureHelpProvider": true })).is_empty());
+        assert_eq!(
+            on_type_formatting_triggers(&json!({
+                "documentOnTypeFormattingProvider": {
+                    "firstTriggerCharacter": ";",
+                    "moreTriggerCharacter": ["\n", "}", ";"],
+                }
+            })),
+            [';', '\n', '}']
+        );
+        assert!(on_type_formatting_triggers(&json!({})).is_empty());
     }
 
     #[test]

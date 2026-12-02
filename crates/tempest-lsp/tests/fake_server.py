@@ -88,6 +88,10 @@ while True:
         send({"jsonrpc": "2.0", "id": ident, "result": {
             "capabilities": {
                 "hoverProvider": True, "documentFormattingProvider": True,
+                "documentRangeFormattingProvider": True,
+                "documentOnTypeFormattingProvider": {
+                    "firstTriggerCharacter": ";",
+                    "moreTriggerCharacter": ["\n"]},
                 "referencesProvider": True, "documentSymbolProvider": True,
                 "renameProvider": {"prepareProvider": True},
                 "signatureHelpProvider": {"triggerCharacters": ["(", ","]}},
@@ -125,6 +129,44 @@ while True:
         send({"jsonrpc": "2.0", "id": ident, "result": [{
             "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": len(first)}},
             "newText": first.upper()}]})
+    elif method == "textDocument/rangeFormatting":
+        # "Formats" only the requested range by upper-casing it (UTF-16 offsets).
+        text = documents.get(params["textDocument"]["uri"], "")
+        r = params["range"]
+        def pos_to_idx(pos):
+            lines = text.split("\n")
+            line = min(pos["line"], len(lines) - 1)
+            offset = sum(len(l) + 1 for l in lines[:line])
+            units = 0
+            for idx, ch in enumerate(lines[line]):
+                if units >= pos["character"]:
+                    return offset + idx
+                units += 2 if ord(ch) > 0xFFFF else 1
+            return offset + len(lines[line])
+        start, end = pos_to_idx(r["start"]), pos_to_idx(r["end"])
+        piece = text[start:end]
+        formatted = piece.upper()
+        edits = [] if formatted == piece else [{"range": r, "newText": formatted}]
+        send({"jsonrpc": "2.0", "id": ident, "result": edits})
+    elif method == "textDocument/onTypeFormatting":
+        # On `;`, spaces around `=` on that line; on `\n`, indents the line with `tabSize` spaces.
+        text = documents.get(params["textDocument"]["uri"], "")
+        at = params["position"]
+        ch = params["ch"]
+        lines = text.split("\n")
+        line_no = at["line"]
+        edits = []
+        if ch == ";" and line_no < len(lines):
+            line = lines[line_no]
+            formatted = re.sub(r"\s*=\s*", " = ", line)
+            if formatted != line:
+                utf16_len = sum(2 if ord(c) > 0xFFFF else 1 for c in line)
+                edits = [{"range": span(line_no, 0, utf16_len), "newText": formatted}]
+        elif ch == "\n" and line_no < len(lines):
+            opts = params.get("options", {})
+            indent = " " * opts.get("tabSize", 4) if opts.get("insertSpaces", True) else "\t"
+            edits = [{"range": span(line_no, 0, 0), "newText": indent}]
+        send({"jsonrpc": "2.0", "id": ident, "result": edits})
     elif method in ("textDocument/references", "textDocument/prepareRename", "textDocument/rename"):
         uri, at = params["textDocument"]["uri"], params["position"]
         word = word_at(documents.get(uri, ""), at["line"], at["character"])

@@ -294,7 +294,8 @@ impl AppView {
     pub(super) fn sync_attention(&mut self, cx: &mut Context<Self>) {
         let config = self.notifications_config();
         let now = self.now_ms();
-        let alive = self.hosted.keys().cloned().collect();
+        let mut alive: std::collections::HashSet<String> = self.hosted.keys().cloned().collect();
+        alive.extend(self.run_terminal_ids().map(str::to_owned));
         let mut effects = self.attention.retain(&alive, &config);
         let observed: Vec<(String, Subject, Option<Activity>)> = self
             .hosted
@@ -379,6 +380,9 @@ impl AppView {
 
     /// Who is in an unhosted terminal, for OSC 9/99 notification policy.
     fn unhosted_subject_of(&self, terminal_id: &str) -> Subject {
+        if let Some(subject) = self.run_terminal_subject(terminal_id) {
+            return subject;
+        }
         let located = self.trees.iter().find_map(|(path, tree)| {
             tree.all_panes().into_iter().find_map(|pane| {
                 let tab =
@@ -398,6 +402,13 @@ impl AppView {
             kind: "shell".to_owned(),
             label: Some(tab.label.clone()),
         }
+    }
+
+    /// Mark a single terminal as seen, withdrawing its agent and OSC 9/99 banners.
+    pub(super) fn mark_terminal_seen(&mut self, terminal_id: &str, cx: &mut Context<Self>) {
+        let config = self.notifications_config();
+        let effects = self.attention.mark_seen(terminal_id, self.now_ms(), &config);
+        self.perform(effects, cx);
     }
 
     /// Forget terminals whose tabs closed, withdrawing their banners at once.
@@ -431,6 +442,7 @@ impl AppView {
             } else {
                 self.terminals.keys().cloned().collect()
             };
+        alive.extend(self.run_terminal_ids().map(str::to_owned));
         // Terminals on SSH machines that herdr-core has not connected to yet
         // are omitted from `host.hosted()` / `events.subscribe` by design, so
         // keep their saved terminal IDs in `alive` rather than withdrawing
@@ -546,6 +558,13 @@ impl AppView {
             self.focus_request = Some(terminal_id);
             return;
         }
+        if let Some((path, run_tab_id)) = self.locate_run_terminal(&terminal_id) {
+            self.reveal_run_tab(&path, &run_tab_id, window, cx);
+            if window.is_window_active() {
+                self.mark_terminal_seen(&terminal_id, cx);
+            }
+            return;
+        }
         let mut found = self.locate_terminal(&terminal_id);
         let worktree = self.hosted.get(&terminal_id).map(|hosted| hosted.worktree.clone());
         if found.is_none()
@@ -558,9 +577,7 @@ impl AppView {
             (Some((path, pane_id, tab_id)), _) => {
                 self.reveal_terminal_tab(&path, &pane_id, &tab_id, window, cx);
                 if window.is_window_active() {
-                    let config = self.notifications_config();
-                    let effects = self.attention.mark_seen(&terminal_id, self.now_ms(), &config);
-                    self.perform(effects, cx);
+                    self.mark_terminal_seen(&terminal_id, cx);
                 }
             }
             // The worktree is there, but no tab shows this terminal.
@@ -989,8 +1006,18 @@ impl AppView {
     ) -> Option<(AgentCommand, &'static str)> {
         let kind = match tab.kind {
             PaneTabKind::Shell => {
-                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-                let command = vec![shell, "-l".into()];
+                #[cfg(test)]
+                let command = if self.live {
+                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+                    vec![shell, "-l".into()]
+                } else {
+                    vec!["/bin/zsh".into(), "-f".into()]
+                };
+                #[cfg(not(test))]
+                let command = {
+                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+                    vec![shell, "-l".into()]
+                };
                 return Some((AgentCommand { command, ..Default::default() }, "shell"));
             }
             PaneTabKind::Claude => "claude",

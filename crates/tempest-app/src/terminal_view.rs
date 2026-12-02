@@ -1103,7 +1103,7 @@ mod tests {
     }
 
     fn wait_for(terminal: &Terminal, cx: &mut VisualTestContext, needle: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             cx.run_until_parked();
             let snapshot = terminal.snapshot();

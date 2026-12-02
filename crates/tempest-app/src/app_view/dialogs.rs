@@ -1100,7 +1100,7 @@ impl AppView {
     /// Drop everything held for a worktree, ending its terminals.
     fn forget_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
         self.trees.remove(path);
-        self.forget_run_pane(path);
+        self.forget_run_pane(path, cx);
         self.focused_panes.remove(path);
         self.maximized_panes.remove(path);
         self.sidebar_info.remove(path);
@@ -3202,7 +3202,7 @@ impl AppView {
                         // Its worktree is no longer the one in front.
                         let gone = this.worktrees.remove(&repo.id).unwrap_or_default();
                         for worktree in &gone {
-                            this.forget_run_pane(&worktree.path);
+                            this.forget_run_pane(&worktree.path, cx);
                         }
                         if gone
                             .iter()

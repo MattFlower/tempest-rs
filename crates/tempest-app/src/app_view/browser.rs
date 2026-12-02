@@ -1631,12 +1631,18 @@ mod tests {
         });
         assert_eq!(tab_kind, PaneTabKind::MarkdownViewer);
 
-        // Point claude_path at a stand-in script that records its arguments and exits.
+        // Point claude_path at a stand-in script that atomically records its arguments and exits.
         let args_file = scratch.config.join("claude-args.txt");
+        let args_tmp = scratch.config.join("claude-args.txt.tmp");
         let fake_claude = scratch.config.join("fake-claude");
         std::fs::write(
             &fake_claude,
-            format!("#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}'\n", args_file.display()),
+            format!(
+                "#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}' && mv '{}' '{}'\n",
+                args_tmp.display(),
+                args_tmp.display(),
+                args_file.display(),
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1655,7 +1661,17 @@ mod tests {
         });
         assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
 
-        eventually(cx, "fake claude recorded its arguments", |_| args_file.is_file());
+        let claude_tab_id = view.read_with(cx, |app, _| {
+            app.current_pane().and_then(|p| p.selected_tab()).unwrap().id.clone()
+        });
+        eventually(cx, "fake claude recorded its arguments", |cx| {
+            view.read_with(cx, |app, _| {
+                if let Some(error) = app.tab_errors.get(&claude_tab_id) {
+                    panic!("failed to start stand-in claude: {error}");
+                }
+            });
+            args_file.is_file()
+        });
         let raw = std::fs::read(&args_file).unwrap();
         let args: Vec<String> = raw
             .split(|&b| b == 0)

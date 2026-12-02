@@ -32,6 +32,9 @@ const MAX_HEIGHT: f32 = 900.;
 /// One script that was started.
 pub(super) struct RunTab {
     id: String,
+    /// Identifies this run's terminal to the attention system (fresh on every
+    /// launch and restart so banners never collide with an earlier run).
+    terminal_id: String,
     label: String,
     /// What it was started with, to start it again.
     launch: Launch,
@@ -192,13 +195,93 @@ impl AppView {
     }
 
     /// A worktree has gone: its scripts end with it.
-    pub(super) fn forget_run_pane(&mut self, worktree: &str) {
+    pub(super) fn forget_run_pane(&mut self, worktree: &str, cx: &mut Context<Self>) {
         // Its Git or jj view too: a worktree made later at the same place
         // starts afresh.
         self.git_views.remove(worktree);
         self.jj_views.remove(worktree);
-        self.run_panes.remove(worktree);
+        let closed: Vec<String> = self
+            .run_panes
+            .remove(worktree)
+            .map(|pane| pane.tabs.into_iter().map(|tab| tab.terminal_id).collect())
+            .unwrap_or_default();
         self.scripts.remove(worktree);
+        self.forget_terminals(&closed, cx);
+    }
+
+    /// Every live Run pane terminal id across all worktrees.
+    pub(super) fn run_terminal_ids(&self) -> impl Iterator<Item = &str> {
+        self.run_panes
+            .values()
+            .flat_map(|pane| pane.tabs.iter().map(|tab| tab.terminal_id.as_str()))
+    }
+
+    /// The Run pane terminal currently visible on screen, if any.
+    pub(super) fn visible_run_terminal(&self) -> Option<&str> {
+        if self.code_review_open {
+            return None;
+        }
+        let path = self.selected.as_deref()?;
+        let pane = self.run_panes.get(path).filter(|pane| pane.visible)?;
+        pane.tabs
+            .iter()
+            .find(|tab| Some(&tab.id) == pane.active.as_ref())
+            .map(|tab| tab.terminal_id.as_str())
+    }
+
+    /// Where a Run pane terminal lives: `(worktree_path, run_tab_id)`.
+    pub(super) fn locate_run_terminal(&self, terminal_id: &str) -> Option<(String, String)> {
+        self.run_panes.iter().find_map(|(path, pane)| {
+            let tab = pane.tabs.iter().find(|tab| tab.terminal_id == terminal_id)?;
+            Some((path.clone(), tab.id.clone()))
+        })
+    }
+
+    /// Notification subject for a Run pane terminal.
+    pub(super) fn run_terminal_subject(
+        &self,
+        terminal_id: &str,
+    ) -> Option<tempest_core::attention::Subject> {
+        let (worktree_path, tab) = self.run_panes.iter().find_map(|(path, pane)| {
+            let tab = pane.tabs.iter().find(|tab| tab.terminal_id == terminal_id)?;
+            Some((path.as_str(), tab))
+        })?;
+        let worktree = self.worktrees.values().flatten().find(|ws| ws.path == worktree_path);
+        Some(tempest_core::attention::Subject {
+            worktree_path: worktree_path.to_owned(),
+            worktree_name: worktree.map(|worktree| worktree.name.clone()),
+            kind: "run".to_owned(),
+            label: Some(tab.label.clone()),
+        })
+    }
+
+    /// Bring a Run pane tab forward in its worktree (e.g. after clicking its
+    /// OSC 9/99 notification banner).
+    pub(super) fn reveal_run_tab(
+        &mut self,
+        worktree: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_code_review_open(false, window, cx);
+        self.select_worktree(worktree, window, cx);
+        let mut visibility_changed = false;
+        let mut focus_view = None;
+        if let Some(pane) = self.run_panes.get_mut(worktree) {
+            visibility_changed = !pane.visible;
+            pane.visible = true;
+            pane.active = Some(tab_id.to_owned());
+            focus_view = pane.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| tab.view.clone());
+        }
+        if let Some(view) = focus_view {
+            view.read(cx).focus_handle().focus(window, cx);
+            self.refocus = false;
+        }
+        if visibility_changed {
+            self.save_layout(cx);
+        }
+        cx.notify();
     }
 
     /// How tall a worktree's Run pane is.
@@ -383,10 +466,17 @@ impl AppView {
                     this.notice = Some(message);
                     return cx.notify();
                 };
+                let terminal_id = format!("run-{}", uuid::Uuid::new_v4());
                 // A script that cannot start says so in its tab.
-                let view = this.spawn_run_terminal(&worktree.path, &id, &launch, cx);
+                let view = this.spawn_run_terminal(&worktree.path, &id, &terminal_id, &launch, cx);
                 let pane = this.run_panes.entry(worktree.path.clone()).or_default();
-                pane.tabs.push(RunTab { id: id.clone(), label: choice.name, launch, view });
+                pane.tabs.push(RunTab {
+                    id: id.clone(),
+                    terminal_id,
+                    label: choice.name,
+                    launch,
+                    view,
+                });
                 pane.active = Some(id.clone());
                 pane.visible = true;
                 this.on_test_run_started(&worktree.path, &id);
@@ -409,11 +499,20 @@ impl AppView {
         &mut self,
         worktree: &str,
         tab_id: &str,
+        terminal_id: &str,
         launch: &Launch,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView> {
+        #[cfg(test)]
+        let command = if self.live {
+            launch.command.clone()
+        } else {
+            super::test_shell_command(launch.command.clone())
+        };
+        #[cfg(not(test))]
+        let command = launch.command.clone();
         let options = SpawnOptions {
-            command: launch.command.clone(),
+            command,
             env: launch.env.clone().into_iter().collect(),
             cwd: Some(PathBuf::from(&launch.cwd)),
             ..Default::default()
@@ -422,7 +521,8 @@ impl AppView {
         let (terminal, events, pending) = Terminal::spawn_deferred(options, TermSize::new(120, 14));
         cx.background_executor().spawn(async move { pending.start() }).detach();
         let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
-        let (worktree, tab_id) = (worktree.to_owned(), tab_id.to_owned());
+        let (worktree, tab_id, terminal_id) =
+            (worktree.to_owned(), tab_id.to_owned(), terminal_id.to_owned());
         cx.subscribe(&view, move |this, view, event: &TerminalViewEvent, cx| {
             let is_current = this.run_tab(&worktree, &tab_id).is_some_and(|tab| tab.view == view);
             if !is_current {
@@ -433,6 +533,9 @@ impl AppView {
                 // unless the tab has been given a new run since.
                 TerminalViewEvent::CloseRequested => {
                     this.close_run_tab(&worktree, &tab_id, cx);
+                }
+                TerminalViewEvent::Notification { title, body } => {
+                    this.terminal_notification(&terminal_id, title, body.as_deref(), cx);
                 }
                 TerminalViewEvent::SpawnFailed(message) => {
                     this.on_test_run_failed(&tab_id, message, cx);
@@ -458,10 +561,17 @@ impl AppView {
         let Some(pane) = self.run_panes.get_mut(worktree) else {
             return;
         };
+        let closed: Vec<String> = pane
+            .tabs
+            .iter()
+            .filter(|tab| tab.id == tab_id)
+            .map(|tab| tab.terminal_id.clone())
+            .collect();
         pane.tabs.retain(|tab| tab.id != tab_id);
         if pane.active.as_deref() == Some(tab_id) {
             pane.active = pane.tabs.last().map(|tab| tab.id.clone());
         }
+        self.forget_terminals(&closed, cx);
         cx.notify();
     }
 
@@ -479,7 +589,9 @@ impl AppView {
             cx.notify();
             return;
         }
-        let Some(launch) = self.run_tab(worktree, tab_id).map(|tab| tab.launch.clone()) else {
+        let Some((launch, old_terminal_id)) =
+            self.run_tab(worktree, tab_id).map(|tab| (tab.launch.clone(), tab.terminal_id.clone()))
+        else {
             return;
         };
         // The old run is asked to end before the new one starts, so that
@@ -487,15 +599,18 @@ impl AppView {
         if let Some(tab) = self.run_tab(worktree, tab_id) {
             tab.view.read(cx).terminal().kill();
         }
-        let view = self.spawn_run_terminal(worktree, tab_id, &launch, cx);
+        let terminal_id = format!("run-{}", uuid::Uuid::new_v4());
+        let view = self.spawn_run_terminal(worktree, tab_id, &terminal_id, &launch, cx);
         let tab = self
             .run_panes
             .get_mut(worktree)
             .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id));
         if let Some(tab) = tab {
             // Dropping the old terminal ends the old run.
+            tab.terminal_id = terminal_id;
             tab.view = view;
         }
+        self.forget_terminals(&[old_terminal_id], cx);
         cx.notify();
     }
 
@@ -592,9 +707,19 @@ impl AppView {
                     .cursor_pointer()
                     .text_color(if selected { theme::text() } else { theme::overlay() })
                     .when(selected, |tab| tab.bg(theme::surface0()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(pane) = this.run_panes.get_mut(&select_in) {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let target = this.run_panes.get_mut(&select_in).and_then(|pane| {
                             pane.active = Some(select_id.clone());
+                            pane.tabs
+                                .iter()
+                                .find(|tab| tab.id == select_id)
+                                .map(|tab| (tab.view.clone(), tab.terminal_id.clone()))
+                        });
+                        if let Some((view, terminal_id)) = target {
+                            view.read(cx).focus_handle().focus(window, cx);
+                            if window.is_window_active() {
+                                this.mark_terminal_seen(&terminal_id, cx);
+                            }
                             cx.notify();
                         }
                     }))
@@ -834,6 +959,288 @@ mod tests {
         view.read_with(cx, |app, _| {
             let pane = &app.run_panes[&worktree];
             assert!(pane.tabs.is_empty() && pane.active.is_none() && pane.visible);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn run_pane_forwards_osc_notifications_and_withdraws_when_seen(cx: &mut TestAppContext) {
+        use tempest_core::attention::{Effect, notification_terminal};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        // Keep the window inactive while the script emits OSC 9 and OSC 99 so
+        // the banners are not withdrawn immediately on arrival.
+        let choice = ScriptChoice {
+            source: "Custom",
+            name: "notify".to_owned(),
+            script: Some(
+                "printf '\\033]9;Build complete\\007\\033]99;i=1:d=1:p=body;All 42 checks passed\\033\\\\ready\\n'; sleep 30"
+                    .to_owned(),
+            ),
+            script_path: None,
+            parameters: Vec::new(),
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.performed_effects.clear();
+            app.run_script(worktree.clone(), choice, window, cx);
+        });
+
+        eventually(cx, "both OSC 9 and OSC 99 notifications arrive from the Run pane", |cx| {
+            view.read_with(cx, |app, _| {
+                app.performed_effects
+                    .iter()
+                    .filter(|effect| matches!(effect, Effect::Notify(_)))
+                    .count()
+                    >= 2
+            })
+        });
+
+        let (terminal_id, banners) = view.read_with(cx, |app, _| {
+            let tab = &app.run_panes[&worktree].tabs[0];
+            let posted: Vec<_> = app
+                .performed_effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n.clone()),
+                    _ => None,
+                })
+                .collect();
+            (tab.terminal_id.clone(), posted)
+        });
+        assert_eq!(banners.len(), 2);
+        assert_eq!((banners[0].title.as_str(), banners[0].body.as_str()), ("Build complete", ""));
+        assert_eq!(
+            (banners[1].title.as_str(), banners[1].body.as_str()),
+            ("Terminal", "All 42 checks passed")
+        );
+        for banner in &banners {
+            assert_eq!(banner.worktree_path, worktree);
+            assert_eq!(banner.terminal_id.as_deref(), Some(terminal_id.as_str()));
+            assert_eq!(notification_terminal(&banner.identifier), Some(terminal_id.as_str()));
+        }
+
+        // Agent status syncs must not evict live Run pane OSC banners.
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.sync_attention(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(
+                !app.performed_effects.iter().any(|e| matches!(e, Effect::Withdraw(_))),
+                "sync_attention must keep Run pane banners alive: {:?}",
+                app.performed_effects
+            );
+        });
+
+        // Hide the Run pane before activating the window: hidden Run tab banners stay up.
+        view.update_in(cx, |app, window, cx| {
+            app.performed_effects.clear();
+            app.toggle_run_pane(cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(!app.run_pane_visible(&worktree));
+            assert!(
+                !app.performed_effects.iter().any(|e| matches!(e, Effect::Withdraw(_))),
+                "hidden Run pane banners must stay until shown: {:?}",
+                app.performed_effects
+            );
+        });
+
+        // Showing the Run pane again withdraws both OSC banners.
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.toggle_run_pane(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            for banner in &banners {
+                assert!(
+                    app.performed_effects.contains(&Effect::Withdraw(banner.identifier.clone())),
+                    "expected {} to be withdrawn when Run pane became visible, got {:?}",
+                    banner.identifier,
+                    app.performed_effects
+                );
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn run_pane_osc_respects_policy_and_withdraws_on_click_restart_close_and_forget(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::attention::Effect;
+        use tempest_core::config::NotificationsConfig;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let make_script = |name: &str| ScriptChoice {
+            source: "Custom",
+            name: name.to_owned(),
+            script: Some("sleep 30".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+        };
+
+        view.update_in(cx, |app, window, cx| {
+            window.activate_window();
+            app.run_script(worktree.clone(), make_script("alpha"), window, cx);
+        });
+        eventually(cx, "first run tab is open", |cx| {
+            view.read_with(cx, |app, _| {
+                app.run_panes.get(&worktree).is_some_and(|pane| pane.tabs.len() == 1)
+            })
+        });
+
+        view.update_in(cx, |app, window, cx| {
+            app.run_script(worktree.clone(), make_script("beta"), window, cx);
+        });
+        eventually(cx, "second run tab is open", |cx| {
+            view.read_with(cx, |app, _| {
+                app.run_panes.get(&worktree).is_some_and(|pane| pane.tabs.len() == 2)
+            })
+        });
+
+        let (alpha_id, alpha_term, beta_id, beta_term) = view.read_with(cx, |app, _| {
+            let tabs = &app.run_panes[&worktree].tabs;
+            (
+                tabs[0].id.clone(),
+                tabs[0].terminal_id.clone(),
+                tabs[1].id.clone(),
+                tabs[1].terminal_id.clone(),
+            )
+        });
+
+        // Global silence suppresses Run pane OSC notifications.
+        view.update(cx, |app, cx| {
+            app.config.notifications =
+                Some(NotificationsConfig { silenced: Some(true), ..Default::default() });
+            app.performed_effects.clear();
+            app.terminal_notification(&alpha_term, "Silenced", None, cx);
+        });
+        view.read_with(cx, |app, _| assert!(app.performed_effects.is_empty()));
+
+        // Worktree mute suppresses Run pane OSC notifications for that worktree.
+        view.update(cx, |app, cx| {
+            app.config.notifications = Some(NotificationsConfig {
+                muted_worktree_paths: Some(vec![worktree.clone()]),
+                ..Default::default()
+            });
+            app.performed_effects.clear();
+            app.terminal_notification(&alpha_term, "Muted worktree", None, cx);
+        });
+        view.read_with(cx, |app, _| assert!(app.performed_effects.is_empty()));
+
+        // Re-enable notifications; clicking a background Run tab's banner leaves
+        // Code Review, reveals the hidden Run pane on that tab, and withdraws it.
+        let alpha_banner = view.update_in(cx, |app, window, cx| {
+            app.config.notifications = None;
+            app.toggle_run_pane(cx);
+            app.set_code_review_open(true, window, cx);
+            app.performed_effects.clear();
+            app.terminal_notification(&alpha_term, "Alpha ready", Some("done"), cx);
+            app.performed_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n.identifier.clone()),
+                    _ => None,
+                })
+                .expect("posted alpha banner")
+        });
+        cx.run_until_parked();
+
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.focus_terminal(alpha_term.clone(), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(!app.code_review_open, "clicking Run banner must leave Code Review");
+            assert!(app.run_pane_visible(&worktree), "clicking Run banner must show Run pane");
+            assert_eq!(app.run_panes[&worktree].active.as_deref(), Some(alpha_id.as_str()));
+            assert!(
+                app.performed_effects.contains(&Effect::Withdraw(alpha_banner.clone())),
+                "expected {alpha_banner} to be withdrawn on click, got {:?}",
+                app.performed_effects
+            );
+        });
+
+        // Restarting a background Run tab withdraws the old run's banner and rotates its terminal id.
+        let beta_banner_1 = view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.terminal_notification(&beta_term, "Beta v1", None, cx);
+            app.performed_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n.identifier.clone()),
+                    _ => None,
+                })
+                .expect("posted beta banner")
+        });
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.restart_run_tab(&worktree, &beta_id, cx);
+        });
+        let beta_term_2 = view.read_with(cx, |app, _| {
+            assert!(
+                app.performed_effects.contains(&Effect::Withdraw(beta_banner_1.clone())),
+                "restarting must withdraw old run's banner, got {:?}",
+                app.performed_effects
+            );
+            let new_term = app.run_tab(&worktree, &beta_id).unwrap().terminal_id.clone();
+            assert_ne!(new_term, beta_term);
+            new_term
+        });
+
+        // Closing a Run tab withdraws its OSC banner.
+        let beta_banner_2 = view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.terminal_notification(&beta_term_2, "Beta v2", None, cx);
+            app.performed_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n.identifier.clone()),
+                    _ => None,
+                })
+                .expect("posted beta v2 banner")
+        });
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.close_run_tab(&worktree, &beta_id, cx);
+        });
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.performed_effects.contains(&Effect::Withdraw(beta_banner_2.clone())),
+                "closing Run tab must withdraw its banner, got {:?}",
+                app.performed_effects
+            );
+        });
+
+        // Forgetting a worktree's Run pane withdraws its remaining tabs' banners.
+        let alpha_banner_2 = view.update(cx, |app, cx| {
+            app.toggle_run_pane(cx);
+            app.performed_effects.clear();
+            app.terminal_notification(&alpha_term, "Alpha final", None, cx);
+            app.performed_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n.identifier.clone()),
+                    _ => None,
+                })
+                .expect("posted second alpha banner")
+        });
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.forget_run_pane(&worktree, cx);
+        });
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.performed_effects.contains(&Effect::Withdraw(alpha_banner_2.clone())),
+                "forgetting Run pane must withdraw remaining banners, got {:?}",
+                app.performed_effects
+            );
         });
     }
 }

@@ -1563,6 +1563,9 @@ impl AppView {
             None => HashSet::new(),
         };
         let mut visible: Vec<String> = visible.into_iter().map(str::to_owned).collect();
+        if let Some(run_terminal) = self.visible_run_terminal() {
+            visible.push(run_terminal.to_owned());
+        }
         if self.host.is_some() {
             self.terminals.retain(|id, _| visible.contains(id));
             if window_active {
@@ -1570,6 +1573,7 @@ impl AppView {
             }
         }
         visible.sort();
+        visible.dedup();
         self.attention_visibility(window_active, &visible, cx);
     }
 
@@ -1703,8 +1707,13 @@ impl AppView {
                 host.open(spec, size)
             }
             None => {
+                #[cfg(test)]
+                let command =
+                    if self.live { launch.command } else { test_shell_command(launch.command) };
+                #[cfg(not(test))]
+                let command = launch.command;
                 let options = SpawnOptions {
-                    command: launch.command,
+                    command,
                     env: launch.env.into_iter().collect(),
                     cwd: Some(PathBuf::from(cwd)),
                     restored_scrollback: tab.scrollback_content.clone(),
@@ -4421,6 +4430,22 @@ impl AppView {
     pub(crate) fn is_about_open(&self) -> bool {
         self.about.is_some()
     }
+}
+
+/// Avoid sourcing the user's login/interactive startup files (`~/.zprofile`,
+/// `~/.zshrc`, etc.) when non-live harness tests spawn local shells, scripts,
+/// or stand-in agent binaries. Production runs (and `tempest-core` command
+/// builder tests) still use the real `-l` / `-lic` login shells.
+#[cfg(test)]
+pub(super) fn test_shell_command(mut command: Vec<String>) -> Vec<String> {
+    if command.first().map(String::as_str) == Some("/bin/zsh") {
+        match command.get(1).map(String::as_str) {
+            Some("-lic") => command[1] = "-fc".to_owned(),
+            Some("-l") => command[1] = "-f".to_owned(),
+            _ => {}
+        }
+    }
+    command
 }
 
 #[cfg(test)]

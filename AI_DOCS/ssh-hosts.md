@@ -19,9 +19,9 @@ Tempest keeps no list of machines: herdr-core's is the list (`machine.list`,
 asked every three seconds). Tempest keeps only the folders the user added on
 them, in `hosts.json` beside the settings.
 
-## A folder on a host is a workspace
+## A folder on a host is a worktree
 
-Its path is `ssh://<machine>/<absolute path there>` wherever a workspace
+Its path is `ssh://<machine>/<absolute path there>` wherever a worktree
 path is used: the pane trees, saved session state, terminal labels. The
 machine part is herdr-core's name for the machine, which Tempest chooses
 when it adds one (`machine_name_for`: a-z, 0-9, `-`, `_`, at most 32, never
@@ -34,18 +34,18 @@ On the host Tempest uses an hc session of its own, `tempest-<client id>`
 `hosts.json`). Another Tempest logging in to the same account has another,
 so neither sees nor ends the other's terminals.
 
-Host workspaces are not in `AppView::workspaces` and have no repository.
-Code that looks a workspace up there finds nothing, which is what keeps
+Host worktrees are not in `AppView::worktrees` and have no repository.
+Code that looks a worktree up there finds nothing, which is what keeps
 local-only features away from them; `refused_on_host` turns the commands
 that would otherwise act on the path (`LOCAL_ONLY`) into a notice. If you
-add a command that reads the workspace's files, add it to that list. The
+add a command that reads the worktree's files, add it to that list. The
 things that follow the selection by themselves are guarded where they
 start: `show_files`, `refresh_scripts`, `find_changed`, the Session panel
-(`select_workspace` also leaves the Files sidebar and closes Find).
+(`select_worktree` also leaves the Files sidebar and closes Find).
 
-`SessionStateStore::load` drops saved workspaces whose directory is gone; a
+`SessionStateStore::load` drops saved worktrees whose directory is gone; a
 host path is exempt, and goes when the folder is removed
-(`forget_workspace`).
+(`forget_worktree`).
 
 ## What runs there
 
@@ -96,7 +96,7 @@ Found by experiment with hc 0.1.22, and pinned by tests in
   that itself shows the machine connected (`list_with_machines`): looking
   at once, or after the line dropped again, would find nothing and start
   the program a second time. For the same reason a restored tab of a host
-  folder always keeps its terminal id (`select_workspace`), where a local
+  folder always keeps its terminal id (`select_worktree`), where a local
   tab whose terminal is not listed gets a new one.
 - `terminal.run` and `machine.exec` are refused with kind `unavailable`.
 - An attach stream that was open stays open and carries on when the line
@@ -136,7 +136,7 @@ loop --session tempest3-smoke-far`, write a `hosts.json` naming a folder on
 
 From the design agreed for tempest2's `ssh-remotes` workspace (its
 `AI_DOCS/ssh-hosts.md`): hooks and MCP for agents on hosts, per-host
-switches for keys, managed clones and real workspaces (worktrees) on hosts,
+switches for keys, managed clones and real worktrees on hosts,
 the file tree, editor, search and VCS over the line, a machine pool with
 automatic placement, moving a session between machines, port forwarding
 into browser panes, history and AI Context for host sessions.

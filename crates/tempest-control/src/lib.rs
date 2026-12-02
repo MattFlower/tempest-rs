@@ -11,6 +11,7 @@ pub mod format;
 pub mod inbox;
 pub mod manual;
 pub mod mcp;
+pub mod old_names;
 pub mod resolve;
 pub mod service;
 pub mod text;

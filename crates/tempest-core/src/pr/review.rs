@@ -117,9 +117,9 @@ pub enum Mergeable {
 pub struct Local {
     pub repo_id: String,
     pub repo_name: String,
-    /// The workspace that has the pull request checked out, if one does.
-    pub workspace_path: Option<String>,
-    /// Whether that workspace has the pull request's latest commit.
+    /// The worktree that has the pull request checked out, if one does.
+    pub worktree_path: Option<String>,
+    /// Whether that worktree has the pull request's latest commit.
     pub up_to_date: Option<bool>,
 }
 
@@ -481,11 +481,11 @@ pub fn viewer_login(tools: &Tools) -> Option<String> {
     (output.code == 0 && !login.is_empty()).then(|| login.to_owned())
 }
 
-/// Whether a workspace has a commit among its ancestors. `None` when
+/// Whether a worktree has a commit among its ancestors. `None` when
 /// that cannot be told.
-pub fn workspace_contains_commit(
+pub fn worktree_contains_commit(
     tools: &Tools,
-    workspace: &Path,
+    worktree: &Path,
     vcs: VcsType,
     oid: &str,
 ) -> Option<bool> {
@@ -497,12 +497,12 @@ pub fn workspace_contains_commit(
             let revset = format!("present({oid}) & ::@");
             let args =
                 ["log", "-r", &revset, "--no-graph", "-T", "commit_id", "--ignore-working-copy"];
-            let output = tools.jj.output(&args, workspace).ok()?;
+            let output = tools.jj.output(&args, worktree).ok()?;
             (output.code == 0).then(|| !output.stdout.trim().is_empty())
         }
         VcsType::Git => {
             let output =
-                tools.git.output(&["merge-base", "--is-ancestor", oid, "HEAD"], workspace).ok()?;
+                tools.git.output(&["merge-base", "--is-ancestor", oid, "HEAD"], worktree).ok()?;
             match output.code {
                 0 => Some(true),
                 1 => Some(false),
@@ -548,7 +548,7 @@ pub fn repo_slugs(tools: &Tools, repo_path: &Path) -> Vec<String> {
     from(tools.jj.output(&["git", "remote", "list"], repo_path))
 }
 
-/// A local repository and its workspaces, for finding where a pull
+/// A local repository and its worktrees, for finding where a pull
 /// request is checked out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalRepo {
@@ -556,12 +556,12 @@ pub struct LocalRepo {
     pub name: String,
     pub path: String,
     pub vcs: VcsType,
-    /// Each workspace's name, path and current branch or bookmark.
-    pub workspaces: Vec<(String, String, Option<String>)>,
+    /// Each worktree's name, path and current branch or bookmark.
+    pub worktrees: Vec<(String, String, Option<String>)>,
 }
 
 /// Where a pull request's repository is on this machine, and which
-/// workspace has it checked out: one made for reviewing it
+/// worktree has it checked out: one made for reviewing it
 /// (`pr-<number>-…`, or on `tempest/pr-<number>`), or one on its branch.
 pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option<Local> {
     let target = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
@@ -572,20 +572,20 @@ pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option
     let own_branch = (!detail.is_cross_repository && !detail.head_ref_name.is_empty())
         .then_some(detail.head_ref_name.as_str());
     let found =
-        repo.workspaces.iter().find(|(name, _, _)| name.starts_with(&prefix)).or_else(|| {
-            repo.workspaces.iter().find(|(_, _, branch)| {
+        repo.worktrees.iter().find(|(name, _, _)| name.starts_with(&prefix)).or_else(|| {
+            repo.worktrees.iter().find(|(_, _, branch)| {
                 branch
                     .as_deref()
                     .is_some_and(|branch| branch == review_branch || Some(branch) == own_branch)
             })
         });
     let up_to_date = found.filter(|_| !detail.head_ref_oid.is_empty()).and_then(|(_, path, _)| {
-        workspace_contains_commit(tools, Path::new(path), repo.vcs, &detail.head_ref_oid)
+        worktree_contains_commit(tools, Path::new(path), repo.vcs, &detail.head_ref_oid)
     });
     Some(Local {
         repo_id: repo.id.clone(),
         repo_name: repo.name.clone(),
-        workspace_path: found.map(|(_, path, _)| path.clone()),
+        worktree_path: found.map(|(_, path, _)| path.clone()),
         up_to_date,
     })
 }
@@ -629,9 +629,9 @@ pub fn fetch_diff(tools: &Tools, owner: &str, repo: &str, number: u64) -> Result
 
 // --- Checking a pull request out ---
 
-/// The name of the workspace a pull request is reviewed in:
+/// The name of the worktree a pull request is reviewed in:
 /// `pr-12-fix-the-login`, at most 50 characters.
-pub fn review_workspace_name(number: u64, title: &str) -> String {
+pub fn review_worktree_name(number: u64, title: &str) -> String {
     let prefix = format!("pr-{number}-");
     let mut slug = String::new();
     for c in title.to_lowercase().chars() {
@@ -646,10 +646,10 @@ pub fn review_workspace_name(number: u64, title: &str) -> String {
     format!("{prefix}{}", slug.trim_end_matches('-'))
 }
 
-/// What a review workspace is made from.
+/// What a review worktree is made from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewBranch {
-    pub workspace_name: String,
+    pub worktree_name: String,
     /// The local branch the pull request's head was fetched into.
     pub branch: String,
     pub url: String,
@@ -666,7 +666,7 @@ pub fn remote_for_slug(remotes: &str, slug: &str) -> Option<String> {
 }
 
 /// Fetch a pull request's head into `tempest/pr-<number>` in a local
-/// repository, ready for a workspace to be made on it.
+/// repository, ready for a worktree to be made on it.
 ///
 /// `slug` is the `owner/repo` the pull request belongs to, when it is
 /// known: the fetch is from the remote that is that repository, which in
@@ -714,7 +714,7 @@ pub fn fetch_review_branch(
             .map_err(|error| format!("Failed to fetch PR #{number} head: {error}"))?;
     }
     Ok(ReviewBranch {
-        workspace_name: review_workspace_name(number, &text("title")),
+        worktree_name: review_worktree_name(number, &text("title")),
         branch,
         url: text("url"),
     })
@@ -859,7 +859,7 @@ pub fn agent_prompt(detail: &Detail, question: &str) -> String {
             _ => String::new(),
         };
         context.push_str(&format!(
-            " Note: this workspace doesn't contain the PR's latest commit{commit}, so local files may \
+            " Note: this worktree doesn't contain the PR's latest commit{commit}, so local files may \
              not match the PR. Treat `gh pr diff` as the source of truth."
         ));
     }
@@ -1097,14 +1097,14 @@ mod tests {
     }
 
     #[test]
-    fn review_workspaces_are_named_after_the_pull_request() {
-        assert_eq!(review_workspace_name(12, "Fix the login!"), "pr-12-fix-the-login");
+    fn review_worktrees_are_named_after_the_pull_request() {
+        assert_eq!(review_worktree_name(12, "Fix the login!"), "pr-12-fix-the-login");
         assert_eq!(
-            review_workspace_name(7, "  [WIP]  Añadir: soporte / UTF-8  "),
+            review_worktree_name(7, "  [WIP]  Añadir: soporte / UTF-8  "),
             "pr-7-wip-a-adir-soporte-utf-8"
         );
-        assert_eq!(review_workspace_name(3, "???"), "pr-3-");
-        let long = review_workspace_name(123, &"word ".repeat(30));
+        assert_eq!(review_worktree_name(3, "???"), "pr-3-");
+        let long = review_worktree_name(123, &"word ".repeat(30));
         assert!(long.len() <= 50 && long.starts_with("pr-123-word-word") && !long.ends_with('-'));
     }
 
@@ -1171,11 +1171,11 @@ mod tests {
 
         let asked = agent_prompt(&detail, "  Is the retry safe?  ");
         assert!(asked.ends_with("\n\nIs the retry safe?"));
-        // A workspace that is behind the pull request says so.
+        // A worktree that is behind the pull request says so.
         detail.local = Some(Local {
             repo_id: "id".into(),
             repo_name: "r".into(),
-            workspace_path: Some("/ws".into()),
+            worktree_path: Some("/ws".into()),
             up_to_date: Some(false),
         });
         assert!(
@@ -1185,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_request_is_found_in_a_local_workspace() {
+    fn a_pull_request_is_found_in_a_local_worktree() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let git = |args: &[&str]| {
@@ -1217,20 +1217,20 @@ mod tests {
             &crate::config::PathResolver::default(),
         );
         assert_eq!(repo_slugs(&tools, root), ["o/r"]);
-        assert_eq!(workspace_contains_commit(&tools, root, VcsType::Git, &head), Some(true));
+        assert_eq!(worktree_contains_commit(&tools, root, VcsType::Git, &head), Some(true));
         assert_eq!(
-            workspace_contains_commit(&tools, root, VcsType::Git, &"0".repeat(40)),
+            worktree_contains_commit(&tools, root, VcsType::Git, &"0".repeat(40)),
             Some(false)
         );
-        assert_eq!(workspace_contains_commit(&tools, root, VcsType::Git, "not-a-commit"), None);
+        assert_eq!(worktree_contains_commit(&tools, root, VcsType::Git, "not-a-commit"), None);
 
         let path = root.to_string_lossy().into_owned();
-        let repo = |workspaces: Vec<(&str, Option<&str>)>| LocalRepo {
+        let repo = |worktrees: Vec<(&str, Option<&str>)>| LocalRepo {
             id: "repo-id".into(),
             name: "r".into(),
             path: path.clone(),
             vcs: VcsType::Git,
-            workspaces: workspaces
+            worktrees: worktrees
                 .into_iter()
                 .map(|(name, branch)| (name.to_owned(), path.clone(), branch.map(str::to_owned)))
                 .collect(),
@@ -1238,7 +1238,7 @@ mod tests {
         let mut detail = parse_detail(&detail_json().to_string(), "o", "r").unwrap();
         detail.head_ref_oid = head.clone();
 
-        // A review workspace wins over one that happens to be on the branch.
+        // A review worktree wins over one that happens to be on the branch.
         let found = find_local(
             &tools,
             &[repo(vec![("other", Some("fix-it")), ("pr-7-fix-it", None)])],
@@ -1246,26 +1246,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            (found.repo_id.as_str(), found.workspace_path.as_deref(), found.up_to_date),
+            (found.repo_id.as_str(), found.worktree_path.as_deref(), found.up_to_date),
             ("repo-id", Some(path.as_str()), Some(true))
         );
         // The review branch, or the pull request's own branch.
         assert!(
             find_local(&tools, &[repo(vec![("x", Some("tempest/pr-7"))])], &detail)
                 .unwrap()
-                .workspace_path
+                .worktree_path
                 .is_some()
         );
         assert!(
             find_local(&tools, &[repo(vec![("x", Some("fix-it"))])], &detail)
                 .unwrap()
-                .workspace_path
+                .worktree_path
                 .is_some()
         );
         // A fork's branch name means nothing here.
         detail.is_cross_repository = true;
         let none = find_local(&tools, &[repo(vec![("x", Some("fix-it"))])], &detail).unwrap();
-        assert_eq!((none.workspace_path, none.up_to_date), (None, None));
+        assert_eq!((none.worktree_path, none.up_to_date), (None, None));
         // A repository Tempest does not have.
         detail.owner = "elsewhere".into();
         assert_eq!(find_local(&tools, &[repo(vec![])], &detail), None);

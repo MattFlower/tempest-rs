@@ -1,4 +1,4 @@
-//! Find in Files: searching a workspace's contents with ripgrep.
+//! Find in Files: searching a worktree's contents with ripgrep.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -86,16 +86,16 @@ pub fn parse_matches(output: &str, max_results: usize) -> SearchResult {
     result
 }
 
-/// Search a workspace. Blocks until ripgrep is done; run it off the main thread.
-pub fn search(workspace: &Path, query: &Query, resolver: &PathResolver) -> SearchResult {
+/// Search a worktree. Blocks until ripgrep is done; run it off the main thread.
+pub fn search(worktree: &Path, query: &Query, resolver: &PathResolver) -> SearchResult {
     if query.text.trim().is_empty() {
         return SearchResult::default();
     }
     let Ok(rg) = resolver.resolve("rg", None) else {
         return SearchResult::failed("ripgrep not found in PATH");
     };
-    if !workspace.is_dir() {
-        return SearchResult::failed("Workspace path not found");
+    if !worktree.is_dir() {
+        return SearchResult::failed("Worktree path not found");
     }
     let mut command = Command::new(rg);
     // At most 50 matches from any one file, so one noisy file cannot crowd out the rest.
@@ -109,7 +109,7 @@ pub fn search(workspace: &Path, query: &Query, resolver: &PathResolver) -> Searc
     for dir in DEFAULT_IGNORED_DIRS {
         command.args(["--glob", &format!("!{dir}")]);
     }
-    command.arg("--").arg(&query.text).arg(workspace).stdin(Stdio::null());
+    command.arg("--").arg(&query.text).arg(worktree).stdin(Stdio::null());
     let output = match command.output() {
         Ok(output) => output,
         Err(error) => return SearchResult::failed(error.to_string()),
@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_is_searched_with_ripgrep() {
+    fn a_worktree_is_searched_with_ripgrep() {
         let resolver = PathResolver::default();
         if resolver.resolve("rg", None).is_err() {
             eprintln!("skipped: ripgrep is not installed");
@@ -223,6 +223,6 @@ mod tests {
             &Query { text: "x".into(), ..Default::default() },
             &resolver,
         );
-        assert_eq!(missing.error.as_deref(), Some("Workspace path not found"));
+        assert_eq!(missing.error.as_deref(), Some("Worktree path not found"));
     }
 }

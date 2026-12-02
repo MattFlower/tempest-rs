@@ -103,7 +103,7 @@ impl ActivityCapabilities {
             ),
             AgentKind::Codex => all,
             AgentKind::Antigravity if hooks_active == Some(false) => none(
-                "Antigravity launched without Tempest hooks (injected directory did not sort after workspace path)",
+                "Antigravity launched without Tempest hooks (injected directory did not sort after worktree path)",
             ),
             AgentKind::Antigravity => ActivityCapabilities {
                 needs_input: false,
@@ -202,7 +202,7 @@ pub struct RepoInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WorkspaceInfo {
+pub struct WorktreeInfo {
     pub id: String,
     pub name: String,
     pub path: String,
@@ -222,11 +222,11 @@ pub struct AgentInfo {
     pub id: String,
     pub kind: AgentKind,
     pub label: String,
-    pub workspace_path: String,
+    pub worktree_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<String>,
+    pub worktree_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_name: Option<String>,
+    pub worktree_name: Option<String>,
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -250,8 +250,8 @@ pub struct AgentInfo {
 pub struct LaunchAgentParams {
     pub agent: Option<AgentKind>,
     pub prompt: Option<String>,
-    /// A workspace id, name or path; the caller's own when absent.
-    pub workspace: Option<String>,
+    /// A worktree id, name or path; the caller's own when absent.
+    pub worktree: Option<String>,
     pub cwd_fallback: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -269,11 +269,11 @@ pub struct LaunchAgentResult {
     pub id: String,
     pub kind: AgentKind,
     pub label: String,
-    pub workspace_path: String,
+    pub worktree_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<String>,
+    pub worktree_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_name: Option<String>,
+    pub worktree_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,10 +284,10 @@ pub struct LaunchAgentResult {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct CreateWorkspaceParams {
+pub struct CreateWorktreeParams {
     pub name: String,
     pub repo: Option<String>,
-    pub caller_workspace: Option<String>,
+    pub caller_worktree: Option<String>,
     pub cwd_fallback: Option<String>,
     pub branch: Option<String>,
     pub use_existing_branch: bool,
@@ -304,8 +304,8 @@ pub struct CreateWorkspaceParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateWorkspaceResult {
-    pub workspace: WorkspaceInfo,
+pub struct CreateWorktreeResult {
+    pub worktree: WorktreeInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare_script_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -396,7 +396,7 @@ pub struct IncomingMessage {
     pub from_agent_id: String,
     pub from_kind: AgentKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from_workspace_name: Option<String>,
+    pub from_worktree_name: Option<String>,
     pub text: String,
     pub received_at: String,
 }
@@ -421,8 +421,9 @@ pub struct InboxMessage {
     pub from_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_kind: Option<AgentKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from_workspace_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "fromWorkspaceName")]
+    // Inboxes written before worktrees were called that say `fromWorkspaceName`.
+    pub from_worktree_name: Option<String>,
     pub text: String,
     pub received_at: String,
     pub status: InboxStatus,
@@ -498,11 +499,11 @@ pub struct WhoamiResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_path: Option<String>,
+    pub worktree_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<String>,
+    pub worktree_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_name: Option<String>,
+    pub worktree_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -595,6 +596,13 @@ mod tests {
         let send: SendMessageParams =
             serde_json::from_value(json!({ "targetId": "t", "message": "hi" })).unwrap();
         assert!(!send.raw && !send.now && send.enter.is_none());
+
+        let old: InboxMessage = serde_json::from_value(json!({
+            "id": "m", "fromWorkspaceName": "api", "text": "hi", "receivedAt": "",
+            "status": "queued", "deliveryMethod": "immediate",
+        }))
+        .unwrap();
+        assert_eq!(old.from_worktree_name.as_deref(), Some("api"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! The VCS view: a workspace's changes, shown in place of its panes.
+//! The VCS view: a worktree's changes, shown in place of its panes.
 
 use std::path::PathBuf;
 
@@ -13,13 +13,13 @@ use crate::jj_view::{JjView, JjViewEvent};
 use crate::vcs_view::{GitView, GitViewEvent};
 
 impl AppView {
-    /// Which tool keeps a workspace's history.
-    pub(super) fn workspace_vcs(&self, workspace_path: &str) -> VcsType {
-        self.workspaces
+    /// Which tool keeps a worktree's history.
+    pub(super) fn worktree_vcs(&self, worktree_path: &str) -> VcsType {
+        self.worktrees
             .values()
             .flatten()
-            .find(|workspace| workspace.path == workspace_path)
-            .and_then(|workspace| self.repos.iter().find(|repo| repo.path == workspace.repo_path))
+            .find(|worktree| worktree.path == worktree_path)
+            .and_then(|worktree| self.repos.iter().find(|repo| repo.path == worktree.repo_path))
             .map_or(VcsType::Git, |repo| repo.vcs_type)
     }
 
@@ -50,25 +50,25 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.vcs_mode.insert(path.to_owned());
-        let workspace = PathBuf::from(path);
+        let worktree = PathBuf::from(path);
         let resolver = PathResolver::default();
         let history = self.history.clone();
         let ratio = self.ai_panel_ratio;
         // A directory that changed hands between git and jj keeps no view
         // of what it was.
-        match self.workspace_vcs(path) {
+        match self.worktree_vcs(path) {
             VcsType::Git => self.jj_views.remove(path).map(drop),
             VcsType::Jj => self.git_views.remove(path).map(drop),
         };
         // Coming back to a view, what it shows may be stale.
-        match self.workspace_vcs(path) {
+        match self.worktree_vcs(path) {
             VcsType::Git => match self.git_views.get(path) {
                 Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
                 None => {
                     let tool = Tool::new("git", self.config.git_path.clone(), resolver);
                     let width = self.git_list_width;
                     let view = cx.new(|cx| {
-                        let mut view = GitView::new(workspace, tool, Some(history), window, cx);
+                        let mut view = GitView::new(worktree, tool, Some(history), window, cx);
                         if let Some(width) = width {
                             view.set_list_width(width);
                         }
@@ -100,7 +100,7 @@ impl AppView {
                     let tool = Tool::new("jj", self.config.jj_path.clone(), resolver);
                     let width = self.jj_list_width;
                     let view = cx.new(|cx| {
-                        let mut view = JjView::new(workspace, tool, Some(history), window, cx);
+                        let mut view = JjView::new(worktree, tool, Some(history), window, cx);
                         if let Some(width) = width {
                             view.set_list_width(width);
                         }
@@ -143,7 +143,7 @@ impl AppView {
     }
 
     pub(super) fn render_vcs_view(&self, path: &str) -> AnyElement {
-        match self.workspace_vcs(path) {
+        match self.worktree_vcs(path) {
             VcsType::Git => self.git_views.get(path).cloned().map(IntoElement::into_any_element),
             VcsType::Jj => self.jj_views.get(path).cloned().map(IntoElement::into_any_element),
         }

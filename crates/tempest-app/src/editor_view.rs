@@ -39,7 +39,7 @@ pub struct FormatSettings {
     pub config: AppConfig,
     /// The repository's own settings, which go over the global ones.
     pub repo: Option<RepoSettings>,
-    pub workspace_path: String,
+    pub worktree_path: String,
 }
 
 /// How long a format asked for outright may take.
@@ -169,7 +169,7 @@ pub(crate) fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> std::io::R
 
 /// Give new contents to a file that is there, at exactly this path: no
 /// link is followed. For a path that was looked at (found to be inside
-/// a workspace, say) and must be the one written, whatever has been put
+/// a worktree, say) and must be the one written, whatever has been put
 /// in its place since.
 pub(crate) fn replace_file(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let metadata = std::fs::symlink_metadata(target)?;
@@ -724,13 +724,13 @@ impl EditorView {
         };
         let file = path.to_string_lossy();
         let language = infer_language(&file);
-        let workspace = Path::new(&settings.workspace_path);
+        let worktree = Path::new(&settings.worktree_path);
         let resolved = formatters::resolve_for_file(
             &settings.config,
             settings.repo.as_ref(),
             language,
             path,
-            Some(workspace),
+            Some(worktree),
         );
         let mut text = text;
         if on_save {
@@ -743,10 +743,10 @@ impl EditorView {
                 return (text, None);
             }
         }
-        let style = editorconfig::resolve(path, Some(workspace));
+        let style = editorconfig::resolve(path, Some(worktree));
         let context = FormatContext {
             file_path: &file,
-            workspace_path: Some(&settings.workspace_path),
+            worktree_path: Some(&settings.worktree_path),
             language_id: language,
             content: &text,
             tab_size: style.indent_size.or(style.tab_width).unwrap_or(4),
@@ -1267,7 +1267,7 @@ mod tests {
                 ..Default::default()
             },
             repo: None,
-            workspace_path: dir.to_string_lossy().into_owned(),
+            worktree_path: dir.to_string_lossy().into_owned(),
         };
 
         // No settings: the text is written as it is.
@@ -1328,7 +1328,7 @@ mod tests {
         let settings = FormatSettings {
             config: AppConfig { monaco_vim_mode: Some(true), ..Default::default() },
             repo: None,
-            workspace_path: dir.to_string_lossy().into_owned(),
+            worktree_path: dir.to_string_lossy().into_owned(),
         };
         let path = file.clone();
         let (view, cx) = cx.add_window_view(|window, cx| {

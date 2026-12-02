@@ -62,7 +62,7 @@ fn menus() -> Vec<Menu> {
         group("View", &[CommandCategory::View]),
         group(
             "Repository",
-            &[CommandCategory::Repo, CommandCategory::Workspace, CommandCategory::Github],
+            &[CommandCategory::Repo, CommandCategory::Worktree, CommandCategory::Github],
         ),
         group("Help", &[CommandCategory::Help]),
     ];
@@ -118,7 +118,7 @@ fn main() {
         cx.set_menus(menus());
 
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
-        // The title bar is the app's own: it holds the workspace's toolbar.
+        // The title bar is the app's own: it holds the worktree's toolbar.
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..gpui_kit::component::TitleBar::window_options()

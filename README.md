@@ -7,7 +7,7 @@ agents. Claude, Codex, Pi and Antigravity run as tabs next to your terminals,
 an editor with language servers, a browser, and Git and Jujutsu, in one fast
 window. That works on your own machine or on any machine you can ssh to.
 
-![Tempest: three workspaces in the sidebar, a Rust file in the editor, tests passing in a terminal beside it](website/static/hero-workspace.webp)
+![Tempest: three worktrees in the sidebar, a Rust file in the editor, tests passing in a terminal beside it](website/static/hero-worktree.webp)
 
 [Website](https://gotempest.net) · [Download](https://github.com/MattFlower/tempest-rs/releases/latest) · [Keyboard shortcuts](https://gotempest.net/docs/keyboard-shortcuts.html) · [Release notes](CHANGELOG.md)
 
@@ -61,7 +61,7 @@ isn't installed, Tempest offers to install it the first time it opens.
 
 **Your agents, side by side.** Claude Code, Codex, Pi and Antigravity are tabs,
 not separate windows. Each one resumes its conversation when you come back. A
-dot on every workspace tells you whether its agent is working, waiting for you,
+dot on every worktree tells you whether its agent is working, waiting for you,
 or finished. ⌘⇧A jumps to the next agent that needs you.
 
 **Terminals that outlive the app.** Quit Tempest, update it, or let it crash:
@@ -69,7 +69,7 @@ your shells and agents keep running in herdr-core, and they're back when
 Tempest opens. Terminal output is painted straight to Metal, with no web view
 between a keystroke and the screen.
 
-**A workspace per task.** Each piece of work gets its own git worktree or jj
+**A worktree per task.** Each piece of work gets its own git worktree or jj
 workspace, with its own tabs, terminals and agents. The sidebar shows each
 one's branch, its changes and how its agents are doing.
 
@@ -87,14 +87,14 @@ connection drops and pick up where they were when it comes back.
   with syntax-coloured diffs. AI Context shows which agent session touched
   each file.
 - **Code Review**: pull requests waiting on you or your team, and your own, in
-  one list. You can read them, check them out into a workspace, or open them
+  one list. You can read them, check them out into a worktree, or open them
   on GitHub.
 - **Browser and viewers**: WebKit tabs with bookmarks, a markdown viewer that
   draws Mermaid diagrams, and an image viewer.
 - **Tools for agents**: the `tempest` command line and MCP tools let agents
   show you pages, markdown and diagrams, and launch and talk to each other.
 - **Find anything**: ⌘P for files, ⌘⇧P for commands, ⌘⇧F to search the
-  workspace. Every shortcut can be changed, chords included.
+  worktree. Every shortcut can be changed, chords included.
 - **Scripts**: scripts from your repository's settings, `package.json`, Maven
   and Gradle run in the Run pane, each in its own tab.
 - **History**: search past agent sessions and resume any of them.
@@ -104,7 +104,7 @@ connection drops and pick up where they were when it comes back.
 ## Coming from Tempest 0.26
 
 Tempest 0.27 is a rewrite in Rust on [GPUI](https://www.gpui.rs/). It reads the
-same `~/.config/tempest` files, so your repositories, workspaces, settings,
+same `~/.config/tempest` files, so your repositories, worktrees, settings,
 shortcuts and bookmarks carry over. A few things from 0.26 aren't here yet, and
 a few were left out on purpose. The [release notes](CHANGELOG.md) list both.
 

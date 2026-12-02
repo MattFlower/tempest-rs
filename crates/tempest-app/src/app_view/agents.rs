@@ -17,11 +17,11 @@ use tempest_core::attention::{Activity, Effect, Subject, describe_busy, elapsed,
 use tempest_core::config::{AppConfig, NotificationsConfig, PathResolver, Paths, SessionsOnQuit};
 use tempest_core::files::editor_command;
 use tempest_core::pane::PaneTab;
-use tempest_core::pane::default_workspace_tab;
+use tempest_core::pane::default_worktree_tab;
 use tempest_core::secrets::MacKeychain;
 use tempest_core::types::PaneTabKind;
 use tempest_hc::{HcEvent, HcTerminal, labels};
-use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKSPACE};
+use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKTREE};
 
 use super::AppView;
 use crate::{native, theme};
@@ -62,7 +62,7 @@ pub(super) fn tab_for_stray(terminal_id: &str, terminal: &HcTerminal) -> PaneTab
         Some("antigravity") => PaneTabKind::Antigravity,
         _ => PaneTabKind::Shell,
     };
-    let mut tab = default_workspace_tab(Some(kind));
+    let mut tab = default_worktree_tab(Some(kind));
     if let Some(label) = terminal.labels.get(labels::LABEL).filter(|label| !label.is_empty()) {
         tab.label = label.clone();
     }
@@ -90,7 +90,7 @@ pub(super) fn activity_color(activity: Activity) -> Hsla {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Hosted {
     pub address: String,
-    pub workspace: String,
+    pub worktree: String,
     pub kind: String,
     /// The reported status word, if the program reports one.
     pub state: Option<String>,
@@ -114,7 +114,7 @@ impl Hosted {
     fn from_terminal(terminal: &HcTerminal) -> Option<(String, Hosted)> {
         let label = |key: &str| terminal.labels.get(key).cloned();
         let kind = label(LABEL_KIND).unwrap_or_default();
-        let workspace = label(LABEL_WORKSPACE).unwrap_or_default();
+        let worktree = label(LABEL_WORKTREE).unwrap_or_default();
         // A terminal on another machine carries labels that machine can
         // set. It belongs to a folder on that same machine or to nothing,
         // and what it says of sessions and transcripts names files there,
@@ -122,14 +122,14 @@ impl Hosted {
         let remote = tempest_term::hosted::is_remote(&terminal.address);
         if remote {
             let machine = terminal.address.split('/').next().unwrap_or_default();
-            let of = tempest_core::hosts::parse_host_path(&workspace).map(|(machine, _)| machine);
+            let of = tempest_core::hosts::parse_host_path(&worktree).map(|(machine, _)| machine);
             if of != Some(machine) {
                 return None;
             }
         }
         let hosted = Hosted {
             address: terminal.address.clone(),
-            workspace,
+            worktree,
             session: if remote { None } else { label(session_label(&kind)) },
             kind,
             state: terminal.reported_state().map(str::to_owned),
@@ -243,7 +243,7 @@ impl AppView {
                     .and_then(|value| value.split_once(':'))
                     .map(|(_, file)| {
                         (
-                            hosted.workspace.clone(),
+                            hosted.worktree.clone(),
                             id.clone(),
                             tempest_core::url_utils::file_url(file),
                         )
@@ -274,10 +274,10 @@ impl AppView {
         let tab = self.trees.values().flat_map(|tree| tree.all_panes()).find_map(|pane| {
             pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))
         });
-        let workspace = self.workspaces.values().flatten().find(|ws| ws.path == hosted.workspace);
+        let worktree = self.worktrees.values().flatten().find(|ws| ws.path == hosted.worktree);
         Subject {
-            workspace_path: hosted.workspace.clone(),
-            workspace_name: workspace.map(|workspace| workspace.name.clone()),
+            worktree_path: hosted.worktree.clone(),
+            worktree_name: worktree.map(|worktree| worktree.name.clone()),
             kind: hosted.kind.clone(),
             label: tab.map(|tab| tab.label.clone()),
         }
@@ -412,14 +412,14 @@ impl AppView {
         }
     }
 
-    /// Bring a terminal's tab forward, in its workspace, at the next frame:
+    /// Bring a terminal's tab forward, in its worktree, at the next frame:
     /// a click on its notification.
     pub fn focus_terminal(&mut self, terminal_id: String, cx: &mut Context<Self>) {
         self.focus_request = Some(terminal_id);
         cx.notify();
     }
 
-    /// Bring forward the tab `focus_request` names. Its workspace may not
+    /// Bring forward the tab `focus_request` names. Its worktree may not
     /// have been opened this run (a notification can be about any terminal
     /// herdr-core holds), and at launch, when the click on a banner is what
     /// started Tempest, nothing is loaded yet: the request waits for that.
@@ -432,28 +432,28 @@ impl AppView {
             return;
         }
         let mut found = self.locate_terminal(&terminal_id);
-        let workspace = self.hosted.get(&terminal_id).map(|hosted| hosted.workspace.clone());
+        let worktree = self.hosted.get(&terminal_id).map(|hosted| hosted.worktree.clone());
         if found.is_none()
-            && let Some(path) = &workspace
+            && let Some(path) = &worktree
         {
-            self.ensure_workspace_tree(path, cx);
+            self.ensure_worktree_tree(path, cx);
             found = self.locate_terminal(&terminal_id);
         }
-        match (found, workspace) {
+        match (found, worktree) {
             (Some((path, pane_id, tab_id)), _) => {
-                self.select_workspace(&path, window, cx);
+                self.select_worktree(&path, window, cx);
                 self.select_tab(&pane_id, &tab_id, window, cx);
             }
-            // The workspace is there, but no tab shows this terminal.
+            // The worktree is there, but no tab shows this terminal.
             (None, Some(path)) if self.trees.contains_key(&path) => {
-                self.select_workspace(&path, window, cx)
+                self.select_worktree(&path, window, cx)
             }
             (None, _) => {}
         }
     }
 
     /// Development aid: post a notification about the selected
-    /// workspace's last terminal tab, as a program in it would
+    /// worktree's last terminal tab, as a program in it would
     /// (TEMPEST_SMOKE_NOTIFY).
     pub fn post_smoke_notification(&mut self, cx: &mut Context<Self>) {
         let terminal_id = self.current_tree().and_then(|(_, tree)| {
@@ -484,7 +484,7 @@ impl AppView {
         else {
             return;
         };
-        self.select_workspace(&path, window, cx);
+        self.select_worktree(&path, window, cx);
         self.select_tab(&pane_id, &tab_id, window, cx);
     }
 
@@ -541,7 +541,7 @@ impl AppView {
                                     .truncate()
                                     .text_size(px(11.))
                                     .text_color(theme::overlay())
-                                    .child(agent.subject.workspace_display()),
+                                    .child(agent.subject.worktree_display()),
                             ),
                     )
                     .child(
@@ -716,21 +716,21 @@ impl AppView {
         self.notifications_changed(cx);
     }
 
-    pub(super) fn is_workspace_muted(&self, workspace_path: &str) -> bool {
-        self.notifications_config().muted_workspace_paths.iter().any(|path| path == workspace_path)
+    pub(super) fn is_worktree_muted(&self, worktree_path: &str) -> bool {
+        self.notifications_config().muted_worktree_paths.iter().any(|path| path == worktree_path)
     }
 
-    /// Stop, or resume, notifications and badge counts for one workspace.
-    pub(super) fn toggle_workspace_muted(&mut self, workspace_path: &str, cx: &mut Context<Self>) {
+    /// Stop, or resume, notifications and badge counts for one worktree.
+    pub(super) fn toggle_worktree_muted(&mut self, worktree_path: &str, cx: &mut Context<Self>) {
         let mut notifications = self.config.notifications.clone().unwrap_or_default();
-        let mut muted = notifications.muted_workspace_paths.take().unwrap_or_default();
-        match muted.iter().position(|path| path == workspace_path) {
+        let mut muted = notifications.muted_worktree_paths.take().unwrap_or_default();
+        match muted.iter().position(|path| path == worktree_path) {
             Some(index) => {
                 muted.remove(index);
             }
-            None => muted.push(workspace_path.to_owned()),
+            None => muted.push(worktree_path.to_owned()),
         }
-        notifications.muted_workspace_paths = Some(muted);
+        notifications.muted_worktree_paths = Some(muted);
         self.config.notifications = Some(notifications);
         self.notifications_changed(cx);
     }
@@ -742,32 +742,32 @@ impl AppView {
         if self.locate_terminal(terminal_id).is_some() {
             return;
         }
-        let workspace = terminal.labels.get(LABEL_WORKSPACE).cloned().unwrap_or_default();
-        if workspace.is_empty() {
+        let worktree = terminal.labels.get(LABEL_WORKTREE).cloned().unwrap_or_default();
+        if worktree.is_empty() {
             return;
         }
         let wants_focus = terminal.labels.get(labels::FOCUS).is_some_and(|focus| focus == "1");
-        if !tempest_core::hosts::is_host_path(&workspace)
-            && !self.workspaces.values().flatten().any(|ws| ws.path == workspace)
+        if !tempest_core::hosts::is_host_path(&worktree)
+            && !self.worktrees.values().flatten().any(|ws| ws.path == worktree)
         {
-            self.refresh_workspaces(cx);
+            self.refresh_worktrees(cx);
         }
-        if !self.trees.contains_key(&workspace) {
+        if !self.trees.contains_key(&worktree) {
             self.running.insert(terminal_id.to_owned(), terminal);
             if self.session.is_some() {
-                self.ensure_workspace_tree(&workspace, cx);
+                self.ensure_worktree_tree(&worktree, cx);
                 if wants_focus {
                     self.focus_request = Some(terminal_id.to_owned());
                 }
             }
             return;
         }
-        let Some(tree) = self.trees.get(&workspace) else {
+        let Some(tree) = self.trees.get(&worktree) else {
             return;
         };
         let pane_id = self
             .focused_panes
-            .get(&workspace)
+            .get(&worktree)
             .filter(|id| tree.find_pane(id).is_some())
             .cloned()
             .or_else(|| tree.all_panes().first().map(|pane| pane.id.clone()));
@@ -784,9 +784,9 @@ impl AppView {
             pane.tabs.push(tab.clone());
             pane
         });
-        self.trees.insert(workspace.clone(), tree);
+        self.trees.insert(worktree.clone(), tree);
         self.drop_closed_terminals();
-        self.save_tree(&workspace, cx);
+        self.save_tree(&worktree, cx);
         if wants_focus {
             self.focus_request = Some(terminal_id.to_owned());
         }
@@ -824,11 +824,11 @@ impl AppView {
         self.hosted.get(tab.terminal_id.as_ref()?)?.activity()
     }
 
-    /// The most urgent activity among a workspace's agents.
-    pub(super) fn workspace_activity(&self, workspace_path: &str) -> Option<Activity> {
+    /// The most urgent activity among a worktree's agents.
+    pub(super) fn worktree_activity(&self, worktree_path: &str) -> Option<Activity> {
         self.hosted
             .values()
-            .filter(|hosted| hosted.workspace == workspace_path)
+            .filter(|hosted| hosted.worktree == worktree_path)
             .filter_map(Hosted::activity)
             .min()
     }
@@ -868,7 +868,7 @@ impl AppView {
         &mut self,
         tab: &PaneTab,
         terminal_id: &str,
-        workspace_path: &str,
+        worktree_path: &str,
         cx: &mut Context<Self>,
     ) -> Option<(AgentCommand, &'static str)> {
         let kind = match tab.kind {
@@ -913,7 +913,7 @@ impl AppView {
         let hook = self.hook_binary.clone();
         let tab_kind = tab.kind;
         let params = LaunchParams {
-            workspace_path: workspace_path.to_owned(),
+            worktree_path: worktree_path.to_owned(),
             terminal_id: Some(terminal_id.to_owned()),
             // A tab that had a session picks it up again.
             resume: tab.resume || tab.session_id.is_some(),
@@ -1001,7 +1001,7 @@ mod tests {
     fn launched_terminal(
         address: &str,
         terminal_id: &str,
-        workspace: &str,
+        worktree: &str,
         kind: &str,
         label: &str,
         focus: bool,
@@ -1010,7 +1010,7 @@ mod tests {
         let mut terminal_labels = BTreeMap::from([
             (labels::OWNER.to_owned(), "1".to_owned()),
             (labels::TERMINAL.to_owned(), terminal_id.to_owned()),
-            (labels::WORKSPACE.to_owned(), workspace.to_owned()),
+            (labels::WORKTREE.to_owned(), worktree.to_owned()),
             (labels::KIND.to_owned(), kind.to_owned()),
             (labels::LABEL.to_owned(), label.to_owned()),
         ]);
@@ -1020,7 +1020,7 @@ mod tests {
         HcTerminal {
             address: address.to_owned(),
             state: "live".to_owned(),
-            cwd: workspace.to_owned(),
+            cwd: worktree.to_owned(),
             labels: terminal_labels,
             created_ms,
             ..Default::default()
@@ -1043,7 +1043,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn new_workspace_with_launched_agent_opens_only_that_tab(cx: &mut TestAppContext) {
+    fn new_worktree_with_launched_agent_opens_only_that_tab(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let sibling = scratch.repo.parent().unwrap().join("sibling-ws");
         std::fs::create_dir_all(&sibling).unwrap();
@@ -1059,11 +1059,11 @@ mod tests {
             100,
         );
         view.update(cx, |app, cx| app.apply_hosted_event(created_event(&terminal), cx));
-        view.update_in(cx, |app, window, cx| app.select_workspace(&sibling, window, cx));
+        view.update_in(cx, |app, window, cx| app.select_worktree(&sibling, window, cx));
         cx.run_until_parked();
 
         view.read_with(cx, |app, _| {
-            let tree = app.trees.get(&sibling).expect("workspace tree");
+            let tree = app.trees.get(&sibling).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             let tabs = &panes[0].tabs;
@@ -1081,7 +1081,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn new_workspace_with_running_agent_at_startup_opens_only_that_tab(cx: &mut TestAppContext) {
+    fn new_worktree_with_running_agent_at_startup_opens_only_that_tab(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let sibling = scratch.repo.parent().unwrap().join("startup-ws");
         std::fs::create_dir_all(&sibling).unwrap();
@@ -1101,11 +1101,11 @@ mod tests {
             app.apply_hosted_snapshot(vec![terminal.clone()], cx);
             app.running.insert("agent-antigravity-2".to_owned(), terminal);
         });
-        view.update_in(cx, |app, window, cx| app.select_workspace(&sibling, window, cx));
+        view.update_in(cx, |app, window, cx| app.select_worktree(&sibling, window, cx));
         cx.run_until_parked();
 
         view.read_with(cx, |app, _| {
-            let tree = app.trees.get(&sibling).expect("workspace tree");
+            let tree = app.trees.get(&sibling).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             let tabs = &panes[0].tabs;
@@ -1122,7 +1122,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn new_workspace_with_launched_agent_and_focus_switches_to_it(cx: &mut TestAppContext) {
+    fn new_worktree_with_launched_agent_and_focus_switches_to_it(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let sibling = scratch.repo.parent().unwrap().join("focused-ws");
         std::fs::create_dir_all(&sibling).unwrap();
@@ -1142,7 +1142,7 @@ mod tests {
 
         view.read_with(cx, |app, _| {
             assert_eq!(app.selected.as_deref(), Some(sibling.as_str()));
-            let tree = app.trees.get(&sibling).expect("workspace tree");
+            let tree = app.trees.get(&sibling).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             assert_eq!(panes[0].tabs.len(), 1);
@@ -1153,13 +1153,13 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_clicked_notification_opens_a_workspace_not_yet_open(cx: &mut TestAppContext) {
+    fn a_clicked_notification_opens_a_worktree_not_yet_open(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let sibling = scratch.repo.parent().unwrap().join("clicked-ws");
         std::fs::create_dir_all(&sibling).unwrap();
         let sibling = sibling.to_string_lossy().into_owned();
 
-        // Running in herdr-core since before Tempest opened; its workspace
+        // Running in herdr-core since before Tempest opened; its worktree
         // has not been opened in this run.
         let terminal =
             launched_terminal("t4", "agent-claude-4", &sibling, "claude", "Claude", false, 400);
@@ -1169,7 +1169,7 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
-            assert_eq!(app.selected.as_deref(), Some(scratch.workspace.as_str()));
+            assert_eq!(app.selected.as_deref(), Some(scratch.worktree.as_str()));
             assert!(!app.trees.contains_key(&sibling));
         });
 
@@ -1190,17 +1190,17 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn new_workspace_without_agent_keeps_default_tab(cx: &mut TestAppContext) {
+    fn new_worktree_without_agent_keeps_default_tab(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let sibling = scratch.repo.parent().unwrap().join("plain-ws");
         std::fs::create_dir_all(&sibling).unwrap();
         let sibling = sibling.to_string_lossy().into_owned();
 
-        view.update_in(cx, |app, window, cx| app.select_workspace(&sibling, window, cx));
+        view.update_in(cx, |app, window, cx| app.select_worktree(&sibling, window, cx));
         cx.run_until_parked();
 
         view.read_with(cx, |app, _| {
-            let tree = app.trees.get(&sibling).expect("workspace tree");
+            let tree = app.trees.get(&sibling).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             assert_eq!(panes[0].tabs.len(), 1);
@@ -1209,7 +1209,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn workspace_with_saved_layout_keeps_saved_tabs_and_adopts_launched_agent(
+    fn worktree_with_saved_layout_keeps_saved_tabs_and_adopts_launched_agent(
         cx: &mut TestAppContext,
     ) {
         let (scratch, view, cx) = app_on_repo(cx);
@@ -1217,7 +1217,7 @@ mod tests {
         std::fs::create_dir_all(&sibling).unwrap();
         let sibling = sibling.to_string_lossy().into_owned();
 
-        // Persist a layout for a workspace that has not been clicked yet in this run.
+        // Persist a layout for a worktree that has not been clicked yet in this run.
         let saved_tree =
             PaneNode::Leaf(Pane::new(Some(PaneTab::new(PaneTabKind::KeymapHelp, "Shortcuts"))));
         view.update(cx, |app, _| {
@@ -1234,11 +1234,11 @@ mod tests {
             400,
         );
         view.update(cx, |app, cx| app.apply_hosted_event(created_event(&terminal), cx));
-        view.update_in(cx, |app, window, cx| app.select_workspace(&sibling, window, cx));
+        view.update_in(cx, |app, window, cx| app.select_worktree(&sibling, window, cx));
         cx.run_until_parked();
 
         view.read_with(cx, |app, _| {
-            let tree = app.trees.get(&sibling).expect("workspace tree");
+            let tree = app.trees.get(&sibling).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             let kinds: Vec<PaneTabKind> = panes[0].tabs.iter().map(|tab| tab.kind).collect();
@@ -1248,11 +1248,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn already_open_workspace_keeps_existing_tab_and_adopts_launched_agent(
-        cx: &mut TestAppContext,
-    ) {
+    fn already_open_worktree_keeps_existing_tab_and_adopts_launched_agent(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let open = scratch.workspace.clone();
+        let open = scratch.worktree.clone();
 
         let terminal =
             launched_terminal("t5", "agent-codex-5", &open, "codex", "Codex", false, 500);
@@ -1260,7 +1258,7 @@ mod tests {
         cx.run_until_parked();
 
         view.read_with(cx, |app, _| {
-            let tree = app.trees.get(&open).expect("workspace tree");
+            let tree = app.trees.get(&open).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             let kinds: Vec<PaneTabKind> = panes[0].tabs.iter().map(|tab| tab.kind).collect();
@@ -1275,7 +1273,7 @@ mod tests {
     ) {
         let (scratch, view, cx) = app_on_repo(cx);
         // Create a real worktree outside `app.manager`, as `tempest-control` does
-        // in its own process when handling MCP/CLI `create_workspace`.
+        // in its own process when handling MCP/CLI `create_worktree`.
         let worktree = scratch.repo.parent().unwrap().join("agent-branch");
         let worktree_str = worktree.to_string_lossy().into_owned();
         git(&scratch.repo, &["worktree", "add", "-q", "-b", "agent-branch", &worktree_str]);
@@ -1294,15 +1292,15 @@ mod tests {
 
         eventually(cx, "sidebar lists the externally created worktree", |cx| {
             view.read_with(cx, |app, _| {
-                app.workspaces.values().flatten().any(|ws| ws.path == created_path)
+                app.worktrees.values().flatten().any(|ws| ws.path == created_path)
             })
         });
 
-        view.update_in(cx, |app, window, cx| app.select_workspace(&created_path, window, cx));
+        view.update_in(cx, |app, window, cx| app.select_worktree(&created_path, window, cx));
         cx.run_until_parked();
 
         view.read_with(cx, |app, _| {
-            let tree = app.trees.get(&created_path).expect("workspace tree");
+            let tree = app.trees.get(&created_path).expect("worktree tree");
             let panes = tree.all_panes();
             assert_eq!(panes.len(), 1);
             assert_eq!(panes[0].tabs.len(), 1);

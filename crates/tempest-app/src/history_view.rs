@@ -45,8 +45,8 @@ const PROVIDERS: [(ProviderId, &str); 4] = [
 
 pub struct HistoryView {
     history: History,
-    /// The workspace "This Project" means, if one is selected.
-    workspace: Option<String>,
+    /// The worktree "This Project" means, if one is selected.
+    worktree: Option<String>,
     provider: ProviderId,
     scope: Scope,
     search: Entity<InputState>,
@@ -146,7 +146,7 @@ fn shown_text(text: &str) -> String {
 impl HistoryView {
     pub fn new(
         history: History,
-        workspace: Option<String>,
+        worktree: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -173,8 +173,8 @@ impl HistoryView {
         .detach();
         let mut view = Self {
             history,
-            scope: if workspace.is_some() { Scope::Project } else { Scope::All },
-            workspace,
+            scope: if worktree.is_some() { Scope::Project } else { Scope::All },
+            worktree,
             provider: ProviderId::Claude,
             search,
             sessions: Rc::new(Vec::new()),
@@ -192,15 +192,15 @@ impl HistoryView {
         view
     }
 
-    /// The selected workspace changed.
-    pub fn set_workspace(&mut self, workspace: Option<String>, cx: &mut Context<Self>) {
-        if self.workspace == workspace {
+    /// The selected worktree changed.
+    pub fn set_worktree(&mut self, worktree: Option<String>, cx: &mut Context<Self>) {
+        if self.worktree == worktree {
             return;
         }
-        if workspace.is_none() {
+        if worktree.is_none() {
             self.scope = Scope::All;
         }
-        self.workspace = workspace;
+        self.worktree = worktree;
         self.load_sessions(false, cx);
     }
 
@@ -209,7 +209,7 @@ impl HistoryView {
         self.sessions_request += 1;
         let request = self.sessions_request;
         let (history, provider, scope) = (self.history.clone(), self.provider, self.scope);
-        let workspace = self.workspace.clone().filter(|_| scope == Scope::Project);
+        let worktree = self.worktree.clone().filter(|_| scope == Scope::Project);
         let query = self.search.read(cx).value().trim().to_owned();
         let rescan = std::mem::take(&mut self.rescan);
         self.loading = true;
@@ -230,9 +230,9 @@ impl HistoryView {
                         provider.refresh();
                     }
                     let sessions = if query.is_empty() {
-                        provider.sessions(scope, workspace.as_deref())
+                        provider.sessions(scope, worktree.as_deref())
                     } else {
-                        provider.search(&query, scope, workspace.as_deref())
+                        provider.search(&query, scope, worktree.as_deref())
                     };
                     Some((sessions, provider.search_available()))
                 })
@@ -430,7 +430,7 @@ impl HistoryView {
                     .pt_1()
                     .flex()
                     .gap_1()
-                    .child(scope("history-project", "This Project", Scope::Project, self.workspace.is_some()))
+                    .child(scope("history-project", "This Project", Scope::Project, self.worktree.is_some()))
                     .child(scope("history-all", "All Projects", Scope::All, true)),
             )
             .child(
@@ -797,8 +797,8 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(*resumed.borrow(), Some((ProviderId::Claude, "aaaa-1111".to_owned())));
 
-        // Another workspace has none of these; every project has both.
-        view.update(cx, |view, cx| view.set_workspace(Some("/ws/other".into()), cx));
+        // Another worktree has none of these; every project has both.
+        view.update(cx, |view, cx| view.set_worktree(Some("/ws/other".into()), cx));
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             assert!(view.sessions.is_empty());

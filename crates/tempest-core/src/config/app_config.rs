@@ -120,7 +120,7 @@ pub struct NotificationsConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_dock_badge: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub muted_workspace_paths: Option<Vec<String>>,
+    pub muted_worktree_paths: Option<Vec<String>>,
 }
 
 /// [`NotificationsConfig`] with every default applied.
@@ -132,7 +132,7 @@ pub struct ResolvedNotificationsConfig {
     pub play_sound: bool,
     pub sound_name: String,
     pub show_dock_badge: bool,
-    pub muted_workspace_paths: Vec<String>,
+    pub muted_worktree_paths: Vec<String>,
 }
 
 impl NotificationsConfig {
@@ -150,7 +150,7 @@ impl NotificationsConfig {
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_NOTIFICATION_SOUND.to_owned()),
             show_dock_badge: config.show_dock_badge != Some(false),
-            muted_workspace_paths: config.muted_workspace_paths.clone().unwrap_or_default(),
+            muted_worktree_paths: config.muted_worktree_paths.clone().unwrap_or_default(),
         }
     }
 }
@@ -159,7 +159,7 @@ impl NotificationsConfig {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
-    pub workspace_root: String,
+    pub worktree_root: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jj_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,7 +193,7 @@ pub struct AppConfig {
     /// Terminal editor for "open in editor", e.g. `nvim`. Defaults to `nvim`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor: Option<String>,
-    /// Pane a new workspace opens with.
+    /// Pane a new worktree opens with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_pane_kind: Option<PaneTabKind>,
     /// Vim keybindings in the built-in editor. Keeps tempest2's key name.
@@ -237,7 +237,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            workspace_root: home_dir().join("tempest/workspaces").to_string_lossy().into_owned(),
+            worktree_root: home_dir().join("tempest/worktrees").to_string_lossy().into_owned(),
             jj_path: None,
             git_path: None,
             claude_path: None,
@@ -272,8 +272,19 @@ impl Default for AppConfig {
     }
 }
 
+/// Where worktrees go when the settings do not say: `~/tempest/worktrees`,
+/// or `~/tempest/workspaces` for someone who already has worktrees there
+/// from before the default was renamed.
+pub fn default_worktree_root(home: &Path) -> String {
+    let (new, old) = (home.join("tempest/worktrees"), home.join("tempest/workspaces"));
+    let root = if !new.exists() && old.is_dir() { old } else { new };
+    root.to_string_lossy().into_owned()
+}
+
 /// Keys [`AppConfig`] reads. Everything else at the top level is passed through.
 const KNOWN_KEYS: &[&str] = &[
+    "worktreeRoot",
+    // What worktreeRoot was called before; read when it is absent, never written.
     "workspaceRoot",
     "jjPath",
     "gitPath",
@@ -412,7 +423,10 @@ fn normalize_performance_logging(raw: &Map<String, Value>) -> Option<Performance
 }
 
 fn normalize_notifications(raw: &Map<String, Value>) -> Option<NotificationsConfig> {
-    let muted = raw.get("mutedWorkspacePaths").and_then(Value::as_array).map(|paths| {
+    // The old name first: Tempest saves both alike, so where they differ an
+    // older build, which knows only the old one, changed it since.
+    let list = |key| raw.get(key).and_then(Value::as_array);
+    let muted = list("mutedWorkspacePaths").or_else(|| list("mutedWorktreePaths")).map(|paths| {
         let mut unique: Vec<String> = Vec::new();
         for path in paths.iter().filter_map(Value::as_str) {
             if !path.trim().is_empty() && !unique.iter().any(|seen| seen == path) {
@@ -430,7 +444,7 @@ fn normalize_notifications(raw: &Map<String, Value>) -> Option<NotificationsConf
             .map(|name| name.trim().to_owned())
             .filter(|name| !name.is_empty()),
         show_dock_badge: boolean(raw, "showDockBadge"),
-        muted_workspace_paths: muted,
+        muted_worktree_paths: muted,
     })
 }
 
@@ -442,8 +456,12 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         return config;
     };
 
-    if let Some(root) = string(raw, "workspaceRoot").filter(|root| !root.trim().is_empty()) {
-        config.workspace_root = root;
+    // `workspaceRoot` is what the setting was called before worktrees were.
+    // It comes first: Tempest saves both alike, so where they differ an older
+    // build, which knows only the old name, changed it since.
+    let root = |key| string(raw, key).filter(|root: &String| !root.trim().is_empty());
+    if let Some(root) = root("workspaceRoot").or_else(|| root("worktreeRoot")) {
+        config.worktree_root = root;
     }
     if let Some(args) = string_array(raw, "claudeArgs") {
         config.claude_args = args;
@@ -466,7 +484,7 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     let pane_kind = raw
         .get("defaultPaneKind")
         .and_then(|kind| serde_json::from_value::<PaneTabKind>(kind.clone()).ok())
-        .filter(|kind| PaneTabKind::DEFAULT_WORKSPACE_KINDS.contains(kind));
+        .filter(|kind| PaneTabKind::DEFAULT_WORKTREE_KINDS.contains(kind));
     if pane_kind.is_some() {
         config.default_pane_kind = pane_kind;
     }
@@ -513,7 +531,19 @@ pub fn normalize_repo_paths(raw: &Value) -> Vec<String> {
 impl AppConfig {
     /// Load from a file. Missing or unparseable means defaults.
     pub fn load_from(path: &Path) -> AppConfig {
-        read_json(path).map(|raw| normalize_config(&raw)).unwrap_or_default()
+        let raw = read_json(path);
+        let mut config = raw.as_ref().map(normalize_config).unwrap_or_default();
+        // Where the file names no folder. Checked here, where the disk is
+        // already being read, and not in `Default`, which the main thread uses.
+        let names_root = |raw: &Value| {
+            ["worktreeRoot", "workspaceRoot"].iter().any(|key| {
+                raw.get(key).and_then(Value::as_str).is_some_and(|root| !root.trim().is_empty())
+            })
+        };
+        if !raw.as_ref().is_some_and(names_root) {
+            config.worktree_root = default_worktree_root(&home_dir());
+        }
+        config
     }
 
     pub fn load(paths: &Paths) -> AppConfig {
@@ -521,7 +551,20 @@ impl AppConfig {
     }
 
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
-        write_atomic(&paths.config_file(), &to_pretty_json(self))
+        write_atomic(&paths.config_file(), &to_pretty_json(&self.on_disk()))
+    }
+
+    /// The settings as they are saved: with `workspaceRoot` and
+    /// `mutedWorkspacePaths` beside `worktreeRoot` and `mutedWorktreePaths`,
+    /// their names before worktrees were called that, for tempest2 and older
+    /// builds, which share the file.
+    pub fn on_disk(&self) -> Value {
+        let mut saved = serde_json::to_value(self).expect("config types serialize to JSON");
+        saved["workspaceRoot"] = Value::String(self.worktree_root.clone());
+        if let Some(muted) = saved.pointer("/notifications/mutedWorktreePaths").cloned() {
+            saved["notifications"]["mutedWorkspacePaths"] = muted;
+        }
+        saved
     }
 }
 
@@ -541,15 +584,65 @@ mod tests {
 
     #[test]
     fn falls_back_to_defaults_when_required_fields_are_invalid() {
-        let normalized = normalize_config(&json!({ "workspaceRoot": 123, "claudeArgs": null }));
+        let normalized = normalize_config(&json!({ "worktreeRoot": 123, "claudeArgs": null }));
         assert_eq!(normalized, AppConfig::default());
         assert_eq!(normalize_config(&json!("nonsense")), AppConfig::default());
     }
 
     #[test]
+    fn settings_from_before_the_rename_to_worktrees_are_still_read() {
+        let old = normalize_config(&json!({
+            "workspaceRoot": "/tmp/old",
+            "notifications": { "mutedWorkspacePaths": ["/ws/a"] },
+        }));
+        assert_eq!(old.worktree_root, "/tmp/old");
+        assert_eq!(
+            old.notifications.as_ref().unwrap().muted_worktree_paths,
+            Some(vec!["/ws/a".into()])
+        );
+        // Saved under both names, for tempest2 and older builds.
+        let saved = old.on_disk();
+        assert_eq!(
+            (&saved["worktreeRoot"], &saved["workspaceRoot"]),
+            (&json!("/tmp/old"), &json!("/tmp/old"))
+        );
+        assert_eq!(saved["notifications"]["mutedWorktreePaths"], json!(["/ws/a"]));
+        assert_eq!(saved["notifications"]["mutedWorkspacePaths"], json!(["/ws/a"]));
+        assert_eq!(normalize_config(&saved), old, "what is saved reads back the same");
+
+        // Where they differ, an older build changed the old name since.
+        let both = normalize_config(&json!({ "worktreeRoot": "/new", "workspaceRoot": "/old" }));
+        assert_eq!(both.worktree_root, "/old");
+        let muted = normalize_config(&json!({ "notifications": {
+            "mutedWorktreePaths": ["/stale"], "mutedWorkspacePaths": ["/ws/b"],
+        } }));
+        assert_eq!(muted.notifications.unwrap().muted_worktree_paths, Some(vec!["/ws/b".into()]));
+    }
+
+    #[test]
+    fn a_folder_the_file_names_is_kept_even_if_it_is_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        let chosen = AppConfig::default().worktree_root;
+        std::fs::write(&file, json!({ "worktreeRoot": &chosen }).to_string()).unwrap();
+        assert_eq!(AppConfig::load_from(&file).worktree_root, chosen);
+    }
+
+    #[test]
+    fn the_default_worktree_root_keeps_an_existing_workspaces_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let at = |path: &str| home.path().join(path).to_string_lossy().into_owned();
+        assert_eq!(default_worktree_root(home.path()), at("tempest/worktrees"));
+        std::fs::create_dir_all(home.path().join("tempest/workspaces")).unwrap();
+        assert_eq!(default_worktree_root(home.path()), at("tempest/workspaces"));
+        std::fs::create_dir_all(home.path().join("tempest/worktrees")).unwrap();
+        assert_eq!(default_worktree_root(home.path()), at("tempest/worktrees"));
+    }
+
+    #[test]
     fn keeps_valid_values_and_drops_invalid_optional_values() {
         let normalized = normalize_config(&json!({
-            "workspaceRoot": "/tmp/workspaces",
+            "worktreeRoot": "/tmp/worktrees",
             "claudeArgs": ["--foo"],
             "jjPath": "/opt/homebrew/bin/jj",
             "piArgs": ["--session", "abc"],
@@ -562,7 +655,7 @@ mod tests {
             "codexArgs": ["ok", 5],
             "sessionsOnQuit": "sometimes",
         }));
-        assert_eq!(normalized.workspace_root, "/tmp/workspaces");
+        assert_eq!(normalized.worktree_root, "/tmp/worktrees");
         assert_eq!(normalized.claude_args, ["--foo"]);
         assert_eq!(normalized.jj_path.as_deref(), Some("/opt/homebrew/bin/jj"));
         assert_eq!(normalized.pi_args, Some(vec!["--session".to_owned(), "abc".to_owned()]));
@@ -708,7 +801,7 @@ mod tests {
                 "playSound": true,
                 "soundName": "Pop",
                 "showDockBadge": false,
-                "mutedWorkspacePaths": ["/ws/a", "/ws/b", "/ws/a", 123, ""],
+                "mutedWorktreePaths": ["/ws/a", "/ws/b", "/ws/a", 123, ""],
             },
         }));
         assert_eq!(
@@ -720,7 +813,7 @@ mod tests {
                 play_sound: Some(true),
                 sound_name: Some("Pop".into()),
                 show_dock_badge: Some(false),
-                muted_workspace_paths: Some(vec!["/ws/a".into(), "/ws/b".into()]),
+                muted_worktree_paths: Some(vec!["/ws/a".into(), "/ws/b".into()]),
             })
         );
         let malformed = normalize_config(&json!({
@@ -728,7 +821,7 @@ mod tests {
                 "silenced": "yes",
                 "playSound": 1,
                 "soundName": "   ",
-                "mutedWorkspacePaths": "not-an-array",
+                "mutedWorktreePaths": "not-an-array",
             },
         }));
         assert_eq!(malformed.notifications, None);
@@ -778,12 +871,14 @@ mod tests {
     fn save_and_load_round_trip_and_keep_unknown_keys() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("nested"));
-        assert_eq!(AppConfig::load(&paths), AppConfig::default());
+        let missing =
+            AppConfig { worktree_root: default_worktree_root(&home_dir()), ..AppConfig::default() };
+        assert_eq!(AppConfig::load(&paths), missing);
 
         let remote =
             json!({ "enabled": true, "port": 8080, "hostname": "127.0.0.1", "token": "t" });
         let mut config = normalize_config(&json!({
-            "workspaceRoot": "/tmp/ws",
+            "worktreeRoot": "/tmp/ws",
             "httpServer": remote,
             "somethingNewer": [1, 2, 3],
         }));
@@ -801,7 +896,7 @@ mod tests {
         assert!(on_disk.get("jjPath").is_none());
 
         std::fs::write(paths.config_file(), "{ not json").unwrap();
-        assert_eq!(AppConfig::load(&paths), AppConfig::default());
+        assert_eq!(AppConfig::load(&paths), missing);
     }
 
     #[test]

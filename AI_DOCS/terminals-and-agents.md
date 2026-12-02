@@ -55,7 +55,9 @@ them they survive the app. The ones to know:
 
 - `tempest` = `1`: one of ours. `tempest.terminal`: the id a tab refers to it
   by, which for an agent is also its agent id (`TEMPEST_AGENT_ID` inside it).
-- `tempest.workspace`, `tempest.kind`: where it belongs and what it is.
+- `tempest.workspace`, `tempest.kind`: the worktree it belongs to and what it
+  is. The first keeps the name from before worktrees were called that, so
+  terminals already running stay where they were.
 - `tempest.session`, `tempest.transcript`: the agent's own session id and
   transcript, set by the hook helper, used to resume and by the history.
 - `tempest.seen`: the turn the user last looked at (drives "finished, unseen").

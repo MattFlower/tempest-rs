@@ -1,6 +1,10 @@
 //! `session-state.json`: what was open when Tempest last ran. Pane layouts
-//! per workspace, the selected workspace, sidebar and file-tree state, and
+//! per worktree, the selected worktree, sidebar and file-tree state, and
 //! recently opened files.
+//!
+//! Its keys still say "workspace" (`workspaces`, `workspacePath`, ...): the
+//! file keeps the shape tempest2 and older builds wrote, from before
+//! worktrees were called that.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,7 +23,7 @@ fn now_iso() -> String {
     humantime::format_rfc3339_millis(SystemTime::now()).to_string()
 }
 
-/// The pull request opened from a workspace.
+/// The pull request opened from a worktree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenPrState {
@@ -32,8 +36,9 @@ pub struct OpenPrState {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WorkspacePaneState {
-    pub workspace_path: String,
+pub struct WorktreePaneState {
+    #[serde(rename = "workspacePath")]
+    pub worktree_path: String,
     pub pane_tree: PaneNodeState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_state: Option<OpenPrState>,
@@ -45,7 +50,8 @@ pub struct WorkspacePaneState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SidebarView {
-    Workspaces,
+    #[serde(rename = "workspaces")]
+    Worktrees,
     Files,
     Attention,
 }
@@ -57,8 +63,8 @@ pub struct FileTreeSessionState {
     pub active_sidebar_view: Option<SidebarView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded_repo_ids: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expanded_workspace_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "expandedWorkspacePaths")]
+    pub expanded_worktree_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded_dirs: Option<Vec<String>>,
     /// The focused row: `repo:<id>`, or `<kind>:<path>`, or a bare path.
@@ -72,10 +78,10 @@ pub struct FileTreeSessionState {
     pub auto_reveal: Option<bool>,
 }
 
-/// Read workspaces one by one, so one unreadable layout does not lose the rest.
-fn lenient_workspaces<'de, D: Deserializer<'de>>(
+/// Read worktrees one by one, so one unreadable layout does not lose the rest.
+fn lenient_worktrees<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<BTreeMap<String, WorkspacePaneState>, D::Error> {
+) -> Result<BTreeMap<String, WorktreePaneState>, D::Error> {
     let raw = Map::<String, Value>::deserialize(deserializer)?;
     Ok(raw
         .into_iter()
@@ -89,20 +95,20 @@ pub struct SessionState {
     pub version: u32,
     #[serde(default)]
     pub saved_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selected_workspace_path: Option<String>,
-    #[serde(default, deserialize_with = "lenient_workspaces")]
-    pub workspaces: BTreeMap<String, WorkspacePaneState>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "selectedWorkspacePath")]
+    pub selected_worktree_path: Option<String>,
+    #[serde(default, rename = "workspaces", deserialize_with = "lenient_worktrees")]
+    pub worktrees: BTreeMap<String, WorktreePaneState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collapsed_repo_ids: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hidden_workspace_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "hiddenWorkspacePaths")]
+    pub hidden_worktree_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_tree: Option<FileTreeSessionState>,
-    /// Most recently opened files per workspace, newest first. Kept outside
-    /// `workspaces` so saving a pane layout cannot overwrite it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recent_files_by_workspace: Option<BTreeMap<String, Vec<String>>>,
+    /// Most recently opened files per worktree, newest first. Kept outside
+    /// `worktrees` so saving a pane layout cannot overwrite it.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "recentFilesByWorkspace")]
+    pub recent_files_by_worktree: Option<BTreeMap<String, Vec<String>>>,
     /// Keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -113,27 +119,27 @@ impl SessionState {
         Self {
             version: CURRENT_VERSION,
             saved_at: now_iso(),
-            selected_workspace_path: None,
-            workspaces: BTreeMap::new(),
+            selected_worktree_path: None,
+            worktrees: BTreeMap::new(),
             collapsed_repo_ids: None,
-            hidden_workspace_paths: None,
+            hidden_worktree_paths: None,
             file_tree: None,
-            recent_files_by_workspace: None,
+            recent_files_by_worktree: None,
             unknown: Map::new(),
         }
     }
 
-    /// A copy limited to workspaces that still exist in the app, for
+    /// A copy limited to worktrees that still exist in the app, for
     /// restoring the UI. The saved state itself is left as it is.
-    pub fn filtered_for_known_workspaces<'a>(
+    pub fn filtered_for_known_worktrees<'a>(
         &self,
-        known_workspace_paths: impl IntoIterator<Item = &'a str>,
+        known_worktree_paths: impl IntoIterator<Item = &'a str>,
     ) -> SessionState {
-        let known: HashSet<&str> = known_workspace_paths.into_iter().collect();
+        let known: HashSet<&str> = known_worktree_paths.into_iter().collect();
         let is_known_path = |path: &str| {
-            known.iter().any(|workspace| {
-                path == *workspace
-                    || path.strip_prefix(workspace).is_some_and(|rest| rest.starts_with('/'))
+            known.iter().any(|worktree| {
+                path == *worktree
+                    || path.strip_prefix(worktree).is_some_and(|rest| rest.starts_with('/'))
             })
         };
         let is_known_cursor = |cursor: &str| {
@@ -149,14 +155,14 @@ impl SessionState {
         };
 
         let mut filtered = self.clone();
-        filtered.workspaces.retain(|path, _| known.contains(path.as_str()));
-        filtered.selected_workspace_path =
-            filtered.selected_workspace_path.filter(|path| known.contains(path.as_str()));
-        if let Some(hidden) = &mut filtered.hidden_workspace_paths {
+        filtered.worktrees.retain(|path, _| known.contains(path.as_str()));
+        filtered.selected_worktree_path =
+            filtered.selected_worktree_path.filter(|path| known.contains(path.as_str()));
+        if let Some(hidden) = &mut filtered.hidden_worktree_paths {
             hidden.retain(|path| known.contains(path.as_str()));
         }
         if let Some(file_tree) = &mut filtered.file_tree {
-            if let Some(expanded) = &mut file_tree.expanded_workspace_paths {
+            if let Some(expanded) = &mut file_tree.expanded_worktree_paths {
                 expanded.retain(|path| known.contains(path.as_str()));
             }
             if let Some(expanded) = &mut file_tree.expanded_dirs {
@@ -205,7 +211,7 @@ impl SessionStateStore {
         self.dirty
     }
 
-    /// Read the file, once. Workspaces whose directories are gone are
+    /// Read the file, once. Worktrees whose directories are gone are
     /// dropped. A file from a newer version is ignored; a corrupt one is
     /// renamed aside.
     pub fn load(&mut self) -> Option<&SessionState> {
@@ -229,26 +235,26 @@ impl SessionStateStore {
         // goes when the user takes it out of the sidebar.
         let exists = |path: &str| crate::hosts::is_host_path(path) || Path::new(path).exists();
 
-        let before = state.workspaces.len();
-        state.workspaces.retain(|path, _| exists(path));
-        cleaned |= state.workspaces.len() != before;
+        let before = state.worktrees.len();
+        state.worktrees.retain(|path, _| exists(path));
+        cleaned |= state.worktrees.len() != before;
 
-        let mut recent = state.recent_files_by_workspace.take().unwrap_or_default();
-        for (path, workspace) in &mut state.workspaces {
-            if let Some(legacy) = workspace.recent_files.take().filter(|files| !files.is_empty())
+        let mut recent = state.recent_files_by_worktree.take().unwrap_or_default();
+        for (path, worktree) in &mut state.worktrees {
+            if let Some(legacy) = worktree.recent_files.take().filter(|files| !files.is_empty())
                 && !recent.contains_key(path)
             {
                 recent.insert(path.clone(), legacy);
                 cleaned = true;
             }
         }
-        state.recent_files_by_workspace = (!recent.is_empty()).then_some(recent);
+        state.recent_files_by_worktree = (!recent.is_empty()).then_some(recent);
 
-        if state.selected_workspace_path.as_deref().is_some_and(|path| !exists(path)) {
-            state.selected_workspace_path = None;
+        if state.selected_worktree_path.as_deref().is_some_and(|path| !exists(path)) {
+            state.selected_worktree_path = None;
             cleaned = true;
         }
-        if let Some(hidden) = &mut state.hidden_workspace_paths {
+        if let Some(hidden) = &mut state.hidden_worktree_paths {
             let before = hidden.len();
             hidden.retain(|path| exists(path));
             cleaned |= hidden.len() != before;
@@ -264,17 +270,17 @@ impl SessionStateStore {
         self.state.get_or_insert_with(SessionState::empty)
     }
 
-    pub fn set_selected_workspace_path(&mut self, path: &str) {
-        self.ensure().selected_workspace_path = Some(path.to_owned());
+    pub fn set_selected_worktree_path(&mut self, path: &str) {
+        self.ensure().selected_worktree_path = Some(path.to_owned());
     }
 
-    pub fn save_pane_state(&mut self, workspace_path: &str, pane_tree: PaneNodeState) {
+    pub fn save_pane_state(&mut self, worktree_path: &str, pane_tree: PaneNodeState) {
         let state = self.ensure();
-        let pr_state = state.workspaces.get(workspace_path).and_then(|ws| ws.pr_state.clone());
-        state.workspaces.insert(
-            workspace_path.to_owned(),
-            WorkspacePaneState {
-                workspace_path: workspace_path.to_owned(),
+        let pr_state = state.worktrees.get(worktree_path).and_then(|ws| ws.pr_state.clone());
+        state.worktrees.insert(
+            worktree_path.to_owned(),
+            WorktreePaneState {
+                worktree_path: worktree_path.to_owned(),
                 pane_tree,
                 pr_state,
                 recent_files: None,
@@ -283,44 +289,44 @@ impl SessionStateStore {
         state.saved_at = now_iso();
     }
 
-    pub fn pane_state(&self, workspace_path: &str) -> Option<&PaneNodeState> {
-        Some(&self.state.as_ref()?.workspaces.get(workspace_path)?.pane_tree)
+    pub fn pane_state(&self, worktree_path: &str) -> Option<&PaneNodeState> {
+        Some(&self.state.as_ref()?.worktrees.get(worktree_path)?.pane_tree)
     }
 
-    /// Every workspace's saved layout.
+    /// Every worktree's saved layout.
     pub fn all_pane_states(&self) -> impl Iterator<Item = (&str, &PaneNodeState)> {
         self.state
             .iter()
-            .flat_map(|state| state.workspaces.iter())
-            .map(|(path, workspace)| (path.as_str(), &workspace.pane_tree))
+            .flat_map(|state| state.worktrees.iter())
+            .map(|(path, worktree)| (path.as_str(), &worktree.pane_tree))
     }
 
-    /// Record the PR for a workspace that has a saved layout.
-    pub fn save_pr_state(&mut self, workspace_path: &str, pr_state: Option<OpenPrState>) {
-        if let Some(workspace) = self.ensure().workspaces.get_mut(workspace_path) {
-            workspace.pr_state = pr_state;
+    /// Record the PR for a worktree that has a saved layout.
+    pub fn save_pr_state(&mut self, worktree_path: &str, pr_state: Option<OpenPrState>) {
+        if let Some(worktree) = self.ensure().worktrees.get_mut(worktree_path) {
+            worktree.pr_state = pr_state;
         }
     }
 
-    pub fn pr_state(&self, workspace_path: &str) -> Option<&OpenPrState> {
-        self.state.as_ref()?.workspaces.get(workspace_path)?.pr_state.as_ref()
+    pub fn pr_state(&self, worktree_path: &str) -> Option<&OpenPrState> {
+        self.state.as_ref()?.worktrees.get(worktree_path)?.pr_state.as_ref()
     }
 
-    pub fn record_recent_file(&mut self, workspace_path: &str, file_path: &str) {
+    pub fn record_recent_file(&mut self, worktree_path: &str, file_path: &str) {
         if file_path.is_empty() {
             return;
         }
-        let recent = self.ensure().recent_files_by_workspace.get_or_insert_with(BTreeMap::new);
-        let files = recent.entry(workspace_path.to_owned()).or_default();
+        let recent = self.ensure().recent_files_by_worktree.get_or_insert_with(BTreeMap::new);
+        let files = recent.entry(worktree_path.to_owned()).or_default();
         files.retain(|existing| existing != file_path);
         files.insert(0, file_path.to_owned());
         files.truncate(RECENT_FILES_LIMIT);
     }
 
-    pub fn recent_files(&self, workspace_path: &str) -> &[String] {
+    pub fn recent_files(&self, worktree_path: &str) -> &[String] {
         self.state
             .as_ref()
-            .and_then(|state| state.recent_files_by_workspace.as_ref()?.get(workspace_path))
+            .and_then(|state| state.recent_files_by_worktree.as_ref()?.get(worktree_path))
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
@@ -359,30 +365,30 @@ impl SessionStateStore {
         self.dirty = was_dirty || changed;
     }
 
-    /// Forget a workspace's saved tabs and recent files.
-    pub fn forget_workspace(&mut self, workspace_path: &str) {
+    /// Forget a worktree's saved tabs and recent files.
+    pub fn forget_worktree(&mut self, worktree_path: &str) {
         let Some(state) = &mut self.state else { return };
-        let mut changed = state.workspaces.remove(workspace_path).is_some();
-        if let Some(recent) = &mut state.recent_files_by_workspace {
-            changed |= recent.remove(workspace_path).is_some();
+        let mut changed = state.worktrees.remove(worktree_path).is_some();
+        if let Some(recent) = &mut state.recent_files_by_worktree {
+            changed |= recent.remove(worktree_path).is_some();
         }
-        if state.selected_workspace_path.as_deref() == Some(workspace_path) {
-            state.selected_workspace_path = None;
+        if state.selected_worktree_path.as_deref() == Some(worktree_path) {
+            state.selected_worktree_path = None;
             changed = true;
         }
         self.dirty |= changed;
     }
 
-    pub fn set_workspace_hidden(&mut self, workspace_path: &str, hidden: bool) {
+    pub fn set_worktree_hidden(&mut self, worktree_path: &str, hidden: bool) {
         let was_dirty = self.dirty;
         let changed =
-            Self::set_membership(&mut self.ensure().hidden_workspace_paths, workspace_path, hidden);
+            Self::set_membership(&mut self.ensure().hidden_worktree_paths, worktree_path, hidden);
         self.dirty = was_dirty || changed;
     }
 
-    /// The session id of the first Claude tab saved for a workspace.
-    pub fn first_claude_session_id(&self, workspace_path: &str) -> Option<&str> {
-        self.pane_state(workspace_path)?
+    /// The session id of the first Claude tab saved for a worktree.
+    pub fn first_claude_session_id(&self, worktree_path: &str) -> Option<&str> {
+        self.pane_state(worktree_path)?
             .tabs()
             .into_iter()
             .filter(|tab| tab.kind == "claude")
@@ -391,8 +397,8 @@ impl SessionStateStore {
 
     fn for_each_tab_mut(&mut self, mut update: impl FnMut(&mut crate::pane::PaneTabState)) {
         if let Some(state) = &mut self.state {
-            for workspace in state.workspaces.values_mut() {
-                workspace.pane_tree.for_each_tab_mut(&mut update);
+            for worktree in state.worktrees.values_mut() {
+                worktree.pane_tree.for_each_tab_mut(&mut update);
             }
         }
     }
@@ -452,19 +458,19 @@ impl SessionStateStore {
             .collect()
     }
 
-    /// Follow a workspace whose directory was renamed.
-    pub fn migrate_workspace_path(&mut self, old_path: &str, new_path: &str) {
+    /// Follow a worktree whose directory was renamed.
+    pub fn migrate_worktree_path(&mut self, old_path: &str, new_path: &str) {
         let Some(state) = &mut self.state else {
             return;
         };
-        if let Some(mut workspace) = state.workspaces.remove(old_path) {
-            workspace.workspace_path = new_path.to_owned();
-            state.workspaces.insert(new_path.to_owned(), workspace);
+        if let Some(mut worktree) = state.worktrees.remove(old_path) {
+            worktree.worktree_path = new_path.to_owned();
+            state.worktrees.insert(new_path.to_owned(), worktree);
         }
-        if state.selected_workspace_path.as_deref() == Some(old_path) {
-            state.selected_workspace_path = Some(new_path.to_owned());
+        if state.selected_worktree_path.as_deref() == Some(old_path) {
+            state.selected_worktree_path = Some(new_path.to_owned());
         }
-        for path in state.hidden_workspace_paths.iter_mut().flatten() {
+        for path in state.hidden_worktree_paths.iter_mut().flatten() {
             if path == old_path {
                 *path = new_path.to_owned();
             }
@@ -532,8 +538,8 @@ mod tests {
         fn store(&self) -> SessionStateStore {
             SessionStateStore::at(self.dir.path().join("session-state.json"))
         }
-        /// A directory that exists, standing in for a workspace.
-        fn workspace(&self, name: &str) -> String {
+        /// A directory that exists, standing in for a worktree.
+        fn worktree(&self, name: &str) -> String {
             let path = self.dir.path().join(name);
             std::fs::create_dir_all(&path).unwrap();
             path.to_string_lossy().into_owned()
@@ -546,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_to_known_workspaces_without_changing_the_saved_state() {
+    fn filters_to_known_worktrees_without_changing_the_saved_state() {
         let state: SessionState = serde_json::from_value(json!({
             "version": 1,
             "savedAt": "2026-01-01T00:00:00.000Z",
@@ -565,19 +571,19 @@ mod tests {
         .unwrap();
         let original = state.clone();
 
-        let filtered = state.filtered_for_known_workspaces(["/ws/a"]);
-        assert_eq!(filtered.workspaces.keys().collect::<Vec<_>>(), ["/ws/a"]);
-        assert_eq!(filtered.selected_workspace_path, None);
-        assert_eq!(filtered.hidden_workspace_paths.as_deref(), Some(&["/ws/a".to_owned()][..]));
+        let filtered = state.filtered_for_known_worktrees(["/ws/a"]);
+        assert_eq!(filtered.worktrees.keys().collect::<Vec<_>>(), ["/ws/a"]);
+        assert_eq!(filtered.selected_worktree_path, None);
+        assert_eq!(filtered.hidden_worktree_paths.as_deref(), Some(&["/ws/a".to_owned()][..]));
         let file_tree = filtered.file_tree.unwrap();
-        assert_eq!(file_tree.expanded_workspace_paths.unwrap(), ["/ws/a"]);
+        assert_eq!(file_tree.expanded_worktree_paths.unwrap(), ["/ws/a"]);
         assert_eq!(file_tree.expanded_dirs.unwrap(), ["/ws/a/src"], "/ws/ab is not under /ws/a");
         assert_eq!(file_tree.cursor, None);
         assert_eq!(state, original);
     }
 
     #[test]
-    fn keeps_a_known_selection_and_cursors_under_known_workspaces() {
+    fn keeps_a_known_selection_and_cursors_under_known_worktrees() {
         let with_cursor = |cursor: &str| -> Option<String> {
             let state: SessionState = serde_json::from_value(json!({
                 "version": 1,
@@ -586,8 +592,8 @@ mod tests {
                 "fileTree": { "cursor": cursor },
             }))
             .unwrap();
-            let filtered = state.filtered_for_known_workspaces(["/ws/a"]);
-            assert_eq!(filtered.selected_workspace_path.as_deref(), Some("/ws/a"));
+            let filtered = state.filtered_for_known_worktrees(["/ws/a"]);
+            assert_eq!(filtered.selected_worktree_path.as_deref(), Some("/ws/a"));
             filtered.file_tree.unwrap().cursor
         };
         assert_eq!(with_cursor("dir:/ws/a/src").as_deref(), Some("dir:/ws/a/src"));
@@ -617,49 +623,49 @@ mod tests {
     }
 
     #[test]
-    fn hidden_workspaces_persist_follow_renames_and_drop_when_gone() {
+    fn hidden_worktrees_persist_follow_renames_and_drop_when_gone() {
         let fixture = Fixture::new();
         let (old, new, doomed) =
-            (fixture.workspace("old"), fixture.workspace("new"), fixture.workspace("doomed"));
+            (fixture.worktree("old"), fixture.worktree("new"), fixture.worktree("doomed"));
         let mut store = fixture.store();
-        store.set_workspace_hidden(&old, true);
-        store.set_workspace_hidden(&doomed, true);
+        store.set_worktree_hidden(&old, true);
+        store.set_worktree_hidden(&doomed, true);
         store.save_pane_state(&old, leaf(json!([shell("t1")])));
-        store.set_selected_workspace_path(&old);
-        store.migrate_workspace_path(&old, &new);
+        store.set_selected_worktree_path(&old);
+        store.migrate_worktree_path(&old, &new);
         store.flush().unwrap();
 
         std::fs::remove_dir(&doomed).unwrap();
         let mut store = fixture.reloaded();
         let state = store.state().unwrap();
-        assert_eq!(state.hidden_workspace_paths.as_deref(), Some(&[new.clone()][..]));
-        assert_eq!(state.selected_workspace_path.as_deref(), Some(new.as_str()));
-        assert_eq!(state.workspaces[&new].workspace_path, new);
+        assert_eq!(state.hidden_worktree_paths.as_deref(), Some(&[new.clone()][..]));
+        assert_eq!(state.selected_worktree_path.as_deref(), Some(new.as_str()));
+        assert_eq!(state.worktrees[&new].worktree_path, new);
         assert!(store.is_dirty(), "the stale entry still needs writing out");
         store.flush().unwrap();
         assert!(!fixture.reloaded().is_dirty());
     }
 
     #[test]
-    fn workspaces_whose_directories_are_gone_are_dropped_on_load() {
+    fn worktrees_whose_directories_are_gone_are_dropped_on_load() {
         let fixture = Fixture::new();
-        let kept = fixture.workspace("kept");
+        let kept = fixture.worktree("kept");
         let mut store = fixture.store();
         store.save_pane_state(&kept, leaf(json!([shell("t1")])));
         store.save_pane_state("/definitely/not/here", leaf(json!([shell("t2")])));
-        store.set_selected_workspace_path("/definitely/not/here");
+        store.set_selected_worktree_path("/definitely/not/here");
         store.flush().unwrap();
 
         let store = fixture.reloaded();
         let state = store.state().unwrap();
-        assert_eq!(state.workspaces.keys().collect::<Vec<_>>(), [&kept]);
-        assert_eq!(state.selected_workspace_path, None);
+        assert_eq!(state.worktrees.keys().collect::<Vec<_>>(), [&kept]);
+        assert_eq!(state.selected_worktree_path, None);
     }
 
     #[test]
     fn inline_scrollback_is_extracted_once() {
         let fixture = Fixture::new();
-        let workspace = fixture.workspace("ws");
+        let worktree = fixture.worktree("ws");
         let mut store = fixture.store();
         let tree: PaneNodeState = serde_json::from_value(json!({
             "type": "split",
@@ -673,7 +679,7 @@ mod tests {
             ],
         }))
         .unwrap();
-        store.save_pane_state(&workspace, tree);
+        store.save_pane_state(&worktree, tree);
         store.flush().unwrap();
 
         let extracted = store.extract_inline_scrollback();
@@ -707,9 +713,9 @@ mod tests {
     #[test]
     fn unseen_done_markers_persist_and_clear() {
         let fixture = Fixture::new();
-        let workspace = fixture.workspace("ws");
+        let worktree = fixture.worktree("ws");
         let mut store = fixture.store();
-        store.save_pane_state(&workspace, leaf(json!([shell("t1"), shell("t2")])));
+        store.save_pane_state(&worktree, leaf(json!([shell("t1"), shell("t2")])));
         assert!(store.update_unseen_done(&HashSet::from(["t2".to_owned()])));
         assert!(!store.update_unseen_done(&HashSet::from(["t2".to_owned()])));
         store.flush().unwrap();
@@ -717,7 +723,7 @@ mod tests {
         let mut store = fixture.reloaded();
         let unseen = |store: &SessionStateStore| -> Vec<bool> {
             store
-                .pane_state(&workspace)
+                .pane_state(&worktree)
                 .unwrap()
                 .tabs()
                 .iter()
@@ -735,12 +741,12 @@ mod tests {
     #[test]
     fn recent_files_are_most_recent_first_capped_and_migrated_from_the_old_place() {
         let fixture = Fixture::new();
-        let workspace = fixture.workspace("ws");
+        let worktree = fixture.worktree("ws");
         let file = json!({
             "version": 1,
             "workspaces": {
-                &workspace: {
-                    "workspacePath": &workspace,
+                &worktree: {
+                    "workspacePath": &worktree,
                     "paneTree": leaf(json!([shell("t1")])),
                     "recentFiles": ["/old/a", "/old/b"],
                     "prState": { "prURL": "https://example.test/pr/1", "bookmarkName": "feature" },
@@ -750,25 +756,25 @@ mod tests {
         std::fs::write(fixture.dir.path().join("session-state.json"), file.to_string()).unwrap();
 
         let mut store = fixture.reloaded();
-        assert_eq!(store.recent_files(&workspace), ["/old/a", "/old/b"]);
+        assert_eq!(store.recent_files(&worktree), ["/old/a", "/old/b"]);
         assert!(store.is_dirty());
-        store.record_recent_file(&workspace, "/old/b");
-        store.record_recent_file(&workspace, "");
-        assert_eq!(store.recent_files(&workspace), ["/old/b", "/old/a"]);
+        store.record_recent_file(&worktree, "/old/b");
+        store.record_recent_file(&worktree, "");
+        assert_eq!(store.recent_files(&worktree), ["/old/b", "/old/a"]);
         for i in 0..60 {
-            store.record_recent_file(&workspace, &format!("/f/{i}"));
+            store.record_recent_file(&worktree, &format!("/f/{i}"));
         }
-        assert_eq!(store.recent_files(&workspace).len(), 50);
-        assert_eq!(store.recent_files(&workspace)[0], "/f/59");
+        assert_eq!(store.recent_files(&worktree).len(), 50);
+        assert_eq!(store.recent_files(&worktree)[0], "/f/59");
 
         // Saving a layout keeps the PR and the recent files.
-        store.save_pane_state(&workspace, leaf(json!([shell("t9")])));
-        assert_eq!(store.pr_state(&workspace).unwrap().bookmark_name.as_deref(), Some("feature"));
-        store.save_pr_state(&workspace, None);
+        store.save_pane_state(&worktree, leaf(json!([shell("t9")])));
+        assert_eq!(store.pr_state(&worktree).unwrap().bookmark_name.as_deref(), Some("feature"));
+        store.save_pr_state(&worktree, None);
         store.flush().unwrap();
         let store = fixture.reloaded();
-        assert_eq!(store.pr_state(&workspace), None);
-        assert_eq!(store.recent_files(&workspace).len(), 50);
+        assert_eq!(store.pr_state(&worktree), None);
+        assert_eq!(store.recent_files(&worktree).len(), 50);
     }
 
     #[test]
@@ -814,20 +820,20 @@ mod tests {
     }
 
     #[test]
-    fn one_unreadable_workspace_does_not_lose_the_others_or_unknown_keys() {
+    fn one_unreadable_worktree_does_not_lose_the_others_or_unknown_keys() {
         let fixture = Fixture::new();
-        let workspace = fixture.workspace("ws");
+        let worktree = fixture.worktree("ws");
         let file = json!({
             "version": 1,
             "fromANewerBuild": { "keep": "me" },
             "workspaces": {
-                &workspace: { "workspacePath": &workspace, "paneTree": leaf(json!([shell("t1")])) },
+                &worktree: { "workspacePath": &worktree, "paneTree": leaf(json!([shell("t1")])) },
                 "/broken": { "workspacePath": "/broken", "paneTree": { "type": "mystery" } },
             },
         });
         std::fs::write(fixture.dir.path().join("session-state.json"), file.to_string()).unwrap();
         let mut store = fixture.reloaded();
-        assert_eq!(store.state().unwrap().workspaces.len(), 1);
+        assert_eq!(store.state().unwrap().worktrees.len(), 1);
         store.set_repo_collapsed("r", true);
         store.flush().unwrap();
         let raw: Value = serde_json::from_slice(

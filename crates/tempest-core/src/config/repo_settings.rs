@@ -45,10 +45,10 @@ type RunModes = Option<BTreeMap<String, ScriptRunMode>>;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoSettings {
-    /// Runs in a new workspace after it is created.
+    /// Runs in a new worktree after it is created.
     #[serde(default)]
     pub prepare_script: String,
-    /// Runs in a workspace before it is archived.
+    /// Runs in a worktree before it is archived.
     #[serde(default)]
     pub archive_script: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,7 +71,7 @@ pub struct RepoSettings {
     pub hidden_gradle_scripts: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gradle_script_run_mode: RunModes,
-    /// No language servers for workspaces of this repository.
+    /// No language servers for worktrees of this repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_lsp: Option<bool>,
     /// Overrides merged over the global formatting settings.

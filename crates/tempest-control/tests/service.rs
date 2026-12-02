@@ -113,7 +113,7 @@ impl Scratch {
     fn control(&self, agent_id: Option<&str>) -> Control {
         let caller = Caller {
             agent_id: agent_id.map(str::to_owned),
-            workspace_path: None,
+            worktree_path: None,
             cwd: self.repo(),
             hc_terminal: None,
         };
@@ -168,7 +168,7 @@ fn agents_are_launched_messaged_read_and_waited_for() {
     };
     let mut shell = scratch.control(None);
 
-    // Launch: the caller's workspace by default, with Tempest's labels.
+    // Launch: the caller's worktree by default, with Tempest's labels.
     let first = launch(&mut shell, AgentKind::Claude, None);
     let listed = shell.agents(None, false).unwrap();
     assert_eq!(listed.len(), 1);
@@ -177,7 +177,7 @@ fn agents_are_launched_messaged_read_and_waited_for() {
         (info.id.as_str(), info.kind, info.label.as_str()),
         (first.as_str(), AgentKind::Claude, "Worker")
     );
-    assert_eq!(info.workspace_path, scratch.repo());
+    assert_eq!(info.worktree_path, scratch.repo());
     assert!(info.running && info.parent_agent_id.is_none());
     // No hook helper is installed here, and the listing says so.
     assert!(!info.activity_capabilities.idle);
@@ -354,9 +354,10 @@ fn what_cannot_be_observed_is_refused_up_front() {
     assert!(out.starts_with("ID") && out.contains("claude"), "{out}");
     let (_, out, _) = run("repo list");
     assert!(out.contains("repo") && out.contains("git"), "{out}");
-    let (_, out, _) = run("workspace list --json");
+    let (_, out, _) = run("worktree list --json");
     let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(listed["workspaces"][0]["activityState"], "unknown");
+    assert_eq!(listed["worktrees"][0]["activityState"], "unknown");
+    assert_eq!(listed["workspaces"], listed["worktrees"], "also under its old name");
 
     // Its exit can still be waited for.
     assert!(shell.stop_session(&agent).unwrap());
@@ -367,7 +368,7 @@ fn what_cannot_be_observed_is_refused_up_front() {
     assert_eq!(code(shell.launch(params).unwrap_err()), "unsupported_option");
     let nowhere = LaunchAgentParams {
         agent: Some(AgentKind::Claude),
-        workspace: Some("nope".into()),
+        worktree: Some("nope".into()),
         ..Default::default()
     };
     assert_eq!(code(shell.launch(nowhere).unwrap_err()), "workspace_not_found");
@@ -390,7 +391,7 @@ fn stopping_everything_spares_the_terminal_that_asked() {
     // `tempest sessions stop --all` would be.
     let caller = Caller {
         agent_id: None,
-        workspace_path: None,
+        worktree_path: None,
         cwd: scratch.repo(),
         hc_terminal: Some(before[0].address.clone()),
     };

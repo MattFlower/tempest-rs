@@ -276,7 +276,7 @@ pub fn normalize_persisted_cache(raw: &Value) -> Option<CachedResult> {
     })
 }
 
-/// A workspace's path as ccusage names the project: `/` becomes `-`.
+/// A worktree's path as ccusage names the project: `/` becomes `-`.
 pub fn project_slug(path: &str) -> String {
     path.replace('/', "-")
 }

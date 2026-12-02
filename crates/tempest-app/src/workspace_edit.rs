@@ -6,7 +6,7 @@
 //! a later one cannot be. Where one cannot be put back either, that is
 //! said, file by file.
 //!
-//! Nothing outside the workspace is changed. A server names files as it
+//! Nothing outside the worktree is changed. A server names files as it
 //! likes: by a path that leads out of the workspace, or through a link in
 //! it. Each is followed to where the file really is, and the change is
 //! refused whole if that is anywhere else.
@@ -64,7 +64,7 @@ fn name(path: &Path) -> String {
 /// Where a workspace really is, links followed: what the files a change
 /// names are held against.
 pub fn root_of(workspace: &Path) -> Result<PathBuf, String> {
-    std::fs::canonicalize(workspace).map_err(|_| "the workspace's folder is not there".to_owned())
+    std::fs::canonicalize(workspace).map_err(|_| "the worktree's folder is not there".to_owned())
 }
 
 /// Find the file each document of a workspace edit really is, links
@@ -81,9 +81,9 @@ pub fn locate(documents: Vec<DocumentEdits>, root: &Path) -> Result<Vec<Located>
             std::fs::canonicalize(&given).map_err(|_| format!("{} is not there", name(&given)))?;
         if !path.starts_with(root) || path == root {
             return Err(if path == given {
-                format!("{} is outside the workspace", path.display())
+                format!("{} is outside the worktree", path.display())
             } else {
-                format!("{} leads to {}, outside the workspace", given.display(), path.display())
+                format!("{} leads to {}, outside the worktree", given.display(), path.display())
             });
         }
         let Value::Array(edits) = document.edits else {
@@ -418,26 +418,26 @@ mod tests {
             locate(vec![ours.clone(), document(path, renamed.clone(), None)], &root).unwrap_err()
         };
         let there = theirs.display();
-        assert_eq!(refused(&theirs), format!("{there} is outside the workspace"));
+        assert_eq!(refused(&theirs), format!("{there} is outside the worktree"));
         let climbing = root.join("../sibling/theirs.txt");
         assert_eq!(
             refused(&climbing),
-            format!("{} leads to {there}, outside the workspace", climbing.display())
+            format!("{} leads to {there}, outside the worktree", climbing.display())
         );
         let link = root.join("link.txt");
         std::os::unix::fs::symlink(&theirs, &link).unwrap();
         assert_eq!(
             refused(&link),
-            format!("{} leads to {there}, outside the workspace", link.display())
+            format!("{} leads to {there}, outside the worktree", link.display())
         );
         let folder = root.join("vendor");
         std::os::unix::fs::symlink(&outside, &folder).unwrap();
-        assert!(refused(&folder.join("theirs.txt")).ends_with("outside the workspace"));
+        assert!(refused(&folder.join("theirs.txt")).ends_with("outside the worktree"));
         // A workspace whose name another's begins with is not that other.
         let alike = dir.path().canonicalize().unwrap().join("ws-2");
         std::fs::create_dir(&alike).unwrap();
         std::fs::write(alike.join("a.txt"), "old\n").unwrap();
-        assert!(refused(&alike.join("a.txt")).ends_with("outside the workspace"));
+        assert!(refused(&alike.join("a.txt")).ends_with("outside the worktree"));
         assert!(locate(vec![document(&root, renamed.clone(), None)], &root).is_err());
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "old\n");
 

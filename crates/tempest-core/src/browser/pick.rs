@@ -696,7 +696,7 @@ pub struct Candidate {
     /// The agent's id (its tab's terminal id).
     pub id: String,
     /// Shown in a pane other than the browser's: how far that pane is from
-    /// the browser's, in the workspace's order of panes. `None` when it is
+    /// the browser's, in the worktree's order of panes. `None` when it is
     /// not on screen.
     pub beside: Option<usize>,
 }

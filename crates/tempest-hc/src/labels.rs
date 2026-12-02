@@ -6,8 +6,10 @@
 pub const OWNER: &str = "tempest";
 /// The terminal id a tab refers to it by. For an agent, also its agent id.
 pub const TERMINAL: &str = "tempest.terminal";
-/// The path of the workspace it belongs to.
-pub const WORKSPACE: &str = "tempest.workspace";
+/// The path of the worktree it belongs to. Still `tempest.workspace`, the
+/// name it had before worktrees were called that, so terminals that are
+/// already running keep their worktree.
+pub const WORKTREE: &str = "tempest.workspace";
 /// The tab kind: shell, claude, codex, pi, antigravity.
 pub const KIND: &str = "tempest.kind";
 /// The tab's label, when it was started from outside the app.

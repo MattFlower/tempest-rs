@@ -1,20 +1,20 @@
 //! The command line's help, and the manual agents read (`tempest --skill`).
 
-pub const HELP_TEXT: &str = r#"Tempest CLI — control coding agents and workspaces in Tempest
+pub const HELP_TEXT: &str = r#"Tempest CLI — control coding agents and worktrees in Tempest
 
 Usage:
   tempest repo list [--json]
-  tempest workspace list [--repo <id|name>] [--json]
-  tempest workspace create <name> [--repo <id|name>] [--branch <branch>] [--use-existing-branch]
+  tempest worktree list [--repo <id|name>] [--json]
+  tempest worktree create <name> [--repo <id|name>] [--branch <branch>] [--use-existing-branch]
       [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--prompt-file <path|->]
       [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
       [--from <id>] [--no-header] [--focus] [--json]
 
   tempest agent launch <claude|codex|pi|antigravity> [prompt]
-      [--prompt <text>] [--prompt-file <path|->] [--workspace <id|name|path>]
+      [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>]
       [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
       [--from <id>] [--no-header] [--focus] [--json]
-  tempest agent list [--workspace <id|name|path>] [--all] [--json]
+  tempest agent list [--worktree <id|name|path>] [--all] [--json]
   tempest agent send <id> [message] [--from <id>] [--no-header] [--raw] [--now] [--no-enter] [--stdin] [--json]
   tempest agent reply [message] [--from <id>] [--no-header] [--now] [--stdin] [--json]
   tempest agent read <id> [--lines <N>] [--raw] [--json]
@@ -35,7 +35,7 @@ Wait exit codes:
 
 pub const SKILL_MANUAL: &str = r#"# Tempest CLI (`tempest`) — Agent Control Manual
 
-`tempest` lets an agent (or script) running inside Tempest create workspaces,
+`tempest` lets an agent (or script) running inside Tempest create worktrees,
 launch other coding agents in new tabs, have two-way conversations with them,
 wait for them to finish or ask a question, and read their output.
 
@@ -50,33 +50,35 @@ long as the agent runs, including across restarts of the Tempest app.
 ## Caller Context (Zero-ID Defaults)
 
 Inside every Tempest terminal, Tempest sets environment variables automatically:
-- `TEMPEST_WORKSPACE_PATH` / `TEMPEST_WORKSPACE_NAME` / `TEMPEST_REPO_ID`
+- `TEMPEST_WORKTREE_PATH` / `TEMPEST_WORKTREE_NAME` / `TEMPEST_REPO_ID`
+  (also set as `TEMPEST_WORKSPACE_PATH` / `TEMPEST_WORKSPACE_NAME`, their names before
+  worktrees were called that)
 - `TEMPEST_AGENT_ID` / `TEMPEST_AGENT_KIND` (in agent tabs)
 - `TEMPEST_PARENT_AGENT_ID` (when this agent was launched by another agent)
 
 Because of these defaults, running `tempest agent launch codex "review this"`
-targets your current workspace and attaches your agent ID automatically.
+targets your current worktree and attaches your agent ID automatically.
 
 ## Commands
 
-### Repositories & Workspaces
+### Repositories & Worktrees
 - `tempest repo list [--json]`
-- `tempest workspace list [--repo <id|name>] [--json]`
-- `tempest workspace create <name> [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--json]`
-  - `--repo` defaults to your current workspace's repository (or the sole repo).
+- `tempest worktree list [--repo <id|name>] [--json]`
+- `tempest worktree create <name> [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--json]`
+  - `--repo` defaults to your current worktree's repository (or the sole repo).
   - `--plan-mode` is Claude-only.
 
 ### Agents
-- `tempest agent launch <claude|codex|pi|antigravity> [prompt] [--prompt <text>] [--prompt-file <path|->] [--workspace <id|name|path>] [--model <model>] [--effort <level>] [--plan-mode] [--label <name>] [--from <id>] [--no-header] [--focus] [--json]`
+- `tempest agent launch <claude|codex|pi|antigravity> [prompt] [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>] [--model <model>] [--effort <level>] [--plan-mode] [--label <name>] [--from <id>] [--no-header] [--focus] [--json]`
   - Launches the agent in a new tab using Tempest's normal per-invocation hooks and keychain env vars.
   - Runs in a background tab without stealing UI focus unless `--focus` is set.
   - `--model` and `--effort` map to each CLI's native flags (Claude `--model/--effort`, Codex `--model/-c model_reasoning_effort`, Pi `--model/--thinking`, Antigravity `--model/--effort`).
   - `--plan-mode` is Claude-only.
-- `tempest agent list [--workspace <id|name|path>] [--all] [--json]`
+- `tempest agent list [--worktree <id|name|path>] [--all] [--json]`
   - Lists agent tabs with live `running`, `activityState`, `activityCapabilities`, `parentAgentId`, and `lastSenderAgentId`.
 - `tempest agent send <id> [message] [--from <id>] [--no-header] [--raw] [--now] [--no-enter] [--stdin] [--json]`
   - Sends a message to a running agent.
-  - Automatically prepends a sender header with your agent ID and workspace so the recipient knows who sent it and how to reply (suppress with `--no-header` or `--raw`).
+  - Automatically prepends a sender header with your agent ID and worktree so the recipient knows who sent it and how to reply (suppress with `--no-header` or `--raw`).
   - Safe delivery:
     - The message is pasted into the target's terminal and submitted. If a person has an unsent draft there, delivery waits until they send or clear it; it never cuts into typing.
     - If the target is `working`, the message is typed in anyway, and the agent takes it up when its turn allows (agents queue input typed while they work).
@@ -91,7 +93,7 @@ targets your current workspace and attaches your agent ID automatically.
 - `tempest agent wait <id> [--timeout <sec>] [--for <any|idle|needs-input|exit|message>] [--json]`
   - Waits until the agent finishes its turn, needs input, sends you a message, or exits (default `--for any`, `--timeout 300`, `0` = no timeout). Use `--for message` or `--for exit` on Pi or hookless agents.
 - `tempest agent whoami [--json]`
-  - Prints your own `agentId`, `kind`, `workspace`, `parentAgentId`, and `lastSenderAgentId`.
+  - Prints your own `agentId`, `kind`, `worktree`, `parentAgentId`, and `lastSenderAgentId`.
 - `tempest --skill` (alias: `tempest manual`)
   - Prints this manual.
 
@@ -113,7 +115,7 @@ targets your current workspace and attaches your agent ID automatically.
 | --- | --- | --- | --- |
 | `claude` | Yes | Yes | Full hook coverage. Supports `--plan-mode`. |
 | `codex` | Yes* | Yes* | *Requires Codex hook trust probe; if the probe fails or `codexArgs` overrides hooks, `wait` exits `4` (`unsupported`). |
-| `antigravity` | Yes* | **No** | No permission-prompt hook: pending approvals appear as `working`, and `--for needs-input` exits `4`. *Skipped if temp dir sorts before workspace path. |
+| `antigravity` | Yes* | **No** | No permission-prompt hook: pending approvals appear as `working`, and `--for needs-input` exits `4`. *Skipped if temp dir sorts before worktree path. |
 | `pi` | **No** | **No** | Pi only reports `session_start` for resume. `agent wait` exits `4` (`unsupported`) except with `--for exit` or `--for message`; use `agent read` or ask Pi to call `tempest agent reply`. |
 
 ## Two-Way Conversation Patterns

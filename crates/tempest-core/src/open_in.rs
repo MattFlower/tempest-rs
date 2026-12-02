@@ -1,4 +1,4 @@
-//! "Open In": the editors, terminals and file managers a workspace can be
+//! "Open In": the editors, terminals and file managers a worktree can be
 //! opened in, which of them are installed, and how to launch each.
 
 use std::path::Path;

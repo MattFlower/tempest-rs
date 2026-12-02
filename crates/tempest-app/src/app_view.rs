@@ -1,11 +1,11 @@
-//! The main window: a sidebar of repositories and workspaces beside the
-//! selected workspace's panes.
+//! The main window: a sidebar of repositories and worktrees beside the
+//! selected worktree's panes.
 //!
-//! This view owns the UI's copy of the repository and workspace lists, the
-//! pane tree of every workspace opened so far, and every terminal. The
-//! [`WorkspaceManager`] is only touched from background tasks. Terminals
+//! This view owns the UI's copy of the repository and worktree lists, the
+//! pane tree of every worktree opened so far, and every terminal. The
+//! [`WorktreeManager`] is only touched from background tasks. Terminals
 //! live in a map for as long as their tab exists, so switching tabs or
-//! workspaces never restarts one; a terminal that is not rendered costs
+//! worktrees never restarts one; a terminal that is not rendered costs
 //! parsing only.
 
 mod agents;
@@ -51,11 +51,11 @@ use gpui_kit::{
 use parking_lot::Mutex;
 use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome, KeybindingOverrides, Keymap};
 use tempest_core::config::{AppConfig, PathResolver, Paths, SessionsOnQuit, write_atomic};
-use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab, default_workspace_tab};
+use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::scrollback_store::{ScrollbackRecord, ScrollbackStore};
 use tempest_core::session_state::SessionStateStore;
 use tempest_core::types::PaneTabKind;
-use tempest_core::workspace::{SidebarInfo, SourceRepo, Workspace, WorkspaceManager};
+use tempest_core::worktree::{SidebarInfo, SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::{HcNotice, HcTerminal};
 use tempest_term::hosted::{self, OpenSpec, SessionHost};
 use tempest_term::osc::ProgressState;
@@ -176,7 +176,7 @@ struct DividerDrag {
 
 /// What the background load hands back.
 struct Loaded {
-    manager: WorkspaceManager,
+    manager: WorktreeManager,
     session: SessionStateStore,
     scrollback_store: ScrollbackStore,
     /// Saved terminal contents by the terminal id they were saved under.
@@ -222,7 +222,7 @@ fn load(paths: Paths, live: bool) -> Loaded {
     session.load();
     let load_paths = paths.clone();
     let manager =
-        WorkspaceManager::load(paths, PathResolver::default(), &|id| session.is_repo_collapsed(id));
+        WorktreeManager::load(paths, PathResolver::default(), &|id| session.is_repo_collapsed(id));
     // Saved contents for every terminal a saved tab refers to; files for
     // terminals no tab refers to any more are removed.
     let scrollback_store = ScrollbackStore::new(&Paths::new(session_root(&session)));
@@ -287,7 +287,7 @@ fn session_root(session: &SessionStateStore) -> PathBuf {
 
 pub struct AppView {
     focus: FocusHandle,
-    manager: Option<Arc<Mutex<WorkspaceManager>>>,
+    manager: Option<Arc<Mutex<WorktreeManager>>>,
     session: Option<SessionStateStore>,
     scrollback_store: Option<ScrollbackStore>,
     /// Contents saved by the last run, waiting for their tabs to be opened.
@@ -296,7 +296,7 @@ pub struct AppView {
     host: Option<SessionHost>,
     /// Terminals found running at launch that no tab has claimed yet.
     running: BTreeMap<String, HcTerminal>,
-    /// Every terminal id a tab in an opened workspace refers to.
+    /// Every terminal id a tab in an opened worktree refers to.
     tab_terminals: HashSet<String>,
     sessions_on_quit: SessionsOnQuit,
     /// The connection to herdr-core dropped and is being re-established.
@@ -327,12 +327,12 @@ pub struct AppView {
     /// Commands worked out and not yet started, by terminal id.
     prepared: HashMap<String, AgentCommand>,
     repos: Vec<SourceRepo>,
-    workspaces: HashMap<String, Vec<Workspace>>,
+    worktrees: HashMap<String, Vec<Worktree>>,
     sidebar_info: HashMap<String, SidebarInfo>,
     selected: Option<String>,
-    /// Pane trees by workspace path, built when a workspace is first opened.
+    /// Pane trees by worktree path, built when a worktree is first opened.
     trees: HashMap<String, PaneNode>,
-    /// The pane with keyboard focus, by workspace path.
+    /// The pane with keyboard focus, by worktree path.
     focused_panes: HashMap<String, String>,
     /// Terminals by terminal id.
     terminals: HashMap<String, Entity<TerminalView>>,
@@ -350,7 +350,7 @@ pub struct AppView {
     chord_generation: u64,
     palette: Option<Palette>,
     sidebar_visible: bool,
-    /// The pane shown alone, by workspace path.
+    /// The pane shown alone, by worktree path.
     maximized_panes: HashMap<String, String>,
     divider_drag: Option<DividerDrag>,
     dialog: Option<dialogs::DialogState>,
@@ -371,7 +371,7 @@ pub struct AppView {
     lsp_states: BTreeMap<String, tempest_lsp::registry::ServerState>,
     /// The built-in editors of open editor tabs, by tab id.
     editors: HashMap<String, Entity<EditorView>>,
-    /// Each workspace's files as last listed, for "Go to File".
+    /// Each worktree's files as last listed, for "Go to File".
     file_lists: HashMap<String, Arc<Vec<String>>>,
     /// A quit is being confirmed, so a second request changes nothing.
     quitting: bool,
@@ -379,14 +379,14 @@ pub struct AppView {
     installed_apps: Vec<&'static tempest_core::open_in::App>,
     /// Find in Files, when it is open.
     find: Option<find::FindPanel>,
-    /// The workspaces showing their VCS view in place of their panes.
+    /// The worktrees showing their VCS view in place of their panes.
     vcs_mode: HashSet<String>,
     git_views: HashMap<String, Entity<crate::vcs_view::GitView>>,
     jj_views: HashMap<String, Entity<crate::jj_view::JjView>>,
     /// Every agent's past sessions, for AI Context and the history viewer.
     history: crate::ai_context_view::History,
     /// Pages agents asked to have shown, waiting for the next paint: the
-    /// workspace, the terminal that asked, and the address.
+    /// worktree, the terminal that asked, and the address.
     pages_to_show: Vec<(String, String, String)>,
     /// Browser tabs' pages, by tab id.
     browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
@@ -399,11 +399,11 @@ pub struct AppView {
     /// The Session panel, once it has been shown, and whether it is showing.
     session_panel: Option<Entity<crate::session_panel::SessionPanel>>,
     session_panel_visible: bool,
-    /// Each workspace's Run pane, once it has been used.
+    /// Each worktree's Run pane, once it has been used.
     run_panes: HashMap<String, run::RunPane>,
     run_counter: u64,
-    /// The scripts each workspace offers, for the toolbar's menu, and the
-    /// workspaces being searched for theirs.
+    /// The scripts each worktree offers, for the toolbar's menu, and the
+    /// worktrees being searched for theirs.
     scripts: HashMap<String, Arc<Vec<crate::palette::ScriptChoice>>>,
     scripts_loading: HashSet<String>,
     /// Where the pointer was when the Run pane's top edge was last moved.
@@ -433,9 +433,9 @@ pub struct AppView {
     core_install_declined: bool,
     /// Where the updater stands: what it found, downloaded or will install.
     updates: updates::Updates,
-    /// The folders on those machines that are workspaces here.
+    /// The folders on those machines that are worktrees here.
     host_folders: tempest_core::hosts::HostFolders,
-    /// The directories that were open in each workspace's file tree when
+    /// The directories that were open in each worktree's file tree when
     /// the layout was last read.
     remembered_directories: BTreeMap<String, Vec<String>>,
     /// The file tree's place for the keys, and the entry they are on (a
@@ -444,7 +444,7 @@ pub struct AppView {
     tree_cursor: Option<String>,
     /// Ignored files are shown in the tree like any other, not dimmed.
     show_ignored: bool,
-    /// The repositories whose hidden workspaces are being shown.
+    /// The repositories whose hidden worktrees are being shown.
     hidden_shown: std::collections::HashSet<String>,
     /// Pull requests being checked out: repository and number.
     checking_out: std::collections::HashSet<(String, u64)>,
@@ -468,13 +468,13 @@ pub struct AppView {
     subscription_service: Arc<Mutex<Option<tempest_core::subscription::Service>>>,
     /// Today's token usage, once it is known.
     usage: Option<tempest_core::usage::UsageResponse>,
-    /// The agent tab the panel was last about, by workspace.
+    /// The agent tab the panel was last about, by worktree.
     session_panel_tabs: HashMap<String, String>,
-    /// What GitHub last said about each workspace's pull request, and when it was asked.
+    /// What GitHub last said about each worktree's pull request, and when it was asked.
     pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
     /// What the sidebar shows.
     sidebar_mode: SidebarMode,
-    /// The file tree of each workspace it has been shown for.
+    /// The file tree of each worktree it has been shown for.
     file_trees: HashMap<String, files::FileTree>,
     /// The menu open on a file or folder, if any.
     file_menu: Option<files::FileMenu>,
@@ -555,7 +555,7 @@ impl AppView {
             launching: HashSet::new(),
             prepared: HashMap::new(),
             repos: Vec::new(),
-            workspaces: HashMap::new(),
+            worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
             selected: None,
             trees: HashMap::new(),
@@ -636,7 +636,7 @@ impl AppView {
             first_prompts: HashMap::new(),
             session_panel_tabs: HashMap::new(),
             pr_details: HashMap::new(),
-            sidebar_mode: SidebarMode::Workspaces,
+            sidebar_mode: SidebarMode::Worktrees,
             file_trees: HashMap::new(),
             file_menu: None,
             focus_request: None,
@@ -694,7 +694,7 @@ impl AppView {
                 }
             }
         }
-        // Which apps a workspace can be opened in; looked up once, off this thread.
+        // Which apps a worktree can be opened in; looked up once, off this thread.
         cx.spawn(async move |this, cx| {
             let apps = cx
                 .background_executor()
@@ -716,17 +716,17 @@ impl AppView {
             .map(|repo| (repo.path.clone(), manager.repo_settings(&repo.path)))
             .collect();
         for repo in &self.repos {
-            self.workspaces.insert(repo.id.clone(), manager.workspaces(&repo.id));
+            self.worktrees.insert(repo.id.clone(), manager.worktrees(&repo.id));
         }
         let known: Vec<String> = manager
-            .all_workspaces()
+            .all_worktrees()
             .into_iter()
             .map(|ws| ws.path)
-            .chain(self.host_workspace_paths())
+            .chain(self.host_worktree_paths())
             .collect();
         let remembered = session
             .state()
-            .and_then(|state| state.selected_workspace_path.clone())
+            .and_then(|state| state.selected_worktree_path.clone())
             .filter(|path| known.contains(path));
         self.session = Some(session);
         let manager = Arc::new(Mutex::new(manager));
@@ -735,10 +735,10 @@ impl AppView {
         let first = remembered.or_else(|| known.first().cloned());
         if previous.is_empty() {
             if let Some(path) = first {
-                self.select_workspace(&path, window, cx);
+                self.select_worktree(&path, window, cx);
             }
         } else {
-            // Opening a workspace restores its tabs, and a restored agent
+            // Opening a worktree restores its tabs, and a restored agent
             // tab resumes its conversation: not while the earlier
             // Tempest's daemon may still be running that same one.
             self.offer_to_stop_previous_sessions(previous, first, window, cx);
@@ -754,20 +754,20 @@ impl AppView {
                     .spawn(async move {
                         let (changes, targets) = {
                             let mut manager = manager.lock();
-                            (manager.check_for_workspace_changes(), manager.sidebar_targets())
+                            (manager.check_for_worktree_changes(), manager.sidebar_targets())
                         };
                         let infos: Vec<(String, SidebarInfo)> = targets
                             .into_iter()
                             .filter_map(|target| {
-                                Some((target.workspace_path.clone(), target.info()?))
+                                Some((target.worktree_path.clone(), target.info()?))
                             })
                             .collect();
                         (changes, infos)
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
-                    for (repo_id, workspaces) in changes {
-                        this.workspaces.insert(repo_id, workspaces);
+                    for (repo_id, worktrees) in changes {
+                        this.worktrees.insert(repo_id, worktrees);
                     }
                     this.sidebar_info.extend(infos);
                     cx.notify();
@@ -868,16 +868,16 @@ impl AppView {
             for command_id in commands.split(',').filter(|id| !id.is_empty()) {
                 match command_id {
                     "debug.open-pr" => self.open_or_update_pr(window, cx),
-                    "debug.new-workspace" => {
+                    "debug.new-worktree" | "debug.new-workspace" => {
                         if let Some(repo_id) = self.repos.first().map(|repo| repo.id.clone()) {
-                            self.open_new_workspace(&repo_id, window, cx);
+                            self.open_new_worktree(&repo_id, window, cx);
                         }
                     }
                     _ => self.run_command(command_id, window, cx),
                 }
             }
         }
-        // Search the workspace: TEMPEST_FIND=query
+        // Search the worktree: TEMPEST_FIND=query
         if let Ok(query) = std::env::var("TEMPEST_FIND") {
             self.find_for_testing(&query, window, cx);
         }
@@ -1046,23 +1046,23 @@ impl AppView {
         })
     }
 
-    fn save_tree(&mut self, workspace_path: &str, cx: &mut Context<Self>) {
-        if let (Some(session), Some(tree)) = (&mut self.session, self.trees.get(workspace_path)) {
-            session.save_pane_state(workspace_path, tree.to_state());
+    fn save_tree(&mut self, worktree_path: &str, cx: &mut Context<Self>) {
+        if let (Some(session), Some(tree)) = (&mut self.session, self.trees.get(worktree_path)) {
+            session.save_pane_state(worktree_path, tree.to_state());
         }
         self.schedule_save(cx);
     }
 
-    // --- Workspaces and panes ---
+    // --- Worktrees and panes ---
 
-    /// Build a workspace's pane tree if it has not been loaded yet.
+    /// Build a worktree's pane tree if it has not been loaded yet.
     ///
     /// A saved layout is restored as before (with any still-running terminals
-    /// adopted alongside it). A workspace with no saved layout takes its tabs
+    /// adopted alongside it). A worktree with no saved layout takes its tabs
     /// from any terminals already running in it (such as an agent started by
-    /// `create_workspace`), falling back to the configured default tab only
+    /// `create_worktree`), falling back to the configured default tab only
     /// when nothing is running there yet.
-    pub(super) fn ensure_workspace_tree(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub(super) fn ensure_worktree_tree(&mut self, path: &str, cx: &mut Context<Self>) {
         if self.trees.contains_key(path) {
             return;
         }
@@ -1105,7 +1105,7 @@ impl AppView {
             }
             None => self
                 .tree_from_running_terminals(path)
-                .unwrap_or_else(|| new_workspace_tree(self.config.default_pane_kind)),
+                .unwrap_or_else(|| new_worktree_tree(self.config.default_pane_kind)),
         };
         self.trees.insert(path.to_owned(), tree);
         self.drop_closed_terminals();
@@ -1114,23 +1114,23 @@ impl AppView {
     }
 
     /// Pick up worktrees created outside this window (for example by the
-    /// `tempest` CLI or MCP `create_workspace`) without waiting for the
+    /// `tempest` CLI or MCP `create_worktree`) without waiting for the
     /// periodic sidebar refresh.
-    pub(super) fn refresh_workspaces(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_worktrees(&mut self, cx: &mut Context<Self>) {
         let Some(manager) = self.manager.clone() else {
             return;
         };
         cx.spawn(async move |this, cx| {
             let changes = cx
                 .background_executor()
-                .spawn(async move { manager.lock().check_for_workspace_changes() })
+                .spawn(async move { manager.lock().check_for_worktree_changes() })
                 .await;
             if changes.is_empty() {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                for (repo_id, workspaces) in changes {
-                    this.workspaces.insert(repo_id, workspaces);
+                for (repo_id, worktrees) in changes {
+                    this.worktrees.insert(repo_id, worktrees);
                 }
                 cx.notify();
             });
@@ -1138,18 +1138,18 @@ impl AppView {
         .detach();
     }
 
-    fn select_workspace(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.ensure_workspace_tree(path, cx);
+    fn select_worktree(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_worktree_tree(path, cx);
         self.selected = Some(path.to_owned());
         if let Some(session) = &mut self.session {
-            session.set_selected_workspace_path(path);
+            session.set_selected_worktree_path(path);
         }
         self.schedule_save(cx);
-        // The file tree follows the workspace. A folder on a host has no
+        // The file tree follows the worktree. A folder on a host has no
         // files here to show or to search.
         if tempest_core::hosts::is_host_path(path) {
             if self.sidebar_mode == SidebarMode::Files {
-                self.sidebar_mode = SidebarMode::Workspaces;
+                self.sidebar_mode = SidebarMode::Worktrees;
             }
             self.find = None;
         } else if self.sidebar_mode == SidebarMode::Files {
@@ -1164,7 +1164,7 @@ impl AppView {
         Some((path, self.trees.get(path)?))
     }
 
-    /// The focused pane of the selected workspace, or its first pane.
+    /// The focused pane of the selected worktree, or its first pane.
     fn current_pane(&self) -> Option<&Pane> {
         let (path, tree) = self.current_tree()?;
         self.focused_panes
@@ -1173,7 +1173,7 @@ impl AppView {
             .or_else(|| tree.all_panes().into_iter().next())
     }
 
-    /// Replace the selected workspace's tree and persist it.
+    /// Replace the selected worktree's tree and persist it.
     fn set_tree(&mut self, tree: PaneNode, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.selected.clone() else {
             return;
@@ -1215,14 +1215,14 @@ impl AppView {
     }
 
     /// Remove and return every unclaimed running terminal belonging to
-    /// `workspace_path`, oldest first.
-    fn take_running_for(&mut self, workspace_path: &str) -> Vec<(String, HcTerminal)> {
+    /// `worktree_path`, oldest first.
+    fn take_running_for(&mut self, worktree_path: &str) -> Vec<(String, HcTerminal)> {
         let mut ids: Vec<(u64, String)> = self
             .running
             .iter()
             .filter(|(_, terminal)| {
-                terminal.labels.get(hosted::LABEL_WORKSPACE).map(String::as_str)
-                    == Some(workspace_path)
+                terminal.labels.get(hosted::LABEL_WORKTREE).map(String::as_str)
+                    == Some(worktree_path)
             })
             .map(|(id, terminal)| (terminal.created_ms, id.clone()))
             .collect();
@@ -1232,10 +1232,10 @@ impl AppView {
             .collect()
     }
 
-    /// A workspace with no saved layout takes its tabs from any terminals
+    /// A worktree with no saved layout takes its tabs from any terminals
     /// already running in it instead of opening a default tab alongside them.
-    fn tree_from_running_terminals(&mut self, workspace_path: &str) -> Option<PaneNode> {
-        let strays = self.take_running_for(workspace_path);
+    fn tree_from_running_terminals(&mut self, worktree_path: &str) -> Option<PaneNode> {
+        let strays = self.take_running_for(worktree_path);
         if strays.is_empty() {
             return None;
         }
@@ -1256,10 +1256,10 @@ impl AppView {
         Some(PaneNode::Leaf(pane))
     }
 
-    /// Give a tab to any terminal still running for this workspace that no
+    /// Give a tab to any terminal still running for this worktree that no
     /// saved tab refers to, so nothing runs out of sight.
-    fn adopt_running_terminals(&mut self, tree: PaneNode, workspace_path: &str) -> PaneNode {
-        let strays = self.take_running_for(workspace_path);
+    fn adopt_running_terminals(&mut self, tree: PaneNode, worktree_path: &str) -> PaneNode {
+        let strays = self.take_running_for(worktree_path);
         let Some(pane_id) = tree.all_panes().first().map(|pane| pane.id.clone()) else {
             return tree;
         };
@@ -1456,7 +1456,7 @@ impl AppView {
     fn terminal_for(
         &mut self,
         tab: &PaneTab,
-        workspace_path: &str,
+        worktree_path: &str,
         cx: &mut Context<Self>,
     ) -> Option<Entity<TerminalView>> {
         if self.reconnecting {
@@ -1466,18 +1466,18 @@ impl AppView {
         if let Some(view) = self.terminals.get(&id) {
             return Some(view.clone());
         }
-        if tempest_core::hosts::is_host_path(workspace_path) {
-            return self.host_terminal_for(tab, &id, workspace_path, cx);
+        if tempest_core::hosts::is_host_path(worktree_path) {
+            return self.host_terminal_for(tab, &id, worktree_path, cx);
         }
-        let (mut launch, kind) = self.launch_for_tab(tab, &id, workspace_path, cx)?;
-        let workspace =
-            self.workspaces.values().flatten().find(|workspace| workspace.path == workspace_path);
-        let repo = workspace
-            .and_then(|workspace| self.repos.iter().find(|repo| repo.path == workspace.repo_path));
+        let (mut launch, kind) = self.launch_for_tab(tab, &id, worktree_path, cx)?;
+        let worktree =
+            self.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path);
+        let repo = worktree
+            .and_then(|worktree| self.repos.iter().find(|repo| repo.path == worktree.repo_path));
         launch.env.extend(terminal_context_env(
             &id,
-            workspace_path,
-            workspace.map(|workspace| (workspace.id.as_str(), workspace.name.as_str())),
+            worktree_path,
+            worktree.map(|worktree| (worktree.id.as_str(), worktree.name.as_str())),
             repo.map(|repo| repo.id.as_str()),
             kind,
         ));
@@ -1488,7 +1488,7 @@ impl AppView {
         );
         // And the same terminals.
         launch.env.insert("TEMPEST_HC_SESSION".to_owned(), tempest_hc::session_name());
-        let cwd = tab.shell_cwd.clone().unwrap_or_else(|| workspace_path.to_owned());
+        let cwd = tab.shell_cwd.clone().unwrap_or_else(|| worktree_path.to_owned());
         let size = TermSize::new(120, 40);
         let (terminal, events) = match &self.host {
             Some(host) => {
@@ -1507,7 +1507,7 @@ impl AppView {
                     .into_iter()
                     .chain(launch.env)
                     .collect(),
-                    workspace: workspace_path.to_owned(),
+                    worktree: worktree_path.to_owned(),
                     kind: kind.to_owned(),
                     labels,
                     machine: None,
@@ -1539,7 +1539,7 @@ impl AppView {
         Some(view)
     }
 
-    /// Where a terminal's tab is: workspace path, pane id, tab id.
+    /// Where a terminal's tab is: worktree path, pane id, tab id.
     fn locate_terminal(&self, terminal_id: &str) -> Option<(String, String, String)> {
         self.trees.iter().find_map(|(path, tree)| {
             tree.all_panes().into_iter().find_map(|pane| {
@@ -1603,8 +1603,8 @@ impl AppView {
             TerminalViewEvent::OpenUrl { url, in_pane: false } => cx.open_url(url),
             TerminalViewEvent::OpenUrl { url, in_pane: true } => {
                 // Beside the terminal, as a page an agent shows is.
-                if let Some((workspace, _, _)) = self.locate_terminal(terminal_id) {
-                    self.pages_to_show.push((workspace, terminal_id.to_owned(), url.clone()));
+                if let Some((worktree, _, _)) = self.locate_terminal(terminal_id) {
+                    self.pages_to_show.push((worktree, terminal_id.to_owned(), url.clone()));
                     cx.notify();
                 }
             }
@@ -1874,7 +1874,7 @@ impl AppView {
             "notifications.toggle-silence" => self.toggle_silence(cx),
             "new-shell" => {
                 if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
-                    let tab = default_workspace_tab(Some(PaneTabKind::Shell));
+                    let tab = default_worktree_tab(Some(PaneTabKind::Shell));
                     self.add_tab(&pane_id, tab, window, cx);
                 }
             }
@@ -1886,7 +1886,7 @@ impl AppView {
                     _ => PaneTabKind::Claude,
                 };
                 if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
-                    let tab = default_workspace_tab(Some(kind));
+                    let tab = default_worktree_tab(Some(kind));
                     self.add_tab(&pane_id, tab, window, cx);
                 }
             }
@@ -1903,14 +1903,14 @@ impl AppView {
             }
             "sidebar.workspaces" => {
                 self.sidebar_visible = true;
-                self.sidebar_mode = SidebarMode::Workspaces;
+                self.sidebar_mode = SidebarMode::Worktrees;
                 cx.notify();
             }
             "sidebar.attention" => {
-                // The same command again goes back to the workspaces.
+                // The same command again goes back to the worktrees.
                 let showing = self.sidebar_visible && self.sidebar_mode == SidebarMode::Attention;
                 self.sidebar_mode =
-                    if showing { SidebarMode::Workspaces } else { SidebarMode::Attention };
+                    if showing { SidebarMode::Worktrees } else { SidebarMode::Attention };
                 self.sidebar_visible = true;
                 cx.notify();
             }
@@ -1937,7 +1937,7 @@ impl AppView {
                 }
                 self.show_single_tab(PaneTabKind::PrDashboard, window, cx)
             }
-            // Back from the Git or jj view to the workspace's tabs.
+            // Back from the Git or jj view to the worktree's tabs.
             "terminal-view" => {
                 if self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) {
                     self.toggle_vcs_view(window, cx);
@@ -1949,9 +1949,9 @@ impl AppView {
                 self.open_claude_settings(file, None, window, cx);
             }
             "open-workspace-claude-settings" => {
-                if let Some(workspace) = self.selected.clone() {
-                    let file = PathBuf::from(&workspace).join(".claude/settings.json");
-                    self.open_claude_settings(file, Some(PathBuf::from(workspace)), window, cx);
+                if let Some(worktree) = self.selected.clone() {
+                    let file = PathBuf::from(&worktree).join(".claude/settings.json");
+                    self.open_claude_settings(file, Some(PathBuf::from(worktree)), window, cx);
                 }
             }
             // Commands whose features are not ported yet.
@@ -1995,7 +1995,7 @@ impl AppView {
         cx.notify();
     }
 
-    /// "Open Recent File": the workspace's files opened lately, newest
+    /// "Open Recent File": the worktree's files opened lately, newest
     /// first, without those still open in a tab.
     fn open_recent_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.selected.clone() else {
@@ -2030,7 +2030,7 @@ impl AppView {
         self.open_palette(Some(list), window, cx);
     }
 
-    /// "Go to File": the palette, choosing among the workspace's files.
+    /// "Go to File": the palette, choosing among the worktree's files.
     fn open_file_palette(
         &mut self,
         editor: Option<EditorType>,
@@ -2184,16 +2184,16 @@ impl AppView {
 
     // --- Editor tabs ---
 
-    /// Open a workspace's directory in another app.
-    pub(crate) fn open_workspace_in(
+    /// Open a worktree's directory in another app.
+    pub(crate) fn open_worktree_in(
         &mut self,
         app_id: &str,
-        workspace_path: &str,
+        worktree_path: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use tempest_core::open_in::{Open, open_command};
-        match open_command(app_id, workspace_path) {
+        match open_command(app_id, worktree_path) {
             Some(Open::Spawn(command)) => {
                 std::thread::spawn(move || {
                     if let Some((program, arguments)) = command.split_first() {
@@ -2206,10 +2206,10 @@ impl AppView {
                     }
                 });
             }
-            // A terminal program gets a tab in that workspace, opened on its directory.
+            // A terminal program gets a tab in that worktree, opened on its directory.
             Some(Open::InTerminal(_)) => {
-                self.select_workspace(workspace_path, window, cx);
-                self.open_file(workspace_path, None, Some(EditorType::Neovim), window, cx);
+                self.select_worktree(worktree_path, window, cx);
+                self.open_file(worktree_path, None, Some(EditorType::Neovim), window, cx);
             }
             None => {}
         }
@@ -2233,7 +2233,7 @@ impl AppView {
             }
     }
 
-    /// Show a file: its tab if it has one in this workspace, else a new
+    /// Show a file: its tab if it has one in this worktree, else a new
     /// tab in the current pane. `editor` chooses between the built-in
     /// editor and the terminal one; `None` follows the settings.
     pub(crate) fn open_file(
@@ -2245,8 +2245,8 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         // Remembered for "Open Recent File".
-        if let (Some(workspace), Some(session)) = (self.selected.clone(), &mut self.session) {
-            session.record_recent_file(&workspace, path);
+        if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
+            session.record_recent_file(&worktree, path);
             self.schedule_save(cx);
         }
         // Markdown and images open in their viewers, unless an editor or a
@@ -2359,26 +2359,23 @@ impl AppView {
         page.into_any_element()
     }
 
-    /// How an editor in the current workspace reaches language servers:
+    /// How an editor in the current worktree reaches language servers:
     /// nothing if they are switched off, globally or for the repository.
     fn lsp_context(&self) -> Option<LspContext> {
-        let workspace_path = self.selected.clone()?;
+        let worktree_path = self.selected.clone()?;
         if self.config.lsp_disabled == Some(true) {
             return None;
         }
-        let workspace = self
-            .workspaces
-            .values()
-            .flatten()
-            .find(|workspace| workspace.path == workspace_path)?;
+        let worktree =
+            self.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path)?;
         let disabled = self
             .repo_settings
-            .get(&workspace.repo_path)
+            .get(&worktree.repo_path)
             .is_some_and(|settings| settings.disable_lsp == Some(true));
         if disabled {
             return None;
         }
-        Some(LspContext { registry: self.lsp.clone()?, workspace_path })
+        Some(LspContext { registry: self.lsp.clone()?, workspace_path: worktree_path })
     }
 
     /// The strip under an editor that says what its language server is
@@ -2387,14 +2384,14 @@ impl AppView {
     fn render_lsp_status(
         &self,
         tab: &PaneTab,
-        workspace_path: &str,
+        worktree_path: &str,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         use tempest_lsp::server::Status;
         let path = tab.editor_file_path.as_deref()?;
         let recipe =
             tempest_lsp::recipes::recipe_for_language(tempest_core::files::infer_language(path))?;
-        let id = format!("{workspace_path}::{}", recipe.name);
+        let id = format!("{worktree_path}::{}", recipe.name);
         let state = self.lsp_states.get(&id)?;
         let (word, color) = match state.status {
             Status::Installing => ("installing…", theme::blue()),
@@ -2451,18 +2448,14 @@ impl AppView {
         )
     }
 
-    /// The formatting settings for files of the current workspace.
+    /// The formatting settings for files of the current worktree.
     fn format_settings(&self) -> Option<FormatSettings> {
-        let workspace_path = self.selected.clone()?;
-        let repo = self
-            .workspaces
-            .values()
-            .flatten()
-            .find(|workspace| workspace.path == workspace_path)
-            .map(|workspace| {
-                self.repo_settings.get(&workspace.repo_path).cloned().unwrap_or_default()
-            });
-        Some(FormatSettings { config: self.config.clone(), repo, workspace_path })
+        let worktree_path = self.selected.clone()?;
+        let repo =
+            self.worktrees.values().flatten().find(|worktree| worktree.path == worktree_path).map(
+                |worktree| self.repo_settings.get(&worktree.repo_path).cloned().unwrap_or_default(),
+            );
+        Some(FormatSettings { config: self.config.clone(), repo, worktree_path })
     }
 
     /// Start the language server registry and follow what it reports.
@@ -2608,7 +2601,7 @@ impl AppView {
     }
 
     fn split_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.split_pane_with(default_workspace_tab(Some(PaneTabKind::Shell)), window, cx);
+        self.split_pane_with(default_worktree_tab(Some(PaneTabKind::Shell)), window, cx);
     }
 
     /// A new pane beside the one in front, holding a tab.
@@ -2683,7 +2676,7 @@ impl AppView {
     /// Show the plan the Claude session in front is working to, if it has
     /// written one. The transcript is read off the main thread.
     fn open_current_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(workspace), Some(tab)) =
+        let (Some(worktree), Some(tab)) =
             (self.selected.clone(), self.current_pane().and_then(|pane| pane.selected_tab()))
         else {
             return;
@@ -2695,7 +2688,7 @@ impl AppView {
         cx.spawn_in(window, async move |this, cx| {
             let plan = cx
                 .background_executor()
-                .spawn(async move { tempest_core::agents::claude_plan_path(&session, &workspace) })
+                .spawn(async move { tempest_core::agents::claude_plan_path(&session, &worktree) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match plan {
                 Some(plan) => this.open_in_viewer(&plan.to_string_lossy(), window, cx),
@@ -2711,7 +2704,7 @@ impl AppView {
     /// Open one of Claude's settings files in the editor. One that is not
     /// there yet is made, empty, once the user has agreed.
     /// `within` is the directory a new file must really be in: a
-    /// workspace's `.claude` may be a link to somewhere else, and nothing
+    /// worktree's `.claude` may be a link to somewhere else, and nothing
     /// is made there.
     fn open_claude_settings(
         &mut self,
@@ -2754,7 +2747,7 @@ impl AppView {
                             };
                             if !inside {
                                 return Err(std::io::Error::other(
-                                    "its folder is a link to somewhere outside the workspace",
+                                    "its folder is a link to somewhere outside the worktree",
                                 ));
                             }
                         }
@@ -2805,17 +2798,17 @@ impl AppView {
                 .spawn(async move {
                     let mut manager = manager.lock();
                     let repo = manager.add_repo(&path.to_string_lossy())?;
-                    let workspaces = manager.workspaces(&repo.id);
-                    Ok::<_, tempest_core::vcs::VcsError>((repo, workspaces))
+                    let worktrees = manager.worktrees(&repo.id);
+                    Ok::<_, tempest_core::vcs::VcsError>((repo, worktrees))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // A folder that is not a repository is ignored, as in tempest2.
-                if let Ok((repo, workspaces)) = added {
+                if let Ok((repo, worktrees)) = added {
                     if !this.repos.iter().any(|existing| existing.id == repo.id) {
                         this.repos.push(repo.clone());
                     }
-                    this.workspaces.insert(repo.id, workspaces);
+                    this.worktrees.insert(repo.id, worktrees);
                     cx.notify();
                 }
             });
@@ -2926,7 +2919,7 @@ impl AppView {
 
     // --- Rendering ---
 
-    /// The sidebar: one of its three lists, and under the workspaces the
+    /// The sidebar: one of its three lists, and under the worktrees the
     /// way to add a repository.
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
@@ -2937,7 +2930,7 @@ impl AppView {
             .flex_col()
             .bg(theme::crust())
             .child(div().flex_1().min_h_0().child(self.render_sidebar_content(cx)))
-            .when(self.sidebar_mode == SidebarMode::Workspaces, |sidebar| {
+            .when(self.sidebar_mode == SidebarMode::Worktrees, |sidebar| {
                 sidebar.child(self.render_sidebar_foot(cx))
             })
             .into_any_element()
@@ -2947,7 +2940,7 @@ impl AppView {
         match self.sidebar_mode {
             SidebarMode::Attention => return self.render_attention_list(cx).into_any_element(),
             SidebarMode::Files => return self.render_file_tree(cx),
-            SidebarMode::Workspaces => {}
+            SidebarMode::Worktrees => {}
         }
         let mut list = div()
             .id("sidebar-list")
@@ -2966,9 +2959,9 @@ impl AppView {
         }
         for (index, repo) in self.repos.iter().enumerate() {
             let repo_id = repo.id.clone();
-            let workspaces = self.workspaces.get(&repo.id).map(Vec::as_slice).unwrap_or_default();
+            let worktrees = self.worktrees.get(&repo.id).map(Vec::as_slice).unwrap_or_default();
             let group = SharedString::from(format!("repo-row-{}", repo.id));
-            // A repository heads its workspaces: smaller, heavier, quieter.
+            // A repository heads its worktrees: smaller, heavier, quieter.
             list = list.child(
                 div()
                     .id(SharedString::from(format!("repo-{}", repo.id)))
@@ -3010,19 +3003,19 @@ impl AppView {
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child(repo.name.to_uppercase()),
                     )
-                    // Folded, it says how many workspaces it holds.
-                    .when(!repo.is_expanded && !workspaces.is_empty(), |row| {
+                    // Folded, it says how many worktrees it holds.
+                    .when(!repo.is_expanded && !worktrees.is_empty(), |row| {
                         row.child(
                             div()
                                 .text_size(px(10.))
                                 .text_color(theme::overlay())
-                                .child(workspaces.len().to_string()),
+                                .child(worktrees.len().to_string()),
                         )
                     })
                     .child({
                         let repo_id = repo.id.clone();
                         div()
-                            .id(SharedString::from(format!("new-workspace-{}", repo.id)))
+                            .id(SharedString::from(format!("new-worktree-{}", repo.id)))
                             .size(px(20.))
                             .flex()
                             .items_center()
@@ -3035,7 +3028,7 @@ impl AppView {
                             .hover(|style| style.bg(theme::surface1()).text_color(theme::text()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.open_new_workspace(&repo_id, window, cx);
+                                this.open_new_worktree(&repo_id, window, cx);
                             }))
                             .child(Icon::new(IconName::Plus).with_size(px(12.)))
                     }),
@@ -3045,10 +3038,10 @@ impl AppView {
             }
             // Those put out of the way are under a line of their own,
             // which opens to show them.
-            let (hidden, shown): (Vec<&Workspace>, Vec<&Workspace>) =
-                workspaces.iter().partition(|workspace| self.is_workspace_hidden(&workspace.path));
-            for workspace in shown {
-                list = list.child(self.render_workspace_row(workspace, cx));
+            let (hidden, shown): (Vec<&Worktree>, Vec<&Worktree>) =
+                worktrees.iter().partition(|worktree| self.is_worktree_hidden(&worktree.path));
+            for worktree in shown {
+                list = list.child(self.render_worktree_row(worktree, cx));
             }
             if hidden.is_empty() {
                 continue;
@@ -3086,9 +3079,9 @@ impl AppView {
                     .child(format!("Hidden  {}", hidden.len())),
             );
             if open {
-                for workspace in hidden {
+                for worktree in hidden {
                     list = list
-                        .child(div().opacity(0.6).child(self.render_workspace_row(workspace, cx)));
+                        .child(div().opacity(0.6).child(self.render_worktree_row(worktree, cx)));
                 }
             }
         }
@@ -3097,41 +3090,37 @@ impl AppView {
         div().size_full().flex().flex_col().child(list).into_any_element()
     }
 
-    /// Whether a workspace has been put out of the way in the sidebar.
-    pub(crate) fn is_workspace_hidden(&self, workspace_path: &str) -> bool {
+    /// Whether a worktree has been put out of the way in the sidebar.
+    pub(crate) fn is_worktree_hidden(&self, worktree_path: &str) -> bool {
         self.session
             .as_ref()
             .and_then(|session| session.state())
-            .and_then(|state| state.hidden_workspace_paths.as_ref())
-            .is_some_and(|hidden| hidden.iter().any(|path| path == workspace_path))
+            .and_then(|state| state.hidden_worktree_paths.as_ref())
+            .is_some_and(|hidden| hidden.iter().any(|path| path == worktree_path))
     }
 
-    /// Put a workspace out of the way in the sidebar, or bring it back.
+    /// Put a worktree out of the way in the sidebar, or bring it back.
     /// It goes on as before: only where it is listed changes.
-    pub(crate) fn set_workspace_hidden(
+    pub(crate) fn set_worktree_hidden(
         &mut self,
-        workspace_path: &str,
+        worktree_path: &str,
         hidden: bool,
         cx: &mut Context<Self>,
     ) {
         if let Some(session) = &mut self.session {
-            session.set_workspace_hidden(workspace_path, hidden);
+            session.set_worktree_hidden(worktree_path, hidden);
         }
         self.schedule_save(cx);
         cx.notify();
     }
 
-    /// A workspace under its repository: a dot for how its agents are
+    /// A worktree under its repository: a dot for how its agents are
     /// doing, its name and what has changed, and under them its branch.
-    fn render_workspace_row(
-        &self,
-        workspace: &Workspace,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let selected = self.selected.as_deref() == Some(workspace.path.as_str());
-        let info = self.sidebar_info.get(&workspace.path);
-        let path = workspace.path.clone();
-        let activity = self.workspace_activity(&workspace.path);
+    fn render_worktree_row(&self, worktree: &Worktree, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.selected.as_deref() == Some(worktree.path.as_str());
+        let info = self.sidebar_info.get(&worktree.path);
+        let path = worktree.path.clone();
+        let activity = self.worktree_activity(&worktree.path);
         // The dot sits under the repository's icon, so names line up.
         let dot =
             div().w(px(14.)).h(px(18.)).flex_none().flex().items_center().justify_center().child(
@@ -3150,10 +3139,10 @@ impl AppView {
         let branch = info.and_then(|info| info.bookmark_name.clone());
 
         div()
-            .id(SharedString::from(format!("workspace-{}", workspace.id)))
+            .id(SharedString::from(format!("worktree-{}", worktree.id)))
             .debug_selector({
-                let id = workspace.id.clone();
-                move || format!("workspace-{id}")
+                let id = worktree.id.clone();
+                move || format!("worktree-{id}")
             })
             .relative()
             // Past the repository's chevron.
@@ -3179,15 +3168,15 @@ impl AppView {
             })
             .hover(|style| style.bg(theme::surface0()))
             .on_click(
-                cx.listener(move |this, _, window, cx| this.select_workspace(&path, window, cx)),
+                cx.listener(move |this, _, window, cx| this.select_worktree(&path, window, cx)),
             )
             .on_mouse_down(MouseButton::Right, {
-                let workspace = workspace.clone();
+                let worktree = worktree.clone();
                 cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
                     this.repo_menu = None;
                     this.context_menu = Some(dialogs::ContextMenu {
                         position: event.position,
-                        workspace: workspace.clone(),
+                        worktree: worktree.clone(),
                     });
                     cx.notify();
                 })
@@ -3207,7 +3196,7 @@ impl AppView {
                             .gap_2()
                             .text_size(px(13.))
                             .text_color(if selected { theme::text() } else { theme::subtext1() })
-                            .child(div().flex_1().truncate().child(workspace.name.clone()))
+                            .child(div().flex_1().truncate().child(worktree.name.clone()))
                             .children(stats.map(|stats| {
                                 // In a box of their own, apart from the name.
                                 div()
@@ -3248,11 +3237,11 @@ impl AppView {
     fn render_node(
         &mut self,
         node: &PaneNode,
-        workspace_path: &str,
+        worktree_path: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
-            PaneNode::Leaf(pane) => self.render_pane(pane, workspace_path, cx).into_any_element(),
+            PaneNode::Leaf(pane) => self.render_pane(pane, worktree_path, cx).into_any_element(),
             PaneNode::Split { id, children, ratios } => {
                 let widths = self.split_widths.clone();
                 let split_id = id.clone();
@@ -3302,7 +3291,7 @@ impl AppView {
                             .flex_shrink(1.)
                             .min_w(px(60.))
                             .overflow_hidden()
-                            .child(self.render_node(child, workspace_path, cx)),
+                            .child(self.render_node(child, worktree_path, cx)),
                     );
                 }
                 row.into_any_element()
@@ -3313,7 +3302,7 @@ impl AppView {
     fn render_pane(
         &mut self,
         pane: &Pane,
-        workspace_path: &str,
+        worktree_path: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let bar_pane = pane.id.clone();
@@ -3476,7 +3465,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .child(div().flex_1().overflow_hidden().child(editor.clone()))
-                    .children(self.render_lsp_status(tab, workspace_path, cx))
+                    .children(self.render_lsp_status(tab, worktree_path, cx))
                     .into_any_element(),
                 None => div().into_any_element(),
             },
@@ -3500,7 +3489,7 @@ impl AppView {
                 Some(view) => view.clone().into_any_element(),
                 None => div().into_any_element(),
             },
-            Some(tab) => match self.terminal_for(tab, workspace_path, cx) {
+            Some(tab) => match self.terminal_for(tab, worktree_path, cx) {
                 Some(terminal) => terminal.into_any_element(),
                 None => div()
                     .size_full()
@@ -3622,10 +3611,10 @@ enum Edge {
 /// What the sidebar is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SidebarMode {
-    Workspaces,
+    Worktrees,
     /// The agents doing or wanting something.
     Attention,
-    /// The current workspace's files.
+    /// The current worktree's files.
     Files,
 }
 
@@ -3636,7 +3625,7 @@ fn tree_without_tab(tree: &PaneNode, pane_id: &str, tab_id: &str) -> PaneNode {
         return tree.clone();
     };
     if pane.tabs.len() <= 1 {
-        return tree.removing_pane(pane_id).unwrap_or_else(|| new_workspace_tree(None));
+        return tree.removing_pane(pane_id).unwrap_or_else(|| new_worktree_tree(None));
     }
     tree.updating_pane(pane_id, &|pane| {
         let index = pane.tabs.iter().position(|tab| tab.id == tab_id).unwrap_or(0);
@@ -3650,13 +3639,13 @@ fn tree_without_tab(tree: &PaneNode, pane_id: &str, tab_id: &str) -> PaneNode {
     })
 }
 
-/// The layout of a workspace opened for the first time: the configured
+/// The layout of a worktree opened for the first time: the configured
 /// default pane if it is an agent, and a shell otherwise, until the other
 /// kinds of pane are ported.
-fn new_workspace_tree(default: Option<PaneTabKind>) -> PaneNode {
+fn new_worktree_tree(default: Option<PaneTabKind>) -> PaneNode {
     use PaneTabKind::{Antigravity, Claude, Codex, Pi, Shell};
     let kind = default.filter(|kind| matches!(kind, Claude | Pi | Codex | Antigravity));
-    PaneNode::Leaf(Pane::new(Some(default_workspace_tab(Some(kind.unwrap_or(Shell))))))
+    PaneNode::Leaf(Pane::new(Some(default_worktree_tab(Some(kind.unwrap_or(Shell))))))
 }
 
 impl Render for AppView {
@@ -3690,7 +3679,7 @@ impl Render for AppView {
                 .items_center()
                 .justify_center()
                 .text_color(theme::overlay())
-                .child(if self.manager.is_some() { "Select a workspace" } else { "" })
+                .child(if self.manager.is_some() { "Select a worktree" } else { "" })
                 .into_any_element(),
         };
 
@@ -3737,7 +3726,7 @@ impl Render for AppView {
                     .flex()
                     .flex_col()
                     .children(
-                        self.render_workspace_toolbar(cx).or_else(|| self.render_host_toolbar(cx)),
+                        self.render_worktree_toolbar(cx).or_else(|| self.render_host_toolbar(cx)),
                     )
                     .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(main))
                     .children(run_pane),
@@ -3839,19 +3828,19 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_workspace_is_put_out_of_the_way_and_brought_back(cx: &mut TestAppContext) {
+    fn a_worktree_is_put_out_of_the_way_and_brought_back(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let path = scratch.workspace.clone();
-        view.read_with(cx, |app, _| assert!(!app.is_workspace_hidden(&path)));
-        view.update(cx, |app, cx| app.set_workspace_hidden(&path, true, cx));
+        let path = scratch.worktree.clone();
+        view.read_with(cx, |app, _| assert!(!app.is_worktree_hidden(&path)));
+        view.update(cx, |app, cx| app.set_worktree_hidden(&path, true, cx));
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
-            assert!(app.is_workspace_hidden(&path));
+            assert!(app.is_worktree_hidden(&path));
             // Hidden is only where it is listed: it is still the one in front.
             assert_eq!(app.selected.as_deref(), Some(path.as_str()));
         });
-        view.update(cx, |app, cx| app.set_workspace_hidden(&path, false, cx));
-        view.read_with(cx, |app, _| assert!(!app.is_workspace_hidden(&path)));
+        view.update(cx, |app, cx| app.set_worktree_hidden(&path, false, cx));
+        view.read_with(cx, |app, _| assert!(!app.is_worktree_hidden(&path)));
     }
 
     #[gpui_kit::test]

@@ -2,7 +2,7 @@
 
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Window};
-use tempest_core::pane::{PaneTab, default_workspace_tab};
+use tempest_core::pane::{PaneTab, default_worktree_tab};
 use tempest_core::types::PaneTabKind;
 use tempest_history::ProviderId;
 
@@ -12,7 +12,7 @@ use crate::session_panel::{SessionPanel, SessionPanelEvent, Target};
 use tempest_history::insights::service::{AgentKind, Request, Service};
 
 impl AppView {
-    /// Show the workspace's tab of this kind, opening one if there is none.
+    /// Show the worktree's tab of this kind, opening one if there is none.
     pub(super) fn show_single_tab(
         &mut self,
         kind: PaneTabKind,
@@ -29,14 +29,14 @@ impl AppView {
             Some((pane_id, tab_id)) => self.select_tab(&pane_id, &tab_id, window, cx),
             None => {
                 if let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) {
-                    self.add_tab(&pane_id, default_workspace_tab(Some(kind)), window, cx);
+                    self.add_tab(&pane_id, default_worktree_tab(Some(kind)), window, cx);
                 }
             }
         }
     }
 
     /// Make the history view when a history tab is open, and keep it on
-    /// the selected workspace.
+    /// the selected worktree.
     pub(super) fn sync_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open = self.current_tree().is_some_and(|(_, tree)| {
             tree.all_panes()
@@ -46,12 +46,12 @@ impl AppView {
         if !open {
             return;
         }
-        let workspace = self.selected.clone();
+        let worktree = self.selected.clone();
         match &self.history_view {
-            Some(view) => view.update(cx, |view, cx| view.set_workspace(workspace, cx)),
+            Some(view) => view.update(cx, |view, cx| view.set_worktree(worktree, cx)),
             None => {
                 let history = self.history.clone();
-                let view = cx.new(|cx| HistoryView::new(history, workspace, window, cx));
+                let view = cx.new(|cx| HistoryView::new(history, worktree, window, cx));
                 cx.subscribe_in(&view, window, |this, _, event: &HistoryViewEvent, window, cx| {
                     let HistoryViewEvent::Resume(provider, id) = event;
                     this.resume_session(*provider, id.clone(), window, cx);
@@ -80,7 +80,7 @@ impl AppView {
             ProviderId::Antigravity => (PaneTabKind::Antigravity, "Antigravity"),
         };
         let mut tab = PaneTab::new(kind, label);
-        tab.terminal_id = default_workspace_tab(Some(kind)).terminal_id;
+        tab.terminal_id = default_worktree_tab(Some(kind)).terminal_id;
         tab.session_id = Some(session);
         tab.resume = true;
         self.add_tab(&pane_id, tab, window, cx);
@@ -114,7 +114,7 @@ impl AppView {
             .or_else(|| agents.iter().find(|tab| Some(tab.id.as_str()) == last))
             .or(agents.first())
             .copied();
-        // Without an agent the panel is about the workspace alone.
+        // Without an agent the panel is about the worktree alone.
         let target = Target {
             request: Request {
                 workspace_path: path.clone(),
@@ -174,7 +174,7 @@ impl AppView {
                         SessionPanelEvent::ViewPr => this.view_pr_in_browser(window, cx),
                         SessionPanelEvent::ReviewPr => this.open_review_pr(window, cx),
                         SessionPanelEvent::LinkPr => {
-                            let Some(workspace) = this.selected.clone() else {
+                            let Some(worktree) = this.selected.clone() else {
                                 return;
                             };
                             let url = cx.new(|cx| {
@@ -182,7 +182,7 @@ impl AppView {
                                     .placeholder("https://github.com/owner/repo/pull/12")
                             });
                             this.open_dialog(
-                                super::dialogs::Dialog::LinkPr { workspace, url },
+                                super::dialogs::Dialog::LinkPr { worktree, url },
                                 window,
                                 cx,
                             );

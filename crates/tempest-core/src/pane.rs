@@ -1,4 +1,4 @@
-//! The pane layout of a workspace: a tree of splits whose leaves are panes,
+//! The pane layout of a worktree: a tree of splits whose leaves are panes,
 //! each holding tabs. Trees are values; every operation returns a new tree.
 //!
 //! [`PaneNodeState`] is the form saved in `session-state.json`. It keeps
@@ -364,9 +364,9 @@ impl PaneNode {
     }
 }
 
-// --- Defaults for a new workspace ---
+// --- Defaults for a new worktree ---
 
-/// A pane kind offered as the first tab of a new workspace.
+/// A pane kind offered as the first tab of a new worktree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DefaultPaneOption {
     pub kind: PaneTabKind,
@@ -385,13 +385,13 @@ pub const DEFAULT_PANE_OPTIONS: [DefaultPaneOption; 9] = {
         DefaultPaneOption { kind, label, description, tab_label }
     }
     [
-        option(PaneTabKind::Claude, "Claude", "Start Claude Code in the workspace.", "Claude"),
-        option(PaneTabKind::Pi, "Pi", "Start Pi in the workspace.", "Pi"),
-        option(PaneTabKind::Codex, "Codex", "Start Codex in the workspace.", "Codex"),
+        option(PaneTabKind::Claude, "Claude", "Start Claude Code in the worktree.", "Claude"),
+        option(PaneTabKind::Pi, "Pi", "Start Pi in the worktree.", "Pi"),
+        option(PaneTabKind::Codex, "Codex", "Start Codex in the worktree.", "Codex"),
         option(
             PaneTabKind::Antigravity,
             "Antigravity",
-            "Start Antigravity (agy) in the workspace.",
+            "Start Antigravity (agy) in the worktree.",
             "Antigravity",
         ),
         option(PaneTabKind::Shell, "Terminal", "Start a regular shell terminal.", "Shell"),
@@ -420,7 +420,7 @@ pub fn default_pane_option(kind: Option<PaneTabKind>) -> DefaultPaneOption {
         .unwrap_or(DEFAULT_PANE_OPTIONS[0])
 }
 
-pub fn default_workspace_tab(kind: Option<PaneTabKind>) -> PaneTab {
+pub fn default_worktree_tab(kind: Option<PaneTabKind>) -> PaneTab {
     let option = default_pane_option(kind);
     let mut tab = PaneTab::new(option.kind, option.tab_label);
     if tab.needs_terminal() {
@@ -432,9 +432,9 @@ pub fn default_workspace_tab(kind: Option<PaneTabKind>) -> PaneTab {
     tab
 }
 
-/// A one-pane tree for a new workspace.
-pub fn default_workspace_pane_tree(kind: Option<PaneTabKind>) -> PaneNode {
-    PaneNode::Leaf(Pane::new(Some(default_workspace_tab(kind))))
+/// A one-pane tree for a new worktree.
+pub fn default_worktree_pane_tree(kind: Option<PaneTabKind>) -> PaneNode {
+    PaneNode::Leaf(Pane::new(Some(default_worktree_tab(kind))))
 }
 
 // --- Persistence ---
@@ -918,12 +918,12 @@ mod tests {
     }
 
     #[test]
-    fn default_workspace_tabs() {
-        let claude = default_workspace_tab(None);
+    fn default_worktree_tabs() {
+        let claude = default_worktree_tab(None);
         assert_eq!((claude.kind, claude.label.as_str()), (PaneTabKind::Claude, "Claude"));
         assert!(claude.terminal_id.is_some());
 
-        let browser = default_workspace_tab(Some(PaneTabKind::Browser));
+        let browser = default_worktree_tab(Some(PaneTabKind::Browser));
         assert_eq!(browser.browser_url.as_deref(), Some("https://google.com"));
         assert_eq!(browser.terminal_id, None);
 
@@ -931,6 +931,6 @@ mod tests {
         assert_eq!(default_pane_option(Some(PaneTabKind::Editor)).kind, PaneTabKind::Claude);
         assert_eq!(default_pane_option(Some(PaneTabKind::PrDashboard)).tab_label, "Code Review");
         let kinds: Vec<_> = DEFAULT_PANE_OPTIONS.iter().map(|o| o.kind).collect();
-        assert_eq!(kinds, PaneTabKind::DEFAULT_WORKSPACE_KINDS);
+        assert_eq!(kinds, PaneTabKind::DEFAULT_WORKTREE_KINDS);
     }
 }

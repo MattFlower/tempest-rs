@@ -1,5 +1,5 @@
 //! The file tree in the sidebar: listing a directory, noticing when a
-//! workspace's files change, and creating and deleting files.
+//! worktree's files change, and creating and deleting files.
 //!
 //! Everything here touches the disk, so call it off the main thread.
 
@@ -71,12 +71,12 @@ impl From<std::io::Error> for FsError {
 }
 
 /// The ignore rules that apply inside `dir`: every `.gitignore` and
-/// `.jj-ignore` from the workspace down to it.
-fn ignore_rules(workspace: &Path, dir: &Path) -> Gitignore {
-    let mut builder = GitignoreBuilder::new(workspace);
-    let mut chain = vec![workspace.to_owned()];
-    if let Ok(below) = dir.strip_prefix(workspace) {
-        let mut current = workspace.to_owned();
+/// `.jj-ignore` from the worktree down to it.
+fn ignore_rules(worktree: &Path, dir: &Path) -> Gitignore {
+    let mut builder = GitignoreBuilder::new(worktree);
+    let mut chain = vec![worktree.to_owned()];
+    if let Ok(below) = dir.strip_prefix(worktree) {
+        let mut current = worktree.to_owned();
         for part in below.components() {
             current.push(part);
             chain.push(current.clone());
@@ -95,9 +95,9 @@ fn ignore_rules(workspace: &Path, dir: &Path) -> Gitignore {
 }
 
 /// The children of a directory: directories first, then files, each in
-/// name order. With a workspace, ignored entries are marked.
-pub fn list_dir(dir: &Path, workspace: Option<&Path>) -> Result<Vec<DirEntry>, FsError> {
-    let rules = workspace.map(|workspace| ignore_rules(workspace, dir));
+/// name order. With a worktree, ignored entries are marked.
+pub fn list_dir(dir: &Path, worktree: Option<&Path>) -> Result<Vec<DirEntry>, FsError> {
+    let rules = worktree.map(|worktree| ignore_rules(worktree, dir));
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let Ok(entry) = entry else {
@@ -200,15 +200,15 @@ pub fn move_to_trash(target: &Path) -> Result<(), FsError> {
 /// burst of writes is one report.
 const DEBOUNCE: Duration = Duration::from_millis(100);
 
-/// Watches a workspace for changes, for as long as it is kept.
+/// Watches a worktree for changes, for as long as it is kept.
 pub struct TreeWatcher {
     // Dropping the watcher stops it, which ends the reporting thread.
     _watcher: notify::RecommendedWatcher,
 }
 
-/// Whether a path inside the workspace is under a directory nobody browses.
-fn in_ignored_dir(workspace: &Path, path: &Path) -> bool {
-    path.strip_prefix(workspace).is_ok_and(|below| {
+/// Whether a path inside the worktree is under a directory nobody browses.
+fn in_ignored_dir(worktree: &Path, path: &Path) -> bool {
+    path.strip_prefix(worktree).is_ok_and(|below| {
         below
             .components()
             .any(|part| DEFAULT_IGNORED_DIRS.iter().any(|ignored| part.as_os_str() == *ignored))
@@ -216,20 +216,20 @@ fn in_ignored_dir(workspace: &Path, path: &Path) -> bool {
 }
 
 impl TreeWatcher {
-    /// Watch `workspace` and everything under it. `on_changed` is called,
+    /// Watch `worktree` and everything under it. `on_changed` is called,
     /// on a thread of the watcher's own, with each directory whose
     /// contents changed, once it has settled.
     pub fn new(
-        workspace: &Path,
+        worktree: &Path,
         on_changed: impl Fn(PathBuf) + Send + 'static,
     ) -> Result<TreeWatcher, FsError> {
-        if !workspace.is_dir() {
+        if !worktree.is_dir() {
             return Err(FsError::NotFound);
         }
-        // Events name real paths; a workspace reached through a link would
+        // Events name real paths; a worktree reached through a link would
         // never match them.
-        let root = workspace.canonicalize()?;
-        let asked = workspace.to_owned();
+        let root = worktree.canonicalize()?;
+        let asked = worktree.to_owned();
         let (events, incoming) = mpsc::channel::<PathBuf>();
         let watched_root = root.clone();
         let mut watcher =
@@ -276,7 +276,7 @@ impl TreeWatcher {
                     .collect();
                 for dir in due {
                     pending.remove(&dir);
-                    // Report it by the path the caller knows the workspace by.
+                    // Report it by the path the caller knows the worktree by.
                     let reported = match dir.strip_prefix(&root) {
                         Ok(below) => asked.join(below),
                         Err(_) => dir,
@@ -360,7 +360,7 @@ mod tests {
         // Inside an ignored directory everything is ignored.
         let out = list_dir(&dir.path().join("out"), Some(dir.path())).unwrap();
         assert_eq!(names(&out), ["app.bin (ignored)"]);
-        // Without a workspace only the default directories are marked.
+        // Without a worktree only the default directories are marked.
         let plain = list_dir(dir.path(), None).unwrap();
         assert!(names(&plain).contains(&"beta.log".to_owned()));
         assert!(names(&plain).contains(&"node_modules/ (ignored)".to_owned()));

@@ -20,6 +20,11 @@ pub const UNTITLED: &str = "Untitled Session";
 const HEAD_BYTES: u64 = 256 * 1024;
 const HEAD_LINES: usize = 50;
 
+/// What a cached entry's head was read for: raised when more is taken
+/// from it, so entries kept from before are read again once.
+/// 1: the folder Claude ran in.
+const HEAD_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedSession {
@@ -42,6 +47,9 @@ pub struct CachedSession {
     /// The folder Claude ran in, from the session's first lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Which [`HEAD_VERSION`] its head was read for; 0 before there was one.
+    #[serde(default)]
+    pub head_version: u32,
 }
 
 impl CachedSession {
@@ -153,6 +161,7 @@ impl MetadataCache {
                     known.file_mtime == mtime
                         && known.file_size == size
                         && known.file_path == file_path
+                        && known.head_version == HEAD_VERSION
                 });
                 let entry = match unchanged {
                     Some(known) => known.clone(),
@@ -169,6 +178,7 @@ impl MetadataCache {
                             modified_at: Some(iso8601(mtime)),
                             git_branch: head.git_branch,
                             cwd: head.cwd,
+                            head_version: HEAD_VERSION,
                         }
                     }
                 };
@@ -306,6 +316,34 @@ pub(crate) mod tests {
             encode_workspace_path("/Users/me/.config/my_app v2"),
             "-Users-me--config-my-app-v2"
         );
+    }
+
+    #[test]
+    fn an_entry_kept_from_before_the_folder_was_read_is_read_again_once() {
+        let fixture = Fixture::new();
+        let mut first = user("Fix it");
+        first["cwd"] = json!("/ws/copy");
+        let path = fixture.session("-ws-copy", "s1", &[first]);
+        let (mtime, size) = file_stamp(Path::new(&path)).unwrap();
+        // As an older build saved it: no folder, no head version.
+        let saved = json!({ "s1": {
+            "sessionId": "s1", "projectPath": "-ws-copy", "filePath": path,
+            "fileMtime": mtime, "fileSize": size, "firstPrompt": "Fix it",
+        }});
+        std::fs::create_dir_all(fixture.cache_file().parent().unwrap()).unwrap();
+        std::fs::write(fixture.cache_file(), saved.to_string()).unwrap();
+        let mut cache = fixture.cache();
+        cache.load();
+        assert_eq!(cache.session_by_file_path(&path).unwrap().cwd, None);
+        cache.scan();
+        let entry = cache.session_by_file_path(&path).unwrap().clone();
+        assert_eq!(entry.cwd.as_deref(), Some("/ws/copy"));
+        assert_eq!(entry.head_version, HEAD_VERSION);
+        // Saved and loaded again, it is kept as it is.
+        cache.save().unwrap();
+        let mut again = fixture.cache();
+        again.load();
+        assert_eq!(again.session_by_file_path(&path), Some(&entry));
     }
 
     #[test]

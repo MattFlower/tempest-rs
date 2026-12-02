@@ -93,6 +93,7 @@ fn message(
         timestamp,
         session_id: None,
         git_branch: None,
+        cwd: None,
         text_content,
         tool_calls,
         searchable_text,
@@ -164,7 +165,7 @@ pub fn parse_line(line: &str) -> Option<Parsed> {
 
 /// Every message in the text of a rollout.
 pub fn parse_text(text: &str) -> Vec<ParsedMessage> {
-    text.lines().filter_map(message_of).collect()
+    text.lines().filter_map(messages()).collect()
 }
 
 /// Every message in a rollout file, read a line at a time as far as
@@ -175,14 +176,44 @@ pub fn parse_file(path: &Path) -> std::io::Result<Vec<ParsedMessage>> {
 
 /// [`parse_file`] within another budget.
 pub fn parse_file_within(path: &Path, budget: Budget) -> std::io::Result<Vec<ParsedMessage>> {
-    stream::collect(open_rollout(path)?, budget, message_of)
+    stream::collect(open_rollout(path)?, budget, messages())
 }
 
-fn message_of(line: &str) -> Option<ParsedMessage> {
-    match parse_line(line)? {
-        Parsed::Message(message) => Some(message),
-        Parsed::Header(_) => None,
+/// What makes the messages of a rollout's lines, read in order: each
+/// is given the folder of the turn it is in, which a turn's context can
+/// change from the one the session started in.
+fn messages() -> impl FnMut(&str) -> Option<ParsedMessage> {
+    let mut cwd: Option<String> = None;
+    move |line| {
+        if line.contains("\"turn_context\"")
+            && let Some(turn) = turn_cwd(line)
+        {
+            cwd = Some(turn);
+            return None;
+        }
+        match parse_line(line)? {
+            Parsed::Message(mut message) => {
+                message.cwd = cwd.clone();
+                Some(message)
+            }
+            Parsed::Header(header) => {
+                if cwd.is_none() {
+                    cwd = header.cwd;
+                }
+                None
+            }
+        }
     }
+}
+
+/// The folder a `turn_context` record says the turn runs in.
+fn turn_cwd(line: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(line.trim()).ok()?;
+    if value.get("type")?.as_str()? != "turn_context" {
+        return None;
+    }
+    let payload = value.get("payload").unwrap_or(&value);
+    payload.get("cwd")?.as_str().map(str::to_owned)
 }
 
 /// The session header, if this line is one.

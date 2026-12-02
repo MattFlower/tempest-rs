@@ -458,6 +458,16 @@ fn a_formatting_request_is_about_the_text_sent_with_it_whatever_else_syncs() {
     // formatter sends its snapshot and asks. Were they not ordered with the
     // formatter's, one would land between its didChange and its request,
     // and the server would format the text of the sync instead.
+    // Stopped and joined however the test ends, a failed assertion too.
+    struct Syncing(Arc<std::sync::atomic::AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for Syncing {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(thread) = self.1.take() {
+                let _ = thread.join();
+            }
+        }
+    }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let syncing = {
         let (registry, stop) = (registry.clone(), stop.clone());
@@ -471,6 +481,9 @@ fn a_formatting_request_is_about_the_text_sent_with_it_whatever_else_syncs() {
             }
         })
     };
+    let syncing = Syncing(stop, Some(syncing));
+    // Not certain to land a sync in the gap on every run, were the lock
+    // taken away: over a thousand rounds it did on each of six runs.
     for round in 0..1000 {
         let text = format!("saved {round}");
         let snapshot = tempest_lsp::registry::DocumentSnapshot {
@@ -492,8 +505,7 @@ fn a_formatting_request_is_about_the_text_sent_with_it_whatever_else_syncs() {
             .expect("an answer");
         assert_eq!(answer[0]["newText"], text.to_uppercase(), "round {round}");
     }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    syncing.join().unwrap();
+    drop(syncing);
     registry.stop_all_and_wait();
 }
 

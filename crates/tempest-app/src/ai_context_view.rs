@@ -970,6 +970,7 @@ pub(crate) mod tests {
     #[test]
     fn every_message_is_laid_out_with_the_changes_where_they_were_made() {
         let message = |kind: &str, text: &str, calls: usize| SessionMessage {
+            cwd: None,
             kind: kind.to_owned(),
             text: text.to_owned(),
             tool_calls: (0..calls)

@@ -21,7 +21,7 @@ use tempest_lsp::features::{self, Place, Symbol};
 use super::{Content, EditorView, EditorViewEvent, read};
 use crate::lsp::uri_path;
 use crate::theme;
-use crate::workspace_edit::{self, Failed, FileChange, Located, word_at};
+use crate::workspace_edit::{self, Failed, Located, word_at};
 
 /// The editors that are open, so that a change to several files can be
 /// made in those that are and on disk for the rest.
@@ -253,7 +253,7 @@ fn open_and_on_disk(
     let server = own.read(cx).sync.as_ref().and_then(|sync| sync.server_id());
     let editors = open_editors(cx);
     let (mut open, mut disk) = (Vec::new(), Vec::new());
-    for Located { path, edits, versions } in located {
+    for Located { path, edits, versions, .. } in located {
         let name = file_name(&path);
         let was_open: Vec<&AskedEditor> =
             asked.editors.iter().filter(|was| was.path == path).collect();
@@ -341,6 +341,24 @@ async fn make_workspace_edit(
         })
         .await?;
 
+    // The names the server gave each file, for telling it of those
+    // changed on disk: it knows them by those, not by where links lead.
+    let named: Vec<(PathBuf, Vec<String>)> =
+        located.iter().map(|found| (found.path.clone(), found.named.clone())).collect();
+    let announce = |changed: &[PathBuf], cx: &mut AsyncWindowContext| {
+        let names: Vec<String> = changed
+            .iter()
+            .flat_map(|path| named.iter().filter(move |(found, _)| found == path))
+            .flat_map(|(_, names)| names.iter().cloned())
+            .collect();
+        // Whatever else happens: a file left changed has changed.
+        let _ = cx.update(|_, cx| {
+            if let Some(sync) = own.upgrade().and_then(|own| own.read(cx).sync.clone()) {
+                sync.files_changed(names, cx);
+            }
+        });
+    };
+
     // Which of them are open, and whether they are as the server knows them.
     let (open, disk) =
         cx.update(|_, cx| open_and_on_disk(&own, located, &asked, cx)).map_err(|_| gone())??;
@@ -352,7 +370,7 @@ async fn make_workspace_edit(
         .map(|target| (target.path.clone(), target.text.clone(), target.edits.clone()))
         .collect();
     let within = root.clone();
-    let (afters, written): (Vec<String>, Vec<FileChange>) = cx
+    let prepared = cx
         .background_executor()
         .spawn(async move {
             let afters = texts
@@ -363,7 +381,14 @@ async fn make_workspace_edit(
             workspace_edit::write(&changes, &within)?;
             Ok::<_, Failed>((afters, changes))
         })
-        .await?;
+        .await;
+    let (afters, written) = match prepared {
+        Ok(prepared) => prepared,
+        Err(failed) => {
+            announce(&failed.left_changed, cx);
+            return Err(failed);
+        }
+    };
 
     // Then the open ones, if they are still as they were. They cannot fail
     // half way; if one has moved on, the files written are put back.
@@ -390,11 +415,7 @@ async fn make_workspace_edit(
             // The server hears of the files changed on disk, which it may
             // otherwise see only when it next reads them.
             let paths: Vec<PathBuf> = written.into_iter().map(|change| change.path).collect();
-            let _ = cx.update(|_, cx| {
-                if let Some(sync) = own.upgrade().and_then(|own| own.read(cx).sync.clone()) {
-                    sync.files_changed(&paths);
-                }
-            });
+            announce(&paths, cx);
             Ok((places, files.0, files.1))
         }
         failed => {
@@ -404,6 +425,7 @@ async fn make_workspace_edit(
                 .background_executor()
                 .spawn(async move { workspace_edit::restore(&written, &root) })
                 .await;
+            announce(&left_changed, cx);
             Err(Failed { why, left_changed })
         }
     }

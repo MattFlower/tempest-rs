@@ -1599,6 +1599,7 @@ mod tests {
                 text: "Check the router".into(),
                 tool_calls: Vec::new(),
                 timestamp: None,
+                cwd: None,
             },
             SessionMessage {
                 kind: "assistant".into(),
@@ -1610,6 +1611,7 @@ mod tests {
                     input_param_count: 2,
                 }],
                 timestamp: None,
+                cwd: None,
             },
         ];
         assert_eq!(matching_messages(&messages, "ROUTER"), [0]);

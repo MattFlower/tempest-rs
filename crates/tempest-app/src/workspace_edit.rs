@@ -29,6 +29,9 @@ pub struct Located {
     pub edits: Value,
     /// The versions of the document the server says its edits are of.
     pub versions: Vec<i64>,
+    /// The paths the server named it by, links not followed: what it is
+    /// told of a change to it by.
+    pub named: Vec<String>,
 }
 
 /// A file to be changed where it lies, having no editor open on it.
@@ -92,10 +95,19 @@ pub fn locate(documents: Vec<DocumentEdits>, root: &Path) -> Result<Vec<Located>
         let at = match found.iter().position(|located| located.path == path) {
             Some(at) => at,
             None => {
-                found.push(Located { path, edits: Value::Array(Vec::new()), versions: Vec::new() });
+                found.push(Located {
+                    path,
+                    edits: Value::Array(Vec::new()),
+                    versions: Vec::new(),
+                    named: Vec::new(),
+                });
                 found.len() - 1
             }
         };
+        let named = given.to_string_lossy().into_owned();
+        if !found[at].named.contains(&named) {
+            found[at].named.push(named);
+        }
         // Together they are checked as the edits to one file are: two
         // that overlap are an error, not one made on top of the other.
         if let Value::Array(list) = &mut found[at].edits {
@@ -483,6 +495,9 @@ mod tests {
         assert_eq!(located.len(), 1);
         assert_eq!(located[0].path, real);
         assert_eq!(located[0].versions, [4]);
+        // The server is told of it by both its names, as it gave them.
+        let names = [real.to_string_lossy().into_owned(), link.to_string_lossy().into_owned()];
+        assert_eq!(located[0].named, names);
         let files = vec![(located[0].path.clone(), located[0].edits.clone())];
         let changes = plan(&files).unwrap();
         write(&changes, &root).unwrap();

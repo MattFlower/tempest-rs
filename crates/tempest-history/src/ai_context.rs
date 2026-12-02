@@ -235,6 +235,8 @@ fn file_changes(
         if message.kind != "assistant" {
             continue;
         }
+        // Where the agent was by then, if it moved from where it began.
+        let cwd = message.cwd.as_deref().or(cwd);
         for (tool_call_index, call) in message.tool_calls.iter().enumerate() {
             if is_edit_tool(&call.tool) && tool_call_matches_file(call, file_path, cwd) {
                 events.push(FileChangeEvent {
@@ -260,6 +262,7 @@ fn change_detail(
     let Some(message) = messages.get(event.message_index) else {
         return ChangeDetail::Unknown { summary: "No message found".to_owned() };
     };
+    let cwd = message.cwd.as_deref().or(cwd);
     let fits = |call: &&ToolCallInfo| {
         call.tool == event.tool_name && tool_call_matches_file(call, file_path, cwd)
     };
@@ -360,6 +363,8 @@ struct EditTarget<'a> {
     /// The path in its input, when it has one.
     path: Option<String>,
     summary: &'a str,
+    /// The folder its message says the agent was in, if it says.
+    cwd: Option<&'a str>,
 }
 
 impl<'a> EditTarget<'a> {
@@ -372,12 +377,13 @@ impl<'a> EditTarget<'a> {
                 let path = input.get("file_path").and_then(Value::as_str);
                 path.or_else(|| input.get("path").and_then(Value::as_str)).map(str::to_owned)
             });
-        Self { path, summary: &call.summary }
+        Self { path, summary: &call.summary, cwd: None }
     }
 
     /// Whether it is this file that was changed. The path decides when
     /// one was given; the summary is all there is to go by otherwise.
     fn is_of(&self, file_path: &str, cwd: Option<&str>) -> bool {
+        let cwd = self.cwd.or(cwd);
         match &self.path {
             Some(path) => path_matches_file(path, file_path, cwd),
             None => summary_matches_file(self.summary, file_path, cwd),
@@ -391,9 +397,9 @@ fn edit_targets(messages: &[SessionMessage]) -> Vec<EditTarget<'_>> {
     messages
         .iter()
         .filter(|message| message.kind == "assistant")
-        .flat_map(|message| &message.tool_calls)
-        .filter(|call| is_edit_tool(&call.tool))
-        .map(EditTarget::of)
+        .flat_map(|message| message.tool_calls.iter().map(move |call| (message, call)))
+        .filter(|(_, call)| is_edit_tool(&call.tool))
+        .map(|(message, call)| EditTarget { cwd: message.cwd.as_deref(), ..EditTarget::of(call) })
         .collect()
 }
 
@@ -674,6 +680,7 @@ mod tests {
             })
             .collect();
         vec![SessionMessage {
+            cwd: None,
             kind: "assistant".into(),
             text: "Editing.".into(),
             tool_calls: calls,
@@ -937,15 +944,36 @@ mod tests {
         };
         codex("c1", "/ws/app", "Codex here");
         codex("c2", "/ws/other", "Codex elsewhere");
+        // A session begun elsewhere whose turn moves to /ws/app before the
+        // patch: it is the folder of the turn that counts.
+        let dir = fixture.dir.path().join("codex/sessions/2026/01/02");
+        let moved = [
+            json!({"type": "session_meta", "payload": {"id": "c3", "cwd": "/ws/start"}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": "Codex moved"}}),
+            json!({"type": "turn_context", "payload": {"cwd": "/ws/app/src", "model": "m"}}),
+            json!({"type": "response_item", "timestamp": "2026-01-02T11:00:00Z", "payload": {"type": "custom_tool_call", "name": "apply_patch",
+                   "input": "*** Begin Patch\n*** Update File: main.rs\n@@\n-c\n+d\n*** End Patch"}}),
+        ];
+        let lines: Vec<String> = moved.iter().map(Value::to_string).collect();
+        std::fs::write(dir.join("rollout-c3.jsonl"), lines.join("\n")).unwrap();
 
         // Asked about every session: only the one that ran in /ws/app
         // changed /ws/app/src/main.rs, though all three name `src/main.rs`.
         let mut aggregator = aggregator(&fixture);
         let context = context_for_file(&mut aggregator, FILE, None).unwrap();
-        let summaries: Vec<&str> =
+        let mut summaries: Vec<&str> =
             context.sessions.iter().map(|s| s.session_summary.as_str()).collect();
-        assert_eq!(summaries, ["Codex here"]);
-        assert_eq!(context.sessions[0].cwd.as_deref(), Some("/ws/app"));
+        summaries.sort_unstable();
+        assert_eq!(summaries, ["Codex here", "Codex moved"]);
+        let here = context.sessions.iter().find(|s| s.session_summary == "Codex here").unwrap();
+        assert_eq!(here.cwd.as_deref(), Some("/ws/app"));
+        let timeline = timeline_of(&context);
+        assert!(
+            timeline
+                .changes
+                .iter()
+                .all(|change| !matches!(change.detail, ChangeDetail::Unknown { .. }))
+        );
         let other = "/ws/other/src/main.rs";
         let copy = "/ws/copy/src/main.rs";
         let aggregator = Mutex::new(aggregator);

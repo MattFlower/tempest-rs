@@ -2444,7 +2444,13 @@ impl AppView {
         };
         let Some((query, files, recent)) = palette.file_matches_wanted(cx) else {
             palette.matching = None;
-            match palette.pending.take() {
+            // Not if the query or the worktree changed since it was asked.
+            let query = palette.query(cx);
+            let pending = palette
+                .pending
+                .take()
+                .filter(|pending| pending.query == query && pending.worktree == self.selected);
+            match pending.map(|pending| pending.action) {
                 Some(PaletteAction::Choose) => self.run_palette_selection_as_shown(window, cx),
                 Some(PaletteAction::Beside { left }) => {
                     self.open_chosen_file_beside(left, window, cx)
@@ -2494,7 +2500,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if let Some(palette) = &mut self.palette {
-            palette.pending = Some(action);
+            let query = palette.query(cx);
+            palette.pending =
+                Some(crate::palette::Pending { action, query, worktree: self.selected.clone() });
         }
         self.refresh_file_matches(window, cx);
     }
@@ -4593,9 +4601,30 @@ impl Render for AppView {
         let palette = self.palette.as_ref().map(|palette| {
             let left = (window.viewport_size().width - px(560.)) / 2.;
             // A click on a row chooses it, as Enter does the selected one.
+            // A file row stands for the file drawn in it, in this palette:
+            // the list may have been replaced before the click comes.
+            let shown: Vec<String> =
+                palette.file_matches().iter().map(|found| found.file.clone()).collect();
+            let files = palette.files.is_some();
+            let drawn_in = palette.input.entity_id();
             let mut pick = |index: usize| -> crate::palette::OnClick {
+                let file = shown.get(index).cloned();
                 Box::new(cx.listener(move |this, _, window, cx| {
-                    if let Some(palette) = &mut this.palette {
+                    let Some(palette) = &mut this.palette else {
+                        return;
+                    };
+                    if files {
+                        let now = palette
+                            .file_matches()
+                            .iter()
+                            .position(|found| Some(&found.file) == file.as_ref());
+                        match now {
+                            Some(at) if palette.input.entity_id() == drawn_in => {
+                                palette.selected = at
+                            }
+                            _ => return,
+                        }
+                    } else {
                         palette.selected = index;
                     }
                     // The row clicked is the one shown, whatever is

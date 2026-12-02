@@ -309,13 +309,21 @@ impl DocumentSync {
     /// Files Tempest changed on disk for this document's server (those a
     /// rename reached that no editor had open): servers are told, since
     /// they may not be watching for themselves.
-    pub fn files_changed(&self, paths: &[std::path::PathBuf]) {
+    /// Paths are absolute, as the server named them. Matched against its
+    /// watchers and sent on a background thread: a rename can reach many.
+    pub fn files_changed(&self, paths: Vec<String>, cx: &App) {
+        if paths.is_empty() {
+            return;
+        }
         let changes: Vec<_> = paths
-            .iter()
-            .filter_map(|path| path.to_str())
-            .map(|path| (path.to_owned(), tempest_lsp::watched::FileChange::Changed))
+            .into_iter()
+            .map(|path| (path, tempest_lsp::watched::FileChange::Changed))
             .collect();
-        self.registry.files_changed(&self.workspace_path, &self.language_id, &changes);
+        let (registry, workspace, language) =
+            (self.registry.clone(), self.workspace_path.clone(), self.language_id.clone());
+        cx.background_executor()
+            .spawn(async move { registry.files_changed(&workspace, &language, &changes) })
+            .detach();
     }
 
     /// Ask the server about a place in the text (a byte of it), on a

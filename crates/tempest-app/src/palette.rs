@@ -136,7 +136,18 @@ pub struct Palette {
     /// so stopped) when another begins.
     pub matching: Option<(String, Arc<Vec<String>>, gpui_kit::Task<()>)>,
     /// What to do once the files matching the query as it is are found.
-    pub pending: Option<PaletteAction>,
+    pub pending: Option<Pending>,
+}
+
+/// An action asked for while the matches were still being looked for,
+/// with what it was asked for in: done only if they are still so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pending {
+    pub action: PaletteAction,
+    /// The query when it was asked for.
+    pub query: String,
+    /// The worktree selected when it was asked for.
+    pub worktree: Option<String>,
 }
 
 /// What was asked of a file palette before its matches were found.
@@ -197,6 +208,9 @@ impl Palette {
         let still = self.query(cx) == query
             && self.files.as_ref().is_some_and(|list| Arc::ptr_eq(&list.files, &files));
         if still {
+            // A selection moved through the rows of an earlier query stays
+            // on one that is there.
+            self.selected = self.selected.min(found.len().saturating_sub(1));
             self.file_matches = Some(FileMatches { query, files, found });
         }
         still

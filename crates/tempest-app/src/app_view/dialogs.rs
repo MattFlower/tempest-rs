@@ -3872,7 +3872,21 @@ mod tests {
         });
         // Typed and chosen at once: the choice is among the matches of
         // all that was typed, not of what had been found when Enter came.
+        // Enter asked for one query is not done for another typed after it.
         view.update_in(cx, |app, window, cx| {
+            let input = app.palette.as_ref().unwrap().input.clone();
+            input.update(cx, |input, cx| input.set_value("other", window, cx));
+            app.run_palette_selection(window, cx);
+            input.update(cx, |input, cx| input.set_value("targ", window, cx));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            let palette = app.palette.as_ref().expect("still open: that Enter was dropped");
+            assert_eq!(palette.pending, None);
+        });
+        view.update_in(cx, |app, window, cx| {
+            // On the second row of the two, before the query narrows to one.
+            app.palette.as_mut().unwrap().selected = 1;
             let input = app.palette.as_ref().unwrap().input.clone();
             input.update(cx, |input, cx| input.set_value("targed/x", window, cx));
             assert!(app.palette.as_ref().unwrap().file_matches_wanted(cx).is_some());

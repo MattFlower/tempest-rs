@@ -66,7 +66,7 @@ use tempest_term::{SpawnOptions, TermSize, Terminal};
 
 use crate::editor_view::{EditorView, EditorViewEvent, FormatSettings};
 use crate::lsp::{LspContext, LspNotice};
-use crate::palette::Palette;
+use crate::palette::{Palette, PaletteAction};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme;
 
@@ -2418,6 +2418,7 @@ impl AppView {
                     if let Some(palette) = &mut this.palette {
                         palette.selected = 0;
                     }
+                    this.refresh_file_matches(window, cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.run_palette_selection(window, cx),
@@ -2427,7 +2428,83 @@ impl AppView {
         .detach();
         palette.input.update(cx, |input, cx| input.focus(window, cx));
         self.palette = Some(palette);
+        self.refresh_file_matches(window, cx);
         cx.notify();
+    }
+
+    /// Look again for the files matching the palette's query, if what was
+    /// found is not of the query and list it has now. With no query that
+    /// is the first few, at once; otherwise it is looked for off the main
+    /// thread, and a newer query stops the looking for an older one. Once
+    /// what was found is of the query, what was asked for meanwhile (Enter,
+    /// or a pane to the side) is done.
+    pub(crate) fn refresh_file_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = &mut self.palette else {
+            return;
+        };
+        let Some((query, files, recent)) = palette.file_matches_wanted(cx) else {
+            palette.matching = None;
+            // Not if the query or the worktree changed since it was asked.
+            let query = palette.query(cx);
+            let pending = palette
+                .pending
+                .take()
+                .filter(|pending| pending.query == query && pending.worktree == self.selected);
+            match pending.map(|pending| pending.action) {
+                Some(PaletteAction::Choose) => self.run_palette_selection_as_shown(window, cx),
+                Some(PaletteAction::Beside { left }) => {
+                    self.open_chosen_file_beside(left, window, cx)
+                }
+                None => {}
+            }
+            return;
+        };
+        if query.is_empty() {
+            let found = crate::palette::match_files(&query, &files, recent);
+            palette.found_files(query, files, found, cx);
+            return self.refresh_file_matches(window, cx);
+        }
+        // Already being looked for.
+        if palette
+            .matching
+            .as_ref()
+            .is_some_and(|(asked, list, _)| *asked == query && Arc::ptr_eq(list, &files))
+        {
+            return;
+        }
+        let (asked, list) = (query.clone(), files.clone());
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let (query, files) = (asked.clone(), list.clone());
+            let found = cx
+                .background_executor()
+                .spawn(async move { crate::palette::match_files(&query, &files, recent) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(palette) = &mut this.palette else {
+                    return;
+                };
+                palette.found_files(asked, list, found, cx);
+                cx.notify();
+                this.refresh_file_matches(window, cx);
+            });
+        });
+        palette.matching = Some((query, files, task));
+    }
+
+    /// Do `action` once the palette's file matches are of its query as it
+    /// is now: at once if they are.
+    fn when_files_matched(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(palette) = &mut self.palette {
+            let query = palette.query(cx);
+            palette.pending =
+                Some(crate::palette::Pending { action, query, worktree: self.selected.clone() });
+        }
+        self.refresh_file_matches(window, cx);
     }
 
     /// "Open Recent File": the worktree's files opened lately, newest
@@ -2490,7 +2567,7 @@ impl AppView {
         let host = self.host.clone();
         self.palette = None;
         self.open_palette(Some(list), window, cx);
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let dir = PathBuf::from(&root);
             let files = cx
                 .background_executor()
@@ -2507,7 +2584,7 @@ impl AppView {
                     Arc::new(tempest_core::files::list_files(&dir))
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.file_lists.insert(root.clone(), files.clone());
                 if let Some(list) = this.palette.as_mut().and_then(|palette| palette.files.as_mut())
                     && list.root == root
@@ -2516,6 +2593,7 @@ impl AppView {
                 {
                     list.files = files;
                     list.loading = false;
+                    this.refresh_file_matches(window, cx);
                     cx.notify();
                 }
             });
@@ -2534,7 +2612,7 @@ impl AppView {
             return false;
         };
         let count = if palette.files.is_some() {
-            palette.file_matches(cx).len()
+            palette.file_matches().len()
         } else {
             palette.matches(&is_available, cx).len()
         };
@@ -2548,34 +2626,8 @@ impl AppView {
             side @ ("left" | "right")
                 if palette.files.as_ref().is_some_and(|list| list.scripts.is_none()) =>
             {
-                if count == 0 {
-                    return true;
-                }
-                // A file already in a tab is gone to, where it is: a pane
-                // made for it would be left empty.
-                let chosen = palette.file_matches(cx).get(palette.selected).cloned();
-                let root = palette.files.as_ref().map(|list| (list.root.clone(), list.recent));
-                let already_open = chosen.zip(root).is_some_and(|(file, (root, recent))| {
-                    let path = if recent {
-                        file
-                    } else if tempest_core::hosts::is_host_path(&root) {
-                        tempest_core::hosts::join_host_path(&root, &file)
-                    } else {
-                        format!("{}/{file}", root.trim_end_matches('/'))
-                    };
-                    self.current_tree().is_some_and(|(_, tree)| {
-                        tree.all_panes().iter().flat_map(|pane| pane.tabs.iter()).any(|tab| {
-                            [&tab.editor_file_path, &tab.markdown_file_path, &tab.image_file_path]
-                                .into_iter()
-                                .flatten()
-                                .any(|open| *open == path)
-                        })
-                    })
-                });
-                if !already_open {
-                    self.open_pane_beside(side == "left", window, cx);
-                }
-                self.run_palette_selection(window, cx);
+                let left = side == "left";
+                self.when_files_matched(PaletteAction::Beside { left }, window, cx);
             }
             // And a command that opens a tab can open it in a pane of
             // its own, to that side.
@@ -2593,12 +2645,61 @@ impl AppView {
         true
     }
 
+    /// Open the file chosen in the palette in a pane of its own, to the
+    /// left or the right, as in tempest2.
+    fn open_chosen_file_beside(&mut self, left: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = &self.palette else {
+            return;
+        };
+        let count = palette.file_matches().len();
+        if count == 0 {
+            return;
+        }
+        // A file already in a tab is gone to, where it is: a pane
+        // made for it would be left empty.
+        let chosen = palette.file_matches().get(palette.selected).map(|found| found.file.clone());
+        let root = palette.files.as_ref().map(|list| (list.root.clone(), list.recent));
+        let already_open = chosen.zip(root).is_some_and(|(file, (root, recent))| {
+            let path = if recent {
+                file
+            } else if tempest_core::hosts::is_host_path(&root) {
+                tempest_core::hosts::join_host_path(&root, &file)
+            } else {
+                format!("{}/{file}", root.trim_end_matches('/'))
+            };
+            self.current_tree().is_some_and(|(_, tree)| {
+                tree.all_panes().iter().flat_map(|pane| pane.tabs.iter()).any(|tab| {
+                    [&tab.editor_file_path, &tab.markdown_file_path, &tab.image_file_path]
+                        .into_iter()
+                        .flatten()
+                        .any(|open| *open == path)
+                })
+            })
+        });
+        if !already_open {
+            self.open_pane_beside(left, window, cx);
+        }
+        self.run_palette_selection(window, cx);
+        cx.notify();
+    }
+
     fn run_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A file is chosen from what matches the query as it is now, which
+        // may still be being looked for.
+        if self.palette.as_ref().is_some_and(|palette| palette.file_matches_wanted(cx).is_some()) {
+            return self.when_files_matched(PaletteAction::Choose, window, cx);
+        }
+        self.run_palette_selection_as_shown(window, cx);
+    }
+
+    /// Run or open what is selected in the palette's list as it is shown.
+    fn run_palette_selection_as_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(palette) = self.palette.take() else {
             return;
         };
         if let Some(list) = &palette.files {
-            let chosen = palette.file_matches(cx).get(palette.selected).cloned();
+            let chosen =
+                palette.file_matches().get(palette.selected).map(|found| found.file.clone());
             if let Some(scripts) = &list.scripts {
                 let script = chosen
                     .and_then(|shown| list.files.iter().position(|file| *file == shown))
@@ -4500,20 +4601,42 @@ impl Render for AppView {
         let palette = self.palette.as_ref().map(|palette| {
             let left = (window.viewport_size().width - px(560.)) / 2.;
             // A click on a row chooses it, as Enter does the selected one.
+            // A file row stands for the file drawn in it, in this palette:
+            // the list may have been replaced before the click comes.
+            let shown: Vec<String> =
+                palette.file_matches().iter().map(|found| found.file.clone()).collect();
+            let files = palette.files.is_some();
+            let drawn_in = palette.input.entity_id();
             let mut pick = |index: usize| -> crate::palette::OnClick {
+                let file = shown.get(index).cloned();
                 Box::new(cx.listener(move |this, _, window, cx| {
-                    if let Some(palette) = &mut this.palette {
+                    let Some(palette) = &mut this.palette else {
+                        return;
+                    };
+                    if files {
+                        let now = palette
+                            .file_matches()
+                            .iter()
+                            .position(|found| Some(&found.file) == file.as_ref());
+                        match now {
+                            Some(at) if palette.input.entity_id() == drawn_in => {
+                                palette.selected = at
+                            }
+                            _ => return,
+                        }
+                    } else {
                         palette.selected = index;
                     }
-                    this.run_palette_selection(window, cx);
+                    // The row clicked is the one shown, whatever is
+                    // being looked for meanwhile.
+                    this.run_palette_selection_as_shown(window, cx);
                 }))
             };
-            let query = palette.input.read(cx).value().to_string();
             let list = if palette.files.is_some() {
-                let matches = palette.file_matches(cx);
-                palette.render_files(&matches, &query, &mut pick).into_any_element()
+                palette.render_files(&mut pick).into_any_element()
             } else {
                 let matches = palette.matches(&is_available, cx);
+                let query = palette.input.read(cx).value().to_string();
                 palette
                     .render(&matches, &query, self.keybinding_overrides.as_ref(), &mut pick)
                     .into_any_element()

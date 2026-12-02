@@ -11,7 +11,7 @@ use tempest_lsp::recipes::{Installer as Spec, Recipe};
 use tempest_lsp::registry::{Registry, RegistryEvents, ServerState};
 use tempest_lsp::server::Status;
 
-static RECIPES: [Recipe; 2] = [
+static RECIPES: [Recipe; 3] = [
     Recipe {
         name: "fake-ls",
         language_ids: &["fake", "fakescript"],
@@ -23,6 +23,12 @@ static RECIPES: [Recipe; 2] = [
         language_ids: &["ghost"],
         installer: Spec::System { binary: "ghost-ls" },
         args: &[],
+    },
+    Recipe {
+        name: "watch-ls",
+        language_ids: &["watch"],
+        installer: Spec::System { binary: "fake-ls" },
+        args: &["--watch"],
     },
 ];
 
@@ -437,4 +443,111 @@ fn a_server_that_stops_reading_fails_without_holding_up_the_registry() {
         registry.state(WS, "fake").filter(|state| state.status == Status::Ready)
     });
     registry.stop_all();
+}
+
+#[test]
+fn a_formatting_request_is_about_the_text_sent_with_it_whatever_else_syncs() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(registry) = registry(dir.path(), Recorder::default()) else {
+        return;
+    };
+    let uri = "file:///ws/app/race.fake";
+    assert!(registry.did_open(WS, uri, "fake", 1, "typed"));
+    wait_for("ready", || registry.state(WS, "fake").filter(|state| state.status == Status::Ready));
+    // Normal syncs of other text keep coming from another thread while the
+    // formatter sends its snapshot and asks. Were they not ordered with the
+    // formatter's, one would land between its didChange and its request,
+    // and the server would format the text of the sync instead.
+    // Stopped and joined however the test ends, a failed assertion too.
+    struct Syncing(Arc<std::sync::atomic::AtomicBool>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for Syncing {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(thread) = self.1.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let syncing = {
+        let (registry, stop) = (registry.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut version = 2;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                registry.did_change(WS, uri, "fake", version, "synced");
+                version += 1;
+                // Not so fast that the server's queue fills.
+                std::thread::sleep(Duration::from_micros(20));
+            }
+        })
+    };
+    let syncing = Syncing(stop, Some(syncing));
+    // Not certain to land a sync in the gap on every run, were the lock
+    // taken away: over a thousand rounds it did on each of six runs.
+    for round in 0..1000 {
+        let text = format!("saved {round}");
+        let snapshot = tempest_lsp::registry::DocumentSnapshot {
+            workspace_path: WS,
+            uri,
+            language_id: "fake",
+            text: &text,
+        };
+        let params = json!({ "textDocument": { "uri": uri }, "options": {} });
+        let answer = registry
+            .request_with_text(
+                snapshot,
+                "textDocument/formatting",
+                params,
+                Duration::from_secs(5),
+                || true,
+            )
+            .expect("a ready server")
+            .expect("an answer");
+        assert_eq!(answer[0]["newText"], text.to_uppercase(), "round {round}");
+    }
+    drop(syncing);
+    registry.stop_all_and_wait();
+}
+
+#[test]
+fn files_changed_on_disk_reach_the_server_that_asked_and_those_watching_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(registry) = registry(dir.path(), Recorder::default()) else {
+        return;
+    };
+    assert!(registry.did_open(WS, "file:///ws/app/a.fake", "fake", 1, "a"));
+    assert!(registry.did_open(WS, "file:///ws/app/a.watch", "watch", 1, "a"));
+    for language in ["fake", "watch"] {
+        wait_for("ready", || {
+            registry.state(WS, language).filter(|state| state.status == Status::Ready)
+        });
+    }
+    let watch_ready =
+        || registry.log("/ws/app::watch-ls").iter().any(|line| line.ends_with("registered"));
+    wait_for("watch-ls to register", || watch_ready().then_some(()));
+    let watched = |language: &str| {
+        registry
+            .request(WS, language, "test/watched", Value::Null, Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+    };
+    let changed = [
+        ("/ws/app/b.fake".to_owned(), tempest_lsp::watched::FileChange::Changed),
+        ("/ws/app/sub/c.watch".to_owned(), tempest_lsp::watched::FileChange::Changed),
+    ];
+    // The fake server asked for the rename and registered nothing: it is
+    // told of every file. watch-ls registered `**/*.watch`: only that.
+    registry.files_changed(WS, "fake", &changed);
+    assert_eq!(
+        watched("fake"),
+        json!([
+            { "uri": "file:///ws/app/b.fake", "type": 2 },
+            { "uri": "file:///ws/app/sub/c.watch", "type": 2 },
+        ])
+    );
+    assert_eq!(watched("watch"), json!([{ "uri": "file:///ws/app/sub/c.watch", "type": 2 }]));
+    // Another workspace's servers hear nothing.
+    registry.files_changed("/ws/other", "fake", &changed);
+    assert_eq!(watched("fake").as_array().unwrap().len(), 2);
+    registry.stop_all_and_wait();
 }

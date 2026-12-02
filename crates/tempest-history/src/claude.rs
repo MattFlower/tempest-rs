@@ -44,6 +44,7 @@ pub fn parse_line(line: &str) -> Option<ParsedMessage> {
         timestamp: string_field(object, "timestamp"),
         session_id: string_field(object, "sessionId"),
         git_branch: string_field(object, "gitBranch"),
+        cwd: string_field(object, "cwd"),
         text_content,
         tool_calls,
         searchable_text,

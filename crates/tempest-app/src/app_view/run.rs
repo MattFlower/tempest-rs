@@ -379,6 +379,7 @@ impl AppView {
                     list.files = Arc::new(choices.iter().map(ScriptChoice::shown).collect());
                     list.scripts = Some(Arc::new(choices));
                     list.loading = false;
+                    this.refresh_file_matches(window, cx);
                     cx.notify();
                 }
             });

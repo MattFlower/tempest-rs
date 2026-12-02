@@ -16,6 +16,7 @@ use crate::documents::DocumentStore;
 use crate::install::Installer;
 use crate::recipes::{Installer as Spec, Recipe};
 use crate::server::{Events, RequestError, ServerProcess, SpawnConfig, Status};
+use crate::watched::FileChange;
 
 /// What the UI shows about one server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -543,6 +544,33 @@ impl Registry {
             }
         };
         Some(request.wait(timeout))
+    }
+
+    /// Files Tempest changed on disk in a workspace, for its servers: each
+    /// hears of those its registered watchers cover, and the server of
+    /// `language_id`, which asked for the change, of all of them if it
+    /// registered none. Paths are absolute.
+    pub fn files_changed(
+        &self,
+        workspace_path: &str,
+        language_id: &str,
+        changes: &[(String, FileChange)],
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        let asker = self.recipe(language_id).map(|recipe| entry_id(workspace_path, recipe));
+        let servers = self.inner.servers.lock().unwrap();
+        for (id, entry) in servers.iter() {
+            if entry.workspace_path != workspace_path
+                || !matches!(entry.status, Status::Ready | Status::Indexing)
+            {
+                continue;
+            }
+            if let Some(process) = &entry.process {
+                process.files_changed(changes, asker.as_deref() == Some(id.as_str()));
+            }
+        }
     }
 
     /// What a server has logged, or why it failed before it could log.

@@ -58,6 +58,7 @@ impl AntigravityCachedSession {
             created_at: self.created_at.clone(),
             modified_at: self.modified_at.clone(),
             git_branch: None,
+            cwd: self.workspace_path.clone(),
         }
     }
 }

@@ -28,6 +28,9 @@ pub struct SessionContext {
     pub id: String,
     /// Its first prompt.
     pub session_summary: String,
+    /// The folder the agent ran in, when known: relative paths in its
+    /// tool calls are of files there.
+    pub cwd: Option<String>,
     pub messages: Vec<SessionMessage>,
     pub file_changes: Vec<FileChangeEvent>,
 }
@@ -75,7 +78,11 @@ fn sessions_in(aggregator: &mut Aggregator, workspace: Option<&str>) -> Vec<Sess
     let mut seen = HashSet::new();
     let mut sessions = Vec::new();
     for provider in aggregator.providers() {
-        for session in provider.sessions(scope, workspace) {
+        for mut session in provider.sessions(scope, workspace) {
+            // A workspace's sessions ran in it, when they do not say.
+            if session.cwd.is_none() {
+                session.cwd = workspace.map(str::to_owned);
+            }
             if seen.insert(session.file_path.clone()) {
                 sessions.push(session);
             }
@@ -97,11 +104,13 @@ pub fn context_for_file(
         .into_iter()
         .filter_map(|summary| {
             let messages = aggregator.messages_if_edited(&summary.file_path, &asked)?;
-            let file_changes = file_changes(&summary.file_path, &messages, file_path);
+            let cwd = summary.cwd.as_deref();
+            let file_changes = file_changes(&summary.file_path, &messages, file_path, cwd);
             let has_changes = !file_changes.is_empty();
             has_changes.then_some(SessionContext {
                 id: summary.file_path,
                 session_summary: summary.first_prompt,
+                cwd: summary.cwd,
                 messages,
                 file_changes,
             })
@@ -145,8 +154,9 @@ pub fn files_with_context<Held: DerefMut<Target = Aggregator>>(
             continue;
         };
         let edits = edit_targets(&messages);
+        let cwd = session.cwd.as_deref();
         wanted.retain(|file| {
-            let changed = edits.iter().any(|edit| edit.is_of(file));
+            let changed = edits.iter().any(|edit| edit.is_of(file, cwd));
             if changed {
                 found.insert(file.clone());
             }
@@ -180,7 +190,12 @@ pub fn timeline_of(context: &FileContext) -> Timeline {
                     timestamp: event.timestamp.clone(),
                     session_id: session.id.clone(),
                     tool_name: event.tool_name.clone(),
-                    detail: change_detail(&session.messages, event, &context.file_path),
+                    detail: change_detail(
+                        &session.messages,
+                        event,
+                        &context.file_path,
+                        session.cwd.as_deref(),
+                    ),
                     conversation_context: conversation_context(
                         &session.messages,
                         event.message_index,
@@ -213,14 +228,17 @@ fn file_changes(
     session: &str,
     messages: &[SessionMessage],
     file_path: &str,
+    cwd: Option<&str>,
 ) -> Vec<FileChangeEvent> {
     let mut events = Vec::new();
     for (message_index, message) in messages.iter().enumerate() {
         if message.kind != "assistant" {
             continue;
         }
+        // Where the agent was by then, if it moved from where it began.
+        let cwd = message.cwd.as_deref().or(cwd);
         for (tool_call_index, call) in message.tool_calls.iter().enumerate() {
-            if is_edit_tool(&call.tool) && tool_call_matches_file(call, file_path) {
+            if is_edit_tool(&call.tool) && tool_call_matches_file(call, file_path, cwd) {
                 events.push(FileChangeEvent {
                     id: format!("{session}#{message_index}.{tool_call_index}"),
                     message_index,
@@ -239,12 +257,14 @@ fn change_detail(
     messages: &[SessionMessage],
     event: &FileChangeEvent,
     file_path: &str,
+    cwd: Option<&str>,
 ) -> ChangeDetail {
     let Some(message) = messages.get(event.message_index) else {
         return ChangeDetail::Unknown { summary: "No message found".to_owned() };
     };
+    let cwd = message.cwd.as_deref().or(cwd);
     let fits = |call: &&ToolCallInfo| {
-        call.tool == event.tool_name && tool_call_matches_file(call, file_path)
+        call.tool == event.tool_name && tool_call_matches_file(call, file_path, cwd)
     };
     let call = message
         .tool_calls
@@ -297,23 +317,45 @@ fn base_name(path: &str) -> &str {
 }
 
 /// Whether a path an agent gave is this file, which is asked about by
-/// its full path. A full path is the file or it is not. A path with
-/// directories in it is taken from the workspace (or somewhere above the
-/// file): the file's path must end with it. Only a bare name, which
-/// says nothing more, is matched as a name: `api/mod.rs` is not
-/// `ui/mod.rs`.
-fn path_matches_file(candidate: &str, file_path: &str) -> bool {
-    let candidate = candidate.strip_prefix("./").unwrap_or(candidate);
+/// its full path. A full path is the file or it is not. A relative one
+/// is of a file in the folder the agent ran in, `cwd`, when that is known.
+/// When it is not, a path with directories in it is taken from somewhere
+/// above the file: the file's path must end with it; and a bare name,
+/// which then says nothing more, is matched as a name. Either way
+/// `api/mod.rs` is not `ui/mod.rs`.
+fn path_matches_file(candidate: &str, file_path: &str, cwd: Option<&str>) -> bool {
     if candidate == file_path {
         return true;
     }
     if candidate.starts_with('/') {
-        return false;
+        return normalized(candidate).is_some_and(|path| path == file_path);
     }
+    if let Some(cwd) = cwd.filter(|cwd| cwd.starts_with('/')) {
+        return normalized(&format!("{}/{candidate}", cwd.trim_end_matches('/')))
+            .is_some_and(|path| path == file_path);
+    }
+    let candidate = candidate.strip_prefix("./").unwrap_or(candidate);
     if candidate.contains('/') {
         return file_path.strip_suffix(candidate).is_some_and(|above| above.ends_with('/'));
     }
     candidate == base_name(file_path)
+}
+
+/// An absolute path with its `.` and `..` worked out and its doubled
+/// slashes made one, as written: links are not followed. `None` if it
+/// climbs above the root.
+fn normalized(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
 }
 
 /// What an edit or a write says it changed.
@@ -321,6 +363,8 @@ struct EditTarget<'a> {
     /// The path in its input, when it has one.
     path: Option<String>,
     summary: &'a str,
+    /// The folder its message says the agent was in, if it says.
+    cwd: Option<&'a str>,
 }
 
 impl<'a> EditTarget<'a> {
@@ -333,15 +377,16 @@ impl<'a> EditTarget<'a> {
                 let path = input.get("file_path").and_then(Value::as_str);
                 path.or_else(|| input.get("path").and_then(Value::as_str)).map(str::to_owned)
             });
-        Self { path, summary: &call.summary }
+        Self { path, summary: &call.summary, cwd: None }
     }
 
     /// Whether it is this file that was changed. The path decides when
     /// one was given; the summary is all there is to go by otherwise.
-    fn is_of(&self, file_path: &str) -> bool {
+    fn is_of(&self, file_path: &str, cwd: Option<&str>) -> bool {
+        let cwd = self.cwd.or(cwd);
         match &self.path {
-            Some(path) => path_matches_file(path, file_path),
-            None => summary_matches_file(self.summary, file_path),
+            Some(path) => path_matches_file(path, file_path, cwd),
+            None => summary_matches_file(self.summary, file_path, cwd),
         }
     }
 }
@@ -352,23 +397,23 @@ fn edit_targets(messages: &[SessionMessage]) -> Vec<EditTarget<'_>> {
     messages
         .iter()
         .filter(|message| message.kind == "assistant")
-        .flat_map(|message| &message.tool_calls)
-        .filter(|call| is_edit_tool(&call.tool))
-        .map(EditTarget::of)
+        .flat_map(|message| message.tool_calls.iter().map(move |call| (message, call)))
+        .filter(|(_, call)| is_edit_tool(&call.tool))
+        .map(|(message, call)| EditTarget { cwd: message.cwd.as_deref(), ..EditTarget::of(call) })
         .collect()
 }
 
-fn tool_call_matches_file(call: &ToolCallInfo, file_path: &str) -> bool {
-    EditTarget::of(call).is_of(file_path)
+fn tool_call_matches_file(call: &ToolCallInfo, file_path: &str, cwd: Option<&str>) -> bool {
+    EditTarget::of(call).is_of(file_path, cwd)
 }
 
 /// Whether a summary names the file, as a whole or as one of its words.
-fn summary_matches_file(summary: &str, file_path: &str) -> bool {
+fn summary_matches_file(summary: &str, file_path: &str, cwd: Option<&str>) -> bool {
     let summary = summary.trim();
     if summary.is_empty() {
         return false;
     }
-    if path_matches_file(summary, file_path) {
+    if path_matches_file(summary, file_path, cwd) {
         return true;
     }
     summary
@@ -378,7 +423,7 @@ fn summary_matches_file(summary: &str, file_path: &str) -> bool {
                 ')', ']', '}', '>', '"', '\'', '`', '.', ',', ':', ';', '!', '?',
             ])
         })
-        .any(|token| !token.is_empty() && path_matches_file(token, file_path))
+        .any(|token| !token.is_empty() && path_matches_file(token, file_path, cwd))
 }
 
 #[cfg(test)]
@@ -595,6 +640,7 @@ mod tests {
                 created_at: None,
                 modified_at: None,
                 git_branch: None,
+                cwd: None,
             };
             self.sessions.iter().map(summary).collect()
         }
@@ -634,6 +680,7 @@ mod tests {
             })
             .collect();
         vec![SessionMessage {
+            cwd: None,
             kind: "assistant".into(),
             text: "Editing.".into(),
             tool_calls: calls,
@@ -697,25 +744,63 @@ mod tests {
         };
         // A full path is that file and no other, whatever the summary says.
         let full = call(json!({"file_path": api}), api);
-        assert!(tool_call_matches_file(&full, api));
-        assert!(!tool_call_matches_file(&full, ui));
-        assert!(!tool_call_matches_file(&call(json!({"file_path": api}), "mod.rs"), ui));
+        assert!(tool_call_matches_file(&full, api, None));
+        assert!(!tool_call_matches_file(&full, ui, None));
+        assert!(!tool_call_matches_file(&call(json!({"file_path": api}), "mod.rs"), ui, None));
         // So is a path from the workspace, or from further down.
         for relative in ["src/api/mod.rs", "./src/api/mod.rs", "api/mod.rs"] {
             let relative = call(json!({"path": relative}), "an edit");
-            assert!(tool_call_matches_file(&relative, api));
-            assert!(!tool_call_matches_file(&relative, ui));
+            assert!(tool_call_matches_file(&relative, api, None));
+            assert!(!tool_call_matches_file(&relative, ui, None));
         }
         // Not a path that merely ends the same way.
-        assert!(!tool_call_matches_file(&call(json!({"path": "pi/mod.rs"}), ""), api));
+        assert!(!tool_call_matches_file(&call(json!({"path": "pi/mod.rs"}), ""), api, None));
         // A bare name says no more than that, and is matched as one.
         let bare = call(json!({"file_path": "mod.rs"}), "mod.rs");
-        assert!(tool_call_matches_file(&bare, api) && tool_call_matches_file(&bare, ui));
+        assert!(
+            tool_call_matches_file(&bare, api, None) && tool_call_matches_file(&bare, ui, None)
+        );
         // Without a path, the summary is gone by, the same way.
         let said = |summary: &str| call(json!({}), summary);
-        assert!(tool_call_matches_file(&said("Updated src/api/mod.rs."), api));
-        assert!(!tool_call_matches_file(&said("Updated src/api/mod.rs."), ui));
-        assert!(tool_call_matches_file(&said("Updated (mod.rs)"), ui));
+        assert!(tool_call_matches_file(&said("Updated src/api/mod.rs."), api, None));
+        assert!(!tool_call_matches_file(&said("Updated src/api/mod.rs."), ui, None));
+        assert!(tool_call_matches_file(&said("Updated (mod.rs)"), ui, None));
+
+        // Where the agent ran is known: a relative path is of a file
+        // there, and of no other that ends the same way.
+        let cwd = Some("/ws/app");
+        for relative in ["src/api/mod.rs", "./src/api/mod.rs", "src/ui/../api/mod.rs"] {
+            let relative = call(json!({"path": relative}), "an edit");
+            assert!(tool_call_matches_file(&relative, api, cwd));
+            assert!(!tool_call_matches_file(&relative, ui, cwd));
+        }
+        assert!(!tool_call_matches_file(&call(json!({"path": "api/mod.rs"}), ""), api, cwd));
+        assert!(tool_call_matches_file(
+            &call(json!({"path": "api/mod.rs"}), ""),
+            api,
+            Some("/ws/app/src/")
+        ));
+        assert!(!tool_call_matches_file(&bare, api, cwd));
+        assert!(tool_call_matches_file(&bare, "/ws/app/mod.rs", cwd));
+        assert!(tool_call_matches_file(&said("Updated src/api/mod.rs."), api, cwd));
+        assert!(!tool_call_matches_file(&said("Updated api/mod.rs."), api, cwd));
+        // A full path is worked out too, but stays what it says.
+        assert!(tool_call_matches_file(
+            &call(json!({"file_path": "/ws/app/src/./api/mod.rs"}), ""),
+            api,
+            cwd
+        ));
+        assert!(!tool_call_matches_file(
+            &call(json!({"file_path": "/ws/app/src/api/mod.rs"}), ""),
+            ui,
+            cwd
+        ));
+        // One that climbs above the root is no file.
+        assert!(!tool_call_matches_file(
+            &call(json!({"path": "../../../../mod.rs"}), ""),
+            "/mod.rs",
+            cwd
+        ));
 
         // And so the marks beside a list of files.
         let mut aggregator = Aggregator::default();
@@ -834,24 +919,93 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_path_is_of_the_folder_the_session_ran_in() {
+        let fixture = Fixture::new();
+        // Claude, run in another checkout, edits `src/main.rs` there; its
+        // folder is in its lines.
+        let mut elsewhere = user("Claude elsewhere", "2026-01-01T10:00:00Z");
+        elsewhere["cwd"] = json!("/ws/copy");
+        fixture.session(
+            "-ws-copy",
+            "claude",
+            &[elsewhere, assistant("Editing.", None, &[edit("src/main.rs", "a", "b")])],
+        );
+        let codex = |name: &str, cwd: &str, prompt: &str| {
+            let dir = fixture.dir.path().join("codex/sessions/2026/01/02");
+            std::fs::create_dir_all(&dir).unwrap();
+            let rollout = [
+                json!({"type": "session_meta", "payload": {"id": name, "cwd": cwd}}),
+                json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": prompt}}),
+                json!({"type": "response_item", "timestamp": "2026-01-02T10:00:00Z", "payload": {"type": "custom_tool_call", "name": "apply_patch",
+                       "input": "*** Begin Patch\n*** Update File: src/main.rs\n@@\n-b\n+c\n*** End Patch"}}),
+            ];
+            let lines: Vec<String> = rollout.iter().map(Value::to_string).collect();
+            std::fs::write(dir.join(format!("rollout-{name}.jsonl")), lines.join("\n")).unwrap();
+        };
+        codex("c1", "/ws/app", "Codex here");
+        codex("c2", "/ws/other", "Codex elsewhere");
+        // A session begun elsewhere whose turn moves to /ws/app before the
+        // patch: it is the folder of the turn that counts.
+        let dir = fixture.dir.path().join("codex/sessions/2026/01/02");
+        let moved = [
+            json!({"type": "session_meta", "payload": {"id": "c3", "cwd": "/ws/start"}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": "Codex moved"}}),
+            json!({"type": "turn_context", "payload": {"cwd": "/ws/app/src", "model": "m"}}),
+            json!({"type": "response_item", "timestamp": "2026-01-02T11:00:00Z", "payload": {"type": "custom_tool_call", "name": "apply_patch",
+                   "input": "*** Begin Patch\n*** Update File: main.rs\n@@\n-c\n+d\n*** End Patch"}}),
+        ];
+        let lines: Vec<String> = moved.iter().map(Value::to_string).collect();
+        std::fs::write(dir.join("rollout-c3.jsonl"), lines.join("\n")).unwrap();
+
+        // Asked about every session: only the one that ran in /ws/app
+        // changed /ws/app/src/main.rs, though all three name `src/main.rs`.
+        let mut aggregator = aggregator(&fixture);
+        let context = context_for_file(&mut aggregator, FILE, None).unwrap();
+        let mut summaries: Vec<&str> =
+            context.sessions.iter().map(|s| s.session_summary.as_str()).collect();
+        summaries.sort_unstable();
+        assert_eq!(summaries, ["Codex here", "Codex moved"]);
+        let here = context.sessions.iter().find(|s| s.session_summary == "Codex here").unwrap();
+        assert_eq!(here.cwd.as_deref(), Some("/ws/app"));
+        let timeline = timeline_of(&context);
+        assert!(
+            timeline
+                .changes
+                .iter()
+                .all(|change| !matches!(change.detail, ChangeDetail::Unknown { .. }))
+        );
+        let other = "/ws/other/src/main.rs";
+        let copy = "/ws/copy/src/main.rs";
+        let aggregator = Mutex::new(aggregator);
+        let asked =
+            [FILE.to_owned(), other.to_owned(), copy.to_owned(), "/ws/x/src/main.rs".into()];
+        let found = files_with_context(|| aggregator.lock().unwrap(), &asked, None);
+        assert_eq!(found, HashSet::from([FILE.to_owned(), other.to_owned(), copy.to_owned()]));
+    }
+
+    #[test]
     fn summaries_name_files_as_whole_words() {
-        assert!(summary_matches_file(FILE, FILE));
-        assert!(summary_matches_file("  src/main.rs ", FILE));
-        assert!(summary_matches_file("Updated (main.rs), then tests.", FILE));
-        assert!(summary_matches_file("wrote `src/main.rs`.", FILE));
-        assert!(!summary_matches_file("not_main.rs", FILE));
-        assert!(!summary_matches_file("main.rs.bak", FILE));
-        assert!(!summary_matches_file("   ", FILE));
+        assert!(summary_matches_file(FILE, FILE, None));
+        assert!(summary_matches_file("  src/main.rs ", FILE, None));
+        assert!(summary_matches_file("Updated (main.rs), then tests.", FILE, None));
+        assert!(summary_matches_file("wrote `src/main.rs`.", FILE, None));
+        assert!(!summary_matches_file("not_main.rs", FILE, None));
+        assert!(!summary_matches_file("main.rs.bak", FILE, None));
+        assert!(!summary_matches_file("   ", FILE, None));
         let call = |input: Value| ToolCallInfo {
             tool: "Edit".into(),
             summary: "an edit".into(),
             input: Some(input.to_string()),
             input_param_count: 1,
         };
-        assert!(tool_call_matches_file(&call(json!({"path": "main.rs"})), FILE));
+        assert!(tool_call_matches_file(&call(json!({"path": "main.rs"})), FILE, None));
         // A full path to another file of the same name is another file.
-        assert!(!tool_call_matches_file(&call(json!({"path": "/elsewhere/main.rs"})), FILE));
-        assert!(!tool_call_matches_file(&call(json!({"file_path": "/ws/app/src/lib.rs"})), FILE));
-        assert!(!tool_call_matches_file(&call(json!(["main.rs"])), FILE));
+        assert!(!tool_call_matches_file(&call(json!({"path": "/elsewhere/main.rs"})), FILE, None));
+        assert!(!tool_call_matches_file(
+            &call(json!({"file_path": "/ws/app/src/lib.rs"})),
+            FILE,
+            None
+        ));
+        assert!(!tool_call_matches_file(&call(json!(["main.rs"])), FILE, None));
     }
 }

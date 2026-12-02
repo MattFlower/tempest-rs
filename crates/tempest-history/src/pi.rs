@@ -53,6 +53,7 @@ pub fn parse_line(line: &str) -> Option<Parsed> {
                 timestamp: string_field(object, "timestamp"),
                 session_id: None,
                 git_branch: None,
+                cwd: None,
                 text_content,
                 tool_calls,
                 searchable_text,

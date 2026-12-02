@@ -37,6 +37,9 @@ pub struct ParsedMessage {
     pub timestamp: Option<String>,
     pub session_id: Option<String>,
     pub git_branch: Option<String>,
+    /// The folder the agent was working in when it wrote this, when the
+    /// record or the turn it is in says.
+    pub cwd: Option<String>,
     pub text_content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     /// The text and the tool calls together, for searching.

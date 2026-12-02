@@ -339,6 +339,20 @@ fn a_rename_reaches_open_editors_and_files_on_disk(cx: &mut TestAppContext) {
     assert_eq!(text_of(&view, cx), "fresh - one\nuse fresh\n");
     assert_eq!(text_of(&behind, cx), "fresh two\n");
     assert_eq!(served.on_disk("c.txt"), "fresh three\n");
+    // The server is told of the file changed on disk, and of no other.
+    let watched = served
+        .registry
+        .request(
+            &served.root.to_string_lossy(),
+            "plaintext",
+            "test/watched",
+            serde_json::Value::Null,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .unwrap();
+    let uri = tempest_lsp::file_uri(&closed.to_string_lossy());
+    assert_eq!(watched, serde_json::json!([{ "uri": uri, "type": 2 }]));
     // Open files are changed in their editors and left unsaved; a file of
     // another kind is not the server's to change.
     assert!(view.read_with(cx, |view, _| view.is_dirty()));

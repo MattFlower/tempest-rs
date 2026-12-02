@@ -3845,6 +3845,69 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn go_to_file_opens_the_best_match_for_the_query_as_typed(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        std::fs::create_dir_all(scratch.repo.join("deep/targeted")).unwrap();
+        std::fs::write(scratch.repo.join("deep/targeted/x.txt"), "far\n").unwrap();
+        std::fs::write(scratch.repo.join("target.txt"), "near\n").unwrap();
+        std::fs::write(scratch.repo.join("other.txt"), "no\n").unwrap();
+        view.update_in(cx, |app, window, cx| app.run_command("open-with-monaco", window, cx));
+        eventually(cx, "the files are listed", |cx| {
+            view.read_with(cx, |app, _| {
+                app.palette
+                    .as_ref()
+                    .and_then(|palette| palette.files.as_ref())
+                    .is_some_and(|list| !list.loading)
+            })
+        });
+        // The list shown is what matched, and is kept for the query.
+        cx.simulate_input("targ");
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            let palette = app.palette.as_ref().unwrap();
+            let shown: Vec<&str> =
+                palette.file_matches().iter().map(|found| found.file.as_str()).collect();
+            assert_eq!(shown, ["target.txt", "deep/targeted/x.txt"]);
+            assert!(palette.file_matches_wanted(cx).is_none());
+        });
+        // Typed and chosen at once: the choice is among the matches of
+        // all that was typed, not of what had been found when Enter came.
+        // Enter asked for one query is not done for another typed after it.
+        view.update_in(cx, |app, window, cx| {
+            let input = app.palette.as_ref().unwrap().input.clone();
+            input.update(cx, |input, cx| input.set_value("other", window, cx));
+            app.run_palette_selection(window, cx);
+            input.update(cx, |input, cx| input.set_value("targ", window, cx));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            let palette = app.palette.as_ref().expect("still open: that Enter was dropped");
+            assert_eq!(palette.pending, None);
+        });
+        view.update_in(cx, |app, window, cx| {
+            // On the second row of the two, before the query narrows to one.
+            app.palette.as_mut().unwrap().selected = 1;
+            let input = app.palette.as_ref().unwrap().input.clone();
+            input.update(cx, |input, cx| input.set_value("targed/x", window, cx));
+            assert!(app.palette.as_ref().unwrap().file_matches_wanted(cx).is_some());
+            app.run_palette_selection(window, cx);
+            assert!(app.palette.is_some(), "waits for the matches");
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.palette.is_none());
+            let tab = app.current_pane().unwrap().selected_tab().unwrap().clone();
+            assert!(
+                tab.editor_file_path
+                    .as_deref()
+                    .is_some_and(|p| p.ends_with("/deep/targeted/x.txt")),
+                "{:?}",
+                tab.editor_file_path
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_file_is_opened_in_a_pane_to_the_side(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         std::fs::write(scratch.repo.join("beside.txt"), "text\n").unwrap();

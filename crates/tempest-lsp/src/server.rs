@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::jsonrpc::{self, Decoder, Kind};
+use crate::watched::{FileChange, Watchers};
 
 /// Where a server is in its life. The names are the ones the UI shows and
 /// Tempest 2 used.
@@ -126,6 +127,8 @@ struct Inner {
     /// Why the server was ended, when it was for failing; its exit then
     /// says that rather than that it exited.
     failure: Mutex<Option<String>>,
+    /// The files it registered to hear about.
+    watchers: Mutex<Watchers>,
     /// Itself, for work handed to another thread.
     this: std::sync::Weak<Inner>,
 }
@@ -233,6 +236,14 @@ impl Inner {
                     Some("workspace/configuration") => {
                         let asked = message["params"]["items"].as_array().map_or(0, Vec::len);
                         Value::Array(vec![Value::Null; asked])
+                    }
+                    Some("client/registerCapability") => {
+                        self.watchers.lock().unwrap().register(&message["params"]);
+                        Value::Null
+                    }
+                    Some("client/unregisterCapability") => {
+                        self.watchers.lock().unwrap().unregister(&message["params"]);
+                        Value::Null
                     }
                     _ => Value::Null,
                 };
@@ -395,6 +406,7 @@ impl ServerProcess {
             status: Mutex::new(Status::Starting),
             log: Mutex::new(VecDeque::new()),
             failure: Mutex::new(None),
+            watchers: Mutex::new(Watchers::default()),
             this: this.clone(),
         });
 
@@ -526,6 +538,29 @@ impl ServerProcess {
         self.request(method, params)?.wait(timeout)
     }
 
+    /// Tell the server of files changed on disk by Tempest itself. One
+    /// that registered watchers hears of those they cover; one that did
+    /// not hears of them all if `unasked` is set, and of none otherwise.
+    /// Returns whether anything was sent.
+    pub fn files_changed(&self, changes: &[(String, FileChange)], unasked: bool) -> bool {
+        let changes: Vec<_> = {
+            let watchers = self.inner.watchers.lock().unwrap();
+            if !watchers.any() && !unasked {
+                return false;
+            }
+            changes
+                .iter()
+                .filter(|(path, change)| !watchers.any() || watchers.covers(path, *change))
+                .cloned()
+                .collect()
+        };
+        if changes.is_empty() {
+            return false;
+        }
+        self.notify("workspace/didChangeWatchedFiles", crate::watched::notification(&changes));
+        true
+    }
+
     pub fn notify(&self, method: &str, params: Value) {
         let _ = self.inner.write(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
     }
@@ -640,6 +675,9 @@ fn client_capabilities() -> Value {
         },
         "workspace": {
             "workspaceFolders": true,
+            // Told of the files Tempest itself changes; it does not watch
+            // the workspace for a server, which keeps watching itself.
+            "didChangeWatchedFiles": { "dynamicRegistration": false },
             "configuration": false,
             "workspaceEdit": {
                 "documentChanges": true,

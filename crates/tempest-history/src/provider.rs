@@ -32,6 +32,11 @@ pub struct SessionSummary {
     pub modified_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_branch: Option<String>,
+    /// The folder the agent ran in, when it is known: what the paths its
+    /// tools were given are relative to. Not part of what is said of a
+    /// session elsewhere.
+    #[serde(skip)]
+    pub cwd: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +61,11 @@ pub struct SessionMessage {
     pub tool_calls: Vec<ToolCallInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
+    /// The folder the agent was working in, when known: what relative
+    /// paths in its tool calls are of. Not part of what is said of a
+    /// message elsewhere.
+    #[serde(skip)]
+    pub cwd: Option<String>,
 }
 
 impl From<&ParsedMessage> for SessionMessage {
@@ -74,6 +84,7 @@ impl From<&ParsedMessage> for SessionMessage {
                 })
                 .collect(),
             timestamp: message.timestamp.clone(),
+            cwd: message.cwd.clone(),
         }
     }
 }

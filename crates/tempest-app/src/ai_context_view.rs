@@ -970,6 +970,7 @@ pub(crate) mod tests {
     #[test]
     fn every_message_is_laid_out_with_the_changes_where_they_were_made() {
         let message = |kind: &str, text: &str, calls: usize| SessionMessage {
+            cwd: None,
             kind: kind.to_owned(),
             text: text.to_owned(),
             tool_calls: (0..calls)
@@ -1000,6 +1001,7 @@ pub(crate) mod tests {
                 SessionContext {
                     id: "s1".into(),
                     session_summary: "First".into(),
+                    cwd: None,
                     messages: vec![
                         message("user", "Fix it", 0),
                         // Says nothing, and changes the file twice.
@@ -1011,6 +1013,7 @@ pub(crate) mod tests {
                 SessionContext {
                     id: "s2".into(),
                     session_summary: "Second".into(),
+                    cwd: None,
                     messages: vec![message("user", "More", 0), message("assistant", "Sure", 1)],
                     file_changes: vec![event("s2", 1, 0)],
                 },

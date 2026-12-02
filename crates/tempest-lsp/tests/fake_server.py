@@ -11,6 +11,7 @@ cancelled = []
 documents = {}
 versions = {}
 opened = {}
+watched = []
 
 
 def path_of(uri):
@@ -101,6 +102,18 @@ while True:
         # Ask the client something, as real servers do; it must answer.
         send({"jsonrpc": "2.0", "id": "cfg", "method": "workspace/configuration",
               "params": {"items": [{"section": "a"}, {"section": "b"}]}})
+        if "--watch" in sys.argv:
+            # Asks to hear only of its own kind of file.
+            send({"jsonrpc": "2.0", "id": "reg", "method": "client/registerCapability",
+                  "params": {"registrations": [{"id": "w", "method": "workspace/didChangeWatchedFiles",
+                             "registerOptions": {"watchers": [{"globPattern": "**/*.watch"}]}}]}})
+    elif method is None and ident == "reg":
+        send({"jsonrpc": "2.0", "method": "window/logMessage",
+              "params": {"type": 3, "message": "registered"}})
+    elif method == "workspace/didChangeWatchedFiles":
+        watched.extend(params["changes"])
+    elif method == "test/watched":
+        send({"jsonrpc": "2.0", "id": ident, "result": watched})
     elif method is None and ident == "cfg":
         send({"jsonrpc": "2.0", "method": "window/logMessage",
               "params": {"type": 3, "message": "configuration: " + json.dumps(message.get("result"))}})

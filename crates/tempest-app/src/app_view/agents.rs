@@ -433,7 +433,20 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if !self.hosted_snapshot_ready {
-            self.pending_delivered_reconcile = Some(banners);
+            // Run pane terminals are process-local UUIDs that cannot survive an
+            // app restart, so stale Run banners can be withdrawn immediately
+            // even while waiting for herdr-core's snapshot.
+            let (run_banners, deferred): (Vec<_>, Vec<_>) = banners.into_iter().partition(|b| {
+                tempest_core::attention::notification_terminal(&b.identifier)
+                    .is_some_and(|id| id.starts_with("run-"))
+            });
+            if !run_banners.is_empty() {
+                let live_runs: std::collections::HashSet<String> =
+                    self.run_terminal_ids().map(str::to_owned).collect();
+                let effects = self.attention.reconcile_ephemeral_osc(run_banners, &live_runs);
+                self.perform(effects, cx);
+            }
+            self.pending_delivered_reconcile = Some(deferred);
             return;
         }
         let mut alive: std::collections::HashSet<String> =
@@ -559,6 +572,17 @@ impl AppView {
             return;
         }
         if let Some((path, run_tab_id)) = self.locate_run_terminal(&terminal_id) {
+            // A full-window modal (Settings, dialog, About) covers the Run pane;
+            // hold the reveal until the modal closes rather than withdrawing the
+            // banner behind it.
+            if self.has_blocking_overlay() {
+                self.focus_request = Some(terminal_id);
+                return;
+            }
+            if !self.worktrees.values().flatten().any(|w| w.path == path) {
+                self.forget_run_pane(&path, cx);
+                return;
+            }
             self.reveal_run_tab(&path, &run_tab_id, window, cx);
             if window.is_window_active() {
                 self.mark_terminal_seen(&terminal_id, cx);
@@ -1769,6 +1793,67 @@ mod tests {
                 "expected {banner_id} to be withdrawn once revealed, got {:?}",
                 app.performed_effects
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stale_run_banners_withdraw_before_herdr_core_snapshot_arrives(cx: &mut TestAppContext) {
+        use tempest_core::attention::{BODY_TURN_FINISHED, DeliveredBanner, Effect};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let choice = crate::palette::ScriptChoice {
+            source: "Custom",
+            name: "live-run".to_owned(),
+            script: Some("sleep 30".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.run_script(worktree.clone(), choice, window, cx);
+        });
+        eventually(cx, "live run tab exists", |cx| {
+            view.read_with(cx, |app, _| app.run_terminal_ids().next().is_some())
+        });
+        let live_run_term =
+            view.read_with(cx, |app, _| app.run_terminal_ids().next().unwrap().to_owned());
+        let live_run_banner = view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.terminal_notification(&live_run_term, "Live run", None, cx);
+            app.performed_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n.identifier.clone()),
+                    _ => None,
+                })
+                .expect("live run banner")
+        });
+
+        view.update(cx, |app, cx| {
+            app.hosted_snapshot_ready = false;
+            app.performed_effects.clear();
+            app.reconcile_delivered_notifications(
+                vec![
+                    DeliveredBanner::new("tempest-osc-run-stale-uuid-100-1", None),
+                    DeliveredBanner::new(live_run_banner.clone(), None),
+                    DeliveredBanner::new(
+                        "tempest-attention-agent-deferred",
+                        Some(BODY_TURN_FINISHED.into()),
+                    ),
+                ],
+                cx,
+            );
+        });
+
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.performed_effects,
+                vec![Effect::Withdraw("tempest-osc-run-stale-uuid-100-1".into())],
+                "stale Run banner must withdraw immediately while live Run and hosted banners stay"
+            );
+            let deferred = app.pending_delivered_reconcile.as_ref().expect("deferred banners");
+            assert_eq!(deferred.len(), 1);
+            assert_eq!(deferred[0].identifier, "tempest-attention-agent-deferred");
         });
     }
 }

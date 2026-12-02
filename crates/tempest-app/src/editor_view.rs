@@ -51,12 +51,8 @@ pub struct FormatSettings {
     pub worktree_path: String,
 }
 
-/// How long a format asked for outright may take. Longer under `cfg(test)` so
-/// external formatters (like `rustfmt` behind rustup) do not time out on a busy machine.
-#[cfg(not(test))]
+/// How long a format asked for outright may take.
 const FORMAT_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(test)]
-const FORMAT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub enum EditorViewEvent {
     /// The file gained or lost unsaved changes.
@@ -1087,8 +1083,9 @@ impl EditorView {
             insert_spaces: style.indent_style != Some(editorconfig::IndentStyle::Tab),
         };
         // A save is held up only as long as the settings allow; asking for
-        // a format outright can take longer.
-        let timeout = if on_save { resolved.timeout } else { FORMAT_TIMEOUT };
+        // a format outright takes at least `FORMAT_TIMEOUT` (or more if the
+        // user explicitly configured a longer formatter timeout).
+        let timeout = if on_save { resolved.timeout } else { resolved.timeout.max(FORMAT_TIMEOUT) };
         // The language server is the last resort, or the first if asked for.
         let by_server = |text: String| match lsp {
             Some(lsp) => {

@@ -978,7 +978,15 @@ impl AppView {
     }
 
     /// Carry a renamed worktree's layout, selection and saved state to its new path.
-    fn worktree_moved(&mut self, old_path: &str, new_path: &str, cx: &mut Context<Self>) {
+    pub(super) fn worktree_moved(
+        &mut self,
+        old_path: &str,
+        new_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        // Scripts started in the old directory cannot follow a rename; end
+        // them and withdraw their banners instead of leaving an orphan pane.
+        self.forget_run_pane(old_path, cx);
         if let Some(tree) = self.trees.remove(old_path) {
             self.trees.insert(new_path.to_owned(), tree);
         }

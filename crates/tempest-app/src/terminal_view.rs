@@ -1174,9 +1174,6 @@ mod tests {
         cx.simulate_input("alpha beta");
         cx.simulate_keystrokes("enter");
         wait_for(&terminal, cx, "beta");
-        // Let the echo finish, so that anything more is from later keys.
-        std::thread::sleep(Duration::from_millis(300));
-        let received = terminal.bytes_read();
 
         cx.simulate_keystrokes("cmd-f");
         cx.simulate_input("beta");
@@ -1188,14 +1185,33 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |view, _| assert!(view.search_missed));
 
-        // Escape closes the bar, and keys are the program's again.
+        // Escape closes the bar, and keys are the program's again. Sending a
+        // fresh line through `cat -v` acts as an ordered FIFO barrier: if any
+        // search keystrokes or Escape had leaked to the PTY, they would appear
+        // before `gamma` on the same line.
         cx.simulate_keystrokes("escape");
         view.read_with(cx, |view, _| assert!(view.search.is_none()));
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(terminal.bytes_read(), received);
         cx.simulate_input("gamma");
         cx.simulate_keystrokes("enter");
         wait_for(&terminal, cx, "gamma");
+
+        let lines: Vec<String> = {
+            let snapshot = terminal.snapshot();
+            let mut by_row: std::collections::BTreeMap<u16, Vec<&str>> = Default::default();
+            for run in &snapshot.runs {
+                by_row.entry(run.row).or_default().push(run.text.as_str());
+            }
+            by_row.into_values().map(|runs| runs.join(" ")).collect()
+        };
+        let alpha_row = lines
+            .iter()
+            .position(|line| line == "alpha beta")
+            .unwrap_or_else(|| panic!("missing alpha beta line in {lines:?}"));
+        assert_eq!(
+            lines.get(alpha_row + 1).map(String::as_str),
+            Some("gamma"),
+            "keys typed into the search bar leaked to the PTY: {lines:?}"
+        );
     }
 
     #[test]

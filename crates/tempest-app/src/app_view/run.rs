@@ -194,8 +194,14 @@ impl AppView {
         true
     }
 
+    fn run_generation(&self, worktree: &str) -> u64 {
+        self.run_generations.get(worktree).copied().unwrap_or(0)
+    }
+
     /// A worktree has gone: its scripts end with it.
     pub(super) fn forget_run_pane(&mut self, worktree: &str, cx: &mut Context<Self>) {
+        // Invalidate any in-flight `start_script` continuations for this path.
+        *self.run_generations.entry(worktree.to_owned()).or_default() += 1;
         // Its Git or jj view too: a worktree made later at the same place
         // starts afresh.
         self.git_views.remove(worktree);
@@ -218,7 +224,7 @@ impl AppView {
 
     /// The Run pane terminal currently visible on screen, if any.
     pub(super) fn visible_run_terminal(&self) -> Option<&str> {
-        if self.code_review_open {
+        if self.code_review_open || self.has_blocking_overlay() {
             return None;
         }
         let path = self.selected.as_deref()?;
@@ -418,6 +424,7 @@ impl AppView {
         self.run_counter += 1;
         let id = format!("run-{}", self.run_counter);
         let tab_id = id.clone();
+        let launch_gen = self.run_generation(&worktree.path);
         let manager = self.manager.clone();
         cx.spawn(async move |this, cx| {
             // The remotes and resolved PATH are fetched off the main thread.
@@ -437,13 +444,14 @@ impl AppView {
                 if this.cancelled_runs.remove(&id) {
                     return;
                 }
-                // Revalidate that the worktree is still registered (not archived
-                // or removed while remotes were loading).
-                let still_exists = this
-                    .worktrees
-                    .values()
-                    .flatten()
-                    .any(|w| w.path == worktree.path && w.repo_path == worktree.repo_path);
+                // Revalidate that the worktree was not forgotten/moved/removed
+                // while remotes were loading.
+                let still_exists = this.run_generation(&worktree.path) == launch_gen
+                    && this
+                        .worktrees
+                        .values()
+                        .flatten()
+                        .any(|w| w.path == worktree.path && w.repo_path == worktree.repo_path);
                 if !still_exists {
                     let message = format!("Worktree {} is no longer available", worktree.name);
                     this.on_test_run_failed(&id, &message, cx);
@@ -504,16 +512,22 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView> {
         #[cfg(test)]
-        let command = if self.live {
+        let command = if self.live || self.test_zdotdir.is_some() {
             launch.command.clone()
         } else {
             super::test_shell_command(launch.command.clone())
         };
         #[cfg(not(test))]
         let command = launch.command.clone();
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut env: Vec<(String, String)> = launch.env.clone().into_iter().collect();
+        #[cfg(test)]
+        if let Some(zdotdir) = &self.test_zdotdir {
+            env.push(("ZDOTDIR".to_owned(), zdotdir.to_string_lossy().into_owned()));
+        }
         let options = SpawnOptions {
             command,
-            env: launch.env.clone().into_iter().collect(),
+            env,
             cwd: Some(PathBuf::from(&launch.cwd)),
             ..Default::default()
         };
@@ -1133,12 +1147,52 @@ mod tests {
         });
         view.read_with(cx, |app, _| assert!(app.performed_effects.is_empty()));
 
-        // Re-enable notifications; clicking a background Run tab's banner leaves
-        // Code Review, reveals the hidden Run pane on that tab, and withdraws it.
-        let alpha_banner = view.update_in(cx, |app, window, cx| {
+        // Re-enable notifications; avoid touching real `gh` when Code Review opens.
+        // With the Run pane logically visible under Code Review, Code Review alone
+        // must keep an active Run tab's banner from being withdrawn until clicked.
+        let beta_under_review = view.update_in(cx, |app, window, cx| {
             app.config.notifications = None;
-            app.toggle_run_pane(cx);
+            app.config.gh_path = Some("/usr/bin/false".into());
             app.set_code_review_open(true, window, cx);
+            app.performed_effects.clear();
+            app.terminal_notification(&beta_term, "Beta under review", Some("done"), cx);
+            app.performed_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n.identifier.clone()),
+                    _ => None,
+                })
+                .expect("posted beta under review banner")
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.run_pane_visible(&worktree));
+            assert!(
+                !app.performed_effects.contains(&Effect::Withdraw(beta_under_review.clone())),
+                "Code Review must keep covered Run pane banner alive: {:?}",
+                app.performed_effects
+            );
+        });
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.focus_terminal(beta_term.clone(), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(!app.code_review_open, "clicking Run banner must leave Code Review");
+            assert!(app.run_pane_visible(&worktree));
+            assert_eq!(app.run_panes[&worktree].active.as_deref(), Some(beta_id.as_str()));
+            assert!(
+                app.performed_effects.contains(&Effect::Withdraw(beta_under_review.clone())),
+                "expected {beta_under_review} to be withdrawn on click, got {:?}",
+                app.performed_effects
+            );
+        });
+
+        // Clicking a hidden background Run tab's banner reveals the Run pane on that
+        // tab and withdraws its banner.
+        let alpha_banner = view.update(cx, |app, cx| {
+            app.toggle_run_pane(cx);
             app.performed_effects.clear();
             app.terminal_notification(&alpha_term, "Alpha ready", Some("done"), cx);
             app.performed_effects
@@ -1157,7 +1211,6 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |app, _| {
-            assert!(!app.code_review_open, "clicking Run banner must leave Code Review");
             assert!(app.run_pane_visible(&worktree), "clicking Run banner must show Run pane");
             assert_eq!(app.run_panes[&worktree].active.as_deref(), Some(alpha_id.as_str()));
             assert!(
@@ -1241,6 +1294,204 @@ mod tests {
                 "forgetting Run pane must withdraw remaining banners, got {:?}",
                 app.performed_effects
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn blocking_overlay_keeps_run_banner_and_defers_click_reveal_until_closed(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::attention::Effect;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let choice = ScriptChoice {
+            source: "Custom",
+            name: "covered".to_owned(),
+            script: Some("sleep 30".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+        };
+        view.update_in(cx, |app, window, cx| {
+            app.run_script(worktree.clone(), choice, window, cx);
+        });
+        eventually(cx, "run tab is open", |cx| {
+            view.read_with(cx, |app, _| app.run_terminal_ids().next().is_some())
+        });
+        let run_term =
+            view.read_with(cx, |app, _| app.run_terminal_ids().next().unwrap().to_owned());
+
+        // Open Settings over the visible Run pane, then activate the window and post
+        // an OSC banner: the overlay covers the Run pane, so activation must not mark
+        // the tab seen or withdraw its banner.
+        let banner = view.update_in(cx, |app, window, cx| {
+            app.settings_open = true;
+            window.activate_window();
+            app.performed_effects.clear();
+            app.terminal_notification(&run_term, "Covered notice", None, cx);
+            app.performed_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n.identifier.clone()),
+                    _ => None,
+                })
+                .expect("posted banner")
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(
+                !app.performed_effects.contains(&Effect::Withdraw(banner.clone())),
+                "banner must not withdraw while Settings covers the Run pane: {:?}",
+                app.performed_effects
+            );
+        });
+
+        // Clicking the banner while Settings is open defers reveal and keeps the banner.
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.focus_terminal(run_term.clone(), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.focus_request.as_deref(), Some(run_term.as_str()));
+            assert!(
+                !app.performed_effects.contains(&Effect::Withdraw(banner.clone())),
+                "click-through must wait for blocking overlay to close: {:?}",
+                app.performed_effects
+            );
+        });
+
+        // Closing Settings completes the deferred reveal and withdraws the banner.
+        view.update(cx, |app, cx| {
+            app.settings_open = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.focus_request.is_none());
+            assert!(
+                app.performed_effects.contains(&Effect::Withdraw(banner.clone())),
+                "expected {banner} to withdraw once Settings closed, got {:?}",
+                app.performed_effects
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn renamed_or_removed_worktree_forgets_run_pane_and_invalidates_pending_launch(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::attention::Effect;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let repo_id = view.read_with(cx, |app, _| app.repos[0].id.clone());
+        let choice = |name: &str| ScriptChoice {
+            source: "Custom",
+            name: name.to_owned(),
+            script: Some("sleep 30".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+        };
+
+        // 1. External worktree removal via sidebar refresh forgets its Run pane and banner.
+        view.update_in(cx, |app, window, cx| {
+            app.run_script(worktree.clone(), choice("external-gone"), window, cx);
+        });
+        eventually(cx, "run tab opened", |cx| {
+            view.read_with(cx, |app, _| app.run_terminal_ids().next().is_some())
+        });
+        let term = view.read_with(cx, |app, _| app.run_terminal_ids().next().unwrap().to_owned());
+        let banner = view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.terminal_notification(&term, "Gone worktree", None, cx);
+            app.performed_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n.identifier.clone()),
+                    _ => None,
+                })
+                .expect("posted banner")
+        });
+        let saved_worktrees = view.read_with(cx, |app, _| app.worktrees[&repo_id].clone());
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.apply_worktree_changes(vec![(repo_id.clone(), Vec::new())], cx);
+        });
+        view.read_with(cx, |app, _| {
+            assert!(!app.run_panes.contains_key(&worktree));
+            assert!(app.performed_effects.contains(&Effect::Withdraw(banner.clone())));
+        });
+
+        // 2. Renaming a worktree (`worktree_moved`) ends its Run pane and withdraws its banners.
+        view.update(cx, |app, _| {
+            app.worktrees.insert(repo_id.clone(), saved_worktrees.clone());
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.run_script(worktree.clone(), choice("before-rename"), window, cx);
+        });
+        eventually(cx, "run tab before rename", |cx| {
+            view.read_with(cx, |app, _| app.run_terminal_ids().next().is_some())
+        });
+        let rename_term =
+            view.read_with(cx, |app, _| app.run_terminal_ids().next().unwrap().to_owned());
+        let rename_banner = view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.terminal_notification(&rename_term, "Renamed worktree", None, cx);
+            app.performed_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Notify(n) => Some(n.identifier.clone()),
+                    _ => None,
+                })
+                .expect("posted rename banner")
+        });
+        view.update(cx, |app, cx| {
+            app.performed_effects.clear();
+            app.worktree_moved(&worktree, &format!("{worktree}-renamed"), cx);
+        });
+        view.read_with(cx, |app, _| {
+            assert!(!app.run_panes.contains_key(&worktree));
+            assert!(app.performed_effects.contains(&Effect::Withdraw(rename_banner.clone())));
+        });
+
+        // 3. Forgetting a worktree while a launch is still pending must prevent its
+        // continuation from recreating a Run pane even if the path is re-registered.
+        view.update(cx, |app, cx| {
+            app.worktrees.insert(repo_id.clone(), saved_worktrees);
+            app.start_script(worktree.clone(), choice("in-flight"), BTreeMap::new(), cx);
+            app.forget_run_pane(&worktree, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(
+                !app.run_panes.contains_key(&worktree),
+                "stale in-flight launch must not recreate a forgotten Run pane"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn run_pane_login_shell_sources_zprofile(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let zdotdir = scratch.config.join("zdotdir");
+        std::fs::create_dir_all(&zdotdir).unwrap();
+        std::fs::write(zdotdir.join(".zprofile"), "export TEMPEST_ZPROFILE_MARKER=from-zprofile\n")
+            .unwrap();
+        view.update(cx, |app, _| app.test_zdotdir = Some(zdotdir));
+
+        let choice = ScriptChoice {
+            source: "Custom",
+            name: "login-check".to_owned(),
+            script: Some("echo \"marker=$TEMPEST_ZPROFILE_MARKER\"".to_owned()),
+            script_path: None,
+            parameters: Vec::new(),
+        };
+        view.update_in(cx, |app, window, cx| app.run_script(worktree.clone(), choice, window, cx));
+        eventually(cx, "real zsh -l login shell sourced .zprofile", |cx| {
+            view.read_with(cx, |app, _| app.run_pane_visible(&worktree))
+                && output(&view, &worktree, cx).contains("marker=from-zprofile")
         });
     }
 }

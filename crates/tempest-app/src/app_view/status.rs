@@ -452,11 +452,11 @@ impl AppView {
                             .text_size(px(12.))
                             .child(div().size(px(6.)).flex_none().rounded_full().bg(colour))
                             .child(div().flex_1().child(server.server_name.clone()))
-                            .children(memory.get(&server.id).map(|bytes| {
+                            .children(memory.get(&server.id).map(|shown| {
                                 marked(div(), "status-lsp-memory")
                                     .font_family("Menlo")
                                     .text_color(theme::overlay())
-                                    .child(tempest_lsp::memory::format_rss(*bytes))
+                                    .child(shown.clone())
                             }))
                             .child(div().text_color(theme::subtext()).child(word));
                         if server.restart_count > 0 {
@@ -949,7 +949,7 @@ mod tests {
         // The first sample comes one interval later.
         cx.executor().advance_clock(tempest_lsp::memory::SAMPLE_INTERVAL);
         super::super::test_support::eventually(cx, "the server's memory is sampled", |cx| {
-            view.read_with(cx, |app, _| app.lsp_memory.values().any(Option::is_some))
+            view.read_with(cx, |app, _| app.lsp_memory.values().any(|shown| shown != "—"))
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));

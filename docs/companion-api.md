@@ -179,8 +179,13 @@ cargo build --release
 ./target/release/tempest-companion --token dev       # 127.0.0.1:7419, the hc session Tempest uses
 curl -s localhost:7419/v1/hello
 curl -s -H 'Authorization: Bearer dev' localhost:7419/v1/agents
-cargo run -p tempest-companion --example watch -- --token dev   # the event stream, one JSON per line
+websocat --header='Authorization: Bearer dev' ws://127.0.0.1:7419/v1/events   # the event stream, one JSON per line
 ```
+
+websocat's `-H` takes several values and would read the address as a
+second header, so give the header as `--header=…`. Piped into another
+program, keep its input open (`sleep 600 | websocat …`): at the end of its
+input it closes the connection.
 
 `--port`, `--session` (the hc session, normally worked out as Tempest
 does) and `--print-schema` are the other options. It follows the same

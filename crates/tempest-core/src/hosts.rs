@@ -133,6 +133,33 @@ pub fn remote_editor_command(
     Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), login_line(editor, &args)])
 }
 
+/// POSIX.1-2001 `cksum` CRC-32 and byte length, formatted identically to
+/// `cksum < file` (`"<crc> <len>"`). Used to verify remote file contents
+/// against unseen same-second or same-size edits before saving.
+pub fn posix_cksum(bytes: &[u8]) -> String {
+    const POLY: u32 = 0x04c1_1db7;
+    let mut crc: u32 = 0;
+    let mut feed = |byte: u8| {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ POLY;
+            } else {
+                crc <<= 1;
+            }
+        }
+    };
+    for &byte in bytes {
+        feed(byte);
+    }
+    let mut n = bytes.len();
+    while n > 0 {
+        feed((n & 0xff) as u8);
+        n >>= 8;
+    }
+    format!("{} {}", !crc, bytes.len())
+}
+
 /// POSIX `/bin/sh` script (`$1` = directory) that lists entries as NUL-terminated
 /// `<d|l|f>\t<name>` records. Exit codes: 2 not found, 3 not a directory, 4
 /// permission denied.
@@ -151,31 +178,118 @@ for f in .* *; do
   printf '%s\\t%s\\0' \"$t\" \"$f\"
 done";
 
-/// POSIX `/bin/sh` script (`$1` = file) that prints a change stamp
+/// POSIX `/bin/sh` script (`$1` = file) that prints a lightweight change stamp
 /// (`mtime:size:inode`), following symlinks, on both Linux and macOS/BSD.
+/// Exit code 2 means the file is missing.
 pub const STAT_SCRIPT: &str = "\
 [ -e \"$1\" ] || exit 2
 stat -L -c '%Y:%s:%i' \"$1\" 2>/dev/null || stat -L -f '%m:%z:%i' \"$1\" 2>/dev/null";
 
-/// POSIX `/bin/sh` script (`$1` = parent dir, `$2` = full target path) that
-/// creates a new empty file without clobbering. Exit codes: 2 parent missing,
-/// 17 already exists.
+/// POSIX `/bin/sh` script (`$1` = worktree root, `$2` = relative path inside root)
+/// that walks intermediate directories from `$1`, rejecting any ancestor symlink
+/// (exit 18), and creates a new empty file without clobbering.
+/// Exit codes: 2 parent missing, 17 already exists, 18 symlink ancestor, 22 invalid path.
 pub const CREATE_FILE_SCRIPT: &str = "\
+case \"$2\" in ''|/*|*/|..|../*|*/..|*/../*) exit 22;; esac
 [ -d \"$1\" ] || exit 2
-[ ! -e \"$2\" ] && [ ! -L \"$2\" ] || exit 17
-(set -C; : > \"$2\")";
+cur=\"$1\"
+parent=\"${2%/*}\"
+if [ \"$parent\" != \"$2\" ]; then
+  rest=\"$parent\"
+  while [ -n \"$rest\" ]; do
+    part=\"${rest%%/*}\"
+    cur=\"${cur%/}/$part\"
+    [ -L \"$cur\" ] && exit 18
+    [ -d \"$cur\" ] || exit 2
+    if [ \"$rest\" = \"$part\" ]; then break; fi
+    rest=\"${rest#*/}\"
+  done
+fi
+target=\"${cur%/}/${2##*/}\"
+[ ! -e \"$target\" ] && [ ! -L \"$target\" ] || exit 17
+(set -C; : > \"$target\")";
 
-/// POSIX `/bin/sh` script (`$1` = parent dir, `$2` = full target path) that
-/// creates a new directory. Exit codes: 2 parent missing, 17 already exists.
+/// POSIX `/bin/sh` script (`$1` = worktree root, `$2` = relative path inside root)
+/// that walks intermediate directories from `$1`, rejecting any ancestor symlink
+/// (exit 18), and creates a new directory.
+/// Exit codes: 2 parent missing, 17 already exists, 18 symlink ancestor, 22 invalid path.
 pub const CREATE_DIR_SCRIPT: &str = "\
+case \"$2\" in ''|/*|*/|..|../*|*/..|*/../*) exit 22;; esac
 [ -d \"$1\" ] || exit 2
-[ ! -e \"$2\" ] && [ ! -L \"$2\" ] || exit 17
-mkdir -- \"$2\"";
+cur=\"$1\"
+parent=\"${2%/*}\"
+if [ \"$parent\" != \"$2\" ]; then
+  rest=\"$parent\"
+  while [ -n \"$rest\" ]; do
+    part=\"${rest%%/*}\"
+    cur=\"${cur%/}/$part\"
+    [ -L \"$cur\" ] && exit 18
+    [ -d \"$cur\" ] || exit 2
+    if [ \"$rest\" = \"$part\" ]; then break; fi
+    rest=\"${rest#*/}\"
+  done
+fi
+target=\"${cur%/}/${2##*/}\"
+[ ! -e \"$target\" ] && [ ! -L \"$target\" ] || exit 17
+mkdir -- \"$target\"";
 
-/// POSIX `/bin/sh` script (`$1` = file path) that exits 13 if the target
-/// exists and is not writable by the user.
-pub const CHECK_WRITABLE_SCRIPT: &str = "\
-if [ -e \"$1\" ] && [ ! -w \"$1\" ]; then exit 13; fi";
+/// POSIX `/bin/sh` script (`$1` = worktree root, `$2` = relative path inside root)
+/// that verifies no ancestor component inside `$1` is a symlink (exit 18) and
+/// removes `$target` (removing a final symlink itself with `rm -f`, never
+/// dereferencing it). Exit codes: 2 not found, 18 symlink ancestor, 22 invalid path.
+pub const CONTAINED_DELETE_SCRIPT: &str = "\
+case \"$2\" in ''|/*|*/|..|../*|*/..|*/../*) exit 22;; esac
+[ -d \"$1\" ] || exit 2
+cur=\"$1\"
+parent=\"${2%/*}\"
+if [ \"$parent\" != \"$2\" ]; then
+  rest=\"$parent\"
+  while [ -n \"$rest\" ]; do
+    part=\"${rest%%/*}\"
+    cur=\"${cur%/}/$part\"
+    [ -L \"$cur\" ] && exit 18
+    [ -d \"$cur\" ] || exit 2
+    if [ \"$rest\" = \"$part\" ]; then break; fi
+    rest=\"${rest#*/}\"
+  done
+fi
+target=\"${cur%/}/${2##*/}\"
+[ -e \"$target\" ] || [ -L \"$target\" ] || exit 2
+if [ -L \"$target\" ]; then
+  rm -f -- \"$target\"
+else
+  rm -rf -- \"$target\"
+fi";
+
+/// POSIX `/bin/sh` script (`$1` = file path, `$2` = expected `"<crc> <bytes>"`
+/// or `""` when saving after acknowledging a conflict).
+/// Exit codes:
+/// - 0: safe to write
+/// - 13: permission denied (read-only)
+/// - 21: not a regular file
+/// - 41: content checksum differs from expected (changed on disk)
+/// - 44: file disappeared while expected to exist
+/// - 45: target is a dangling symlink
+pub const PRE_SAVE_CHECK_SCRIPT: &str = "\
+if [ ! -e \"$1\" ]; then
+  if [ -L \"$1\" ]; then exit 45; fi
+  if [ -n \"$2\" ]; then exit 44; fi
+  exit 0
+fi
+if [ ! -f \"$1\" ]; then exit 21; fi
+if [ ! -w \"$1\" ]; then exit 13; fi
+if [ -n \"$2\" ]; then
+  actual=$(cksum < \"$1\" | awk '{print $1 \" \" $2}') || exit 1
+  if [ \"$actual\" != \"$2\" ]; then exit 41; fi
+fi";
+
+/// POSIX `/bin/sh` script (`$1` = folder) that prints the folder's physical
+/// path and the enclosing Git repository's top-level path, NUL-terminated.
+pub const GIT_TOPLEVEL_SCRIPT: &str = "\
+cd -- \"$1\" || exit 2
+phys=$(pwd -P) || exit 2
+top=$(git rev-parse --show-toplevel) || exit $?
+printf '%s\\0%s\\0' \"$phys\" \"$top\"";
 
 /// POSIX `/bin/sh` script (run with cwd = worktree) that lists files as
 /// NUL-terminated relative paths for "Go to File".
@@ -189,39 +303,53 @@ else
     -o -type f -print0
 fi";
 
-/// Parse NUL-terminated paths (such as `git check-ignore -z` output).
+/// Iterate only complete NUL-terminated records from `raw`, ignoring any
+/// trailing bytes not terminated by NUL (which could be a truncated name).
+fn nul_records(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut parts = raw.split(|&byte| byte == 0);
+    // The final slice after the last NUL (or the entire slice if there is no
+    // NUL) is either empty (normal) or an unterminated partial record; drop it.
+    let _ = parts.next_back();
+    parts.filter(|slice| !slice.is_empty())
+}
+
+/// Parse complete NUL-terminated UTF-8 paths (such as `git check-ignore -z`).
+/// Non-UTF-8 or unterminated trailing records are skipped.
 pub fn parse_nul_paths(raw: &[u8]) -> HashSet<String> {
-    raw.split(|&byte| byte == 0)
-        .filter(|slice| !slice.is_empty())
-        .map(|slice| String::from_utf8_lossy(slice).trim_start_matches("./").to_owned())
+    nul_records(raw)
+        .filter_map(|slice| std::str::from_utf8(slice).ok())
+        .map(|path| path.trim_start_matches("./").to_owned())
         .collect()
 }
 
-/// Parse the output of [`LIST_DIR_SCRIPT`] into sorted [`DirEntry`] rows
-/// whose `full_path` is a host path under `dir_host_path`. `ignored` holds
-/// entry names matched by `.gitignore` (relative to `dir_host_path`).
+/// Parse complete NUL-terminated UTF-8 output of [`LIST_DIR_SCRIPT`] into
+/// sorted [`DirEntry`] rows whose `full_path` is a host path under
+/// `dir_host_path`. Non-UTF-8 entries and unterminated trailing records are
+/// omitted so no row can alias another filename.
 pub fn parse_remote_dir_listing(
     raw: &[u8],
     dir_host_path: &str,
     ignored: &HashSet<String>,
 ) -> Vec<DirEntry> {
     let mut entries = Vec::new();
-    for record in raw.split(|&byte| byte == 0) {
+    for record in nul_records(raw) {
         let Some(tab) = record.iter().position(|&byte| byte == b'\t') else {
             continue;
         };
         let kind = &record[..tab];
-        let name = String::from_utf8_lossy(&record[tab + 1..]).into_owned();
+        let Ok(name) = std::str::from_utf8(&record[tab + 1..]) else {
+            continue;
+        };
         if name.is_empty() || name == "." || name == ".." {
             continue;
         }
         let is_symlink = kind == b"l";
         let is_directory = kind == b"d";
-        let by_default = is_directory && DEFAULT_IGNORED_DIRS.contains(&name.as_str());
-        let by_rule = ignored.contains(&name);
+        let by_default = is_directory && DEFAULT_IGNORED_DIRS.contains(&name);
+        let by_rule = ignored.contains(name);
         entries.push(DirEntry {
-            full_path: join_host_path(dir_host_path, &name),
-            name,
+            full_path: join_host_path(dir_host_path, name),
+            name: name.to_owned(),
             is_directory,
             is_symlink,
             is_ignored: by_default || by_rule,
@@ -231,17 +359,17 @@ pub fn parse_remote_dir_listing(
     entries
 }
 
-/// Parse NUL-terminated relative paths from [`LIST_FILES_SCRIPT`] into a
-/// sorted list capped at `max_files`, skipping default ignored directories.
+/// Parse complete NUL-terminated UTF-8 relative paths from [`LIST_FILES_SCRIPT`]
+/// into a sorted list capped at `max_files`, skipping default ignored
+/// directories and non-UTF-8 entries.
 pub fn parse_remote_file_list(raw: &[u8], max_files: usize) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut files = Vec::new();
-    for slice in raw.split(|&byte| byte == 0) {
-        if slice.is_empty() {
+    for slice in nul_records(raw) {
+        let Ok(text) = std::str::from_utf8(slice) else {
             continue;
-        }
-        let text = String::from_utf8_lossy(slice);
-        let rel = text.strip_prefix("./").unwrap_or(&text);
+        };
+        let rel = text.strip_prefix("./").unwrap_or(text);
         if rel.is_empty()
             || rel.starts_with('/')
             || rel.split('/').any(|part| DEFAULT_IGNORED_DIRS.contains(&part) || part == "..")
@@ -918,41 +1046,85 @@ mod tests {
         let stamp2 = String::from_utf8_lossy(&s2.stdout).trim().to_owned();
         assert_ne!(stamp1, stamp2, "atomic replacement must change the stamp");
 
-        // CREATE_FILE_SCRIPT and CREATE_DIR_SCRIPT.
+        // CREATE_FILE_SCRIPT and CREATE_DIR_SCRIPT (with symlink-ancestor guard).
+        let root_str = dir.path().to_string_lossy().into_owned();
         let new_file = dir.path().join("created.txt");
-        assert_eq!(
-            run(CREATE_FILE_SCRIPT, &[&dir.path().to_string_lossy(), &new_file.to_string_lossy()])
-                .status
-                .code(),
-            Some(0)
-        );
+        assert_eq!(run(CREATE_FILE_SCRIPT, &[&root_str, "created.txt"]).status.code(), Some(0));
         assert!(new_file.is_file());
-        assert_eq!(
-            run(CREATE_FILE_SCRIPT, &[&dir.path().to_string_lossy(), &new_file.to_string_lossy()])
-                .status
-                .code(),
-            Some(17)
-        );
+        assert_eq!(run(CREATE_FILE_SCRIPT, &[&root_str, "created.txt"]).status.code(), Some(17));
         let new_dir = dir.path().join("subdir");
-        assert_eq!(
-            run(CREATE_DIR_SCRIPT, &[&dir.path().to_string_lossy(), &new_dir.to_string_lossy()])
-                .status
-                .code(),
-            Some(0)
-        );
+        assert_eq!(run(CREATE_DIR_SCRIPT, &[&root_str, "subdir"]).status.code(), Some(0));
         assert!(new_dir.is_dir());
 
-        // CHECK_WRITABLE_SCRIPT refuses read-only files.
+        // Ancestor symlink escape is refused by create and delete scripts.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("victim.txt"), "keep\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
+        assert_eq!(run(CREATE_FILE_SCRIPT, &[&root_str, "escape/pwn.txt"]).status.code(), Some(18));
+        assert_eq!(
+            run(CONTAINED_DELETE_SCRIPT, &[&root_str, "escape/victim.txt"]).status.code(),
+            Some(18)
+        );
+        assert!(outside.path().join("victim.txt").exists());
+        // Deleting the symlink itself removes the link, never its target.
+        assert_eq!(run(CONTAINED_DELETE_SCRIPT, &[&root_str, "escape"]).status.code(), Some(0));
+        assert!(dir.path().join("escape").symlink_metadata().is_err());
+        assert!(outside.path().join("victim.txt").exists());
+
+        // posix_cksum matches the system cksum utility, and PRE_SAVE_CHECK_SCRIPT
+        // catches same-size edits, missing files, read-only files, and dangling links.
+        for sample in [b"" as &[u8], b"hello\n", b"caf\xc3\xa9\n1234567890\n"] {
+            let tmp = dir.path().join("cksum.tmp");
+            std::fs::write(&tmp, sample).unwrap();
+            let sys = std::process::Command::new("/bin/sh")
+                .args(["-c", "cksum < \"$1\" | awk '{print $1 \" \" $2}'", "_"])
+                .arg(&tmp)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&sys.stdout).trim(), posix_cksum(sample));
+        }
+        std::fs::write(&new_file, "abcd\n").unwrap();
+        let expected = posix_cksum(b"abcd\n");
+        assert_eq!(
+            run(PRE_SAVE_CHECK_SCRIPT, &[&new_file.to_string_lossy(), &expected]).status.code(),
+            Some(0)
+        );
+        // Same-size edit triggers conflict (exit 41).
+        std::fs::write(&new_file, "wxyz\n").unwrap();
+        assert_eq!(
+            run(PRE_SAVE_CHECK_SCRIPT, &[&new_file.to_string_lossy(), &expected]).status.code(),
+            Some(41)
+        );
+        // Read-only file triggers permission denied (exit 13).
         std::fs::set_permissions(&new_file, std::fs::Permissions::from_mode(0o444)).unwrap();
         assert_eq!(
-            run(CHECK_WRITABLE_SCRIPT, &[&new_file.to_string_lossy()]).status.code(),
+            run(PRE_SAVE_CHECK_SCRIPT, &[&new_file.to_string_lossy(), ""]).status.code(),
             Some(13)
         );
         std::fs::set_permissions(&new_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Deleted file triggers missing conflict (exit 44) when expected, ok when forced.
+        std::fs::remove_file(&new_file).unwrap();
         assert_eq!(
-            run(CHECK_WRITABLE_SCRIPT, &[&new_file.to_string_lossy()]).status.code(),
+            run(PRE_SAVE_CHECK_SCRIPT, &[&new_file.to_string_lossy(), &expected]).status.code(),
+            Some(44)
+        );
+        assert_eq!(
+            run(PRE_SAVE_CHECK_SCRIPT, &[&new_file.to_string_lossy(), ""]).status.code(),
             Some(0)
         );
+        // Dangling symlink is refused (exit 45).
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("no-such-file"), &dangling).unwrap();
+        assert_eq!(
+            run(PRE_SAVE_CHECK_SCRIPT, &[&dangling.to_string_lossy(), ""]).status.code(),
+            Some(45)
+        );
+
+        // Parser omits non-UTF-8 names and unterminated trailing records.
+        let mixed = b"f\tok.txt\0f\tbad\xffname\0f\ttruncated";
+        let parsed = parse_remote_dir_listing(mixed, "ssh://box/srv", &HashSet::new());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "ok.txt");
 
         // LIST_FILES_SCRIPT outside a git repo prunes ignored dirs.
         let found = std::process::Command::new("/bin/sh")

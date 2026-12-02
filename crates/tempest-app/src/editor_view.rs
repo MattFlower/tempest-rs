@@ -31,7 +31,7 @@ use tempest_core::vim;
 use serde_json::Value;
 use tempest_lsp::edits::{EditHunk, diff_hunks, map_offset};
 
-use crate::host_fs::HostFs;
+use crate::host_fs::{HostFs, RemoteStamp, RemoteWriteError};
 use crate::lsp::{DocumentSync, LspContext, LspFormat, Provider, file_uri, uri_path};
 use crate::theme;
 
@@ -203,34 +203,65 @@ pub(super) enum FileStore {
 #[derive(Clone, PartialEq, Eq)]
 enum FileStamp {
     Local(SystemTime),
-    Remote(String),
+    Remote(RemoteStamp),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum PollStamp {
+    Local(SystemTime),
+    RemoteStat(String),
 }
 
 impl FileStore {
-    fn read(&self) -> Result<String, String> {
+    fn read_with_stamp(&self) -> (Result<String, String>, Option<FileStamp>) {
         match self {
-            FileStore::Local(path) => read(path),
-            FileStore::Remote { host, remote_path } => host.read_file(remote_path),
+            FileStore::Local(path) => (read(path), modified(path).map(FileStamp::Local)),
+            FileStore::Remote { host, remote_path } => match host.read_file(remote_path) {
+                Ok((text, stamp)) => (Ok(text), Some(FileStamp::Remote(stamp))),
+                Err(error) => (Err(error), None),
+            },
         }
     }
 
-    fn stamp(&self) -> Option<FileStamp> {
+    fn poll_stamp(&self) -> Option<PollStamp> {
         match self {
-            FileStore::Local(path) => modified(path).map(FileStamp::Local),
+            FileStore::Local(path) => modified(path).map(PollStamp::Local),
             FileStore::Remote { host, remote_path } => {
-                host.file_stamp(remote_path).map(FileStamp::Remote)
+                host.file_stat(remote_path).map(PollStamp::RemoteStat)
             }
         }
     }
 
-    fn write(&self, bytes: &[u8]) -> Result<Option<FileStamp>, String> {
+    fn save_bytes(
+        &self,
+        bytes: &[u8],
+        known: Option<&FileStamp>,
+    ) -> Result<Option<FileStamp>, SaveError> {
         match self {
-            FileStore::Local(path) => write_in_place(path, bytes)
-                .map(|()| modified(path).map(FileStamp::Local))
-                .map_err(|error| error.to_string()),
-            FileStore::Remote { host, remote_path } => host
-                .write_file(remote_path, bytes)
-                .map(|()| host.file_stamp(remote_path).map(FileStamp::Remote)),
+            FileStore::Local(path) => {
+                let now = modified(path).map(FileStamp::Local);
+                if now.is_some() && known.is_some() && now.as_ref() != known {
+                    return Err(SaveError::ChangedOnDisk(now));
+                }
+                write_in_place(path, bytes)
+                    .map(|()| modified(path).map(FileStamp::Local))
+                    .map_err(|error| SaveError::Write(error.to_string()))
+            }
+            FileStore::Remote { host, remote_path } => {
+                let expected = match known {
+                    Some(FileStamp::Remote(stamp)) => Some(stamp.cksum.as_str()),
+                    _ => None,
+                };
+                match host.write_file_checked(remote_path, bytes, expected) {
+                    Ok(stamp) => Ok(Some(FileStamp::Remote(stamp))),
+                    Err(RemoteWriteError::ChangedOnDisk) => Err(SaveError::ChangedOnDisk(None)),
+                    Err(RemoteWriteError::MissingOnDisk) => Err(SaveError::MissingOnDisk),
+                    Err(RemoteWriteError::PermissionDenied) => {
+                        Err(SaveError::Write("Permission denied".to_owned()))
+                    }
+                    Err(RemoteWriteError::Other(error)) => Err(SaveError::Write(error)),
+                }
+            }
         }
     }
 
@@ -250,6 +281,19 @@ impl FileStore {
 
     fn is_remote(&self) -> bool {
         matches!(self, FileStore::Remote { .. })
+    }
+
+    fn remote_machine(&self) -> Option<&str> {
+        match self {
+            FileStore::Local(_) => None,
+            FileStore::Remote { host, .. } => Some(host.machine()),
+        }
+    }
+
+    fn rebind_client(&self, client: tempest_hc::HcClient) {
+        if let FileStore::Remote { host, .. } = self {
+            host.rebind_client(client);
+        }
     }
 }
 
@@ -402,6 +446,8 @@ const REMOTE_DISK_CHECK: Duration = Duration::from_secs(3);
 enum SaveError {
     /// The file is not as we last saw it; it was changed at this stamp.
     ChangedOnDisk(Option<FileStamp>),
+    /// The remote file was deleted on the host since we last read or saved it.
+    MissingOnDisk,
     Write(String),
 }
 
@@ -606,12 +652,17 @@ impl EditorView {
             signature_asked: 0,
             signature_at: (0, 0),
             signature_triggers: None,
+            on_type_triggers: None,
+            pending_paste: false,
+            pending_history_replay: false,
+            ignore_next_edit: false,
+            edit_revision: Arc::new(AtomicU64::new(0)),
             said: None,
             last_view_state: None,
-            edit_revision: Rc::new(Cell::new(0)),
             import_click_gen: 0,
             focus: cx.focus_handle(),
             _changes: None,
+            _edits: None,
             _moves: None,
         }
     }
@@ -640,9 +691,9 @@ impl EditorView {
         let backing = store.clone();
         cx.spawn_in(window, async move |this, cx| {
             let reading = backing.clone();
-            let (text, written, canonical) = cx
+            let ((text, written), canonical) = cx
                 .background_executor()
-                .spawn(async move { (reading.read(), reading.stamp(), reading.canonical()) })
+                .spawn(async move { (reading.read_with_stamp(), reading.canonical()) })
                 .await;
             let opened = this.update_in(cx, |this, window, cx| {
                 this.disk = written;
@@ -657,7 +708,8 @@ impl EditorView {
             loop {
                 cx.background_executor().timer(interval).await;
                 let checking = backing.clone();
-                let written = cx.background_executor().spawn(async move { checking.stamp() }).await;
+                let written =
+                    cx.background_executor().spawn(async move { checking.poll_stamp() }).await;
                 let alive =
                     this.update_in(cx, |this, window, cx| this.disk_checked(written, window, cx));
                 if alive.is_err() {
@@ -969,23 +1021,90 @@ impl EditorView {
         });
     }
 
+    /// Swap in a new herdr-core client after reconnect while preserving any
+    /// unsaved buffer contents.
+    pub fn rebind_host(&self, client: tempest_hc::HcClient) {
+        self.store.rebind_client(client);
+    }
+
+    /// Retry loading a remote editor whose initial read failed (for example
+    /// while the SSH host was still connecting).
+    pub fn retry_if_failed_on(
+        &mut self,
+        machine: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.remote_machine() == Some(machine)
+            && matches!(self.content, Content::Failed(_))
+        {
+            self.retry_load(window, cx);
+        }
+    }
+
+    /// Retry loading a failed editor.
+    pub fn retry_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.content, Content::Failed(_)) {
+            return;
+        }
+        self.content = Content::Loading;
+        self.notice = None;
+        cx.notify();
+        let store = self.store.clone();
+        let view_state = self.last_view_state.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let ((text, written), canonical) = cx
+                .background_executor()
+                .spawn(async move { (store.read_with_stamp(), store.canonical()) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.disk = written;
+                this.canonical = canonical;
+                this.loaded(text, None, view_state, window, cx);
+            });
+        })
+        .detach();
+    }
+
     /// The file's write time was looked up. If it moved, show the new
     /// contents, unless that would throw away unsaved changes: then say so
     /// and let the user choose.
     fn disk_checked(
         &mut self,
-        written: Option<FileStamp>,
+        polled: Option<PollStamp>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if written.is_none() || written == self.disk || !matches!(self.content, Content::Ready(_)) {
+        let Some(polled) = polled else {
+            return;
+        };
+        if !matches!(self.content, Content::Ready(_)) {
             return;
         }
-        self.disk = written;
+        let changed = match (&polled, &self.disk) {
+            (PollStamp::Local(now), Some(FileStamp::Local(known))) => now != known,
+            (PollStamp::Local(_), None) => true,
+            (PollStamp::RemoteStat(now), Some(FileStamp::Remote(known))) => {
+                known.stat.as_deref() != Some(now.as_str())
+            }
+            (PollStamp::RemoteStat(_), None) => false,
+            _ => false,
+        };
+        if !changed {
+            return;
+        }
+        match (&polled, &mut self.disk) {
+            (PollStamp::Local(now), slot) => *slot = Some(FileStamp::Local(*now)),
+            (PollStamp::RemoteStat(now), Some(FileStamp::Remote(stamp))) => {
+                stamp.stat = Some(now.clone());
+            }
+            _ => {}
+        }
         // A save asked for before this was seen must not go ahead on the
         // strength of the new time: it has not seen the new contents.
         self.conflicts += 1;
-        if self.dirty {
+        let removed_remotely = matches!(&polled, PollStamp::RemoteStat(stat) if stat == "missing");
+        if self.dirty || removed_remotely {
             self.changed_on_disk = true;
             cx.notify();
         } else {
@@ -1008,7 +1127,7 @@ impl EditorView {
         let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (text, stamp) =
-                cx.background_executor().spawn(async move { (store.read(), store.stamp()) }).await;
+                cx.background_executor().spawn(async move { store.read_with_stamp() }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // Typed in while the file was being read: what was typed
                 // stays, and the user is asked, as for any unsaved change.
@@ -1433,14 +1552,7 @@ impl EditorView {
                             Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), true);
                         (text, note)
                     };
-                    // Changed by someone else since we last looked (while
-                    // formatting, say): theirs is not to be written over
-                    // unseen.
-                    let now = store.stamp();
-                    if now.is_some() && known.is_some() && now != known {
-                        return (text, note, Err(SaveError::ChangedOnDisk(now)));
-                    }
-                    let written = store.write(text.as_bytes()).map_err(SaveError::Write);
+                    let written = store.save_bytes(text.as_bytes(), known.as_ref());
                     (text, note, written)
                 })
                 .await;
@@ -1474,6 +1586,16 @@ impl EditorView {
                                 .to_owned(),
                         );
                         this.schedule_sync(cx);
+                        false
+                    }
+                    Err(SaveError::MissingOnDisk) => {
+                        this.conflicts += 1;
+                        this.disk = None;
+                        this.changed_on_disk = true;
+                        this.notice = Some(
+                            "Not saved: the file was removed on disk. Save again to recreate it."
+                                .to_owned(),
+                        );
                         false
                     }
                     Err(SaveError::Write(error)) => {
@@ -2103,7 +2225,39 @@ impl Render for EditorView {
             Some(diff) => diff,
             None => match &self.content {
                 Content::Loading => message("Opening…".to_owned()),
-                Content::Failed(error) => message(error.clone()),
+                Content::Failed(error) => {
+                    let text = error.clone();
+                    if self.store.is_remote() {
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .text_color(theme::overlay())
+                            .child(text)
+                            .child(
+                                div()
+                                    .id("editor-retry")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(theme::surface0())
+                                    .text_color(theme::text())
+                                    .text_size(px(12.))
+                                    .hover(|style| style.bg(theme::surface1()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.retry_load(window, cx);
+                                    }))
+                                    .child("Retry"),
+                            )
+                            .into_any_element()
+                    } else {
+                        message(text)
+                    }
+                }
                 Content::Ready(state) => {
                     let view = cx.weak_entity();
                     div()
@@ -2196,6 +2350,11 @@ impl Render for EditorView {
                     .child(choice("editor-keep", "Keep My Changes").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.changed_on_disk = false;
+                            // User acknowledged the external change: allow the next
+                            // save to overwrite with this buffer.
+                            if this.store.is_remote() {
+                                this.disk = None;
+                            }
                             cx.notify();
                         },
                     )))

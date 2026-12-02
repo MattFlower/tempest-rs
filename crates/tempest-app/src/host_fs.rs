@@ -1,27 +1,32 @@
 //! Remote filesystem and Git operations over herdr-core (`hc`) for folders
 //! on SSH hosts.
 //!
-//! File reads and saves use herdr-core's `file.read` and `file.write` (atomic
-//! swap, preserves permissions, follows symlinks, 8 MB limit). Directory
-//! listing, stats, creation, deletion, and Git commands use `machine.exec`
-//! with `argv` (no shell interpolation of paths or arguments).
+//! File reads and saves use herdr-core's `file.read` (paged up to 8 MiB raw)
+//! and `file.write` (atomic swap, preserves permissions, follows symlinks),
+//! guarded by a host-side POSIX `cksum` + writability check so same-second or
+//! same-size concurrent edits and deletions are never silently overwritten.
+//! Directory listing, creation, deletion, stats, and Git commands use
+//! `machine.exec` with `argv` (no shell interpolation of paths or arguments),
+//! verifying root containment on the host before creating or deleting entries.
 //!
 //! Everything here blocks on herdr-core; always call it off the main thread.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::{Mutex, RwLock};
 use tempest_core::file_tree::{self, DirEntry, FsError};
 use tempest_core::files::MAX_FILES;
 use tempest_core::hosts::{
-    self, CHECK_WRITABLE_SCRIPT, CREATE_DIR_SCRIPT, CREATE_FILE_SCRIPT, LIST_DIR_SCRIPT,
-    LIST_FILES_SCRIPT, STAT_SCRIPT,
+    self, CONTAINED_DELETE_SCRIPT, CREATE_DIR_SCRIPT, CREATE_FILE_SCRIPT, GIT_TOPLEVEL_SCRIPT,
+    LIST_DIR_SCRIPT, LIST_FILES_SCRIPT, PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
 };
 use tempest_core::vcs::git_changes::GitHost;
 use tempest_core::vcs::{self, VcsError};
 use tempest_hc::{HcClient, HcError};
 
-/// herdr-core's raw byte limit for `file.read` and `file.write`.
+/// Raw byte cap shared by remote reads and `file.write` (8 MiB).
 pub const MAX_REMOTE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Timeout for quick filesystem operations (stat, list, mkdir, touch, rm).
@@ -39,16 +44,75 @@ fn hc_error(machine: &str, error: HcError) -> String {
     }
 }
 
+/// Version identity of a remote file: exact POSIX `cksum` (`"<crc> <len>"`)
+/// computed from the bytes read or written, plus a lightweight `stat` stamp
+/// (`"mtime:size:inode"` or `"missing"`) for background polling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteStamp {
+    pub cksum: String,
+    pub stat: Option<String>,
+}
+
+/// Outcome of a guarded remote file save.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteWriteError {
+    ChangedOnDisk,
+    MissingOnDisk,
+    PermissionDenied,
+    Other(String),
+}
+
+/// Read an entire UTF-8 text file via paged `file.read` calls up to
+/// [`MAX_REMOTE_BYTES`] raw bytes, so files with heavy JSON escaping that fit
+/// within the 8 MiB `file.write` cap can always be reopened.
+fn read_text_paged(client: &HcClient, machine: &str, remote_path: &str) -> Result<String, String> {
+    let mut text = String::new();
+    let mut offset: Option<usize> = None;
+    loop {
+        let out = client
+            .file_read_range(Some(machine), remote_path, None, offset, None)
+            .map_err(|error| hc_error(machine, error))?;
+        if text.len().saturating_add(out.text.len()) > MAX_REMOTE_BYTES {
+            return Err("This file is too large to open here (over 8 MB).".to_owned());
+        }
+        text.push_str(&out.text);
+        if !out.is_truncated() {
+            return Ok(text);
+        }
+        let next = out.last.saturating_add(1);
+        // Guard against a zero-progress page (e.g. a single >8 MB line).
+        if offset.is_some_and(|prev| next <= prev) || out.last == 0 {
+            return Err("This file is too large to open here (over 8 MB).".to_owned());
+        }
+        offset = Some(next);
+    }
+}
+
 /// Filesystem operations on one remote machine reached through herdr-core.
+/// The underlying [`HcClient`] is shared behind a lock so reconnecting to
+/// herdr-core updates open views without losing their state.
 #[derive(Clone)]
 pub struct HostFs {
-    client: HcClient,
+    client: Arc<RwLock<HcClient>>,
     machine: String,
 }
 
 impl HostFs {
     pub fn new(client: HcClient, machine: impl Into<String>) -> Self {
-        Self { client, machine: machine.into() }
+        Self { client: Arc::new(RwLock::new(client)), machine: machine.into() }
+    }
+
+    pub fn machine(&self) -> &str {
+        &self.machine
+    }
+
+    /// Swap in a freshly connected client after local herdr-core restarts.
+    pub fn rebind_client(&self, client: HcClient) {
+        *self.client.write() = client;
+    }
+
+    fn client(&self) -> HcClient {
+        self.client.read().clone()
     }
 
     fn exec_sh(
@@ -60,12 +124,12 @@ impl HostFs {
         let mut argv = Vec::with_capacity(args.len() + 4);
         argv.extend(["/bin/sh", "-c", script, "_"]);
         argv.extend_from_slice(args);
-        self.client.exec_argv(Some(&self.machine), &argv, cwd, &BTreeMap::new(), None, FS_TIMEOUT)
+        self.client().exec_argv(Some(&self.machine), &argv, cwd, &BTreeMap::new(), None, FS_TIMEOUT)
     }
 
     /// List one directory on the host. Entry `full_path`s are host paths
     /// (`ssh://<machine>/<absolute>`). Marks `DEFAULT_IGNORED_DIRS` and, when
-    /// inside a Git repository, `.gitignore` matches.
+    /// inside a Git repository, `.gitignore` matches. Rejects truncated output.
     pub fn list_dir(
         &self,
         remote_dir: &str,
@@ -80,6 +144,11 @@ impl HostFs {
             return Err(FsError::Other(format!(
                 "Listing {remote_dir} on {} timed out.",
                 self.machine
+            )));
+        }
+        if out.truncated {
+            return Err(FsError::Other(format!(
+                "Directory listing for {remote_dir} was too large to display."
             )));
         }
         match out.code {
@@ -136,7 +205,7 @@ impl HostFs {
             stdin.extend_from_slice(entry.name.as_bytes());
             stdin.push(0);
         }
-        let Ok(out) = self.client.exec_argv(
+        let Ok(out) = self.client().exec_argv(
             Some(&self.machine),
             &["git", "check-ignore", "-z", "--stdin"],
             Some(remote_worktree),
@@ -146,8 +215,7 @@ impl HostFs {
         ) else {
             return HashSet::new();
         };
-        // git check-ignore exits 0 when at least one path is ignored, 1 when none are.
-        if out.code != Some(0) {
+        if out.code != Some(0) || out.timed_out || out.truncated {
             return HashSet::new();
         }
         hosts::parse_nul_paths(&out.stdout)
@@ -163,32 +231,65 @@ impl HostFs {
             .collect()
     }
 
-    /// Create an empty file in `remote_dir`. Returns its host path (`ssh://...`).
-    pub fn create_file(&self, remote_dir: &str, name: &str) -> Result<String, FsError> {
-        self.create_entry(remote_dir, name, false)
+    /// Create an empty file in `remote_dir` inside `remote_worktree`,
+    /// refusing ancestor symlinks. Returns its host path (`ssh://...`).
+    pub fn create_file(
+        &self,
+        remote_worktree: &str,
+        remote_dir: &str,
+        name: &str,
+    ) -> Result<String, FsError> {
+        self.create_entry(remote_worktree, remote_dir, name, false)
     }
 
-    /// Create a subdirectory in `remote_dir`. Returns its host path (`ssh://...`).
-    pub fn create_directory(&self, remote_dir: &str, name: &str) -> Result<String, FsError> {
-        self.create_entry(remote_dir, name, true)
+    /// Create a subdirectory in `remote_dir` inside `remote_worktree`,
+    /// refusing ancestor symlinks. Returns its host path (`ssh://...`).
+    pub fn create_directory(
+        &self,
+        remote_worktree: &str,
+        remote_dir: &str,
+        name: &str,
+    ) -> Result<String, FsError> {
+        self.create_entry(remote_worktree, remote_dir, name, true)
     }
 
-    fn create_entry(&self, remote_dir: &str, name: &str, folder: bool) -> Result<String, FsError> {
+    fn create_entry(
+        &self,
+        remote_worktree: &str,
+        remote_dir: &str,
+        name: &str,
+        folder: bool,
+    ) -> Result<String, FsError> {
         file_tree::validate_name(name)?;
+        let Some(root_host) = hosts::host_path(&self.machine, remote_worktree) else {
+            return Err(FsError::Other("Invalid remote worktree".to_owned()));
+        };
         let target = hosts::join_remote_path(remote_dir, name);
+        let Some(target_host) = hosts::host_path(&self.machine, &target) else {
+            return Err(FsError::Other("Invalid remote path".to_owned()));
+        };
+        let Some(relative) = hosts::host_relative_path(&root_host, &target_host) else {
+            return Err(FsError::Other("Refusing to create outside the worktree.".to_owned()));
+        };
         let script = if folder { CREATE_DIR_SCRIPT } else { CREATE_FILE_SCRIPT };
         let out = self
-            .exec_sh(script, &[remote_dir, &target], None)
+            .exec_sh(script, &[remote_worktree, relative], None)
             .map_err(|error| FsError::Other(hc_error(&self.machine, error)))?;
+        if out.timed_out {
+            return Err(FsError::Other(format!("Timed out creating {name} on {}.", self.machine)));
+        }
         match out.code {
-            Some(0) => hosts::host_path(&self.machine, &target)
-                .ok_or_else(|| FsError::Other("Invalid remote path".to_owned())),
+            Some(0) => Ok(target_host),
             Some(2) => Err(FsError::NotFound),
             Some(17) => Err(FsError::Exists(if folder {
                 "A file or folder with that name exists"
             } else {
                 "File already exists"
             })),
+            Some(18) => {
+                Err(FsError::Other("Refusing to create inside a symbolic link.".to_owned()))
+            }
+            Some(22) => Err(FsError::InvalidName("Invalid path")),
             _ => {
                 let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
                 Err(FsError::Other(if reason.is_empty() {
@@ -200,7 +301,9 @@ impl HostFs {
         }
     }
 
-    /// Permanently remove a file or directory strictly inside `remote_worktree`.
+    /// Permanently remove a file, symlink, or directory strictly inside
+    /// `remote_worktree`, refusing ancestor symlinks so removal cannot escape
+    /// the folder.
     pub fn delete_entry(&self, remote_path: &str, remote_worktree: &str) -> Result<(), FsError> {
         let Some(root_host) = hosts::host_path(&self.machine, remote_worktree) else {
             return Err(FsError::Other("Invalid remote worktree".to_owned()));
@@ -208,67 +311,112 @@ impl HostFs {
         let Some(target_host) = hosts::host_path(&self.machine, remote_path) else {
             return Err(FsError::Other("Invalid remote path".to_owned()));
         };
-        // Never remove the worktree root itself or anything outside it.
-        if hosts::host_relative_path(&root_host, &target_host).is_none() {
+        let Some(relative) = hosts::host_relative_path(&root_host, &target_host) else {
             return Err(FsError::Other("Refusing to delete outside the worktree.".to_owned()));
-        }
+        };
         let out = self
-            .client
-            .exec_argv(
-                Some(&self.machine),
-                &["rm", "-rf", "--", remote_path],
-                None,
-                &BTreeMap::new(),
-                None,
-                FS_TIMEOUT,
-            )
+            .exec_sh(CONTAINED_DELETE_SCRIPT, &[remote_worktree, relative], None)
             .map_err(|error| FsError::Other(hc_error(&self.machine, error)))?;
-        if out.succeeded() {
-            return Ok(());
+        if out.timed_out {
+            return Err(FsError::Other(format!("Timed out deleting on {}.", self.machine)));
         }
-        let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        Err(FsError::Other(if reason.is_empty() { "Delete failed".to_owned() } else { reason }))
+        match out.code {
+            Some(0) => Ok(()),
+            Some(2) => Err(FsError::NotFound),
+            Some(18) => {
+                Err(FsError::Other("Refusing to delete through a symbolic link.".to_owned()))
+            }
+            Some(22) => Err(FsError::Other("Refusing to delete outside the worktree.".to_owned())),
+            _ => {
+                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(FsError::Other(if reason.is_empty() {
+                    "Delete failed".to_owned()
+                } else {
+                    reason
+                }))
+            }
+        }
     }
 
-    /// Read a text file on the host through `file.read`.
-    pub fn read_file(&self, remote_path: &str) -> Result<String, String> {
-        let out = self
-            .client
-            .file_read(Some(&self.machine), remote_path, None)
-            .map_err(|error| hc_error(&self.machine, error))?;
-        if out.is_truncated() {
-            return Err("This file is too large to open here (over 8 MB).".to_owned());
-        }
-        Ok(out.text)
+    /// Read a text file on the host (paged up to 8 MiB raw) and return both
+    /// its text and a [`RemoteStamp`] whose checksum is computed from the exact
+    /// bytes read (eliminating read-vs-stat races).
+    pub fn read_file(&self, remote_path: &str) -> Result<(String, RemoteStamp), String> {
+        let text = read_text_paged(&self.client(), &self.machine, remote_path)?;
+        let cksum = hosts::posix_cksum(text.as_bytes());
+        let stat = self.file_stat(remote_path);
+        Ok((text, RemoteStamp { cksum, stat }))
     }
 
-    /// A change stamp (`mtime:size:inode`) for `remote_path`, or `None` if it
-    /// cannot be checked right now.
-    pub fn file_stamp(&self, remote_path: &str) -> Option<String> {
+    /// Lightweight change stamp (`"mtime:size:inode"`, or `"missing"` when
+    /// absent) for background polling. Returns `None` on transient errors.
+    pub fn file_stat(&self, remote_path: &str) -> Option<String> {
         let out = self.exec_sh(STAT_SCRIPT, &[remote_path], None).ok()?;
-        if !out.succeeded() {
+        if out.timed_out {
             return None;
         }
-        let stamp = out.text();
-        (!stamp.is_empty()).then_some(stamp)
+        match out.code {
+            Some(0) => {
+                let stamp = out.text();
+                (!stamp.is_empty()).then_some(stamp)
+            }
+            Some(2) => Some("missing".to_owned()),
+            _ => None,
+        }
     }
 
-    /// Atomically write `bytes` to `remote_path` through `file.write`,
-    /// refusing read-only files and payloads above herdr-core's 8 MB limit.
-    pub fn write_file(&self, remote_path: &str, bytes: &[u8]) -> Result<(), String> {
+    /// Atomically write `bytes` to `remote_path` through `file.write` after
+    /// verifying on the host that the file is writable, not a dangling link,
+    /// and (when `expected_cksum` is `Some`) still has the exact POSIX `cksum`
+    /// last read or written. Any check timeout or unexpected failure aborts the
+    /// write.
+    pub fn write_file_checked(
+        &self,
+        remote_path: &str,
+        bytes: &[u8],
+        expected_cksum: Option<&str>,
+    ) -> Result<RemoteStamp, RemoteWriteError> {
         if bytes.len() > MAX_REMOTE_BYTES {
-            return Err(format!("This file is too large to save on {} (over 8 MB).", self.machine));
+            return Err(RemoteWriteError::Other(format!(
+                "This file is too large to save on {} (over 8 MB).",
+                self.machine
+            )));
         }
-        let writable = self
-            .exec_sh(CHECK_WRITABLE_SCRIPT, &[remote_path], None)
-            .map_err(|error| hc_error(&self.machine, error))?;
-        if writable.code == Some(13) {
-            return Err("Permission denied".to_owned());
+        let check = self
+            .exec_sh(PRE_SAVE_CHECK_SCRIPT, &[remote_path, expected_cksum.unwrap_or("")], None)
+            .map_err(|error| RemoteWriteError::Other(hc_error(&self.machine, error)))?;
+        if check.timed_out {
+            return Err(RemoteWriteError::Other(format!(
+                "Timed out checking file state on {}.",
+                self.machine
+            )));
         }
-        self.client
+        match check.code {
+            Some(0) => {}
+            Some(13) => return Err(RemoteWriteError::PermissionDenied),
+            Some(21) => {
+                return Err(RemoteWriteError::Other("Target is not a regular file.".to_owned()));
+            }
+            Some(41) => return Err(RemoteWriteError::ChangedOnDisk),
+            Some(44) => return Err(RemoteWriteError::MissingOnDisk),
+            Some(45) => {
+                return Err(RemoteWriteError::Other(
+                    "Refusing to write through a dangling symbolic link.".to_owned(),
+                ));
+            }
+            _ => {
+                let reason = String::from_utf8_lossy(&check.stderr).trim().to_owned();
+                return Err(RemoteWriteError::Other(if reason.is_empty() {
+                    format!("Could not verify file state on {}.", self.machine)
+                } else {
+                    reason
+                }));
+            }
+        }
+        self.client()
             .file_write(Some(&self.machine), remote_path, None, bytes)
-            .map(drop)
-            .map_err(|error| hc_error(&self.machine, error))
+            .map_err(|error| RemoteWriteError::Other(hc_error(&self.machine, error)))?;
+        Ok(RemoteStamp { cksum: hosts::posix_cksum(bytes), stat: self.file_stat(remote_path) })
     }
 
     /// The file's last committed version on the host, for editor gutter marks.
@@ -281,7 +429,7 @@ impl HostFs {
         }
         let spec = format!("HEAD:./{name}");
         let out = self
-            .client
+            .client()
             .exec_argv(
                 Some(&self.machine),
                 &["git", "--literal-pathspecs", "show", &spec],
@@ -315,36 +463,102 @@ impl HostFs {
 }
 
 /// Runs Git commands and working-tree file access for a folder on an SSH host.
+/// Verifies that the host folder is itself the Git repository root so
+/// repository-relative paths reported by Git always match the folder.
 #[derive(Clone)]
 pub struct RemoteGit {
-    client: HcClient,
+    client: Arc<RwLock<HcClient>>,
     machine: String,
     worktree: String,
+    verified_root: Arc<Mutex<bool>>,
 }
 
 impl RemoteGit {
     pub fn new(client: HcClient, machine: impl Into<String>, worktree: impl Into<String>) -> Self {
-        Self { client, machine: machine.into(), worktree: worktree.into() }
+        Self {
+            client: Arc::new(RwLock::new(client)),
+            machine: machine.into(),
+            worktree: worktree.into(),
+            verified_root: Arc::new(Mutex::new(false)),
+        }
     }
 
-    fn safe_path(&self, relative: &str) -> Option<String> {
+    /// Swap in a freshly connected client after local herdr-core restarts.
+    pub fn rebind_client(&self, client: HcClient) {
+        *self.client.write() = client;
+        *self.verified_root.lock() = false;
+    }
+
+    fn client(&self) -> HcClient {
+        self.client.read().clone()
+    }
+
+    fn safe_relative<'a>(&self, relative: &'a str) -> Option<&'a str> {
         if relative.is_empty()
             || relative.starts_with('/')
-            || relative.split('/').any(|part| part == "..")
+            || relative.ends_with('/')
+            || relative.split('/').any(|part| part.is_empty() || part == "..")
         {
             return None;
         }
-        Some(hosts::join_remote_path(&self.worktree, relative))
+        Some(relative)
+    }
+
+    /// Confirm that `self.worktree` is the repository's top-level directory
+    /// (comparing physical paths), so repo-root paths from `git status` can
+    /// never point at the wrong file inside a subdirectory.
+    fn ensure_repo_root(&self) -> Result<(), VcsError> {
+        if *self.verified_root.lock() {
+            return Ok(());
+        }
+        let out = self
+            .client()
+            .exec_argv(
+                Some(&self.machine),
+                &["/bin/sh", "-c", GIT_TOPLEVEL_SCRIPT, "_", &self.worktree],
+                None,
+                &BTreeMap::new(),
+                None,
+                FS_TIMEOUT,
+            )
+            .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
+        if out.timed_out {
+            return Err(VcsError::new(format!(
+                "Checking Git repository root timed out on {}",
+                self.machine
+            )));
+        }
+        if !out.succeeded() {
+            let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(VcsError::new(if reason.is_empty() {
+                "Not a Git repository".to_owned()
+            } else {
+                reason
+            }));
+        }
+        let mut parts = out.stdout.split(|&byte| byte == 0);
+        let phys = parts.next().and_then(|s| std::str::from_utf8(s).ok()).unwrap_or_default();
+        let top = parts.next().and_then(|s| std::str::from_utf8(s).ok()).unwrap_or_default();
+        let phys = phys.trim_end_matches('/');
+        let top = top.trim_end_matches('/');
+        if phys.is_empty() || top.is_empty() || phys != top {
+            return Err(VcsError::new(format!(
+                "This folder is inside a Git repository rooted at {top}. Add the repository root folder to use Git here."
+            )));
+        }
+        *self.verified_root.lock() = true;
+        Ok(())
     }
 }
 
 impl GitHost for RemoteGit {
     fn run_git(&self, args: &[&str]) -> Result<vcs::Output, VcsError> {
+        self.ensure_repo_root()?;
         let mut argv = Vec::with_capacity(args.len() + 1);
         argv.push("git");
         argv.extend_from_slice(args);
         let out = self
-            .client
+            .client()
             .exec_argv(
                 Some(&self.machine),
                 &argv,
@@ -361,6 +575,13 @@ impl GitHost for RemoteGit {
                 self.machine
             )));
         }
+        if out.truncated {
+            return Err(VcsError::new(format!(
+                "git {} output was truncated (over 8 MB) on {}",
+                args.join(" "),
+                self.machine
+            )));
+        }
         Ok(vcs::Output {
             code: out.code.unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -369,30 +590,47 @@ impl GitHost for RemoteGit {
     }
 
     fn read_file(&self, relative: &str) -> Option<String> {
-        let full = self.safe_path(relative)?;
-        let out = self.client.file_read(Some(&self.machine), &full, None).ok()?;
-        (!out.is_truncated()).then_some(out.text)
+        self.ensure_repo_root().ok()?;
+        let relative = self.safe_relative(relative)?;
+        let full = hosts::join_remote_path(&self.worktree, relative);
+        read_text_paged(&self.client(), &self.machine, &full).ok()
     }
 
     fn remove_file(&self, relative: &str) -> Result<(), VcsError> {
-        let Some(full) = self.safe_path(relative) else {
+        self.ensure_repo_root()?;
+        let Some(relative) = self.safe_relative(relative) else {
             return Err(VcsError::new("Refusing to remove a path outside the worktree."));
         };
+        // Remove only a single non-directory entry strictly inside the worktree
+        // without traversing any ancestor symlinks.
         let out = self
-            .client
+            .client()
             .exec_argv(
                 Some(&self.machine),
-                &["rm", "-f", "--", &full],
+                &["/bin/sh", "-c", CONTAINED_DELETE_SCRIPT, "_", &self.worktree, relative],
                 None,
                 &BTreeMap::new(),
                 None,
                 FS_TIMEOUT,
             )
             .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
-        if out.succeeded() {
-            Ok(())
-        } else {
-            Err(VcsError::new(String::from_utf8_lossy(&out.stderr).trim().to_owned()))
+        if out.timed_out {
+            return Err(VcsError::new(format!(
+                "Timed out removing {relative} on {}",
+                self.machine
+            )));
+        }
+        match out.code {
+            Some(0) | Some(2) => Ok(()),
+            Some(18) => Err(VcsError::new("Refusing to remove through a symbolic link.")),
+            _ => {
+                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(VcsError::new(if reason.is_empty() {
+                    format!("Could not remove {relative}")
+                } else {
+                    reason
+                }))
+            }
         }
     }
 }
@@ -544,28 +782,47 @@ mod tests {
         assert_eq!(log.full_path, format!("ssh://box{repo_str}/debug.log"));
         assert!(!entries.iter().find(|e| e.name == "notes.txt").unwrap().is_ignored);
 
-        // Create file and directory, refuse duplicates, delete safely.
-        let made = fs.create_file(&repo_str, "fresh.txt").unwrap();
+        // Create file and directory, refuse duplicates and symlink escapes, delete safely.
+        let made = fs.create_file(&repo_str, &repo_str, "fresh.txt").unwrap();
         assert_eq!(made, format!("ssh://box{repo_str}/fresh.txt"));
         assert_eq!(
-            fs.create_file(&repo_str, "fresh.txt"),
+            fs.create_file(&repo_str, &repo_str, "fresh.txt"),
             Err(FsError::Exists("File already exists"))
         );
-        let subdir = fs.create_directory(&repo_str, "extra").unwrap();
+        let subdir = fs.create_directory(&repo_str, &repo_str, "extra").unwrap();
         assert_eq!(subdir, format!("ssh://box{repo_str}/extra"));
         // Refusing to delete the worktree root itself.
         assert!(fs.delete_entry(&repo_str, &repo_str).is_err());
         fs.delete_entry(&format!("{repo_str}/extra"), &repo_str).unwrap();
         assert!(!repo.join("extra").exists());
 
-        // Read, stamp, write (keeping mode, refusing read-only), committed baseline.
+        // Ancestor symlink escape is blocked for both create and delete.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "safe\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.join("escape")).unwrap();
+        assert!(fs.create_file(&repo_str, &format!("{repo_str}/escape"), "x.txt").is_err());
+        assert!(fs.delete_entry(&format!("{repo_str}/escape/keep.txt"), &repo_str).is_err());
+        assert!(outside.path().join("keep.txt").exists());
+        // Deleting the symlink itself removes the link and spares the outside dir.
+        fs.delete_entry(&format!("{repo_str}/escape"), &repo_str).unwrap();
+        assert!(repo.join("escape").symlink_metadata().is_err());
+        assert!(outside.path().join("keep.txt").exists());
+
+        // Read, cksum-guarded write (catches same-size same-second edits and missing files).
         let notes = format!("{repo_str}/notes.txt");
-        assert_eq!(fs.read_file(&notes).unwrap(), "one\ntwo\n");
-        let stamp1 = fs.file_stamp(&notes).unwrap();
-        fs.write_file(&notes, b"one\nTWO\n").unwrap();
-        let stamp2 = fs.file_stamp(&notes).unwrap();
-        assert_ne!(stamp1, stamp2);
-        assert_eq!(fs.read_file(&notes).unwrap(), "one\nTWO\n");
+        let (text, stamp1) = fs.read_file(&notes).unwrap();
+        assert_eq!(text, "one\ntwo\n");
+        let stamp2 = fs.write_file_checked(&notes, b"one\nTWO\n", Some(&stamp1.cksum)).unwrap();
+        assert_ne!(stamp1.cksum, stamp2.cksum);
+        // Same-size edit on the host in the same second is caught by cksum.
+        std::fs::write(repo.join("notes.txt"), "ONE\ntwo\n").unwrap();
+        assert_eq!(
+            fs.write_file_checked(&notes, b"clobber\n", Some(&stamp2.cksum)),
+            Err(RemoteWriteError::ChangedOnDisk)
+        );
+        assert_eq!(std::fs::read_to_string(repo.join("notes.txt")).unwrap(), "ONE\ntwo\n");
+        // Forced save after acknowledging conflict succeeds.
+        let _stamp3 = fs.write_file_checked(&notes, b"one\nTWO\n", None).unwrap();
         assert_eq!(fs.committed_content(&notes).as_deref(), Some("one\ntwo\n"));
         assert_eq!(fs.committed_content(&format!("{repo_str}/fresh.txt")).as_deref(), Some(""));
 
@@ -573,8 +830,8 @@ mod tests {
         std::fs::set_permissions(repo.join("fresh.txt"), std::fs::Permissions::from_mode(0o444))
             .unwrap();
         assert_eq!(
-            fs.write_file(&format!("{repo_str}/fresh.txt"), b"x"),
-            Err("Permission denied".into())
+            fs.write_file_checked(&format!("{repo_str}/fresh.txt"), b"x", None),
+            Err(RemoteWriteError::PermissionDenied)
         );
         std::fs::set_permissions(repo.join("fresh.txt"), std::fs::Permissions::from_mode(0o644))
             .unwrap();
@@ -586,16 +843,24 @@ mod tests {
         );
         assert!(!listed.contains(&"debug.log".to_owned()));
 
-        // RemoteGit: status, diff, stage, commit, revert.
+        // RemoteGit refuses a folder below the repository root (prevents acting on wrong paths).
+        let sub_git = RemoteGit::new(host.client.clone(), &host.machine, format!("{repo_str}/src"));
+        assert!(
+            GitChanges::on_host(&sub_git)
+                .status()
+                .unwrap_err()
+                .0
+                .contains("Add the repository root folder")
+        );
+
+        // RemoteGit at repo root: status, diff, stage, commit, revert.
         let remote_git = RemoteGit::new(host.client.clone(), &host.machine, &repo_str);
         let changes = GitChanges::on_host(&remote_git);
         let status = changes.status().unwrap();
         assert_eq!(status.branch, "main");
-        assert!(
-            status.files.iter().any(|f| f.path == "notes.txt"
-                && f.change_type == ChangeType::Modified
-                && !f.staged)
-        );
+        assert!(status.files.iter().any(|f| {
+            f.path == "notes.txt" && f.change_type == ChangeType::Modified && !f.staged
+        }));
         assert!(
             status
                 .files

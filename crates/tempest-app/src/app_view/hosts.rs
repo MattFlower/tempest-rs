@@ -135,8 +135,8 @@ impl AppView {
 
     /// Keep asking herdr-core which machines it has, and whether it has
     /// a line to each.
-    pub(super) fn watch_machines(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    pub(super) fn watch_machines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 // The connection of the moment: after herdr-core has been
                 // reconnected to, the one from before answers nothing.
@@ -148,11 +148,24 @@ impl AppView {
                         .background_executor()
                         .spawn(async move { host.client().machines() })
                         .await;
-                    let alive = this.update(cx, |this, cx| {
+                    let alive = this.update_in(cx, |this, window, cx| {
                         if let Ok(machines) = machines
                             && machines != this.machines
                         {
+                            let newly_connected: Vec<String> = machines
+                                .iter()
+                                .filter(|now| {
+                                    now.is_connected()
+                                        && !this.machines.iter().any(|prev| {
+                                            prev.name == now.name && prev.is_connected()
+                                        })
+                                })
+                                .map(|m| m.name.clone())
+                                .collect();
                             this.machines = machines;
+                            for machine in newly_connected {
+                                this.on_machine_connected(&machine, window, cx);
+                            }
                             cx.notify();
                         }
                     });
@@ -164,6 +177,33 @@ impl AppView {
             }
         })
         .detach();
+    }
+
+    /// Refresh open remote file trees, Git views, and failed remote editors
+    /// when a machine reconnects.
+    fn on_machine_connected(&mut self, machine: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let host_trees: Vec<String> = self
+            .file_trees
+            .keys()
+            .filter(|path| hosts::parse_host_path(path).is_some_and(|(m, _)| m == machine))
+            .cloned()
+            .collect();
+        for worktree in host_trees {
+            self.refresh_host_tree(&worktree, cx);
+        }
+        let git_views: Vec<_> = self
+            .git_views
+            .iter()
+            .filter(|(path, _)| hosts::parse_host_path(path).is_some_and(|(m, _)| m == machine))
+            .map(|(_, view)| view.clone())
+            .collect();
+        for view in git_views {
+            view.update(cx, |view, cx| view.refresh(cx));
+        }
+        let editors: Vec<_> = self.editors.values().cloned().collect();
+        for editor in editors {
+            editor.update(cx, |editor, cx| editor.retry_if_failed_on(machine, window, cx));
+        }
     }
 
     /// Ask again now: after a host was added, dialled or forgotten.
@@ -286,7 +326,9 @@ impl AppView {
         };
         let (terminal, events): (_, futures::channel::mpsc::UnboundedReceiver<TerminalEvent>) =
             host.open(spec, size);
-        let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
+        let view = cx.new(|cx| {
+            TerminalView::new(terminal, events, cx).with_machine(Some(machine.to_owned()))
+        });
         let terminal_id = id.to_owned();
         cx.subscribe(&view, move |this, _, event: &TerminalViewEvent, cx| {
             this.on_terminal_event(&terminal_id, event, cx)
@@ -1514,7 +1556,7 @@ mod tests {
                 .cloned()
                 .unwrap()
         });
-        view.update_in(cx, |app, window, cx| app.delete_entry(made_entry, window, cx));
+        view.update_in(cx, |app, window, cx| app.delete_entry(&worktree, made_entry, window, cx));
         cx.run_until_parked();
         assert!(cx.has_pending_prompt());
         cx.simulate_prompt_answer("Delete");

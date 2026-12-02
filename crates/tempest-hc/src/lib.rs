@@ -915,13 +915,25 @@ impl HcClient {
         })
     }
 
-    /// Read a text file here or on a machine (up to 8 MB). Refused with
-    /// `not_found`, `not_text`, `io`, or `unavailable`.
+    /// Read a text file here or on a machine (up to 8 MB JSON-encoded per call).
+    /// Refused with `not_found`, `not_text`, `io`, or `unavailable`.
     pub fn file_read(
         &self,
         on: Option<&str>,
         path: &str,
         cwd: Option<&str>,
+    ) -> Result<FileReadOutput, HcError> {
+        self.file_read_range(on, path, cwd, None, None)
+    }
+
+    /// Read a range of 1-based lines from a text file here or on a machine.
+    pub fn file_read_range(
+        &self,
+        on: Option<&str>,
+        path: &str,
+        cwd: Option<&str>,
+        offset: Option<usize>,
+        limit: Option<usize>,
     ) -> Result<FileReadOutput, HcError> {
         let mut request = json!({ "path": path });
         if let Some(machine) = on {
@@ -929,6 +941,12 @@ impl HcClient {
         }
         if let Some(cwd) = cwd {
             request["cwd"] = Value::from(cwd);
+        }
+        if let Some(offset) = offset {
+            request["offset"] = Value::from(offset);
+        }
+        if let Some(limit) = limit {
+            request["limit"] = Value::from(limit);
         }
         let result = self.call("file.read", request)?;
         Ok(FileReadOutput {

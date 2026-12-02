@@ -832,7 +832,7 @@ impl AppView {
             self.watch_usage(cx);
             self.watch_subscriptions(cx);
             self.offer_onboarding(window, cx);
-            self.watch_machines(cx);
+            self.watch_machines(window, cx);
             self.watch_for_updates(cx);
             // Said where it is seen, not only in a log: without it a quit
             // ends what the user may expect to find running.
@@ -1318,6 +1318,7 @@ impl AppView {
     fn select_worktree(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         // Going to a worktree is going to see it, not the Worktree Manager.
         self.worktree_manager = None;
+        self.file_menu = None;
         self.ensure_worktree_tree(path, cx);
         self.selected = Some(path.to_owned());
         if let Some(session) = &mut self.session {
@@ -1528,9 +1529,25 @@ impl AppView {
                     continue;
                 };
                 let _ = this.update(cx, |this, cx| {
+                    let client = host.client().clone();
                     this.host = Some(host);
                     this.reconnecting = false;
                     this.refocus = true;
+                    // Rebind open remote editors and Git views to the new client
+                    // while preserving unsaved text.
+                    for editor in this.editors.values() {
+                        editor.read(cx).rebind_host(client.clone());
+                    }
+                    let git_views: Vec<_> = this.git_views.values().cloned().collect();
+                    for view in git_views {
+                        view.update(cx, |view, cx| view.rebind_host(client.clone(), cx));
+                    }
+                    if let Some(root) = this.selected.clone()
+                        && tempest_core::hosts::is_host_path(&root)
+                        && this.file_trees.contains_key(&root)
+                    {
+                        this.refresh_host_tree(&root, cx);
+                    }
                     this.watch_session_host(cx);
                     cx.notify();
                 });

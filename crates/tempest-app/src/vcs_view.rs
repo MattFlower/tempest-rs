@@ -29,6 +29,7 @@ use tempest_core::vcs::git_changes::{
 };
 
 use crate::ai_context_view::{self, AiContext, History};
+use crate::host_fs::RemoteGit;
 use crate::theme;
 
 const LEFT_WIDTH: f32 = 300.;
@@ -509,6 +510,7 @@ impl From<DiffParts> for ShownDiff {
 pub struct GitView {
     worktree: String,
     git: Arc<dyn GitHost>,
+    remote_git: Option<Arc<RemoteGit>>,
     scope: DiffScope,
     status: Option<Status>,
     error: Option<String>,
@@ -578,22 +580,32 @@ impl GitView {
         cx: &mut Context<Self>,
     ) -> Self {
         let git: Arc<dyn GitHost> = Arc::new(LocalGit::new(tool, worktree.clone()));
-        Self::with_host(worktree.to_string_lossy().into_owned(), git, history, window, cx)
+        Self::with_host(worktree.to_string_lossy().into_owned(), git, None, history, window, cx)
     }
 
-    /// A Git view for a folder on an SSH host, backed by a remote [`GitHost`].
+    /// A Git view for a folder on an SSH host, backed by a [`RemoteGit`].
     pub fn new_on_host(
         worktree: String,
-        git: Arc<dyn GitHost>,
+        remote: Arc<RemoteGit>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_host(worktree, git, None, window, cx)
+        let git: Arc<dyn GitHost> = remote.clone();
+        Self::with_host(worktree, git, Some(remote), None, window, cx)
+    }
+
+    /// Rebind this view's remote Git backend after local herdr-core reconnects.
+    pub fn rebind_host(&mut self, client: tempest_hc::HcClient, cx: &mut Context<Self>) {
+        if let Some(remote) = &self.remote_git {
+            remote.rebind_client(client);
+            self.refresh(cx);
+        }
     }
 
     fn with_host(
         worktree: String,
         git: Arc<dyn GitHost>,
+        remote_git: Option<Arc<RemoteGit>>,
         history: Option<History>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -602,6 +614,7 @@ impl GitView {
         let mut view = Self {
             worktree,
             git,
+            remote_git,
             scope: DiffScope::CurrentChange,
             status: None,
             error: None,

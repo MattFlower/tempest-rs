@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    BranchHealth, DiffStats, Tool, VcsError, VcsProvider, WorkspaceEntry, parse_diff_stat_summary,
+    BranchHealth, DiffStats, Tool, VcsError, VcsProvider, WorktreeEntry, parse_diff_stat_summary,
 };
 use crate::types::VcsType;
 
@@ -96,7 +96,7 @@ impl VcsProvider for JjProvider {
         &self.repo_path
     }
 
-    fn create_workspace(
+    fn create_worktree(
         &self,
         name: &str,
         at_path: &Path,
@@ -111,7 +111,7 @@ impl VcsProvider for JjProvider {
         Ok(())
     }
 
-    fn list_workspaces(&self, workspace_root: &Path) -> Result<Vec<WorkspaceEntry>, VcsError> {
+    fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {
         let output = self.jj.run(&["workspace", "list"], &self.repo_path)?;
         Ok(output
             .lines()
@@ -123,9 +123,9 @@ impl VcsProvider for JjProvider {
                 let path = if name == "default" {
                     self.repo_path.clone()
                 } else {
-                    workspace_root.join(&name)
+                    worktree_root.join(&name)
                 };
-                WorkspaceEntry { name, path }
+                WorktreeEntry { name, path }
             })
             // A workspace made elsewhere is not at that place, and whatever
             // is there instead is not ours to show, or to archive.
@@ -133,7 +133,7 @@ impl VcsProvider for JjProvider {
             .collect())
     }
 
-    fn archive_workspace(&self, name: &str, path: &Path) -> Result<(), VcsError> {
+    fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError> {
         // Nothing is deleted that is not this repository's workspace.
         if path.exists() && !self.is_own_workspace(path) {
             return Err(VcsError::new(format!(
@@ -148,7 +148,7 @@ impl VcsProvider for JjProvider {
         Ok(())
     }
 
-    fn rename_workspace(
+    fn rename_worktree(
         &self,
         path: &Path,
         new_name: &str,
@@ -297,10 +297,10 @@ mod tests {
 
         assert_eq!(jj.list_branches().unwrap(), ["main"]);
         let feature = workspaces.join("feature");
-        jj.create_workspace("feature", &feature, Some("main"), true).unwrap();
+        jj.create_worktree("feature", &feature, Some("main"), true).unwrap();
         assert!(feature.join("file.txt").exists(), "started from main");
 
-        let entries = jj.list_workspaces(&workspaces).unwrap();
+        let entries = jj.list_worktrees(&workspaces).unwrap();
         let summary: Vec<(&str, &Path)> =
             entries.iter().map(|e| (e.name.as_str(), e.path.as_path())).collect();
         assert_eq!(summary, [("default", repo.as_path()), ("feature", feature.as_path())]);
@@ -314,15 +314,15 @@ mod tests {
         assert!(!jj.is_branch_pushed("topic"));
 
         let renamed = workspaces.join("renamed");
-        jj.rename_workspace(&feature, "renamed", &renamed).unwrap();
+        jj.rename_worktree(&feature, "renamed", &renamed).unwrap();
         let names: Vec<String> =
-            jj.list_workspaces(&workspaces).unwrap().into_iter().map(|e| e.name).collect();
+            jj.list_worktrees(&workspaces).unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["default", "renamed"]);
         assert!(renamed.join("file.txt").exists() && !feature.exists());
 
-        jj.archive_workspace("renamed", &renamed).unwrap();
+        jj.archive_worktree("renamed", &renamed).unwrap();
         assert!(!renamed.exists());
-        assert_eq!(jj.list_workspaces(&workspaces).unwrap().len(), 1);
+        assert_eq!(jj.list_worktrees(&workspaces).unwrap().len(), 1);
         jj.delete_branch("topic").unwrap();
         assert_eq!(jj.list_branches().unwrap(), ["main"]);
     }
@@ -369,7 +369,7 @@ mod tests {
 
         // Advance local `release` onto a workspace's `@` while `release@origin` stays behind.
         let ws = workspaces.join("ws");
-        jj.create_workspace("ws", &ws, None, false).unwrap();
+        jj.create_worktree("ws", &ws, None, false).unwrap();
         sh(
             &ws,
             "echo two >> f && jj --quiet describe -m ahead && jj --quiet bookmark move release --to @",

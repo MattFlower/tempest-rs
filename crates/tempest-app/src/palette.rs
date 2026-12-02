@@ -40,13 +40,13 @@ fn marked_ranges(text: &str, matched: &[usize]) -> Vec<std::ops::Range<usize>> {
 
 /// The files "Go to File" chooses from.
 pub struct FileList {
-    /// The workspace they are in.
+    /// The worktree they are in.
     pub root: String,
     /// Which editor the chosen file opens in; `None` follows the settings.
     pub editor: Option<tempest_core::pane::EditorType>,
-    /// Paths relative to the workspace.
+    /// Paths relative to the worktree.
     pub files: Arc<Vec<String>>,
-    /// The workspace is still being read.
+    /// The worktree is still being read.
     pub loading: bool,
     /// The list is of files opened lately, newest first, as full paths.
     pub recent: bool,
@@ -139,7 +139,7 @@ impl Palette {
         if matches.is_empty() {
             let loading = self.files.as_ref().is_some_and(|list| list.loading);
             list = list.child(div().px_3().py_2().text_color(theme::overlay()).child(if loading {
-                "Reading the workspace…"
+                "Reading the worktree…"
             } else if scripts {
                 "No matching scripts"
             } else if self.files.as_ref().is_some_and(|list| list.recent) {
@@ -162,13 +162,13 @@ impl Palette {
             let in_name: Vec<usize> =
                 matched.iter().filter_map(|index| index.checked_sub(name_starts)).collect();
             let whole_folder = folder.chars().count();
-            // A recent file's folder is shown from the workspace down.
+            // A recent file's folder is shown from the worktree down.
             let root = self.files.as_ref().map(|list| list.root.as_str()).unwrap_or_default();
             let folder = match folder.strip_prefix(root) {
                 Some(inside) if !root.is_empty() => inside.trim_start_matches('/').to_owned(),
                 _ => folder,
             };
-            // The folder may be shown without the workspace's part of it.
+            // The folder may be shown without the worktree's part of it.
             let hidden = whole_folder - folder.chars().count();
             let in_folder: Vec<usize> = matched
                 .iter()

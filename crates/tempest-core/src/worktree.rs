@@ -1,10 +1,10 @@
-//! Repositories the user has added and the workspaces in them.
+//! Repositories the user has added and the worktrees in them.
 //!
-//! [`WorkspaceManager`] is the authority on both. Its methods run VCS
+//! [`WorktreeManager`] is the authority on both. Its methods run VCS
 //! commands and block, so it belongs on a background thread behind a lock;
 //! the UI keeps its own copy of the lists and refreshes it from what these
 //! methods return. Sidebar details are gathered without the lock: take
-//! [`WorkspaceManager::sidebar_targets`], then call
+//! [`WorktreeManager::sidebar_targets`], then call
 //! [`SidebarTarget::info`] on each.
 
 use std::collections::HashMap;
@@ -36,17 +36,17 @@ pub struct SourceRepo {
 }
 
 /// A working copy of a repository: the repository itself ("default"), or a
-/// worktree / jj workspace under the workspace root.
+/// worktree / jj workspace under the worktree root.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Workspace {
+pub struct Worktree {
     pub id: String,
     pub name: String,
     pub path: String,
     pub repo_path: String,
 }
 
-/// What the sidebar shows beside a workspace.
+/// What the sidebar shows beside a worktree.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarInfo {
@@ -58,10 +58,10 @@ pub struct SidebarInfo {
     pub branch_health: Option<BranchHealth>,
 }
 
-/// A workspace paired with its provider, for work done outside the manager's lock.
+/// A worktree paired with its provider, for work done outside the manager's lock.
 #[derive(Clone)]
 pub struct SidebarTarget {
-    pub workspace_path: String,
+    pub worktree_path: String,
     provider: Arc<dyn VcsProvider>,
 }
 
@@ -69,7 +69,7 @@ impl SidebarTarget {
     /// Ask the VCS. `None` if the branch or the diff could not be read, in
     /// which case whatever was shown before should stay.
     pub fn info(&self) -> Option<SidebarInfo> {
-        let path = Path::new(&self.workspace_path);
+        let path = Path::new(&self.worktree_path);
         Some(SidebarInfo {
             bookmark_name: self.provider.bookmark_name(path).ok()?,
             diff_stats: Some(self.provider.diff_stats(path).ok()?),
@@ -78,19 +78,19 @@ impl SidebarTarget {
     }
 }
 
-/// A created workspace, and what went wrong afterwards if anything did.
+/// A created worktree, and what went wrong afterwards if anything did.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CreatedWorkspace {
-    pub workspace: Workspace,
-    /// The prepare script failed. The workspace exists all the same.
+pub struct CreatedWorktree {
+    pub worktree: Worktree,
+    /// The prepare script failed. The worktree exists all the same.
     pub prepare_error: Option<String>,
 }
 
-/// The result of archiving a workspace, and what went wrong afterwards if
+/// The result of archiving a worktree, and what went wrong afterwards if
 /// anything did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ArchivedWorkspace {
-    /// Deleting the branch or bookmark failed. The workspace is archived all
+pub struct ArchivedWorktree {
+    /// Deleting the branch or bookmark failed. The worktree is archived all
     /// the same.
     pub branch_delete_error: Option<String>,
 }
@@ -102,9 +102,9 @@ enum ArchiveBranch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RenamedWorkspace {
+pub struct RenamedWorktree {
     pub repo_id: String,
-    pub workspace: Workspace,
+    pub worktree: Worktree,
     pub old_path: String,
     pub new_path: String,
 }
@@ -123,7 +123,7 @@ pub fn stable_id(path: &str) -> String {
     digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The directory name for a repository's workspaces: its last two path
+/// The directory name for a repository's worktrees: its last two path
 /// components, e.g. `/Users/me/code/app` → `code-app`.
 pub fn repo_slug(repo_path: &str) -> String {
     let components: Vec<&str> = repo_path.split('/').filter(|part| !part.is_empty()).collect();
@@ -183,10 +183,10 @@ fn script_failure(kind: &str, result: &ScriptResult) -> String {
 struct RepoEntry {
     repo: SourceRepo,
     provider: Arc<dyn VcsProvider>,
-    workspaces: Vec<Workspace>,
+    worktrees: Vec<Worktree>,
 }
 
-pub struct WorkspaceManager {
+pub struct WorktreeManager {
     paths: Paths,
     resolver: PathResolver,
     config: AppConfig,
@@ -197,15 +197,15 @@ pub struct WorkspaceManager {
     remote_repos_cache: HashMap<String, Vec<String>>,
 }
 
-/// Whether a workspace may be called this: one plain directory name.
+/// Whether a worktree may be called this: one plain directory name.
 /// The same rule as tempest2's dialog.
-pub fn is_valid_workspace_name(name: &str) -> bool {
+pub fn is_valid_worktree_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
         && !name.chars().any(|c| "/\\:*?\"<>|. ".contains(c) || c.is_control())
 }
 
-impl WorkspaceManager {
+impl WorktreeManager {
     /// Load the config, repository settings and repository list. Repositories
     /// that no longer exist or cannot be read are left out, but stay in
     /// `repos.json`. `is_collapsed` says which repositories start folded.
@@ -287,8 +287,8 @@ impl WorkspaceManager {
             is_expanded,
             vcs_type: provider.vcs_type(),
         };
-        let workspaces = self.list_workspaces(&repo, provider.as_ref())?;
-        self.repos.push(RepoEntry { repo: repo.clone(), provider, workspaces });
+        let worktrees = self.list_worktrees(&repo, provider.as_ref())?;
+        self.repos.push(RepoEntry { repo: repo.clone(), provider, worktrees });
         Ok(repo)
     }
 
@@ -389,25 +389,25 @@ impl WorkspaceManager {
         save_repo_paths(&self.paths, &paths).map_err(|error| VcsError::new(error.to_string()))
     }
 
-    // --- Workspaces ---
+    // --- Worktrees ---
 
-    /// Where Tempest keeps the workspaces of a repository.
-    fn workspace_root(&self, repo_path: &str) -> PathBuf {
-        Path::new(&self.config.workspace_root).join(repo_slug(repo_path))
+    /// Where Tempest keeps the worktrees of a repository.
+    fn worktree_root(&self, repo_path: &str) -> PathBuf {
+        Path::new(&self.config.worktree_root).join(repo_slug(repo_path))
     }
 
-    fn list_workspaces(
+    fn list_worktrees(
         &self,
         repo: &SourceRepo,
         provider: &dyn VcsProvider,
-    ) -> Result<Vec<Workspace>, VcsError> {
-        let entries = provider.list_workspaces(&self.workspace_root(&repo.path))?;
+    ) -> Result<Vec<Worktree>, VcsError> {
+        let entries = provider.list_worktrees(&self.worktree_root(&repo.path))?;
         Ok(entries
             .into_iter()
             .filter(|entry| entry.path.exists())
             .map(|entry| {
                 let path = entry.path.to_string_lossy().into_owned();
-                Workspace {
+                Worktree {
                     id: stable_id(&path),
                     name: entry.name,
                     path,
@@ -417,45 +417,45 @@ impl WorkspaceManager {
             .collect())
     }
 
-    pub fn workspaces(&self, repo_id: &str) -> Vec<Workspace> {
-        self.entry(repo_id).map(|entry| entry.workspaces.clone()).unwrap_or_default()
+    pub fn worktrees(&self, repo_id: &str) -> Vec<Worktree> {
+        self.entry(repo_id).map(|entry| entry.worktrees.clone()).unwrap_or_default()
     }
 
-    pub fn all_workspaces(&self) -> Vec<Workspace> {
-        self.repos.iter().flat_map(|entry| entry.workspaces.iter().cloned()).collect()
+    pub fn all_worktrees(&self) -> Vec<Worktree> {
+        self.repos.iter().flat_map(|entry| entry.worktrees.iter().cloned()).collect()
     }
 
-    pub fn find_workspace_by_path(&self, path: &str) -> Option<&Workspace> {
-        self.repos.iter().flat_map(|entry| entry.workspaces.iter()).find(|ws| ws.path == path)
+    pub fn find_worktree_by_path(&self, path: &str) -> Option<&Worktree> {
+        self.repos.iter().flat_map(|entry| entry.worktrees.iter()).find(|ws| ws.path == path)
     }
 
-    fn locate(&self, workspace_id: &str) -> Option<(usize, usize)> {
+    fn locate(&self, worktree_id: &str) -> Option<(usize, usize)> {
         self.repos.iter().enumerate().find_map(|(repo_index, entry)| {
-            let index = entry.workspaces.iter().position(|ws| ws.id == workspace_id)?;
+            let index = entry.worktrees.iter().position(|ws| ws.id == worktree_id)?;
             Some((repo_index, index))
         })
     }
 
-    /// Branches a new workspace could start from. Empty if they cannot be listed.
+    /// Branches a new worktree could start from. Empty if they cannot be listed.
     pub fn branches(&self, repo_id: &str) -> Vec<String> {
         self.entry(repo_id)
             .and_then(|entry| entry.provider.list_branches().ok())
             .unwrap_or_default()
     }
 
-    /// Create a workspace, then run the repository's prepare script in it.
-    pub fn create_workspace(
+    /// Create a worktree, then run the repository's prepare script in it.
+    pub fn create_worktree(
         &mut self,
         repo_id: &str,
         name: &str,
         branch: Option<&str>,
         use_existing_branch: bool,
-    ) -> Result<CreatedWorkspace, VcsError> {
-        // The name becomes a directory under the workspace root and the
+    ) -> Result<CreatedWorktree, VcsError> {
+        // The name becomes a directory under the worktree root and the
         // branch an argument: neither may be a path or read as an option,
         // whoever asks (the app's dialog checks; the command line and the
         // agents' tools come straight here).
-        if !is_valid_workspace_name(name) {
+        if !is_valid_worktree_name(name) {
             return Err(VcsError::new("Name contains invalid characters"));
         }
         if branch.is_some_and(|branch| branch.starts_with('-') || branch.is_empty()) {
@@ -464,21 +464,21 @@ impl WorkspaceManager {
         let entry = self.entry(repo_id).ok_or_else(|| VcsError::new("Repository not found"))?;
         let repo_path = entry.repo.path.clone();
         let provider = entry.provider.clone();
-        let root = self.workspace_root(&repo_path).join(name);
+        let root = self.worktree_root(&repo_path).join(name);
         if let Some(parent) = root.parent() {
             std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
         }
-        provider.create_workspace(name, &root, branch, use_existing_branch)?;
+        provider.create_worktree(name, &root, branch, use_existing_branch)?;
 
         let path = root.to_string_lossy().into_owned();
-        let workspace = Workspace {
+        let worktree = Worktree {
             id: stable_id(&path),
             name: name.to_owned(),
             path,
             repo_path: repo_path.clone(),
         };
         if let Some(entry) = self.entry_mut(repo_id) {
-            entry.workspaces.push(workspace.clone());
+            entry.worktrees.push(worktree.clone());
         }
 
         let prepare = self.repo_settings.get(&repo_path).prepare_script;
@@ -486,107 +486,107 @@ impl WorkspaceManager {
             .then(|| run_script(&prepare, &root))
             .filter(|result| result.exit_code != 0)
             .map(|result| script_failure("Prepare", &result));
-        Ok(CreatedWorkspace { workspace, prepare_error })
+        Ok(CreatedWorktree { worktree, prepare_error })
     }
 
-    /// Rename a workspace and move its directory. The workspace gets a new
+    /// Rename a worktree and move its directory. The worktree gets a new
     /// id, because ids derive from paths.
-    pub fn rename_workspace(
+    pub fn rename_worktree(
         &mut self,
-        workspace_id: &str,
+        worktree_id: &str,
         new_name: &str,
-    ) -> Result<RenamedWorkspace, VcsError> {
+    ) -> Result<RenamedWorktree, VcsError> {
         if new_name.is_empty() || new_name.chars().any(|c| "/\\:*?\"<>|. ".contains(c)) {
             return Err(VcsError::new("Name contains invalid characters"));
         }
         let (repo_index, index) =
-            self.locate(workspace_id).ok_or_else(|| VcsError::new("Workspace not found"))?;
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
         let entry = &self.repos[repo_index];
-        let workspace = entry.workspaces[index].clone();
-        if workspace.name == "default" {
-            return Err(VcsError::new("Cannot rename the default workspace"));
+        let worktree = entry.worktrees[index].clone();
+        if worktree.name == "default" {
+            return Err(VcsError::new("Cannot rename the default worktree"));
         }
-        if workspace.name == new_name {
+        if worktree.name == new_name {
             return Err(VcsError::new("New name is the same as the current name"));
         }
-        if entry.workspaces.iter().any(|ws| ws.name == new_name) {
-            return Err(VcsError::new("A workspace with that name already exists"));
+        if entry.worktrees.iter().any(|ws| ws.name == new_name) {
+            return Err(VcsError::new("A worktree with that name already exists"));
         }
-        let new_path = self.workspace_root(&entry.repo.path).join(new_name);
+        let new_path = self.worktree_root(&entry.repo.path).join(new_name);
         if new_path.exists() {
             return Err(VcsError::new("A directory with that name already exists"));
         }
-        entry.provider.rename_workspace(Path::new(&workspace.path), new_name, &new_path)?;
+        entry.provider.rename_worktree(Path::new(&worktree.path), new_name, &new_path)?;
 
         let new_path = new_path.to_string_lossy().into_owned();
-        let renamed = Workspace {
+        let renamed = Worktree {
             id: stable_id(&new_path),
             name: new_name.to_owned(),
             path: new_path.clone(),
-            repo_path: workspace.repo_path.clone(),
+            repo_path: worktree.repo_path.clone(),
         };
-        // Page previews are filed under the workspace id.
+        // Page previews are filed under the worktree id.
         let previews = self.paths.webpage_previews_dir();
-        let _ = std::fs::rename(previews.join(&workspace.id), previews.join(&renamed.id));
+        let _ = std::fs::rename(previews.join(&worktree.id), previews.join(&renamed.id));
 
         let entry = &mut self.repos[repo_index];
-        entry.workspaces[index] = renamed.clone();
-        Ok(RenamedWorkspace {
+        entry.worktrees[index] = renamed.clone();
+        Ok(RenamedWorktree {
             repo_id: entry.repo.id.clone(),
-            workspace: renamed,
-            old_path: workspace.path,
+            worktree: renamed,
+            old_path: worktree.path,
             new_path,
         })
     }
 
-    /// Run the repository's archive script, then remove the workspace. A
+    /// Run the repository's archive script, then remove the worktree. A
     /// failing script stops the archive. When `delete_branch` is true and the
-    /// workspace is on a deletable branch or bookmark, delete it after the
-    /// workspace is gone; a failure there is reported on the result rather
+    /// worktree is on a deletable branch or bookmark, delete it after the
+    /// worktree is gone; a failure there is reported on the result rather
     /// than undoing the archive.
-    pub fn archive_workspace(
+    pub fn archive_worktree(
         &mut self,
-        workspace_id: &str,
+        worktree_id: &str,
         delete_branch: bool,
-    ) -> Result<ArchivedWorkspace, VcsError> {
+    ) -> Result<ArchivedWorktree, VcsError> {
         let policy = if delete_branch { ArchiveBranch::Current } else { ArchiveBranch::Keep };
-        self.archive_workspace_with_policy(workspace_id, policy)
+        self.archive_worktree_with_policy(worktree_id, policy)
     }
 
-    /// Like [`Self::archive_workspace`], but deletes `expected_branch` only if
-    /// the workspace is still exclusively on that exact deletable branch or
-    /// bookmark immediately before removal. If the workspace switched refs (or
+    /// Like [`Self::archive_worktree`], but deletes `expected_branch` only if
+    /// the worktree is still exclusively on that exact deletable branch or
+    /// bookmark immediately before removal. If the worktree switched refs (or
     /// the ref became protected), both refs are kept and a notice is returned
-    /// on [`ArchivedWorkspace::branch_delete_error`].
-    pub fn archive_workspace_deleting_branch(
+    /// on [`ArchivedWorktree::branch_delete_error`].
+    pub fn archive_worktree_deleting_branch(
         &mut self,
-        workspace_id: &str,
+        worktree_id: &str,
         expected_branch: Option<&str>,
-    ) -> Result<ArchivedWorkspace, VcsError> {
+    ) -> Result<ArchivedWorktree, VcsError> {
         let policy = match expected_branch {
             Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
             None => ArchiveBranch::Keep,
         };
-        self.archive_workspace_with_policy(workspace_id, policy)
+        self.archive_worktree_with_policy(worktree_id, policy)
     }
 
-    fn archive_workspace_with_policy(
+    fn archive_worktree_with_policy(
         &mut self,
-        workspace_id: &str,
+        worktree_id: &str,
         policy: ArchiveBranch,
-    ) -> Result<ArchivedWorkspace, VcsError> {
+    ) -> Result<ArchivedWorktree, VcsError> {
         let (repo_index, index) =
-            self.locate(workspace_id).ok_or_else(|| VcsError::new("Workspace not found"))?;
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
         let entry = &self.repos[repo_index];
-        let workspace = entry.workspaces[index].clone();
+        let worktree = entry.worktrees[index].clone();
         let provider = entry.provider.clone();
-        let path = Path::new(&workspace.path);
+        let path = Path::new(&worktree.path);
         let kind = match provider.vcs_type() {
             VcsType::Git => "branch",
             VcsType::Jj => "bookmark",
         };
 
-        let archive = self.repo_settings.get(&workspace.repo_path).archive_script;
+        let archive = self.repo_settings.get(&worktree.repo_path).archive_script;
         if !archive.trim().is_empty() {
             let result = run_script(&archive, path);
             if result.exit_code != 0 {
@@ -599,62 +599,60 @@ impl WorkspaceManager {
         let (branch_to_delete, stale_notice) = match policy {
             ArchiveBranch::Keep => (None, None),
             ArchiveBranch::Current => {
-                let current = (workspace.name != "default")
-                    .then(|| provider.deletable_branch(path))
-                    .flatten();
+                let current =
+                    (worktree.name != "default").then(|| provider.deletable_branch(path)).flatten();
                 (current, None)
             }
             ArchiveBranch::Expected(expected) => {
-                let current = (workspace.name != "default")
-                    .then(|| provider.deletable_branch(path))
-                    .flatten();
+                let current =
+                    (worktree.name != "default").then(|| provider.deletable_branch(path)).flatten();
                 if current.as_deref() == Some(expected.as_str()) {
                     (Some(expected), None)
                 } else {
                     (
                         None,
                         Some(format!(
-                            "Archived {}, but kept {kind} “{expected}” because the workspace is no longer exclusively on it (or it is now protected).",
-                            workspace.name
+                            "Archived {}, but kept {kind} “{expected}” because the worktree is no longer exclusively on it (or it is now protected).",
+                            worktree.name
                         )),
                     )
                 }
             }
         };
-        provider.archive_workspace(&workspace.name, path)?;
-        let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&workspace.id));
-        self.repos[repo_index].workspaces.remove(index);
+        provider.archive_worktree(&worktree.name, path)?;
+        let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
+        self.repos[repo_index].worktrees.remove(index);
 
         let branch_delete_error = match branch_to_delete {
             Some(branch) => provider.delete_branch(&branch).err().map(|error| {
                 format!(
                     "Archived {}, but could not delete {kind} “{branch}”: {}",
-                    workspace.name,
+                    worktree.name,
                     error.0.trim()
                 )
             }),
             None => stale_notice,
         };
-        Ok(ArchivedWorkspace { branch_delete_error })
+        Ok(ArchivedWorktree { branch_delete_error })
     }
 
-    /// Ask the VCS again which workspaces a repository has.
-    pub fn refresh_workspaces(&mut self, repo_id: &str) -> Vec<Workspace> {
+    /// Ask the VCS again which worktrees a repository has.
+    pub fn refresh_worktrees(&mut self, repo_id: &str) -> Vec<Worktree> {
         let Some(index) = self.repos.iter().position(|entry| entry.repo.id == repo_id) else {
             return Vec::new();
         };
         let entry = &self.repos[index];
-        if let Ok(workspaces) = self.list_workspaces(&entry.repo, entry.provider.as_ref()) {
-            self.repos[index].workspaces = workspaces;
+        if let Ok(worktrees) = self.list_worktrees(&entry.repo, entry.provider.as_ref()) {
+            self.repos[index].worktrees = worktrees;
         }
-        self.repos[index].workspaces.clone()
+        self.repos[index].worktrees.clone()
     }
 
-    /// Refresh every repository and return the ones whose set of workspaces
+    /// Refresh every repository and return the ones whose set of worktrees
     /// changed, to pick up worktrees added or removed outside Tempest.
-    pub fn check_for_workspace_changes(&mut self) -> Vec<(String, Vec<Workspace>)> {
-        let ids = |workspaces: &[Workspace]| {
-            let mut ids: Vec<String> = workspaces.iter().map(|ws| ws.id.clone()).collect();
+    pub fn check_for_worktree_changes(&mut self) -> Vec<(String, Vec<Worktree>)> {
+        let ids = |worktrees: &[Worktree]| {
+            let mut ids: Vec<String> = worktrees.iter().map(|ws| ws.id.clone()).collect();
             ids.sort();
             ids
         };
@@ -662,8 +660,8 @@ impl WorkspaceManager {
         repo_ids
             .into_iter()
             .filter_map(|repo_id| {
-                let before = ids(&self.workspaces(&repo_id));
-                let after = self.refresh_workspaces(&repo_id);
+                let before = ids(&self.worktrees(&repo_id));
+                let after = self.refresh_worktrees(&repo_id);
                 (ids(&after) != before).then_some((repo_id, after))
             })
             .collect()
@@ -700,47 +698,47 @@ impl WorkspaceManager {
         slugs
     }
 
-    fn provider_for_workspace(&self, workspace_path: &str) -> Option<(&Workspace, &RepoEntry)> {
-        let workspace = self.find_workspace_by_path(workspace_path)?;
-        let entry = self.repos.iter().find(|entry| entry.repo.path == workspace.repo_path)?;
-        Some((workspace, entry))
+    fn provider_for_worktree(&self, worktree_path: &str) -> Option<(&Worktree, &RepoEntry)> {
+        let worktree = self.find_worktree_by_path(worktree_path)?;
+        let entry = self.repos.iter().find(|entry| entry.repo.path == worktree.repo_path)?;
+        Some((worktree, entry))
     }
 
-    /// The workspace's current branch or bookmark, asked of the VCS now.
-    pub fn branch_name(&self, workspace_path: &str) -> Option<String> {
-        let (workspace, entry) = self.provider_for_workspace(workspace_path)?;
-        entry.provider.bookmark_name(Path::new(&workspace.path)).ok()?
+    /// The worktree's current branch or bookmark, asked of the VCS now.
+    pub fn branch_name(&self, worktree_path: &str) -> Option<String> {
+        let (worktree, entry) = self.provider_for_worktree(worktree_path)?;
+        entry.provider.bookmark_name(Path::new(&worktree.path)).ok()?
     }
 
     /// The branch (Git) or local bookmark (Jujutsu) that may be deleted when
-    /// archiving `workspace_path`, or `None` if there is none or it is protected.
-    pub fn deletable_branch(&self, workspace_path: &str) -> Option<String> {
-        let (workspace, entry) = self.provider_for_workspace(workspace_path)?;
-        if workspace.name == "default" {
+    /// archiving `worktree_path`, or `None` if there is none or it is protected.
+    pub fn deletable_branch(&self, worktree_path: &str) -> Option<String> {
+        let (worktree, entry) = self.provider_for_worktree(worktree_path)?;
+        if worktree.name == "default" {
             return None;
         }
-        entry.provider.deletable_branch(Path::new(&workspace.path))
+        entry.provider.deletable_branch(Path::new(&worktree.path))
     }
 
-    /// The repository path and branch of a workspace that is on a branch.
-    pub fn workspace_vcs_info(&self, workspace_path: &str) -> Option<(String, String)> {
-        let (_, entry) = self.provider_for_workspace(workspace_path)?;
-        Some((entry.repo.path.clone(), self.branch_name(workspace_path)?))
+    /// The repository path and branch of a worktree that is on a branch.
+    pub fn worktree_vcs_info(&self, worktree_path: &str) -> Option<(String, String)> {
+        let (_, entry) = self.provider_for_worktree(worktree_path)?;
+        Some((entry.repo.path.clone(), self.branch_name(worktree_path)?))
     }
 
-    /// The GitHub page for a workspace: its branch if that has been pushed,
+    /// The GitHub page for a worktree: its branch if that has been pushed,
     /// otherwise the repository.
-    pub fn repo_github_url(&mut self, workspace_path: &str) -> Result<String, VcsError> {
-        let (workspace, entry) = self
-            .provider_for_workspace(workspace_path)
-            .ok_or_else(|| VcsError::new("Workspace not found."))?;
-        let repo_path = workspace.repo_path.clone();
+    pub fn repo_github_url(&mut self, worktree_path: &str) -> Result<String, VcsError> {
+        let (worktree, entry) = self
+            .provider_for_worktree(worktree_path)
+            .ok_or_else(|| VcsError::new("Worktree not found."))?;
+        let repo_path = worktree.repo_path.clone();
         let provider = entry.provider.clone();
         let slugs = self.remote_repos(&repo_path);
         let slug =
             slugs.first().ok_or_else(|| VcsError::new("No remote repository configured."))?;
         let base = format!("https://github.com/{slug}");
-        Ok(match self.branch_name(workspace_path) {
+        Ok(match self.branch_name(worktree_path) {
             Some(branch) if provider.is_branch_pushed(&branch) => {
                 format!("{base}/tree/{}", encode_uri_component(&branch))
             }
@@ -754,14 +752,14 @@ impl WorkspaceManager {
 
     // --- Sidebar ---
 
-    /// Every workspace with its provider, for gathering sidebar details
+    /// Every worktree with its provider, for gathering sidebar details
     /// without holding on to the manager.
     pub fn sidebar_targets(&self) -> Vec<SidebarTarget> {
         self.repos
             .iter()
             .flat_map(|entry| {
-                entry.workspaces.iter().map(|workspace| SidebarTarget {
-                    workspace_path: workspace.path.clone(),
+                entry.worktrees.iter().map(|worktree| SidebarTarget {
+                    worktree_path: worktree.path.clone(),
                     provider: entry.provider.clone(),
                 })
             })
@@ -837,18 +835,18 @@ mod tests {
         fn new() -> Self {
             let (guard, root) = scratch();
             let paths = Paths::new(root.join("config"));
-            let config = json!({ "workspaceRoot": root.join("workspaces") });
+            let config = json!({ "worktreeRoot": root.join("worktrees") });
             std::fs::create_dir_all(paths.root()).unwrap();
             std::fs::write(paths.config_file(), config.to_string()).unwrap();
             Self { _guard: guard, root, paths }
         }
-        fn manager(&self) -> WorkspaceManager {
-            WorkspaceManager::load(self.paths.clone(), resolver(), &|_| false)
+        fn manager(&self) -> WorktreeManager {
+            WorktreeManager::load(self.paths.clone(), resolver(), &|_| false)
         }
     }
 
-    fn names(workspaces: &[Workspace]) -> Vec<&str> {
-        workspaces.iter().map(|ws| ws.name.as_str()).collect()
+    fn names(worktrees: &[Worktree]) -> Vec<&str> {
+        worktrees.iter().map(|ws| ws.name.as_str()).collect()
     }
 
     #[test]
@@ -866,7 +864,7 @@ mod tests {
         assert_eq!(repo.id, stable_id(repo_path));
         assert_eq!(manager.add_repo(repo_path).unwrap(), repo, "adding twice is harmless");
         assert_eq!(manager.repos().len(), 1);
-        assert_eq!(names(&manager.workspaces(&repo.id)), ["default"]);
+        assert_eq!(names(&manager.worktrees(&repo.id)), ["default"]);
         assert!(
             manager
                 .add_repo(fixture.root.to_str().unwrap())
@@ -877,7 +875,7 @@ mod tests {
 
         // A second launch finds it again, folded if the session says so.
         let reloaded =
-            WorkspaceManager::load(fixture.paths.clone(), resolver(), &|id| id == repo.id);
+            WorktreeManager::load(fixture.paths.clone(), resolver(), &|id| id == repo.id);
         assert_eq!(reloaded.repos().len(), 1);
         assert!(!reloaded.repos()[0].is_expanded);
 
@@ -886,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_lifecycle_with_scripts() {
+    fn worktree_lifecycle_with_scripts() {
         let fixture = Fixture::new();
         let repo_path = git_repo(&fixture.root, "app");
         let repo_path = repo_path.to_str().unwrap().to_owned();
@@ -900,25 +898,25 @@ mod tests {
         };
         manager.save_repo_settings(&repo_path, &settings).unwrap();
 
-        let created = manager.create_workspace(&repo.id, "feature", None, false).unwrap();
+        let created = manager.create_worktree(&repo.id, "feature", None, false).unwrap();
         assert_eq!(created.prepare_error, None);
-        let workspace = created.workspace;
-        let expected = fixture.root.join("workspaces").join(repo_slug(&repo_path)).join("feature");
-        assert_eq!(Path::new(&workspace.path), expected);
+        let worktree = created.worktree;
+        let expected = fixture.root.join("worktrees").join(repo_slug(&repo_path)).join("feature");
+        assert_eq!(Path::new(&worktree.path), expected);
         assert!(expected.join("prepared.txt").exists());
-        assert_eq!(names(&manager.workspaces(&repo.id)), ["default", "feature"]);
-        assert_eq!(manager.branch_name(&workspace.path).as_deref(), Some("feature"));
+        assert_eq!(names(&manager.worktrees(&repo.id)), ["default", "feature"]);
+        assert_eq!(manager.branch_name(&worktree.path).as_deref(), Some("feature"));
         assert_eq!(
-            manager.workspace_vcs_info(&workspace.path),
+            manager.worktree_vcs_info(&worktree.path),
             Some((repo_path.clone(), "feature".into()))
         );
-        assert!(manager.create_workspace("nope", "x", None, false).is_err());
+        assert!(manager.create_worktree("nope", "x", None, false).is_err());
 
         // Sidebar details are gathered from targets, outside the manager.
         let target = manager
             .sidebar_targets()
             .into_iter()
-            .find(|target| target.workspace_path == workspace.path)
+            .find(|target| target.worktree_path == worktree.path)
             .unwrap();
         let info = target.info().unwrap();
         assert_eq!(info.bookmark_name.as_deref(), Some("feature"));
@@ -927,53 +925,53 @@ mod tests {
         assert_eq!(info.branch_health, Some(BranchHealth::Ok));
 
         // Rename: validation, then the move.
-        let rename = |manager: &mut WorkspaceManager, id: &str, name: &str| {
-            manager.rename_workspace(id, name).map_err(|error| error.0)
+        let rename = |manager: &mut WorktreeManager, id: &str, name: &str| {
+            manager.rename_worktree(id, name).map_err(|error| error.0)
         };
-        let default_id = manager.workspaces(&repo.id)[0].id.clone();
+        let default_id = manager.worktrees(&repo.id)[0].id.clone();
         assert_eq!(
-            rename(&mut manager, &workspace.id, "has space").unwrap_err(),
+            rename(&mut manager, &worktree.id, "has space").unwrap_err(),
             "Name contains invalid characters"
         );
         assert_eq!(
-            rename(&mut manager, &workspace.id, "feature").unwrap_err(),
+            rename(&mut manager, &worktree.id, "feature").unwrap_err(),
             "New name is the same as the current name"
         );
         assert_eq!(
             rename(&mut manager, &default_id, "other").unwrap_err(),
-            "Cannot rename the default workspace"
+            "Cannot rename the default worktree"
         );
-        assert_eq!(rename(&mut manager, "missing", "other").unwrap_err(), "Workspace not found");
+        assert_eq!(rename(&mut manager, "missing", "other").unwrap_err(), "Worktree not found");
         let previews = fixture.paths.webpage_previews_dir();
-        std::fs::create_dir_all(previews.join(&workspace.id)).unwrap();
+        std::fs::create_dir_all(previews.join(&worktree.id)).unwrap();
 
-        let renamed = manager.rename_workspace(&workspace.id, "better").unwrap();
-        assert_eq!(renamed.old_path, workspace.path);
-        assert_eq!(renamed.workspace.id, stable_id(&renamed.new_path));
+        let renamed = manager.rename_worktree(&worktree.id, "better").unwrap();
+        assert_eq!(renamed.old_path, worktree.path);
+        assert_eq!(renamed.worktree.id, stable_id(&renamed.new_path));
         assert!(Path::new(&renamed.new_path).join("prepared.txt").exists());
         assert!(
-            previews.join(&renamed.workspace.id).exists() && !previews.join(&workspace.id).exists()
+            previews.join(&renamed.worktree.id).exists() && !previews.join(&worktree.id).exists()
         );
-        assert_eq!(names(&manager.workspaces(&repo.id)), ["default", "better"]);
+        assert_eq!(names(&manager.worktrees(&repo.id)), ["default", "better"]);
 
         // A failing archive script stops the archive.
         let keep = Path::new(&renamed.new_path).join("keep-me");
         std::fs::write(&keep, "").unwrap();
-        let error = manager.archive_workspace(&renamed.workspace.id, false).unwrap_err();
+        let error = manager.archive_worktree(&renamed.worktree.id, false).unwrap_err();
         assert!(error.0.starts_with("Archive script failed (exit 1)"), "{error}");
         assert!(keep.exists());
         std::fs::remove_file(&keep).unwrap();
         assert_eq!(
-            manager.archive_workspace(&renamed.workspace.id, false).unwrap(),
-            ArchivedWorkspace { branch_delete_error: None }
+            manager.archive_worktree(&renamed.worktree.id, false).unwrap(),
+            ArchivedWorktree { branch_delete_error: None }
         );
         assert!(!Path::new(&renamed.new_path).exists());
-        assert!(!previews.join(&renamed.workspace.id).exists());
-        assert_eq!(names(&manager.workspaces(&repo.id)), ["default"]);
+        assert!(!previews.join(&renamed.worktree.id).exists());
+        assert_eq!(names(&manager.worktrees(&repo.id)), ["default"]);
     }
 
     #[test]
-    fn a_failing_prepare_script_still_leaves_the_workspace() {
+    fn a_failing_prepare_script_still_leaves_the_worktree() {
         let fixture = Fixture::new();
         let repo_path = git_repo(&fixture.root, "app");
         let repo_path = repo_path.to_str().unwrap();
@@ -983,12 +981,12 @@ mod tests {
             RepoSettings { prepare_script: "echo broken >&2; exit 7".into(), ..Default::default() };
         manager.save_repo_settings(repo_path, &settings).unwrap();
 
-        let created = manager.create_workspace(&repo.id, "w", None, false).unwrap();
+        let created = manager.create_worktree(&repo.id, "w", None, false).unwrap();
         assert_eq!(
             created.prepare_error.as_deref(),
             Some("Prepare script failed (exit 7):\nbroken")
         );
-        assert!(Path::new(&created.workspace.path).exists());
+        assert!(Path::new(&created.worktree.path).exists());
     }
 
     #[test]
@@ -997,15 +995,15 @@ mod tests {
         let repo_path = git_repo(&fixture.root, "app");
         let mut manager = fixture.manager();
         let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
-        assert!(manager.check_for_workspace_changes().is_empty());
+        assert!(manager.check_for_worktree_changes().is_empty());
 
         let outside = fixture.root.join("elsewhere");
         sh(&repo_path, &format!("git worktree add -q {} -b outside", outside.display()));
-        let changes = manager.check_for_workspace_changes();
+        let changes = manager.check_for_worktree_changes();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].0, repo.id);
         assert_eq!(names(&changes[0].1), ["default", "elsewhere"]);
-        assert!(manager.check_for_workspace_changes().is_empty());
+        assert!(manager.check_for_worktree_changes().is_empty());
     }
 
     #[test]
@@ -1059,21 +1057,21 @@ mod tests {
             manager.repo_github_url(&repo.path).unwrap(),
             "https://github.com/Owner/App/tree/main"
         );
-        let created = manager.create_workspace(&repo.id, "topic-one", None, false).unwrap();
+        let created = manager.create_worktree(&repo.id, "topic-one", None, false).unwrap();
         // A name is one plain directory name, whoever asks.
         for bad in ["topic/one", "../escape", "/abs", "-flag", "a b", "", "."] {
-            let refused = manager.create_workspace(&repo.id, bad, None, false).unwrap_err();
+            let refused = manager.create_worktree(&repo.id, bad, None, false).unwrap_err();
             assert_eq!(refused.0, "Name contains invalid characters", "{bad:?}");
         }
         let refused =
-            manager.create_workspace(&repo.id, "fine", Some("--detach"), true).unwrap_err();
+            manager.create_worktree(&repo.id, "fine", Some("--detach"), true).unwrap_err();
         assert_eq!(refused.0, "That is not a branch's name");
         assert_eq!(
-            manager.repo_github_url(&created.workspace.path).unwrap(),
+            manager.repo_github_url(&created.worktree.path).unwrap(),
             "https://github.com/Owner/App",
             "an unpushed branch links to the repository"
         );
-        assert_eq!(manager.repo_github_url("/nowhere").unwrap_err().0, "Workspace not found.");
+        assert_eq!(manager.repo_github_url("/nowhere").unwrap_err().0, "Worktree not found.");
     }
 
     fn git_branch_exists(repo: &Path, branch: &str) -> bool {
@@ -1114,101 +1112,100 @@ mod tests {
         let repo = manager.add_repo(repo_str).unwrap();
 
         // When delete_branch is true, even a branch with unmerged commits is deleted after removal.
-        let ws_delete = manager.create_workspace(&repo.id, "delete-me", None, false).unwrap();
+        let ws_delete = manager.create_worktree(&repo.id, "delete-me", None, false).unwrap();
         sh(
-            Path::new(&ws_delete.workspace.path),
+            Path::new(&ws_delete.worktree.path),
             "echo work > work.txt && git add . && git commit -q -m unmerged",
         );
         assert_eq!(
-            manager.deletable_branch(&ws_delete.workspace.path).as_deref(),
+            manager.deletable_branch(&ws_delete.worktree.path).as_deref(),
             Some("delete-me")
         );
-        let archived = manager.archive_workspace(&ws_delete.workspace.id, true).unwrap();
+        let archived = manager.archive_worktree(&ws_delete.worktree.id, true).unwrap();
         assert_eq!(archived.branch_delete_error, None);
-        assert!(!Path::new(&ws_delete.workspace.path).exists());
+        assert!(!Path::new(&ws_delete.worktree.path).exists());
         assert!(!git_branch_exists(&repo_path, "delete-me"));
 
         // When delete_branch is false, the worktree is removed and the branch is kept.
-        let ws_keep = manager.create_workspace(&repo.id, "keep-me", None, false).unwrap();
-        let archived = manager.archive_workspace(&ws_keep.workspace.id, false).unwrap();
+        let ws_keep = manager.create_worktree(&repo.id, "keep-me", None, false).unwrap();
+        let archived = manager.archive_worktree(&ws_keep.worktree.id, false).unwrap();
         assert_eq!(archived.branch_delete_error, None);
-        assert!(!Path::new(&ws_keep.workspace.path).exists());
+        assert!(!Path::new(&ws_keep.worktree.path).exists());
         assert!(git_branch_exists(&repo_path, "keep-me"));
 
         // When branch deletion fails (here, another worktree also has the branch checked out),
         // the archive still succeeds and reports the deletion error.
         let ws_first =
-            manager.create_workspace(&repo.id, "shared-a", Some("shared"), false).unwrap();
-        let ws_second = manager.create_workspace(&repo.id, "shared-b", None, false).unwrap();
-        sh(Path::new(&ws_second.workspace.path), "git checkout -q --ignore-other-worktrees shared");
-        let archived = manager.archive_workspace(&ws_first.workspace.id, true).unwrap();
-        assert!(!Path::new(&ws_first.workspace.path).exists(), "worktree was removed");
+            manager.create_worktree(&repo.id, "shared-a", Some("shared"), false).unwrap();
+        let ws_second = manager.create_worktree(&repo.id, "shared-b", None, false).unwrap();
+        sh(Path::new(&ws_second.worktree.path), "git checkout -q --ignore-other-worktrees shared");
+        let archived = manager.archive_worktree(&ws_first.worktree.id, true).unwrap();
+        assert!(!Path::new(&ws_first.worktree.path).exists(), "worktree was removed");
         assert!(
-            !manager.workspaces(&repo.id).iter().any(|ws| ws.id == ws_first.workspace.id),
-            "workspace was dropped from the manager"
+            !manager.worktrees(&repo.id).iter().any(|ws| ws.id == ws_first.worktree.id),
+            "worktree was dropped from the manager"
         );
         assert!(git_branch_exists(&repo_path, "shared"), "branch stayed because delete failed");
         let error = archived.branch_delete_error.expect("branch deletion failure is reported");
         assert!(error.contains("shared"), "{error}");
-        let _ = manager.archive_workspace(&ws_second.workspace.id, false).unwrap();
+        let _ = manager.archive_worktree(&ws_second.worktree.id, false).unwrap();
 
         // Switching branches after confirmation (e.g. from another terminal or archive script)
         // preserves both branches and reports why the confirmed one was kept.
         let ws_switched =
-            manager.create_workspace(&repo.id, "switch-ws", Some("branch-a"), false).unwrap();
-        sh(Path::new(&ws_switched.workspace.path), "git checkout -q -b branch-b");
+            manager.create_worktree(&repo.id, "switch-ws", Some("branch-a"), false).unwrap();
+        sh(Path::new(&ws_switched.worktree.path), "git checkout -q -b branch-b");
         let archived = manager
-            .archive_workspace_deleting_branch(&ws_switched.workspace.id, Some("branch-a"))
+            .archive_worktree_deleting_branch(&ws_switched.worktree.id, Some("branch-a"))
             .unwrap();
-        assert!(!Path::new(&ws_switched.workspace.path).exists());
+        assert!(!Path::new(&ws_switched.worktree.path).exists());
         assert!(git_branch_exists(&repo_path, "branch-a"), "confirmed branch was kept");
         assert!(git_branch_exists(&repo_path, "branch-b"), "switched-to branch was never deleted");
         let notice = archived.branch_delete_error.expect("stale ref mismatch is reported");
         assert!(notice.contains("branch-a"), "{notice}");
 
         // Failing archive script with delete_branch=true leaves worktree, previews, and branch intact.
-        let ws_script_fail =
-            manager.create_workspace(&repo.id, "script-fail", None, false).unwrap();
+        let ws_script_fail = manager.create_worktree(&repo.id, "script-fail", None, false).unwrap();
         let previews = fixture.paths.webpage_previews_dir();
-        std::fs::create_dir_all(previews.join(&ws_script_fail.workspace.id)).unwrap();
+        std::fs::create_dir_all(previews.join(&ws_script_fail.worktree.id)).unwrap();
         manager
             .save_repo_settings(
                 repo_str,
                 &RepoSettings { archive_script: "exit 1".into(), ..Default::default() },
             )
             .unwrap();
-        assert!(manager.archive_workspace(&ws_script_fail.workspace.id, true).is_err());
-        assert!(Path::new(&ws_script_fail.workspace.path).exists());
-        assert!(previews.join(&ws_script_fail.workspace.id).exists());
-        assert!(manager.workspaces(&repo.id).iter().any(|ws| ws.id == ws_script_fail.workspace.id));
+        assert!(manager.archive_worktree(&ws_script_fail.worktree.id, true).is_err());
+        assert!(Path::new(&ws_script_fail.worktree.path).exists());
+        assert!(previews.join(&ws_script_fail.worktree.id).exists());
+        assert!(manager.worktrees(&repo.id).iter().any(|ws| ws.id == ws_script_fail.worktree.id));
         assert!(git_branch_exists(&repo_path, "script-fail"));
         manager.save_repo_settings(repo_str, &RepoSettings::default()).unwrap();
 
-        // Locked Git worktree fails removal and leaves worktree, previews, workspace, and branch intact.
-        let ws_locked = manager.create_workspace(&repo.id, "locked-ws", None, false).unwrap();
-        std::fs::create_dir_all(previews.join(&ws_locked.workspace.id)).unwrap();
-        sh(&repo_path, &format!("git worktree lock {}", ws_locked.workspace.path));
-        assert!(manager.archive_workspace(&ws_locked.workspace.id, true).is_err());
-        assert!(Path::new(&ws_locked.workspace.path).exists());
-        assert!(previews.join(&ws_locked.workspace.id).exists());
-        assert!(manager.workspaces(&repo.id).iter().any(|ws| ws.id == ws_locked.workspace.id));
+        // Locked Git worktree fails removal and leaves worktree, previews, worktree, and branch intact.
+        let ws_locked = manager.create_worktree(&repo.id, "locked-ws", None, false).unwrap();
+        std::fs::create_dir_all(previews.join(&ws_locked.worktree.id)).unwrap();
+        sh(&repo_path, &format!("git worktree lock {}", ws_locked.worktree.path));
+        assert!(manager.archive_worktree(&ws_locked.worktree.id, true).is_err());
+        assert!(Path::new(&ws_locked.worktree.path).exists());
+        assert!(previews.join(&ws_locked.worktree.id).exists());
+        assert!(manager.worktrees(&repo.id).iter().any(|ws| ws.id == ws_locked.worktree.id));
         assert!(git_branch_exists(&repo_path, "locked-ws"));
-        sh(&repo_path, &format!("git worktree unlock {}", ws_locked.workspace.path));
-        let _ = manager.archive_workspace(&ws_locked.workspace.id, true).unwrap();
-        let _ = manager.archive_workspace(&ws_script_fail.workspace.id, true).unwrap();
+        sh(&repo_path, &format!("git worktree unlock {}", ws_locked.worktree.path));
+        let _ = manager.archive_worktree(&ws_locked.worktree.id, true).unwrap();
+        let _ = manager.archive_worktree(&ws_script_fail.worktree.id, true).unwrap();
 
         // Default branch protection: archiving a worktree on `main` never deletes `main`.
         sh(&repo_path, "git checkout -q -b other-main");
-        let ws_on_main = manager.create_workspace(&repo.id, "on-main", Some("main"), true).unwrap();
-        assert_eq!(manager.deletable_branch(&ws_on_main.workspace.path), None);
-        let archived = manager.archive_workspace(&ws_on_main.workspace.id, true).unwrap();
+        let ws_on_main = manager.create_worktree(&repo.id, "on-main", Some("main"), true).unwrap();
+        assert_eq!(manager.deletable_branch(&ws_on_main.worktree.path), None);
+        let archived = manager.archive_worktree(&ws_on_main.worktree.id, true).unwrap();
         assert_eq!(archived.branch_delete_error, None);
-        assert!(!Path::new(&ws_on_main.workspace.path).exists());
+        assert!(!Path::new(&ws_on_main.worktree.path).exists());
         assert!(git_branch_exists(&repo_path, "main"), "default branch is never deleted");
     }
 
     #[test]
-    fn archiving_jj_workspace_forgets_bookmark_when_requested() {
+    fn archiving_jj_worktree_forgets_bookmark_when_requested() {
         if !has("jj") {
             eprintln!("skipped: jj is not installed");
             return;
@@ -1223,23 +1220,23 @@ mod tests {
         let mut manager = fixture.manager();
         let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
 
-        // Workspace without a bookmark: nothing to delete, archiving succeeds.
-        let plain = manager.create_workspace(&repo.id, "plain", None, false).unwrap();
-        assert_eq!(manager.deletable_branch(&plain.workspace.path), None);
-        let archived = manager.archive_workspace(&plain.workspace.id, true).unwrap();
+        // Worktree without a bookmark: nothing to delete, archiving succeeds.
+        let plain = manager.create_worktree(&repo.id, "plain", None, false).unwrap();
+        assert_eq!(manager.deletable_branch(&plain.worktree.path), None);
+        let archived = manager.archive_worktree(&plain.worktree.id, true).unwrap();
         assert_eq!(archived.branch_delete_error, None);
 
-        // Workspace with a bookmark: forgotten when requested, kept when not.
-        let forget_ws = manager.create_workspace(&repo.id, "forget-me", None, false).unwrap();
-        sh(Path::new(&forget_ws.workspace.path), "jj --quiet bookmark create topic-a -r @");
-        assert_eq!(manager.deletable_branch(&forget_ws.workspace.path).as_deref(), Some("topic-a"));
-        let archived = manager.archive_workspace(&forget_ws.workspace.id, true).unwrap();
+        // Worktree with a bookmark: forgotten when requested, kept when not.
+        let forget_ws = manager.create_worktree(&repo.id, "forget-me", None, false).unwrap();
+        sh(Path::new(&forget_ws.worktree.path), "jj --quiet bookmark create topic-a -r @");
+        assert_eq!(manager.deletable_branch(&forget_ws.worktree.path).as_deref(), Some("topic-a"));
+        let archived = manager.archive_worktree(&forget_ws.worktree.id, true).unwrap();
         assert_eq!(archived.branch_delete_error, None);
         assert!(!jj_local_bookmarks(&repo_path).contains(&"topic-a".to_owned()));
 
-        let keep_ws = manager.create_workspace(&repo.id, "keep-me", None, false).unwrap();
-        sh(Path::new(&keep_ws.workspace.path), "jj --quiet bookmark create topic-b -r @");
-        let archived = manager.archive_workspace(&keep_ws.workspace.id, false).unwrap();
+        let keep_ws = manager.create_worktree(&repo.id, "keep-me", None, false).unwrap();
+        sh(Path::new(&keep_ws.worktree.path), "jj --quiet bookmark create topic-b -r @");
+        let archived = manager.archive_worktree(&keep_ws.worktree.id, false).unwrap();
         assert_eq!(archived.branch_delete_error, None);
         assert!(jj_local_bookmarks(&repo_path).contains(&"topic-b".to_owned()));
     }

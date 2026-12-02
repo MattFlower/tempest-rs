@@ -1,18 +1,112 @@
-//! Browser tabs: making their pages, and keeping each tab's address and
-//! label as the page moves.
+//! Browser tabs: making their pages, keeping each tab's address and
+//! label as the page moves, and sending what was picked in a page to an
+//! agent.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Window};
-use tempest_core::config::PathResolver;
+use gpui_kit::{Context, Entity, Window};
+use tempest_control::service::{Caller, Control};
+use tempest_control::types::SendMessageParams;
+use tempest_core::browser::pick::{Candidate, default_target};
+use tempest_core::config::{PathResolver, Paths};
 use tempest_core::pane::{EditorType, PaneNode, PaneTab};
 use tempest_core::pr;
 use tempest_core::types::PaneTabKind;
+use tempest_term::hosted::SessionHost;
 
-use super::AppView;
-use crate::browser_view::{BrowserView, BrowserViewEvent};
+use super::{AppView, agents};
+use crate::browser_view::{BrowserView, BrowserViewEvent, PickAgent, PickDelivery, pick_text};
+
+/// How a pick reaches an agent's terminal. Called off the main thread.
+pub(crate) trait AgentPost: Send + Sync {
+    /// Type `text` into agent `id`'s prompt and press Enter (`submit`), or
+    /// paste it there without sending it. The error is for the user.
+    fn post(&self, id: &str, label: &str, text: &str, submit: bool) -> Result<(), String>;
+}
+
+/// Through herdr-core, as `send_agent_message` does: `terminal.send`
+/// waits out what the user is typing, refuses a permission prompt, and the
+/// message goes in the agent's inbox. A paste attaches and writes one
+/// bracketed paste, which sends nothing.
+struct HerdrPost {
+    host: SessionHost,
+    paths: Paths,
+}
+
+impl AgentPost for HerdrPost {
+    fn post(&self, id: &str, label: &str, text: &str, submit: bool) -> Result<(), String> {
+        let mut control =
+            Control::new(self.host.client().clone(), self.paths.clone(), Caller::default());
+        let done = if submit {
+            control
+                .send(SendMessageParams {
+                    target_id: id.to_owned(),
+                    message: text.to_owned(),
+                    no_header: true,
+                    ..Default::default()
+                })
+                .map(drop)
+        } else {
+            control.paste(id, text)
+        };
+        done.map_err(|error| match error.code.as_str() {
+            "agent_needs_input" => format!(
+                "{label} is waiting at a prompt, so nothing was typed into it. Answer it, then send again, or Copy."
+            ),
+            "agent_not_running" | "agent_not_found" => format!("{label} is no longer running."),
+            "paste_unsupported" => {
+                format!("{label} does not take pastes, so the pick could only be sent (Enter).")
+            }
+            _ => error.message,
+        })
+    }
+}
+
+/// The agents in a worktree a pick from `browser_tab` could go to, with
+/// what the default is chosen by: live agents only, and for each one on
+/// screen in another pane, how far that pane is from the browser's.
+pub(super) fn pick_candidates(
+    tree: &PaneNode,
+    browser_tab: &str,
+    hosted: &HashMap<String, agents::Hosted>,
+) -> Vec<(PickAgent, Candidate)> {
+    let panes = tree.all_panes();
+    let here = panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == browser_tab));
+    let mut found = Vec::new();
+    for (index, pane) in panes.iter().enumerate() {
+        let shown = pane.selected_tab().map(|tab| tab.id.as_str());
+        for tab in pane.tabs.iter().filter(|tab| tab.kind.is_agent()) {
+            let Some(terminal) = tab.terminal_id.as_deref() else {
+                continue;
+            };
+            let Some(running) = hosted.get(terminal) else {
+                continue;
+            };
+            let beside = match here {
+                Some(here) if here != index && shown == Some(tab.id.as_str()) => {
+                    Some(here.abs_diff(index))
+                }
+                _ => None,
+            };
+            let mut label = tab.label.trim().to_owned();
+            if label.is_empty() {
+                label = running.kind.clone();
+            }
+            if running.state.as_deref() == Some("blocked") {
+                label.push_str(" (waiting at a prompt)");
+            }
+            let remote = tempest_term::hosted::is_remote(&running.address);
+            found.push((
+                PickAgent { id: terminal.to_owned(), label, remote },
+                Candidate { id: terminal.to_owned(), beside },
+            ));
+        }
+    }
+    found
+}
 
 impl AppView {
     /// Open an address in a new browser tab of the pane in front. An
@@ -24,7 +118,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
-            // No workspace to put a tab in: the default browser will do.
+            // No worktree to put a tab in: the default browser will do.
             if !url.is_empty() {
                 cx.open_url(url);
             }
@@ -35,12 +129,12 @@ impl AppView {
         self.add_tab(&pane_id, tab, window, cx);
     }
 
-    /// Show the selected workspace's repository on GitHub.
+    /// Show the selected worktree's repository on GitHub.
     pub(super) fn open_repo_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let repo_path = self.selected.as_deref().and_then(|path| {
-            let workspace =
-                self.workspaces.values().flatten().find(|workspace| workspace.path == path)?;
-            Some(PathBuf::from(&workspace.repo_path))
+            let worktree =
+                self.worktrees.values().flatten().find(|worktree| worktree.path == path)?;
+            Some(PathBuf::from(&worktree.repo_path))
         });
         let Some(repo_path) = repo_path else {
             return;
@@ -67,8 +161,8 @@ impl AppView {
     /// Make the page of each browser tab that is in front, and drop the
     /// pages of tabs that are gone.
     pub(super) fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for (workspace, terminal, url) in std::mem::take(&mut self.pages_to_show) {
-            self.show_page(&workspace, &terminal, &url, window, cx);
+        for (worktree, terminal, url) in std::mem::take(&mut self.pages_to_show) {
+            self.show_page(&worktree, &terminal, &url, window, cx);
         }
         let open: HashSet<String> = self
             .trees
@@ -108,13 +202,17 @@ impl AppView {
             let is_browser = tab.kind == PaneTabKind::Browser;
             // A browser keeps bookmarks for the repository it is opened in.
             let repo_path = self.selected.as_ref().and_then(|path| {
-                let workspace =
-                    self.workspaces.values().flatten().find(|workspace| &workspace.path == path)?;
-                Some(workspace.repo_path.clone())
+                let worktree =
+                    self.worktrees.values().flatten().find(|worktree| &worktree.path == path)?;
+                Some(worktree.repo_path.clone())
             });
             if let (true, Some(repo_path)) = (is_browser, repo_path) {
                 let dir = self.paths.bookmarks_dir();
                 view.update(cx, |view, cx| view.set_bookmark_store(dir, repo_path, cx));
+            }
+            if is_browser {
+                let dir = self.paths.browser_captures_dir();
+                view.update(cx, |view, _| view.set_captures_dir(dir));
             }
             let tab_id = tab.id.clone();
             cx.subscribe_in(
@@ -136,6 +234,10 @@ impl AppView {
                             cx.notify();
                         }
                         BrowserViewEvent::OpenExternally(url) => cx.open_url(url),
+                        BrowserViewEvent::PickOpened => this.offer_pick_agents(&tab_id, view, cx),
+                        BrowserViewEvent::SendPick(delivery) => {
+                            this.deliver_pick(view.clone(), delivery.clone(), window, cx)
+                        }
                         BrowserViewEvent::EditFile(file) => {
                             let kind = if this.builtin_editor_is_default() {
                                 EditorType::BuiltIn
@@ -157,6 +259,82 @@ impl AppView {
             }
             self.browsers.insert(tab.id, view);
         }
+    }
+
+    /// Tell a browser's Send bar which agents its pick may go to.
+    fn offer_pick_agents(
+        &mut self,
+        tab_id: &str,
+        view: &Entity<BrowserView>,
+        cx: &mut Context<Self>,
+    ) {
+        let tree = self.trees.values().find(|tree| {
+            tree.all_panes().iter().any(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+        });
+        let found =
+            tree.map(|tree| pick_candidates(tree, tab_id, &self.hosted)).unwrap_or_default();
+        let candidates: Vec<Candidate> = found.iter().map(|(_, c)| c.clone()).collect();
+        let last = view.read(cx).last_pick_target().map(str::to_owned);
+        let default = default_target(&candidates, last.as_deref()).map(str::to_owned);
+        let agents = found.into_iter().map(|(agent, _)| agent).collect();
+        view.update(cx, |view, cx| view.set_pick_agents(agents, default, cx));
+    }
+
+    /// Send a pick to an agent, off the main thread, and tell the browser
+    /// how it went. Without herdr-core there is no way into an agent's
+    /// terminal from here: the text is copied instead.
+    fn deliver_pick(
+        &mut self,
+        view: Entity<BrowserView>,
+        delivery: PickDelivery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PickDelivery { agent, pick, screenshot, full_capture, submit } = delivery;
+        // A path here means nothing on another machine.
+        let (screenshot, full_capture) =
+            if agent.remote { (None, None) } else { (screenshot, full_capture) };
+        let post: Option<Arc<dyn AgentPost>> = self.pick_post.clone().or_else(|| {
+            let host = self.host.clone()?;
+            Some(Arc::new(HerdrPost { host, paths: self.paths.clone() }) as Arc<dyn AgentPost>)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (id, label) = (agent.id.clone(), agent.label.clone());
+            let posted = cx
+                .background_executor()
+                .spawn(async move {
+                    let text = pick_text(&pick, screenshot.as_deref(), full_capture.as_deref());
+                    match post {
+                        Some(post) => post.post(&agent.id, &agent.label, &text, submit).map(|_| None),
+                        None => Ok(Some(text)),
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let result = match posted {
+                    Ok(Some(text)) => {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                        this.notice = Some(
+                            "Terminals are not hosted by herdr-core here, so the pick was copied to the clipboard instead."
+                                .to_owned(),
+                        );
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        this.notice = Some(if submit {
+                            format!("Sent the pick to {label}.")
+                        } else {
+                            format!("Pasted the pick into {label}'s prompt.")
+                        });
+                        Ok(())
+                    }
+                    Err(why) => Err(why),
+                };
+                view.update(cx, |view, cx| view.pick_sent(&id, result, window, cx));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// A page went somewhere: its tab remembers where, and is named after it.
@@ -194,13 +372,13 @@ impl AppView {
     /// the agent's own, so the agent's terminal is never covered.
     fn show_page(
         &mut self,
-        workspace: &str,
+        worktree: &str,
         terminal: &str,
         url: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tree) = self.trees.get(workspace) else {
+        let Some(tree) = self.trees.get(worktree) else {
             return;
         };
         let panes = tree.all_panes();
@@ -235,8 +413,8 @@ impl AppView {
             pane.tabs.push(tab.clone());
             pane
         });
-        self.trees.insert(workspace.to_owned(), tree);
-        self.save_tree(workspace, cx);
+        self.trees.insert(worktree.to_owned(), tree);
+        self.save_tree(worktree, cx);
         if !in_front {
             self.notice = Some("The agent's page is in a new “Page” tab.".to_owned());
         }
@@ -293,10 +471,17 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
-    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+    use std::collections::HashMap;
+    use std::sync::Arc;
 
-    use super::super::AppView;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+    use tempest_core::browser::pick::{Candidate, PickMessage, default_target};
+    use tempest_core::pane::PaneTab;
+    use tempest_core::types::PaneTabKind;
+
     use super::super::test_support::{app_on_repo, eventually};
+    use super::super::{AppView, agents};
+    use super::{AgentPost, pick_candidates};
     use crate::browser_view::{BrowserView, DownloadReply, PageEvent};
 
     /// A browser tab with no address, so nothing is asked of the network.
@@ -464,6 +649,303 @@ mod tests {
         assert_eq!(ask("file:///etc/passwd", "", cx), "file:///tmp/b.html");
         let next = "http://127.0.0.1:1/next";
         assert_eq!(ask(next, "file:///tmp/b.html", cx), next);
+    }
+
+    /// Stands in for herdr-core: records what would have been typed, or
+    /// refuses as a permission prompt would.
+    #[derive(Default)]
+    struct Recorder {
+        posted: parking_lot::Mutex<Vec<(String, String, bool)>>,
+        refuse: parking_lot::Mutex<Option<String>>,
+    }
+
+    impl AgentPost for Recorder {
+        fn post(&self, id: &str, _: &str, text: &str, submit: bool) -> Result<(), String> {
+            if let Some(why) = self.refuse.lock().clone() {
+                return Err(why);
+            }
+            self.posted.lock().push((id.to_owned(), text.to_owned(), submit));
+            Ok(())
+        }
+    }
+
+    fn running(address: &str, state: &str) -> agents::Hosted {
+        agents::Hosted {
+            address: address.to_owned(),
+            worktree: String::new(),
+            kind: "claude".to_owned(),
+            state: Some(state.to_owned()),
+            labelled_at: 0,
+            turn: 0,
+            seen_turn: 0,
+            session: None,
+        }
+    }
+
+    /// Agent tabs behind the browser in its pane (not in front, so nothing
+    /// is started for them), each running at the address given.
+    fn agents_behind(view: &Entity<AppView>, cx: &mut VisualTestContext, agents: &[(&str, &str)]) {
+        let agents: Vec<(String, String)> =
+            agents.iter().map(|(id, address)| (id.to_string(), address.to_string())).collect();
+        view.update(cx, |app, _| {
+            let (path, tree) = app.current_tree().map(|(p, t)| (p.to_owned(), t.clone())).unwrap();
+            let pane_id = app.current_pane().unwrap().id.clone();
+            let tree = tree.updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                for (id, _) in &agents {
+                    let mut tab = PaneTab::new(PaneTabKind::Claude, format!("Claude {id}"));
+                    tab.terminal_id = Some(id.clone());
+                    pane.tabs.push(tab);
+                }
+                pane
+            });
+            app.trees.insert(path, tree);
+            for (id, address) in &agents {
+                app.hosted.insert(id.clone(), running(address, "idle"));
+            }
+        });
+    }
+
+    fn element_picked(html: &str) -> PageEvent {
+        let message = serde_json::json!({
+            "kind": "element",
+            "url": "http://127.0.0.1:1/settings",
+            "title": "Settings",
+            "viewport": {"width": 1280, "height": 800},
+            "rect": {"x": 10, "y": 20, "width": 142, "height": 36},
+            "element": {
+                "selector": "button.save",
+                "tag": "button",
+                "html": html,
+                "text": "Save",
+                "styles": {"display": "inline-flex", "padding": "8px 12px"}
+            }
+        });
+        PageEvent::Picked(PickMessage::parse(&message.to_string()).unwrap())
+    }
+
+    fn recorder(view: &Entity<AppView>, cx: &mut VisualTestContext) -> Arc<Recorder> {
+        let recorder = Arc::new(Recorder::default());
+        let post: Arc<dyn AgentPost> = recorder.clone();
+        view.update(cx, |app, _| app.pick_post = Some(post));
+        recorder
+    }
+
+    fn agents_offered(
+        browser: &Entity<BrowserView>,
+        cx: &mut VisualTestContext,
+    ) -> (Vec<String>, Option<String>) {
+        let (agents, target) =
+            browser.read_with(cx, |browser, _| browser.pick_bar_agents()).unwrap();
+        (agents.into_iter().map(|agent| agent.id).collect(), target)
+    }
+
+    #[gpui_kit::test]
+    fn picking_starts_and_stops_with_its_key_and_escape(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        let picking = |cx: &mut VisualTestContext| browser.read_with(cx, |b, _| b.is_picking());
+        // Nothing to pick in a tab with no page.
+        cx.simulate_keystrokes("cmd-shift-e");
+        assert!(!picking(cx));
+        browser.update_in(cx, |browser, window, cx| {
+            browser.navigate("http://127.0.0.1:1/", window, cx)
+        });
+        cx.simulate_keystrokes("cmd-shift-e");
+        assert!(picking(cx));
+        cx.simulate_keystrokes("cmd-shift-e");
+        assert!(!picking(cx));
+        cx.simulate_keystrokes("cmd-shift-e");
+        cx.simulate_keystrokes("escape");
+        assert!(!picking(cx));
+        // A new page ends it, and so does the user giving up in the page.
+        cx.simulate_keystrokes("cmd-shift-e");
+        browser.update_in(cx, |b, window, cx| b.page_event(PageEvent::Committed, window, cx));
+        assert!(!picking(cx));
+        cx.simulate_keystrokes("cmd-shift-e");
+        browser.update_in(cx, |b, window, cx| {
+            b.page_event(PageEvent::Picked(PickMessage::Cancel), window, cx)
+        });
+        assert!(!picking(cx));
+        assert!(browser.read_with(cx, |b, _| b.pick_bar_agents().is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn enter_sends_a_pick_and_shift_enter_pastes_it(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        agents_behind(&view, cx, &[("agent-a", "t1"), ("agent-b", "t2")]);
+        let recorder = recorder(&view, cx);
+        browser.update_in(cx, |browser, window, cx| {
+            browser.navigate("http://127.0.0.1:1/settings", window, cx);
+            browser.page_event(element_picked("<button class=\"save\">Save</button>"), window, cx);
+        });
+        // The bar is open with the worktree's agents, the note has the
+        // keyboard, and with none on screen the first is chosen.
+        assert_eq!(
+            agents_offered(&browser, cx),
+            (vec!["agent-a".into(), "agent-b".into()], Some("agent-a".into()))
+        );
+        assert!(browser.update_in(cx, |b, window, cx| b.pick_note_is_focused(window, cx)));
+
+        browser.update(cx, |browser, _| browser.choose_pick_agent("agent-b"));
+        cx.simulate_input("Fix the padding");
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the pick is sent", |_| recorder.posted.lock().len() == 1);
+        let (id, text, submit) = recorder.posted.lock()[0].clone();
+        assert_eq!((id.as_str(), submit), ("agent-b", true));
+        assert!(
+            text.starts_with(
+                "[Browser pick from http://127.0.0.1:1/settings (viewport 1280×800), 1 annotation]"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("#1 Element: button.save\nNote: Fix the padding\nHTML: <button class=\"save\">Save</button>"), "{text}");
+        eventually(cx, "the bar closes", |cx| {
+            browser.read_with(cx, |b, _| b.pick_bar_agents().is_none())
+        });
+        assert_eq!(
+            view.read_with(cx, |app, _| app.notice.clone()).as_deref(),
+            Some("Sent the pick to Claude agent-b.")
+        );
+
+        // The next pick goes where the last one went, and ⇧Enter leaves
+        // it in the prompt.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(element_picked("<b>x</b>"), window, cx);
+        });
+        assert_eq!(agents_offered(&browser, cx).1.as_deref(), Some("agent-b"));
+        cx.simulate_keystrokes("shift-enter");
+        eventually(cx, "the pick is pasted", |_| recorder.posted.lock().len() == 2);
+        let (id, text, submit) = recorder.posted.lock()[1].clone();
+        assert_eq!((id.as_str(), submit), ("agent-b", false));
+        // A blank note is left out.
+        assert!(!text.contains("Note:"), "{text}");
+    }
+
+    #[gpui_kit::test]
+    fn a_refused_pick_keeps_its_note_to_send_again(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        agents_behind(&view, cx, &[("agent-a", "t1")]);
+        let recorder = recorder(&view, cx);
+        *recorder.refuse.lock() = Some("Claude is waiting at a prompt.".into());
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(element_picked("<b>x</b>"), window, cx);
+        });
+        cx.simulate_input("Make it bold");
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the refusal is shown", |cx| {
+            browser.read_with(cx, |b, _| b.pick_bar_notice()).as_deref()
+                == Some("Claude is waiting at a prompt.")
+        });
+        // Still open, still with the note; sent once the prompt is answered.
+        *recorder.refuse.lock() = None;
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the pick is sent", |_| recorder.posted.lock().len() == 1);
+        assert!(recorder.posted.lock()[0].1.contains("Note: Make it bold"));
+    }
+
+    #[gpui_kit::test]
+    fn no_agent_means_nothing_is_sent(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        let recorder = recorder(&view, cx);
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(element_picked("<b>x</b>"), window, cx);
+        });
+        assert_eq!(agents_offered(&browser, cx), (vec![], None));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(recorder.posted.lock().is_empty());
+        let notice = browser.read_with(cx, |b, _| b.pick_bar_notice()).unwrap();
+        assert!(notice.starts_with("No agent is running"), "{notice}");
+        // Escape puts the bar away.
+        cx.simulate_keystrokes("escape");
+        assert!(browser.read_with(cx, |b, _| b.pick_bar_agents().is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_long_pick_names_its_full_capture_except_to_another_machine(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        agents_behind(&view, cx, &[("here", "t1"), ("there", "devbox/t4")]);
+        let recorder = recorder(&view, cx);
+        let long = format!("<ul>{}</ul>", "<li>row with some words</li>\n".repeat(200));
+        let send_to = |agent: &str, cx: &mut VisualTestContext| {
+            browser.update_in(cx, |browser, window, cx| {
+                browser.page_event(element_picked(&long), window, cx);
+                browser.choose_pick_agent(agent);
+            });
+            cx.simulate_keystrokes("enter");
+        };
+        send_to("here", cx);
+        eventually(cx, "the pick is sent", |_| recorder.posted.lock().len() == 1);
+        let text = recorder.posted.lock()[0].1.clone();
+        let captures = scratch.config.join("browser-captures");
+        let full = text.lines().last().unwrap().rsplit(": ").next().unwrap().to_owned();
+        assert!(text.contains("Full capture (the above is shortened): "), "{text}");
+        assert!(full.starts_with(&captures.to_string_lossy().into_owned()), "{full}");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&full).unwrap()).unwrap();
+        assert_eq!(saved["annotations"][0]["target"]["element"]["html"].as_str().unwrap(), long);
+
+        send_to("there", cx);
+        eventually(cx, "the pick is sent", |_| recorder.posted.lock().len() == 2);
+        let text = recorder.posted.lock()[1].1.clone();
+        assert!(
+            text.contains("…")
+                && !text.contains("Full capture")
+                && !text.contains(&captures.to_string_lossy().into_owned()),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_default_agent_is_the_one_beside_the_browser() {
+        use tempest_core::pane::{Pane, PaneNode};
+        let agent = |id: &str| {
+            let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+            tab.terminal_id = Some(id.to_owned());
+            tab
+        };
+        let shell = PaneTab::new(PaneTabKind::Shell, "zsh");
+        let mut browser = PaneTab::new(PaneTabKind::Browser, "Page");
+        browser.browser_url = Some("http://127.0.0.1:1/".into());
+        let browser_id = browser.id.clone();
+        // [hidden agent, browser] | [shell in front of an agent] | [agent in front]
+        let mut first = Pane::new(Some(agent("hidden")));
+        first.tabs.push(browser.clone());
+        first.selected_tab_id = Some(browser_id.clone());
+        let mut second = Pane::new(Some(shell));
+        second.tabs.push(agent("behind"));
+        let third = Pane::new(Some(agent("shown")));
+        let tree = PaneNode::split(
+            vec![PaneNode::Leaf(first), PaneNode::Leaf(second), PaneNode::Leaf(third)],
+            None,
+        );
+        let hosted: HashMap<String, agents::Hosted> = [
+            ("hidden", running("t1", "idle")),
+            ("behind", running("t2", "idle")),
+            ("shown", running("machine/t3", "blocked")),
+        ]
+        .into_iter()
+        .map(|(id, hosted)| (id.to_owned(), hosted))
+        .collect();
+        let found = pick_candidates(&tree, &browser_id, &hosted);
+        let ids: Vec<&str> = found.iter().map(|(agent, _)| agent.id.as_str()).collect();
+        assert_eq!(ids, ["hidden", "behind", "shown"]);
+        let beside: Vec<Option<usize>> = found.iter().map(|(_, c)| c.beside).collect();
+        assert_eq!(beside, [None, None, Some(2)]);
+        let shown = &found[2].0;
+        assert!(shown.remote);
+        assert_eq!(shown.label, "Claude (waiting at a prompt)");
+        let candidates: Vec<Candidate> = found.iter().map(|(_, c)| c.clone()).collect();
+        assert_eq!(default_target(&candidates, Some("behind")), Some("shown"));
+        // An agent that is not running is not offered.
+        let mut fewer = hosted.clone();
+        fewer.remove("shown");
+        assert_eq!(pick_candidates(&tree, &browser_id, &fewer).len(), 2);
     }
 
     #[gpui_kit::test]

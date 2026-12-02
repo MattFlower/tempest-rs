@@ -1,4 +1,4 @@
-//! Finding and classifying a workspace's files, for "Go to File" and the
+//! Finding and classifying a worktree's files, for "Go to File" and the
 //! editor.
 
 use std::path::Path;

@@ -1,4 +1,4 @@
-//! The scripts a workspace offers to run: those in its `package.json`,
+//! The scripts a worktree offers to run: those in its `package.json`,
 //! and the usual Maven and Gradle tasks when it is such a project.
 //!
 //! Discovery reads build files as text. It makes no attempt to evaluate
@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-/// Something that can be run in the workspace.
+/// Something that can be run in the worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Script {
     pub name: String,
@@ -40,8 +40,8 @@ fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 
 /// The `scripts` of `package.json`, run with whichever package manager
 /// the lock file says the project uses.
-pub fn package_scripts(workspace: &Path) -> Vec<Script> {
-    let Ok(raw) = std::fs::read(workspace.join("package.json")) else {
+pub fn package_scripts(worktree: &Path) -> Vec<Script> {
+    let Ok(raw) = std::fs::read(worktree.join("package.json")) else {
         return Vec::new();
     };
     let Ok(package) = serde_json::from_slice::<serde_json::Value>(&raw) else {
@@ -50,7 +50,7 @@ pub fn package_scripts(workspace: &Path) -> Vec<Script> {
     let Some(scripts) = package["scripts"].as_object() else {
         return Vec::new();
     };
-    let has = |file: &str| workspace.join(file).exists();
+    let has = |file: &str| worktree.join(file).exists();
     let runner = if has("bun.lock") || has("bun.lockb") {
         "bun"
     } else if has("yarn.lock") {
@@ -65,11 +65,11 @@ pub fn package_scripts(workspace: &Path) -> Vec<Script> {
 
 /// Maven's lifecycle phases, and the goals of well-known plugins the
 /// `pom.xml` uses. The wrapper is preferred when the project has one.
-pub fn maven_scripts(workspace: &Path) -> Vec<Script> {
-    let Ok(raw) = std::fs::read_to_string(workspace.join("pom.xml")) else {
+pub fn maven_scripts(worktree: &Path) -> Vec<Script> {
+    let Ok(raw) = std::fs::read_to_string(worktree.join("pom.xml")) else {
         return Vec::new();
     };
-    let runner = if workspace.join("mvnw").exists() { "./mvnw" } else { "mvn" };
+    let runner = if worktree.join("mvnw").exists() { "./mvnw" } else { "mvn" };
 
     // Without comments, so a plugin that is commented out is not offered.
     // Repeated until nothing changes, for comment markers inside comments.
@@ -123,14 +123,14 @@ pub fn maven_scripts(workspace: &Path) -> Vec<Script> {
 
 /// Gradle's lifecycle tasks, the tasks of well-known plugins the build
 /// file applies, and the tasks it defines itself.
-pub fn gradle_scripts(workspace: &Path) -> Vec<Script> {
+pub fn gradle_scripts(worktree: &Path) -> Vec<Script> {
     let Some(raw) = ["build.gradle", "build.gradle.kts"]
         .iter()
-        .find_map(|name| std::fs::read_to_string(workspace.join(name)).ok())
+        .find_map(|name| std::fs::read_to_string(worktree.join(name)).ok())
     else {
         return Vec::new();
     };
-    let runner = if workspace.join("gradlew").exists() { "./gradlew" } else { "gradle" };
+    let runner = if worktree.join("gradlew").exists() { "./gradlew" } else { "gradle" };
 
     // Without comments. A `//` after a colon is part of a URL, not a comment.
     static BLOCK_COMMENT: OnceLock<Regex> = OnceLock::new();
@@ -215,7 +215,7 @@ pub fn gradle_scripts(workspace: &Path) -> Vec<Script> {
 }
 
 /// What a script is launched with: the command for a login shell, and the
-/// environment that tells it about the workspace.
+/// environment that tells it about the worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
     pub command: Vec<String>,
@@ -232,8 +232,8 @@ pub struct Launch {
 /// an option, as a file called `-n` would be, and a `~` kept from before
 /// is the home directory, which zsh would not make of an argument.
 pub fn launch(
-    workspace_path: &str,
-    workspace_name: &str,
+    worktree_path: &str,
+    worktree_name: &str,
     remote_repos: &[String],
     script: Option<&str>,
     script_path: Option<&str>,
@@ -244,7 +244,7 @@ pub fn launch(
         match (script_path.filter(|path| !path.is_empty()), script.filter(|text| !text.is_empty()))
         {
             (Some(path), _) => {
-                let file = script_file(path, workspace_path, home);
+                let file = script_file(path, worktree_path, home);
                 vec!["/bin/zsh".to_owned(), "-l".to_owned(), file.to_string_lossy().into_owned()]
             }
             (None, Some(text)) => {
@@ -254,10 +254,12 @@ pub fn launch(
         };
     let mut env = BTreeMap::from([
         ("REMOTE_REPOS".to_owned(), remote_repos.join(" ")),
-        ("WORKSPACE_NAME".to_owned(), workspace_name.to_owned()),
+        ("WORKTREE_NAME".to_owned(), worktree_name.to_owned()),
+        // Its name from before worktrees were called that; tempest2 sets only this.
+        ("WORKSPACE_NAME".to_owned(), worktree_name.to_owned()),
     ]);
     env.extend(params.clone());
-    Some(Launch { command, cwd: workspace_path.to_owned(), env })
+    Some(Launch { command, cwd: worktree_path.to_owned(), env })
 }
 
 /// What a script file made here starts as.
@@ -280,10 +282,10 @@ pub fn kept_script_path(typed: &str, home: &Path) -> String {
 /// Where a script's file is, for editing it and for running it alike: a
 /// leading `~` is the home directory (settings kept by tempest2 may
 /// still have one), an absolute path is as given, and any other is in
-/// the workspace, which is where the script is run from.
-pub fn script_file(script_path: &str, workspace_path: &str, home: &Path) -> PathBuf {
+/// the worktree, which is where the script is run from.
+pub fn script_file(script_path: &str, worktree_path: &str, home: &Path) -> PathBuf {
     let path = PathBuf::from(kept_script_path(script_path, home));
-    if path.is_absolute() { path } else { Path::new(workspace_path).join(path) }
+    if path.is_absolute() { path } else { Path::new(worktree_path).join(path) }
 }
 
 /// Make a script's file, with the directories above it, if it is not
@@ -439,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn a_script_is_launched_in_a_login_shell_told_about_the_workspace() {
+    fn a_script_is_launched_in_a_login_shell_told_about_the_worktree() {
         let remotes = vec!["me/app".to_owned(), "upstream/app".to_owned()];
         let params = BTreeMap::from([("TARGET".to_owned(), "staging".to_owned())]);
         let home = Path::new("/Users/me");
@@ -449,6 +451,7 @@ mod tests {
         assert_eq!(inline.command, ["/bin/zsh", "-l", "-c", "make deploy"]);
         assert_eq!(inline.cwd, "/ws/app");
         assert_eq!(inline.env["REMOTE_REPOS"], "me/app upstream/app");
+        assert_eq!(inline.env["WORKTREE_NAME"], "fix-login");
         assert_eq!(inline.env["WORKSPACE_NAME"], "fix-login");
         assert_eq!(inline.env["TARGET"], "staging");
         // A script file wins over inline text.
@@ -470,7 +473,7 @@ mod tests {
             ("--version", "/ws/app/--version"),
             ("scripts/run.sh", "/ws/app/scripts/run.sh"),
             // As tempest2 kept them: the home directory, not a directory
-            // called `~` in the workspace.
+            // called `~` in the worktree.
             ("~/scripts/build.sh", "/Users/me/scripts/build.sh"),
             ("~", "/Users/me"),
             ("/opt/run.sh", "/opt/run.sh"),

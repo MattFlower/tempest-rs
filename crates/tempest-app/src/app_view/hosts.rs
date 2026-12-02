@@ -1,6 +1,6 @@
 //! Other machines, reached over ssh: herdr-core's `machine`s, the folders
 //! on them that the user works in, and the terminals and agents that run
-//! there. A folder on a host is a workspace whose path is
+//! there. A folder on a host is a worktree whose path is
 //! `ssh://<machine>/<path there>` (`tempest_core::hosts`); what needs the
 //! folder's files here (the file tree, the editor, Git, scripts) is not
 //! offered for it.
@@ -52,7 +52,7 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
     ("Chat History", PaneTabKind::HistoryViewer, false),
 ];
 
-/// The commands that need the workspace's files on this machine.
+/// The commands that need the worktree's files on this machine.
 const LOCAL_ONLY: [&str; 18] = [
     "session-panel.toggle",
     "open-repo-in-browser",
@@ -116,14 +116,14 @@ fn add_failure(error: &tempest_hc::HcError, target: &str) -> (String, bool) {
 }
 
 impl AppView {
-    /// The machine and the folder there, when the selected workspace is
+    /// The machine and the folder there, when the selected worktree is
     /// on a host.
     pub(super) fn selected_host(&self) -> Option<(String, String)> {
         let (machine, there) = hosts::parse_host_path(self.selected.as_deref()?)?;
         Some((machine.to_owned(), there.to_owned()))
     }
 
-    /// Whether a command cannot be carried out for the selected workspace
+    /// Whether a command cannot be carried out for the selected worktree
     /// because it is on a host; says so if it cannot.
     pub(super) fn refused_on_host(&mut self, command_id: &str, cx: &mut Context<Self>) -> bool {
         if self.selected_host().is_none() || !LOCAL_ONLY.contains(&command_id) {
@@ -136,9 +136,9 @@ impl AppView {
         true
     }
 
-    /// The paths of the folders on hosts, as workspaces.
-    pub(super) fn host_workspace_paths(&self) -> Vec<String> {
-        self.host_folders.folders.iter().map(HostFolder::workspace_path).collect()
+    /// The paths of the folders on hosts, as worktrees.
+    pub(super) fn host_worktree_paths(&self) -> Vec<String> {
+        self.host_folders.folders.iter().map(HostFolder::worktree_path).collect()
     }
 
     /// Keep asking herdr-core which machines it has, and whether it has
@@ -223,10 +223,10 @@ impl AppView {
         &mut self,
         tab: &PaneTab,
         id: &str,
-        workspace_path: &str,
+        worktree_path: &str,
         cx: &mut Context<Self>,
     ) -> Option<Entity<TerminalView>> {
-        let (machine, there) = hosts::parse_host_path(workspace_path)?;
+        let (machine, there) = hosts::parse_host_path(worktree_path)?;
         // Where the shell last was, if it said; else the folder.
         let cwd = tab.shell_cwd.clone().unwrap_or_else(|| there.to_owned());
         let (kind, command) = match tab.kind {
@@ -265,7 +265,7 @@ impl AppView {
                 ("TERM_PROGRAM".to_owned(), "tempest".to_owned()),
                 ("TERM_PROGRAM_VERSION".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
             ]),
-            workspace: workspace_path.to_owned(),
+            worktree: worktree_path.to_owned(),
             kind: kind.to_owned(),
             labels: if kind == "shell" {
                 BTreeMap::new()
@@ -393,10 +393,10 @@ impl AppView {
     }
 
     fn render_host_folder(&self, folder: &HostFolder, cx: &mut Context<Self>) -> AnyElement {
-        let path = folder.workspace_path();
+        let path = folder.worktree_path();
         let selected = self.selected.as_deref() == Some(path.as_str());
         let activity = self
-            .workspace_activity(&path)
+            .worktree_activity(&path)
             .filter(|activity| *activity != tempest_core::attention::Activity::Idle);
         let group = SharedString::from(format!("host-folder-{path}"));
         let (select, remove) = (path.clone(), path.clone());
@@ -426,7 +426,7 @@ impl AppView {
             })
             .hover(|style| style.bg(theme::surface0()))
             .on_click(
-                cx.listener(move |this, _, window, cx| this.select_workspace(&select, window, cx)),
+                cx.listener(move |this, _, window, cx| this.select_worktree(&select, window, cx)),
             )
             .child(
                 div()
@@ -771,12 +771,12 @@ impl AppView {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match there {
                 Ok(ran) if ran.succeeded() => {
-                    let Some(workspace) = this.host_folders.add(&machine, &path) else {
+                    let Some(worktree) = this.host_folders.add(&machine, &path) else {
                         return this.fail_dialog("That folder cannot be added", cx);
                     };
                     this.save_host_folders(cx);
                     this.close_dialog(window, cx);
-                    this.select_workspace(&workspace, window, cx);
+                    this.select_worktree(&worktree, window, cx);
                 }
                 Ok(_) => this.fail_dialog(format!("{machine} has no folder {path}"), cx),
                 Err(error) => this.fail_dialog(error.to_string(), cx),
@@ -804,7 +804,7 @@ impl AppView {
                     .count()
             })
             .unwrap_or_else(|| {
-                self.hosted.values().filter(|hosted| hosted.workspace == path).count()
+                self.hosted.values().filter(|hosted| hosted.worktree == path).count()
             });
         let path = path.to_owned();
         if running == 0 {
@@ -851,19 +851,19 @@ impl AppView {
         self.focused_panes.remove(path);
         self.drop_closed_terminals();
         if let Some(session) = &mut self.session {
-            session.forget_workspace(path);
+            session.forget_worktree(path);
         }
         if self.selected.as_deref() == Some(path) {
             self.selected = None;
             let next = self
-                .workspaces
+                .worktrees
                 .values()
                 .flatten()
-                .map(|workspace| workspace.path.clone())
+                .map(|worktree| worktree.path.clone())
                 .next()
-                .or_else(|| self.host_workspace_paths().into_iter().next());
+                .or_else(|| self.host_worktree_paths().into_iter().next());
             if let Some(next) = next {
-                self.select_workspace(&next, window, cx);
+                self.select_worktree(&next, window, cx);
             }
         }
         self.schedule_save(cx);
@@ -930,7 +930,7 @@ impl AppView {
                 // Detach the views only: herdr-core no longer lists the
                 // machine's terminals, so nothing there is ended.
                 let paths: Vec<String> =
-                    this.host_folders.of(&machine).map(HostFolder::workspace_path).collect();
+                    this.host_folders.of(&machine).map(HostFolder::worktree_path).collect();
                 for path in &paths {
                     if let Some(tree) = this.trees.remove(path) {
                         for pane in tree.all_panes() {
@@ -942,16 +942,16 @@ impl AppView {
                     }
                     this.focused_panes.remove(path);
                     if let Some(session) = &mut this.session {
-                        session.forget_workspace(path);
+                        session.forget_worktree(path);
                     }
                 }
                 this.host_folders.remove_machine(&machine);
                 this.save_host_folders(cx);
                 if this.selected.as_ref().is_some_and(|selected| paths.contains(selected)) {
                     this.selected = None;
-                    let next = this.workspaces.values().flatten().map(|ws| ws.path.clone()).next();
+                    let next = this.worktrees.values().flatten().map(|ws| ws.path.clone()).next();
                     if let Some(next) = next {
-                        this.select_workspace(&next, window, cx);
+                        this.select_worktree(&next, window, cx);
                     }
                 }
                 this.schedule_save(cx);
@@ -1171,24 +1171,24 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn a_folder_on_a_host_is_a_workspace_without_what_needs_its_files(
+    async fn a_folder_on_a_host_is_a_worktree_without_what_needs_its_files(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use super::super::test_support::app_on_repo;
         let (scratch, view, cx) = app_on_repo(cx);
         let path = view.update_in(cx, |app, window, cx| {
             let path = app.host_folders.add("box", "/srv/app").unwrap();
-            app.select_workspace(&path, window, cx);
+            app.select_worktree(&path, window, cx);
             path
         });
         assert_eq!(path, "ssh://box/srv/app");
         view.update_in(cx, |app, window, cx| {
             assert_eq!(app.selected_host(), Some(("box".to_owned(), "/srv/app".to_owned())));
-            // It has a pane with a tab, as any workspace has.
+            // It has a pane with a tab, as any worktree has.
             let tab = app.current_pane().and_then(|pane| pane.selected_tab().cloned()).unwrap();
             assert_eq!(tab.kind, PaneTabKind::Shell);
             // The bar above it says where it is; there is no local toolbar.
-            assert!(app.render_workspace_toolbar(cx).is_none());
+            assert!(app.render_worktree_toolbar(cx).is_none());
             assert!(app.render_host_toolbar(cx).is_some());
             assert_eq!(app.render_hosts(cx).len(), 3, "a heading, the host, the folder");
 
@@ -1226,13 +1226,13 @@ mod tests {
             let before = ids(app);
             assert_eq!(before.len(), 2);
             app.trees.remove(&path);
-            app.select_workspace(&path, window, cx);
+            app.select_worktree(&path, window, cx);
             assert_eq!(ids(app), before);
             // The files sidebar and the search do not follow it there.
             app.sidebar_mode = super::super::SidebarMode::Files;
-            app.select_workspace(&scratch.workspace, window, cx);
-            app.select_workspace(&path, window, cx);
-            assert!(app.sidebar_mode == super::super::SidebarMode::Workspaces);
+            app.select_worktree(&scratch.worktree, window, cx);
+            app.select_worktree(&path, window, cx);
+            assert!(app.sidebar_mode == super::super::SidebarMode::Worktrees);
             assert!(!app.file_trees.contains_key(&path));
         });
 
@@ -1246,7 +1246,7 @@ mod tests {
         view.update_in(cx, |app, _, _| {
             assert!(app.host_folders.folders.is_empty());
             assert!(!app.trees.contains_key(&path));
-            assert_eq!(app.selected.as_deref(), Some(scratch.workspace.as_str()));
+            assert_eq!(app.selected.as_deref(), Some(scratch.worktree.as_str()));
         });
         // What was kept is what a later launch reads.
         let kept = tempest_core::hosts::HostFolders::load(&tempest_core::config::Paths::new(
@@ -1257,22 +1257,22 @@ mod tests {
 
     #[test]
     fn a_terminal_on_a_host_belongs_to_a_folder_there_and_names_no_files_here() {
-        use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKSPACE};
-        let terminal = |address: &str, workspace: &str| -> tempest_hc::HcTerminal {
+        use tempest_term::hosted::{LABEL_KIND, LABEL_TERMINAL, LABEL_WORKTREE};
+        let terminal = |address: &str, worktree: &str| -> tempest_hc::HcTerminal {
             serde_json::from_value(serde_json::json!({
                 "address": address,
                 "state": "live",
                 "labels": {
                     LABEL_TERMINAL: "id-1",
-                    LABEL_WORKSPACE: workspace,
+                    LABEL_WORKTREE: worktree,
                     LABEL_KIND: "pi",
                     "tempest.transcript": "/etc/passwd",
                 },
             }))
             .unwrap()
         };
-        let read = |address: &str, workspace: &str| {
-            let app_terminals = vec![terminal(address, workspace)];
+        let read = |address: &str, worktree: &str| {
+            let app_terminals = vec![terminal(address, worktree)];
             super::super::agents::hosted_of(&app_terminals)
         };
         // Here, its labels are its own.
@@ -1281,7 +1281,7 @@ mod tests {
         // There, it is taken for a folder on its own machine only, and
         // what it says of a transcript is not a file to read here.
         let there = read("box/t7", "ssh://box/srv/app");
-        assert_eq!(there["id-1"].workspace, "ssh://box/srv/app");
+        assert_eq!(there["id-1"].worktree, "ssh://box/srv/app");
         assert_eq!(there["id-1"].session, None);
         assert!(read("box/t7", "/Users/me/app").is_empty());
         assert!(read("box/t7", "ssh://other/srv/app").is_empty());

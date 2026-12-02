@@ -1,4 +1,4 @@
-//! The frame around the work: the title bar with the workspace's toolbar,
+//! The frame around the work: the title bar with the worktree's toolbar,
 //! the activity bar down the left, the sidebar's foot and the status bar.
 
 use gpui_kit::assets::IconName;
@@ -9,7 +9,7 @@ use gpui_kit::component::{Icon, Sizable, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Hsla, SharedString, Window, div, px};
 use tempest_core::attention::Activity;
-use tempest_core::pane::default_workspace_tab;
+use tempest_core::pane::default_worktree_tab;
 use tempest_core::types::PaneTabKind;
 
 use super::{AppView, SidebarMode};
@@ -123,7 +123,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut tab = default_workspace_tab(Some(kind));
+        let mut tab = default_worktree_tab(Some(kind));
         tab.resume = resume;
         if split {
             return self.split_pane_with(tab, window, cx);
@@ -137,9 +137,9 @@ impl AppView {
     /// app's name. It is also what the window is dragged by.
     pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let repo = self.selected.as_ref().and_then(|path| {
-            let workspace =
-                self.workspaces.values().flatten().find(|workspace| &workspace.path == path)?;
-            self.repos.iter().find(|repo| repo.path == workspace.repo_path)
+            let worktree =
+                self.worktrees.values().flatten().find(|worktree| &worktree.path == path)?;
+            self.repos.iter().find(|repo| repo.path == worktree.repo_path)
         });
         let left = div().flex().items_center().gap_2().child(
             Button::new("title-sidebar")
@@ -171,13 +171,12 @@ impl AppView {
         TitleBar::new().child(left).child(title).child(right).into_any_element()
     }
 
-    /// The workspace's toolbar, above its panes: its name and how its
+    /// The worktree's toolbar, above its panes: its name and how its
     /// agents are doing; then what can be opened or run in it.
-    pub(super) fn render_workspace_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_worktree_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let path = self.selected.clone()?;
-        let workspace =
-            self.workspaces.values().flatten().find(|workspace| workspace.path == path)?;
-        let repo = self.repos.iter().find(|repo| repo.path == workspace.repo_path).cloned();
+        let worktree = self.worktrees.values().flatten().find(|worktree| worktree.path == path)?;
+        let repo = self.repos.iter().find(|repo| repo.path == worktree.repo_path).cloned();
         let view = cx.entity().downgrade();
 
         let mut left = div().flex().items_center().gap_2().min_w_0().child(
@@ -185,11 +184,10 @@ impl AppView {
                 .text_size(px(12.))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .truncate()
-                .child(workspace.name.clone()),
+                .child(worktree.name.clone()),
         );
-        left = left.child(status_badge(
-            self.workspace_activity(&workspace.path).unwrap_or(Activity::Idle),
-        ));
+        left = left
+            .child(status_badge(self.worktree_activity(&worktree.path).unwrap_or(Activity::Idle)));
 
         // New and Split offer the same things, in a tab or in a pane.
         let menu_of = |split: bool| {
@@ -246,7 +244,7 @@ impl AppView {
                                         let (view, path) = (view.clone(), path.clone());
                                         window.defer(cx, move |window, cx| {
                                             let _ = view.update(cx, |this, cx| {
-                                                this.open_workspace_in(id, &path, window, cx)
+                                                this.open_worktree_in(id, &path, window, cx)
                                             });
                                         });
                                     },
@@ -258,7 +256,7 @@ impl AppView {
                 )
             })
             .child(
-                // The workspace's scripts, by where they are declared.
+                // The worktree's scripts, by where they are declared.
                 Button::new("toolbar-scripts")
                     .ghost()
                     .xsmall()
@@ -352,7 +350,7 @@ impl AppView {
     /// sidebar and the main area show.
     pub(super) fn render_activity_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let showing = |mode: SidebarMode| self.sidebar_visible && self.sidebar_mode == mode;
-        let has_workspace = self.selected.is_some();
+        let has_worktree = self.selected.is_some();
         let vcs = self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
         let run = self.selected.as_ref().is_some_and(|path| self.run_pane_visible(path));
         let review = self
@@ -406,9 +404,9 @@ impl AppView {
             .border_color(theme::surface0())
             .child(activity_button(
                 IconName::Layers,
-                "Workspaces  ⌘1",
+                "Worktrees  ⌘1",
                 "sidebar.workspaces",
-                showing(SidebarMode::Workspaces),
+                showing(SidebarMode::Worktrees),
                 true,
                 theme::blue(),
                 cx,
@@ -418,7 +416,7 @@ impl AppView {
                 "Files  ⌘2",
                 "sidebar.files",
                 showing(SidebarMode::Files),
-                has_workspace,
+                has_worktree,
                 theme::blue(),
                 cx,
             ))
@@ -440,7 +438,7 @@ impl AppView {
                 "Code Review  ⌘4",
                 "pr-dashboard",
                 review,
-                has_workspace,
+                has_worktree,
                 theme::blue(),
                 cx,
             ))
@@ -449,7 +447,7 @@ impl AppView {
                 "Version Control  ⌘5",
                 "vcs-view",
                 vcs,
-                has_workspace,
+                has_worktree,
                 theme::blue(),
                 cx,
             ))
@@ -460,7 +458,7 @@ impl AppView {
                 "Run Pane",
                 "run-pane.toggle",
                 run,
-                has_workspace,
+                has_worktree,
                 theme::green(),
                 cx,
             ))
@@ -476,7 +474,7 @@ impl AppView {
             .into_any_element()
     }
 
-    /// The foot of the workspace list: adding a repository.
+    /// The foot of the worktree list: adding a repository.
     pub(super) fn render_sidebar_foot(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity().downgrade();
         div()
@@ -531,7 +529,7 @@ impl AppView {
     }
 }
 
-/// How a workspace's agents are doing, as a word in a pill.
+/// How a worktree's agents are doing, as a word in a pill.
 fn status_badge(activity: Activity) -> gpui_kit::Div {
     let (label, colour) = match activity {
         Activity::NeedsInput => ("Needs input", theme::red()),

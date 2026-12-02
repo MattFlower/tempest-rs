@@ -1,4 +1,4 @@
-//! Pull requests on GitHub: opening one for a workspace's work, pushing
+//! Pull requests on GitHub: opening one for a worktree's work, pushing
 //! more to it, and finding the one a branch already has.
 //!
 //! Everything here runs `git`, `jj` or `gh` and blocks.
@@ -158,26 +158,26 @@ pub struct Defaults {
 
 /// The revision a jj workspace's work is in: the working copy, or its
 /// parent when the working copy is still empty.
-fn jj_revision(tools: &Tools, workspace: &Path) -> Result<&'static str, VcsError> {
-    let empty = run(&tools.jj, &["log", "-r", "@", "--no-graph", "-T", "empty"], workspace)?;
+fn jj_revision(tools: &Tools, worktree: &Path) -> Result<&'static str, VcsError> {
+    let empty = run(&tools.jj, &["log", "-r", "@", "--no-graph", "-T", "empty"], worktree)?;
     Ok(if empty == "true" { "@-" } else { "@" })
 }
 
-/// The title and body a pull request for this workspace would start with.
+/// The title and body a pull request for this worktree would start with.
 /// git: the last commit's subject and body. jj: the change's bookmark as
 /// words, and its description.
 pub fn default_title_and_body(
     tools: &Tools,
-    workspace: &Path,
+    worktree: &Path,
     vcs: VcsType,
 ) -> Result<Defaults, VcsError> {
     match vcs {
         VcsType::Jj => {
-            let revision = jj_revision(tools, workspace)?;
+            let revision = jj_revision(tools, worktree)?;
             let bookmarks = run(
                 &tools.jj,
                 &["log", "-r", revision, "--no-graph", "-T", "bookmarks"],
-                workspace,
+                worktree,
             )?;
             // A bookmark that is ahead of its remote is listed with a `*`.
             let bookmark_name = bookmarks
@@ -189,46 +189,46 @@ pub fn default_title_and_body(
             let body = run(
                 &tools.jj,
                 &["log", "-r", revision, "--no-graph", "-T", "description"],
-                workspace,
+                worktree,
             )?;
             Ok(Defaults { title, body, bookmark_name })
         }
         VcsType::Git => Ok(Defaults {
-            title: run(&tools.git, &["log", "--format=%s", "-1"], workspace)?,
-            body: run(&tools.git, &["log", "--format=%b", "-1"], workspace)?,
+            title: run(&tools.git, &["log", "--format=%s", "-1"], worktree)?,
+            body: run(&tools.git, &["log", "--format=%b", "-1"], worktree)?,
             bookmark_name: None,
         }),
     }
 }
 
-/// The branch (git) or bookmark (jj) the workspace's work is on, which is
+/// The branch (git) or bookmark (jj) the worktree's work is on, which is
 /// what its pull request is opened from. `None` with a detached HEAD or
 /// a change that has no bookmark.
-pub fn current_head(tools: &Tools, workspace: &Path, vcs: VcsType) -> Option<String> {
+pub fn current_head(tools: &Tools, worktree: &Path, vcs: VcsType) -> Option<String> {
     match vcs {
-        VcsType::Jj => default_title_and_body(tools, workspace, vcs).ok()?.bookmark_name,
-        VcsType::Git => run(&tools.git, &["rev-parse", "--abbrev-ref", "HEAD"], workspace)
+        VcsType::Jj => default_title_and_body(tools, worktree, vcs).ok()?.bookmark_name,
+        VcsType::Git => run(&tools.git, &["rev-parse", "--abbrev-ref", "HEAD"], worktree)
             .ok()
             .filter(|branch| !branch.is_empty() && branch != "HEAD"),
     }
 }
 
-/// Push the workspace's work to `origin`: the jj bookmark, moved to the
+/// Push the worktree's work to `origin`: the jj bookmark, moved to the
 /// work first, or git's current branch.
 fn push(
     tools: &Tools,
-    workspace: &Path,
+    worktree: &Path,
     vcs: VcsType,
     bookmark: Option<&str>,
 ) -> Result<(), VcsError> {
     match (vcs, bookmark) {
         (VcsType::Jj, Some(bookmark)) => {
-            let revision = jj_revision(tools, workspace)?;
-            run(&tools.jj, &["bookmark", "set", bookmark, "-r", revision], workspace)?;
+            let revision = jj_revision(tools, worktree)?;
+            run(&tools.jj, &["bookmark", "set", bookmark, "-r", revision], worktree)?;
             // Tracking is needed once; a bookmark the remote does not have
             // yet cannot be tracked and need not be.
             let tracked =
-                run(&tools.jj, &["bookmark", "track", &format!("{bookmark}@origin")], workspace);
+                run(&tools.jj, &["bookmark", "track", &format!("{bookmark}@origin")], worktree);
             if let Err(error) = tracked {
                 let said = error.0.to_lowercase();
                 let harmless =
@@ -237,9 +237,9 @@ fn push(
                     return Err(error);
                 }
             }
-            run(&tools.jj, &["git", "push", "-b", bookmark], workspace).map(|_| ())
+            run(&tools.jj, &["git", "push", "-b", bookmark], worktree).map(|_| ())
         }
-        _ => run(&tools.git, &["push", "-u", "origin", "HEAD"], workspace).map(|_| ()),
+        _ => run(&tools.git, &["push", "-u", "origin", "HEAD"], worktree).map(|_| ()),
     }
 }
 
@@ -256,17 +256,17 @@ pub struct NewPr {
 /// Push the work and open a pull request for it. Returns its address.
 pub fn open_pr(
     tools: &Tools,
-    workspace: &Path,
+    worktree: &Path,
     repo_path: &Path,
     vcs: VcsType,
     new: &NewPr,
 ) -> Result<String, VcsError> {
     let bookmark = new.bookmark_name.as_deref().filter(|_| vcs == VcsType::Jj);
-    push(tools, workspace, vcs, bookmark)?;
+    push(tools, worktree, vcs, bookmark)?;
     let owner_repo = origin(tools, repo_path)?;
     let head = match bookmark {
         Some(bookmark) => bookmark.to_owned(),
-        None => run(&tools.git, &["rev-parse", "--abbrev-ref", "HEAD"], workspace)?,
+        None => run(&tools.git, &["rev-parse", "--abbrev-ref", "HEAD"], worktree)?,
     };
     let mut args = vec!["pr", "create"];
     if new.draft {
@@ -285,14 +285,14 @@ pub fn open_pr(
     run(&tools.gh, &args, repo_path)
 }
 
-/// Push more work to the pull request the workspace already has.
+/// Push more work to the pull request the worktree already has.
 pub fn update_pr(
     tools: &Tools,
-    workspace: &Path,
+    worktree: &Path,
     vcs: VcsType,
     bookmark_name: Option<&str>,
 ) -> Result<(), VcsError> {
-    push(tools, workspace, vcs, bookmark_name.filter(|_| vcs == VcsType::Jj))
+    push(tools, worktree, vcs, bookmark_name.filter(|_| vcs == VcsType::Jj))
 }
 
 #[cfg(test)]

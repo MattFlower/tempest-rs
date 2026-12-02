@@ -2,7 +2,7 @@
 //! list looks like now, and acting for the ones that are watched
 //! (auto-fix, merge when ready, auto-archive).
 //!
-//! The pull requests the panel shows for the selected workspace are asked
+//! The pull requests the panel shows for the selected worktree are asked
 //! about every [`SELECTED_EVERY`] while it is open; watched ones elsewhere
 //! every [`WATCHED_EVERY`]. Those behind "Show more", and those known to be
 //! merged or closed, are asked about once. Each ask runs `gh` on a
@@ -25,7 +25,7 @@ use crate::session_panel::{PRS_SHOWN, WatchOption};
 
 /// How often the loop looks at what is due.
 const TICK: Duration = Duration::from_secs(5);
-/// The selected workspace's pull requests, while the panel shows them.
+/// The selected worktree's pull requests, while the panel shows them.
 const SELECTED_EVERY: Duration = Duration::from_secs(20);
 /// Watched pull requests anywhere else, and any `gh` could not read.
 const WATCHED_EVERY: Duration = Duration::from_secs(120);
@@ -79,7 +79,7 @@ impl AppView {
         self._tasks.push(task);
     }
 
-    /// The pull requests the panel lists for the selected workspace, as
+    /// The pull requests the panel lists for the selected worktree, as
     /// it orders them: those it shows, then those behind "Show more".
     fn selected_prs(&self) -> (Vec<String>, Vec<String>) {
         let Some(path) = self.selected.as_deref() else {
@@ -375,7 +375,7 @@ impl AppView {
         self.save_pr_watch(cx);
     }
 
-    /// Archive the workspace a merged or closed pull request came from,
+    /// Archive the worktree a merged or closed pull request came from,
     /// unless that would lose work or stop an agent in the middle of a
     /// turn. What may pass (a busy agent, unsaved work) is tried again at
     /// later polls; what cannot ends the watch.
@@ -390,43 +390,43 @@ impl AppView {
     ) {
         let url = url.to_owned();
         let number = detail.number;
-        let workspace = watch.workspace_path.as_ref().and_then(|path| {
-            self.workspaces.values().flatten().find(|workspace| &workspace.path == path).cloned()
+        let worktree = watch.worktree_path.as_ref().and_then(|path| {
+            self.worktrees.values().flatten().find(|worktree| &worktree.path == path).cloned()
         });
-        let (Some(workspace), Some(manager)) = (workspace, self.manager.clone()) else {
+        let (Some(worktree), Some(manager)) = (worktree, self.manager.clone()) else {
             self.pr_work.archiving.remove(&url);
             return self.finish_pr(&url, cx);
         };
         let never = |this: &mut Self, why: &str, cx: &mut Context<Self>| {
             this.pr_work.archiving.remove(&url);
             this.notice =
-                Some(format!("#{number} is done; {} was not archived: {why}.", workspace.name));
+                Some(format!("#{number} is done; {} was not archived: {why}.", worktree.name));
             this.finish_pr(&url, cx);
         };
-        // Only the workspace whose branch the pull request is.
-        let path = workspace.path.clone();
+        // Only the worktree whose branch the pull request is.
+        let path = worktree.path.clone();
         let branch = self.sidebar_info.get(&path).and_then(|info| info.bookmark_name.clone());
         if branch.as_deref() != Some(detail.head_ref_name.as_str()) {
             return never(self, "it is no longer on the pull request's branch", cx);
         }
-        if workspace.path == workspace.repo_path {
+        if worktree.path == worktree.repo_path {
             return never(self, "it is the repository's own folder", cx);
         }
         // Any one agent at work is enough to wait.
-        let busy = self.hosted.values().filter(|hosted| hosted.workspace == path).any(|hosted| {
+        let busy = self.hosted.values().filter(|hosted| hosted.worktree == path).any(|hosted| {
             matches!(hosted.activity(), Some(Activity::Working | Activity::NeedsInput))
         });
         if busy {
             return self.put_off_archive(
                 &url,
                 number,
-                &workspace.name,
+                &worktree.name,
                 "an agent in it is busy",
                 cx,
             );
         }
         let tools = self.pr_tools();
-        let vcs = self.workspace_vcs(&path);
+        let vcs = self.worktree_vcs(&path);
         let head_oid = detail.head_ref_oid.clone();
         cx.spawn_in(window, async move |this, cx| {
             let (blocker, branch) = {
@@ -442,12 +442,12 @@ impl AppView {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Some(why) = blocker {
-                    return this.put_off_archive(&url, number, &workspace.name, why, cx);
+                    return this.put_off_archive(&url, number, &worktree.name, why, cx);
                 }
                 this.pr_work.archiving.remove(&url);
                 this.finish_pr(&url, cx);
-                this.notice = Some(format!("#{number} is done: archiving {}.", workspace.name));
-                this.archive_workspace_now(workspace, branch, None, window, cx);
+                this.notice = Some(format!("#{number} is done: archiving {}.", worktree.name));
+                this.archive_worktree_now(worktree, branch, None, window, cx);
             });
         })
         .detach();
@@ -481,9 +481,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let url = &pr_key(url);
-        // Who auto-fix tells, and which workspace is archived: the panel's.
+        // Who auto-fix tells, and which worktree is archived: the panel's.
         let agent = self.session_panel_agent_terminal();
-        let workspace = self.selected.clone();
+        let worktree = self.selected.clone();
         let watch = self.pr_watch.entry(url);
         match option {
             WatchOption::AutoFix => {
@@ -501,8 +501,8 @@ impl AppView {
             }
             WatchOption::AutoArchive => watch.auto_archive = on,
         }
-        if watch.workspace_path.is_none() {
-            watch.workspace_path = workspace;
+        if watch.worktree_path.is_none() {
+            watch.worktree_path = worktree;
         }
         if on {
             watch.finished = false;

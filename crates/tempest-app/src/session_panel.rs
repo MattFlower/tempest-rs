@@ -33,9 +33,9 @@ pub enum SessionPanelEvent {
     OpenExternally(String),
     /// Ask what a new pull request should say.
     CreatePr { draft: bool },
-    /// Push the work to the workspace's pull request.
+    /// Push the work to the worktree's pull request.
     PushPr,
-    /// Ask for the address of a pull request that is the workspace's.
+    /// Ask for the address of a pull request that is the worktree's.
     LinkPr,
     /// Show a pull request's changes in Code Review.
     ViewChanges(String),
@@ -47,7 +47,7 @@ pub enum SessionPanelEvent {
     Dismiss(String),
     /// The pull requests the session opened, newest first, so that the
     /// app keeps up with them.
-    Listed { workspace_path: String, urls: Vec<String> },
+    Listed { worktree_path: String, urls: Vec<String> },
 }
 
 /// Which of a pull request's watch options a menu item is about.
@@ -64,16 +64,16 @@ pub struct Target {
     pub request: Request,
     /// The tab's label, shown until the session has a title.
     pub label: String,
-    /// The pull request opened from the workspace, if one was.
+    /// The pull request opened from the worktree, if one was.
     pub pr_url: Option<String>,
-    /// The workspace's branch (or bookmark), and its changes from the trunk.
+    /// The worktree's branch (or bookmark), and its changes from the trunk.
     pub branch: Option<String>,
     pub diff: Option<tempest_core::vcs::DiffStats>,
     /// What GitHub last said about each pull request, by address.
     pub statuses: std::collections::BTreeMap<String, Detail>,
     /// What each pull request is watched for, by address.
     pub watches: std::collections::BTreeMap<String, Watch>,
-    /// The web pages open in the workspace's browser tabs: address and label.
+    /// The web pages open in the worktree's browser tabs: address and label.
     pub browser_urls: Vec<(String, String)>,
 }
 
@@ -222,7 +222,7 @@ impl SessionPanel {
             return;
         };
         let (history, service) = (self.history.clone(), self.service.clone());
-        let workspace_path = target.request.workspace_path.clone();
+        let worktree_path = target.request.workspace_path.clone();
         cx.spawn(async move |this, cx| {
             let insights = cx
                 .background_executor()
@@ -234,7 +234,7 @@ impl SessionPanel {
                     let listed = this.insights.as_ref().map(session_prs);
                     this.insights = Some(insights);
                     if listed.as_ref() != Some(&urls) {
-                        cx.emit(SessionPanelEvent::Listed { workspace_path, urls });
+                        cx.emit(SessionPanelEvent::Listed { worktree_path, urls });
                     }
                     cx.notify();
                 }
@@ -373,7 +373,7 @@ impl SessionPanel {
             .child(legend)
     }
 
-    /// The pull requests listed: the workspace's own, then those the
+    /// The pull requests listed: the worktree's own, then those the
     /// session opened, newest first; none that were dismissed.
     fn listed_prs(&self, insights: &Insights) -> Vec<String> {
         let target = self.target.as_ref();
@@ -391,7 +391,7 @@ impl SessionPanel {
         urls
     }
 
-    /// The workspace's changes in one line, what can be done with them,
+    /// The worktree's changes in one line, what can be done with them,
     /// and the pull requests.
     fn render_changes(&self, insights: &Insights, cx: &mut Context<Self>) -> AnyElement {
         use gpui_kit::assets::IconName;
@@ -404,7 +404,7 @@ impl SessionPanel {
         };
         let mut section = div().child(Self::section("Changes", None));
         let view = cx.entity().downgrade();
-        // Whether the workspace's own pull request is one more can be pushed to.
+        // Whether the worktree's own pull request is one more can be pushed to.
         let open_pr = target.pr_url.as_ref().is_some_and(|url| {
             target
                 .statuses
@@ -755,7 +755,7 @@ impl SessionPanel {
         }
 
         // Sources: what the session searched for and fetched, and the
-        // pages open in the workspace's browser tabs.
+        // pages open in the worktree's browser tabs.
         let browser_urls =
             self.target.as_ref().map(|target| target.browser_urls.clone()).unwrap_or_default();
         let source_count = insights.sources.len() + browser_urls.len();
@@ -858,7 +858,7 @@ impl Render for SessionPanel {
                     .justify_center()
                     .gap_1()
                     .text_color(theme::overlay())
-                    .child(div().text_size(px(13.)).child("No workspace selected")),
+                    .child(div().text_size(px(13.)).child("No worktree selected")),
             );
         };
         let agent = match target.request.agent_kind {
@@ -870,7 +870,7 @@ impl Render for SessionPanel {
         };
         let title = self.insights.as_ref().and_then(|insights| insights.title.clone());
         let session = match (&target.request.agent_kind, &target.request.session_id) {
-            (None, _) => "No agent in this workspace".to_owned(),
+            (None, _) => "No agent in this worktree".to_owned(),
             (Some(_), Some(id)) => format!("{agent} · {}", id.rsplit('/').next().unwrap_or(id)),
             (Some(_), None) => format!("{agent} · no session yet"),
         };
@@ -971,7 +971,7 @@ mod tests {
         cx.run_until_parked();
         // What a session would have looked up and opened.
         panel.update(cx, |panel, cx| {
-            let insights = panel.insights.as_mut().expect("the workspace was read");
+            let insights = panel.insights.as_mut().expect("the worktree was read");
             insights.sources = vec![Source {
                 target: "gpui list & scroll".into(),
                 kind: SourceKind::Search,
@@ -1005,7 +1005,7 @@ mod tests {
             })
             .detach();
         });
-        // The workspace's own pull request first, then the session's newest;
+        // The worktree's own pull request first, then the session's newest;
         // the dismissed one is left out, and the same one is not listed twice.
         let listed =
             panel.read_with(cx, |panel, _| panel.listed_prs(panel.insights.as_ref().unwrap()));

@@ -29,7 +29,7 @@ pub struct PreviousSession {
     pub id: String,
     /// `claude`, `shell` and so on; `terminal` when the daemon does not say.
     pub kind: String,
-    pub workspace: Option<String>,
+    pub worktree: Option<String>,
 }
 
 /// A daemon that answers, and what it keeps.
@@ -159,7 +159,7 @@ fn sessions_of(answer: &Value) -> Vec<PreviousSession> {
             Some(PreviousSession {
                 id: terminal["id"].as_str()?.to_owned(),
                 kind: meta["kind"].as_str().unwrap_or("terminal").to_owned(),
-                workspace: meta["workspacePath"].as_str().map(str::to_owned),
+                worktree: meta["workspacePath"].as_str().map(str::to_owned),
             })
         })
         .collect()
@@ -357,9 +357,9 @@ mod tests {
                 PreviousSession {
                     id: "a".into(),
                     kind: "claude".into(),
-                    workspace: Some("/w".into())
+                    worktree: Some("/w".into())
                 },
-                PreviousSession { id: "b".into(), kind: "terminal".into(), workspace: None },
+                PreviousSession { id: "b".into(), kind: "terminal".into(), worktree: None },
             ]
         );
         let hello = requests.recv().unwrap();

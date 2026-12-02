@@ -13,10 +13,10 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tempest_core::config::McpToolConfig;
 
+use crate::old_names;
 use crate::service::Control;
 use crate::types::{
-    AgentKind, ControlError, CreateWorkspaceParams, LaunchAgentParams, SendMessageParams,
-    WaitTarget,
+    AgentKind, ControlError, CreateWorktreeParams, LaunchAgentParams, SendMessageParams, WaitTarget,
 };
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
@@ -26,14 +26,14 @@ const MAX_WAIT_SECONDS: f64 = 300.0;
 pub const INSTRUCTIONS: &str = "You are running inside Tempest, a developer tool with a pane-based UI.
 
 Agent control & multi-agent coordination (works inside sandboxed shells without needing shell permissions):
-- Whenever the user asks to spawn or open a new session/tab, start work in a sibling workspace/worktree, or delegate to another coding agent (Claude, Codex, Pi, or Antigravity), prefer launch_agent or create_workspace over in-process subagents so the session is visible and interactive inside Tempest. Keep built-in subagents for quick internal read-only exploration.
-- launch_agent defaults to your current workspace and attaches your agent ID automatically so the spawned agent can reply back.
+- Whenever the user asks to spawn or open a new session/tab, start work in a sibling worktree, or delegate to another coding agent (Claude, Codex, Pi, or Antigravity), prefer launch_agent or create_worktree over in-process subagents so the session is visible and interactive inside Tempest. Keep built-in subagents for quick internal read-only exploration.
+- launch_agent defaults to your current worktree and attaches your agent ID automatically so the spawned agent can reply back.
 - Use reply_to_agent to send results or clarifying questions back to the agent that launched or last messaged you.
 - Use send_agent_message to message any running coding-agent tab by ID. It never cuts into text the user is typing there, and it is refused (not typed) when the target is waiting at a permission prompt.
 - Use wait_for_agent to wait until a target agent finishes its turn (idle), requests approval (needs_input), sends you a reply (message), or exits (exited). Use wait_for=\"message\" to block for a reply from Pi or hookless agents.
 - Use read_agent_output to inspect the last N lines of a coding-agent tab's rendered terminal output.
 - Use get_agent_messages to read verbatim incoming agent messages from your own inbox (or another coding agent's inbox), including replies that scrolled past in the terminal.
-- Use list_agents, agent_whoami, list_repos, list_workspaces, and create_workspace to discover or create workspaces and sibling agents.
+- Use list_agents, agent_whoami, list_repos, list_worktrees, and create_worktree to discover or create worktrees and sibling agents.
 
 When something would be clearer shown than described, show it: the page opens in a pane beside your terminal.
 - show_webpage: a complete HTML document with inline CSS (a UI design, a layout). Pass the returned page_id back to update the same page.
@@ -125,40 +125,41 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
     tools.extend([
         tool("list_repos", "List all source repositories configured in Tempest.", true, json!({}), &[]),
         tool(
-            "list_workspaces",
-            "List Tempest workspaces, optionally filtered by repository ID or name.",
+            "list_worktrees",
+            "List Tempest worktrees, optionally filtered by repository ID or name.",
             true,
             json!({ "repo": text("Optional repository ID, name, or path to filter by.") }),
             &[],
         ),
         tool(
-            "create_workspace",
-            "Create a new Tempest workspace (git worktree or jj workspace) and optionally launch a coding agent inside it.",
+            "create_worktree",
+            "Create a new Tempest worktree (git worktree or jj workspace) and optionally launch a coding agent inside it.",
             false,
             json!({
-                "name": text("Name for the new workspace."),
-                "repo": text("Optional repository ID, name, or path. Defaults to your current workspace's repository."),
+                "name": text("Name for the new worktree."),
+                "repo": text("Optional repository ID, name, or path. Defaults to your current worktree's repository."),
                 "branch": text("Optional base or existing branch name."),
                 "use_existing_branch": flag("When true, check out the existing branch instead of creating a new one."),
-                "agent": agent_choice("Optional coding agent to launch immediately in the new workspace."),
+                "agent": agent_choice("Optional coding agent to launch immediately in the new worktree."),
                 "prompt": text("Optional initial prompt for the launched agent (requires agent)."),
                 "model": text("Optional model name passed to the launched agent CLI."),
                 "effort": text("Optional reasoning/thinking effort level for the launched agent."),
                 "plan_mode": flag("Launch Claude in plan mode (claude only)."),
                 "label": text("Optional tab label for the launched agent."),
-                "focus": flag("When true, switch Tempest's UI focus to the new workspace/tab. Defaults to false (background)."),
+                "focus": flag("When true, switch Tempest's UI focus to the new worktree/tab. Defaults to false (background)."),
                 "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
             }),
             &["name"],
         ),
         tool(
             "launch_agent",
-            "Launch a coding agent (claude, codex, pi, or antigravity) in a new visible Tempest tab with full Tempest hooks, MCP tools, and keychain env vars. Defaults to your current workspace and attaches your agent ID so the launched agent can reply via reply_to_agent.",
+            "Launch a coding agent (claude, codex, pi, or antigravity) in a new visible Tempest tab with full Tempest hooks, MCP tools, and keychain env vars. Defaults to your current worktree and attaches your agent ID so the launched agent can reply via reply_to_agent.",
             false,
             json!({
                 "agent": agent_choice("Coding agent to launch."),
                 "prompt": text("Optional initial prompt to send to the agent on startup."),
-                "workspace": text("Optional target workspace ID, name, repo/name, or path. Defaults to your current workspace."),
+                "worktree": text("Optional target worktree ID, name, repo/name, or path. Defaults to your current worktree."),
+                "workspace": text("Old name of worktree; use worktree."),
                 "model": text("Optional model flag passed to the agent CLI."),
                 "effort": text("Optional reasoning/thinking effort level."),
                 "plan_mode": flag("Start Claude in plan mode (claude only)."),
@@ -170,11 +171,12 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "list_agents",
-            "List coding-agent tabs in Tempest with live running state, activityState, activityCapabilities, parentAgentId, and lastSenderAgentId. Defaults to your current workspace unless all=true.",
+            "List coding-agent tabs in Tempest with live running state, activityState, activityCapabilities, parentAgentId, and lastSenderAgentId. Defaults to your current worktree unless all=true.",
             true,
             json!({
-                "workspace": text("Optional workspace ID, name, or path to filter by."),
-                "all": flag("When true, list agent tabs across all workspaces."),
+                "worktree": text("Optional worktree ID, name, or path to filter by."),
+                "workspace": text("Old name of worktree; use worktree."),
+                "all": flag("When true, list agent tabs across all worktrees."),
             }),
             &[],
         ),
@@ -233,12 +235,26 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "agent_whoami",
-            "Return your own Tempest agent ID, kind, workspace, parentAgentId, lastSenderAgentId, and activity capabilities.",
+            "Return your own Tempest agent ID, kind, worktree, parentAgentId, lastSenderAgentId, and activity capabilities.",
             true,
             json!({}),
             &[],
         ),
     ]);
+    // The two worktree tools again under the names they had before worktrees
+    // were called that, for permission lists and prompts that name them.
+    let old: Vec<Value> =
+        [("list_worktrees", "list_workspaces"), ("create_worktree", "create_workspace")]
+            .into_iter()
+            .filter_map(|(new, old)| {
+                let mut tool = tools.iter().find(|tool| tool["name"] == new)?.clone();
+                tool["name"] = json!(old);
+                tool["description"] =
+                    json!(format!("Old name of {new}. {}", tool["description"].as_str()?));
+                Some(tool)
+            })
+            .collect();
+    tools.extend(old);
     tools
 }
 
@@ -354,6 +370,12 @@ fn show_page(
     ))
 }
 
+/// The worktree a call names, under `worktree` or under `workspace`, what
+/// the argument was called before worktrees were called that.
+fn worktree_arg(args: &Args) -> Result<Option<String>, ControlError> {
+    Ok(args.text("worktree")?.or(args.text("workspace")?))
+}
+
 fn required(args: &Args, name: &str) -> Result<String, ControlError> {
     args.text(name)?.ok_or_else(|| invalid(format!("Argument '{name}' is required")))
 }
@@ -414,14 +436,14 @@ fn call_tool(
             done(Value::String(text))
         }
         "list_repos" => done(json!({ "repos": connect()?.repos() })),
-        "list_workspaces" => {
-            done(json!({ "workspaces": connect()?.workspaces(args.text("repo")?.as_deref())? }))
+        "list_worktrees" => {
+            done(json!({ "worktrees": connect()?.worktrees(args.text("repo")?.as_deref())? }))
         }
-        "create_workspace" => {
-            let params = CreateWorkspaceParams {
+        "create_worktree" => {
+            let params = CreateWorktreeParams {
                 name: args.text("name")?.unwrap_or_default(),
                 repo: args.text("repo")?,
-                caller_workspace: None,
+                caller_worktree: None,
                 cwd_fallback: None,
                 branch: args.text("branch")?,
                 use_existing_branch: args.flag("use_existing_branch")?,
@@ -435,13 +457,13 @@ fn call_tool(
                 from_agent_id: None,
                 no_header: args.flag("no_header")?,
             };
-            done(serde_json::to_value(connect()?.create_workspace(params)?).unwrap_or_default())
+            done(serde_json::to_value(connect()?.create_worktree(params)?).unwrap_or_default())
         }
         "launch_agent" => {
             let params = LaunchAgentParams {
                 agent: args.agent("agent")?,
                 prompt: args.text("prompt")?,
-                workspace: args.text("workspace")?,
+                worktree: worktree_arg(&args)?,
                 cwd_fallback: None,
                 model: args.text("model")?,
                 effort: args.text("effort")?,
@@ -454,8 +476,8 @@ fn call_tool(
             done(json!({ "agent": connect()?.launch(params)? }))
         }
         "list_agents" => {
-            let workspace = args.text("workspace")?;
-            done(json!({ "agents": connect()?.agents(workspace.as_deref(), args.flag("all")?)? }))
+            let worktree = worktree_arg(&args)?;
+            done(json!({ "agents": connect()?.agents(worktree.as_deref(), args.flag("all")?)? }))
         }
         "send_agent_message" => {
             let params = SendMessageParams {
@@ -540,6 +562,12 @@ impl Server<'_> {
             "tools/list" => reply(json!({ "tools": tools(self.config.as_ref()) })),
             "tools/call" => {
                 let name = message["params"]["name"].as_str().unwrap_or_default();
+                // The names two tools had before worktrees were called that.
+                let name = match name {
+                    "list_workspaces" => "list_worktrees",
+                    "create_workspace" => "create_worktree",
+                    name => name,
+                };
                 let offered = tools(self.config.as_ref()).iter().any(|tool| tool["name"] == name);
                 if !offered {
                     return fail(-32602, format!("Unknown tool: {name}"));
@@ -548,7 +576,10 @@ impl Server<'_> {
                 let args = message["params"]["arguments"].as_object().unwrap_or(&none);
                 let (text, failed) = match call_tool(name, args, self.connect, self.pages) {
                     Ok(Value::String(text)) => (text, false),
-                    Ok(value) => (serde_json::to_string_pretty(&value).unwrap_or_default(), false),
+                    Ok(value) => (
+                        serde_json::to_string_pretty(&old_names::add(value)).unwrap_or_default(),
+                        false,
+                    ),
                     Err(error) => {
                         let body = json!({
                             "ok": false,
@@ -640,8 +671,8 @@ mod tests {
                 "show_mermaid_diagram",
                 "show_markdown",
                 "list_repos",
-                "list_workspaces",
-                "create_workspace",
+                "list_worktrees",
+                "create_worktree",
                 "launch_agent",
                 "list_agents",
                 "send_agent_message",
@@ -649,7 +680,9 @@ mod tests {
                 "read_agent_output",
                 "wait_for_agent",
                 "get_agent_messages",
-                "agent_whoami"
+                "agent_whoami",
+                "list_workspaces",
+                "create_workspace"
             ]
         );
         for tool in listed {
@@ -670,14 +703,14 @@ mod tests {
             ["show_webpage", "show_mermaid_diagram", "show_markdown"]
         );
         let no_pages = McpToolConfig { show_webpage: Some(false), ..Default::default() };
-        assert_eq!(tools(Some(&no_pages)).len(), 13);
+        assert_eq!(tools(Some(&no_pages)).len(), 15);
         let only_control = McpToolConfig {
             show_webpage: Some(false),
             show_mermaid_diagram: Some(false),
             show_markdown: Some(false),
             ..Default::default()
         };
-        assert_eq!(tools(Some(&only_control)).len(), 11);
+        assert_eq!(tools(Some(&only_control)).len(), 13);
         assert!(!names(&tools(Some(&no_pages))).contains(&"show_webpage"));
 
         // A tool that is switched off cannot be called either.
@@ -713,6 +746,26 @@ mod tests {
             body(&answers[3])["error"].as_str().unwrap().starts_with("Invalid wait_for 'soon'")
         );
         assert_eq!(answers.len(), 4, "a message with no id is not answered");
+    }
+
+    #[test]
+    fn the_tool_names_from_before_worktrees_can_still_be_called() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = |name: &str| json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": {} } });
+        let answers = serve(None, dir.path(), &[call("list_workspaces"), call("create_workspace")]);
+        for answer in &answers {
+            // Called, and failing only because no Tempest is running.
+            assert_eq!(answer["result"]["isError"], true, "{answer}");
+            assert!(
+                answer["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("tempest_not_running")
+            );
+        }
+        let listed = tools(None);
+        let old = listed.iter().find(|tool| tool["name"] == "create_workspace").unwrap();
+        assert!(old["description"].as_str().unwrap().starts_with("Old name of create_worktree."));
     }
 
     #[test]

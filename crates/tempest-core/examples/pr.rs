@@ -1,16 +1,16 @@
 //! Try the pull request functions against a real repository:
 //!
 //! ```sh
-//! cargo run -p tempest-core --example pr -- defaults <workspace>
-//! cargo run -p tempest-core --example pr -- open <workspace> <title> <body>
-//! cargo run -p tempest-core --example pr -- update <workspace>
-//! cargo run -p tempest-core --example pr -- lookup <workspace> <branch>
-//! cargo run -p tempest-core --example pr -- detail <workspace> <branch>
+//! cargo run -p tempest-core --example pr -- defaults <worktree>
+//! cargo run -p tempest-core --example pr -- open <worktree> <title> <body>
+//! cargo run -p tempest-core --example pr -- update <worktree>
+//! cargo run -p tempest-core --example pr -- lookup <worktree> <branch>
+//! cargo run -p tempest-core --example pr -- detail <worktree> <branch>
 //! cargo run -p tempest-core --example pr -- lists .
 //! cargo run -p tempest-core --example pr -- review . <owner>/<repo> <number>
 //! ```
 //!
-//! `open` pushes the workspace's branch and opens a draft pull request,
+//! `open` pushes the worktree's branch and opens a draft pull request,
 //! so point it only at a repository meant for that.
 
 use std::path::Path;
@@ -21,14 +21,14 @@ use tempest_core::vcs::detect_vcs_type;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (Some(command), Some(workspace)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: pr defaults|open|update|lookup|detail <workspace> ...");
+    let (Some(command), Some(worktree)) = (args.first(), args.get(1)) else {
+        eprintln!("usage: pr defaults|open|update|lookup|detail <worktree> ...");
         std::process::exit(2);
     };
-    let workspace = Path::new(workspace);
+    let worktree = Path::new(worktree);
     let tools = Tools::new(&AppConfig::default(), &PathResolver::default());
-    let vcs = detect_vcs_type(workspace).expect("not a repository");
-    let defaults = default_title_and_body(&tools, workspace, vcs);
+    let vcs = detect_vcs_type(worktree).expect("not a repository");
+    let defaults = default_title_and_body(&tools, worktree, vcs);
     let outcome = match command.as_str() {
         "defaults" => defaults.map(|defaults| format!("{defaults:#?}")).map_err(|error| error.0),
         "open" => {
@@ -38,23 +38,23 @@ fn main() {
                 draft: true,
                 bookmark_name: defaults.ok().and_then(|defaults| defaults.bookmark_name),
             };
-            open_pr(&tools, workspace, workspace, vcs, &new).map_err(|error| error.0)
+            open_pr(&tools, worktree, worktree, vcs, &new).map_err(|error| error.0)
         }
         "update" => {
             let bookmark = defaults.ok().and_then(|defaults| defaults.bookmark_name);
-            update_pr(&tools, workspace, vcs, bookmark.as_deref())
+            update_pr(&tools, worktree, vcs, bookmark.as_deref())
                 .map(|()| "pushed".to_owned())
                 .map_err(|error| error.0)
         }
-        "lookup" => lookup_pr_url(&tools, workspace, args.get(2).map_or("", String::as_str)),
+        "lookup" => lookup_pr_url(&tools, worktree, args.get(2).map_or("", String::as_str)),
         "detail" => tempest_core::pr::detail::fetch(
             &tools,
-            workspace,
+            worktree,
             args.get(2).map_or("", String::as_str),
         )
         .map(|detail| format!("{detail:#?}"))
         .ok_or_else(|| "no pull request".to_owned()),
-        // `workspace` is not used by these two; pass any directory.
+        // `worktree` is not used by these two; pass any directory.
         "lists" => {
             let lists = tempest_core::pr::review::fetch_lists(&tools);
             let line = |name: &str, prs: &[tempest_core::pr::review::ListedPr]| {
@@ -89,10 +89,10 @@ fn main() {
             };
             done.map(|()| "done".to_owned())
         }
-        // Fetches the pull request's head into tempest/pr-<number> in the workspace's repository.
+        // Fetches the pull request's head into tempest/pr-<number> in the worktree's repository.
         "fetch-review" => {
             let number = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(0);
-            tempest_core::pr::review::fetch_review_branch(&tools, workspace, None, number)
+            tempest_core::pr::review::fetch_review_branch(&tools, worktree, None, number)
                 .map(|review| format!("{review:#?}"))
         }
         "review" => {

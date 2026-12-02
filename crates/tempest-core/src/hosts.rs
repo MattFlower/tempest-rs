@@ -3,7 +3,7 @@
 //! herdr-core does the reaching: a machine is one of its `machine`s, added
 //! by an ssh target, and a terminal there is `machine/t7`. What is here is
 //! Tempest's side: how a folder on another machine is named wherever a
-//! workspace path is used, which folders the user has added, the host
+//! worktree path is used, which folders the user has added, the host
 //! aliases of `~/.ssh/config` to offer, and the line that starts an agent
 //! there.
 
@@ -28,9 +28,9 @@ fn is_machine_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
-/// Whether a workspace path names a folder on another machine.
+/// Whether a worktree path names a folder on another machine.
 ///
-/// Workspace ids, saved tabs and terminal labels are keyed by path. A
+/// Worktree ids, saved tabs and terminal labels are keyed by path. A
 /// path of this form keeps machines apart in all of them, and code that
 /// mistakes one for a local path fails (no such file) rather than
 /// touching a local folder of the same name.
@@ -101,7 +101,7 @@ pub fn is_valid_ssh_destination(name: &str) -> bool {
         && !name.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// A folder on another machine that the user works in: a workspace whose
+/// A folder on another machine that the user works in: a worktree whose
 /// terminals and agents run there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -115,8 +115,8 @@ pub struct HostFolder {
 }
 
 impl HostFolder {
-    /// Its workspace path. Stored folders always have one.
-    pub fn workspace_path(&self) -> String {
+    /// Its worktree path. Stored folders always have one.
+    pub fn worktree_path(&self) -> String {
         host_path(&self.machine, &self.path).unwrap_or_default()
     }
 }
@@ -164,13 +164,13 @@ impl HostFolders {
         format!("tempest-{id}")
     }
 
-    /// Add a folder, named after its last part. Returns its workspace
+    /// Add a folder, named after its last part. Returns its worktree
     /// path; none if the machine's name or the path cannot be used. One
     /// already there is not added twice.
     pub fn add(&mut self, machine: &str, path: &str) -> Option<String> {
         let trimmed = if path.len() > 1 { path.trim_end_matches('/') } else { path };
-        let workspace = host_path(machine, trimmed)?;
-        if !self.folders.iter().any(|folder| folder.workspace_path() == workspace) {
+        let worktree = host_path(machine, trimmed)?;
+        if !self.folders.iter().any(|folder| folder.worktree_path() == worktree) {
             let name = trimmed.rsplit('/').find(|part| !part.is_empty()).unwrap_or("/").to_owned();
             self.folders.push(HostFolder {
                 machine: machine.to_owned(),
@@ -178,11 +178,11 @@ impl HostFolders {
                 name,
             });
         }
-        Some(workspace)
+        Some(worktree)
     }
 
-    pub fn remove(&mut self, workspace_path: &str) {
-        self.folders.retain(|folder| folder.workspace_path() != workspace_path);
+    pub fn remove(&mut self, worktree_path: &str) {
+        self.folders.retain(|folder| folder.worktree_path() != worktree_path);
     }
 
     /// Forget a machine's folders, when the machine itself is forgotten.
@@ -194,8 +194,8 @@ impl HostFolders {
         self.folders.iter().filter(move |folder| folder.machine == machine)
     }
 
-    pub fn find(&self, workspace_path: &str) -> Option<&HostFolder> {
-        self.folders.iter().find(|folder| folder.workspace_path() == workspace_path)
+    pub fn find(&self, worktree_path: &str) -> Option<&HostFolder> {
+        self.folders.iter().find(|folder| folder.worktree_path() == worktree_path)
     }
 }
 
@@ -446,7 +446,7 @@ mod tests {
             Some("site")
         );
 
-        // A file someone wrote by hand: what cannot be a workspace is dropped.
+        // A file someone wrote by hand: what cannot be a worktree is dropped.
         std::fs::write(
             dir.path().join("hosts.json"),
             r#"{"folders":[{"machine":"-o","path":"/x","name":"x"},{"machine":"ok","path":"/y","name":"y"}]}"#,

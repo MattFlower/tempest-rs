@@ -21,7 +21,7 @@ use tempest_core::agents::{
 };
 use tempest_core::config::{PathResolver, Paths};
 use tempest_core::secrets::MacKeychain;
-use tempest_core::workspace::{SourceRepo, Workspace, WorkspaceManager};
+use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::{AttachSink, HcClient, HcError, HcTerminal, RunParams, labels};
 
 use crate::text::{
@@ -30,10 +30,10 @@ use crate::text::{
 use crate::time::{iso8601, now_ms};
 use crate::types::{
     ActivityCapabilities, ActivityLabel, AgentInfo, AgentKind, AgentMessagesResult, ControlError,
-    CreateWorkspaceParams, CreateWorkspaceResult, Delivery, ExitCode, InboxMessage, InboxStatus,
+    CreateWorktreeParams, CreateWorktreeResult, Delivery, ExitCode, InboxMessage, InboxStatus,
     IncomingMessage, LaunchAgentParams, LaunchAgentResult, ReadOutputResult, RepoInfo,
     SendMessageParams, SendMessageResult, WaitResult, WaitStatus, WaitTarget, WhoamiResult,
-    WorkspaceInfo,
+    WorktreeInfo,
 };
 use crate::{inbox, resolve};
 
@@ -49,8 +49,11 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(90);
 pub struct Caller {
     /// `TEMPEST_AGENT_ID`: set in agent tabs.
     pub agent_id: Option<String>,
-    /// `TEMPEST_WORKSPACE_PATH`.
-    pub workspace_path: Option<String>,
+    /// `TEMPEST_WORKSPACE_PATH`, or failing that `TEMPEST_WORKTREE_PATH`. Every
+    /// build sets the old name, but builds from before worktrees were called
+    /// that do not set or clear the new one, so in their terminals it can be a
+    /// stale value inherited from a Tempest that started them.
+    pub worktree_path: Option<String>,
     pub cwd: String,
     /// `HC_TERMINAL_ID`: the caller's own terminal in herdr-core.
     pub hc_terminal: Option<String>,
@@ -62,7 +65,7 @@ impl Caller {
             |name: &str| env(name).map(|value| value.trim().to_owned()).filter(|v| !v.is_empty());
         Caller {
             agent_id: var("TEMPEST_AGENT_ID"),
-            workspace_path: var("TEMPEST_WORKSPACE_PATH"),
+            worktree_path: var("TEMPEST_WORKSPACE_PATH").or_else(|| var("TEMPEST_WORKTREE_PATH")),
             cwd,
             hc_terminal: var("HC_TERMINAL_ID"),
         }
@@ -70,7 +73,7 @@ impl Caller {
 
     /// Where the caller is, for commands that default to "here".
     fn context_path(&self) -> &str {
-        self.workspace_path.as_deref().unwrap_or(&self.cwd)
+        self.worktree_path.as_deref().unwrap_or(&self.cwd)
     }
 }
 
@@ -93,8 +96,8 @@ impl Agent {
         self.terminal.labels.get(name).filter(|value| !value.is_empty()).cloned()
     }
 
-    fn workspace_path(&self) -> String {
-        self.label(labels::WORKSPACE).unwrap_or_default()
+    fn worktree_path(&self) -> String {
+        self.label(labels::WORKTREE).unwrap_or_default()
     }
 
     fn tab_label(&self) -> String {
@@ -132,12 +135,64 @@ fn hc_error(error: HcError) -> ControlError {
     }
 }
 
-fn workspace_name_from_path(path: &str) -> Option<String> {
+fn worktree_name_from_path(path: &str) -> Option<String> {
     path.rsplit('/').find(|part| !part.is_empty()).map(str::to_owned)
 }
 
 /// Input typed straight into a terminal needs its stream open; nothing
 /// that comes back is of interest.
+/// Hears a terminal's stream for whether the program has bracketed paste
+/// on: each piece says what it last set, if anything.
+struct ModeSniffer {
+    verdicts: std::sync::mpsc::Sender<Option<bool>>,
+    /// The end of the last piece, in case a sequence is split across two.
+    tail: Vec<u8>,
+}
+
+impl ModeSniffer {
+    fn new() -> (ModeSniffer, std::sync::mpsc::Receiver<Option<bool>>) {
+        let (verdicts, heard) = std::sync::mpsc::channel();
+        (ModeSniffer { verdicts, tail: Vec::new() }, heard)
+    }
+}
+
+impl AttachSink for ModeSniffer {
+    fn data(&mut self, bytes: &[u8]) {
+        let mut seen = std::mem::take(&mut self.tail);
+        seen.extend_from_slice(bytes);
+        let verdict = bracketed_paste_setting(&seen);
+        self.tail = seen[seen.len().saturating_sub(32)..].to_vec();
+        let _ = self.verdicts.send(verdict);
+    }
+    fn closed(&mut self, _reason: Value) {}
+}
+
+/// Whether the last mode change in `bytes` that names bracketed paste
+/// (DEC private mode 2004, alone or among others) turns it on or off.
+fn bracketed_paste_setting(bytes: &[u8]) -> Option<bool> {
+    let mut setting = None;
+    let mut at = 0;
+    while at + 2 < bytes.len() {
+        if bytes[at] != 0x1b || bytes[at + 1] != b'[' || bytes[at + 2] != b'?' {
+            at += 1;
+            continue;
+        }
+        let start = at + 3;
+        let mut end = start;
+        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b';') {
+            end += 1;
+        }
+        if end < bytes.len() && matches!(bytes[end], b'h' | b'l') {
+            let names = std::str::from_utf8(&bytes[start..end]).unwrap_or_default();
+            if names.split(';').any(|mode| mode == "2004") {
+                setting = Some(bytes[end] == b'h');
+            }
+        }
+        at = end.max(at + 1);
+    }
+    setting
+}
+
 struct Discard;
 
 impl AttachSink for Discard {
@@ -160,7 +215,7 @@ pub struct Control {
     pub wait_slice: Duration,
     /// How often to look again when herdr-core has nothing to wait on.
     pub poll: Duration,
-    manager: Option<WorkspaceManager>,
+    manager: Option<WorktreeManager>,
 }
 
 impl Control {
@@ -178,18 +233,18 @@ impl Control {
         }
     }
 
-    /// The repositories and workspaces, loaded on first use: finding them
+    /// The repositories and worktrees, loaded on first use: finding them
     /// asks the version control tools, which takes a moment.
-    pub fn manager(&mut self) -> &mut WorkspaceManager {
+    pub fn manager(&mut self) -> &mut WorktreeManager {
         let paths = &self.paths;
         self.manager.get_or_insert_with(|| {
-            WorkspaceManager::load(paths.clone(), PathResolver::default(), &|_| false)
+            WorktreeManager::load(paths.clone(), PathResolver::default(), &|_| false)
         })
     }
 
-    fn repos_and_workspaces(&mut self) -> (Vec<SourceRepo>, Vec<Workspace>) {
+    fn repos_and_worktrees(&mut self) -> (Vec<SourceRepo>, Vec<Worktree>) {
         let manager = self.manager();
-        (manager.repos(), manager.all_workspaces())
+        (manager.repos(), manager.all_worktrees())
     }
 
     // --- Agents in herdr-core ---
@@ -239,18 +294,18 @@ impl Control {
         })
     }
 
-    fn info(&self, agent: &Agent, workspaces: &[Workspace]) -> AgentInfo {
-        let workspace_path = agent.workspace_path();
-        let workspace = workspaces.iter().find(|workspace| workspace.path == workspace_path);
+    fn info(&self, agent: &Agent, worktrees: &[Worktree]) -> AgentInfo {
+        let worktree_path = agent.worktree_path();
+        let worktree = worktrees.iter().find(|worktree| worktree.path == worktree_path);
         AgentInfo {
             id: agent.id.clone(),
             kind: agent.kind,
             label: agent.tab_label(),
-            workspace_id: workspace.map(|workspace| workspace.id.clone()),
-            workspace_name: workspace
-                .map(|workspace| workspace.name.clone())
-                .or_else(|| workspace_name_from_path(&workspace_path)),
-            workspace_path,
+            worktree_id: worktree.map(|worktree| worktree.id.clone()),
+            worktree_name: worktree
+                .map(|worktree| worktree.name.clone())
+                .or_else(|| worktree_name_from_path(&worktree_path)),
+            worktree_path,
             running: agent.terminal.is_live(),
             pid: agent.terminal.pid,
             session_id: agent.label(labels::SESSION),
@@ -280,11 +335,11 @@ impl Control {
         Ok(agent.map(|agent| Sender {
             id: agent.id.clone(),
             kind: agent.kind,
-            workspace_name: workspace_name_from_path(&agent.workspace_path()),
+            worktree_name: worktree_name_from_path(&agent.worktree_path()),
         }))
     }
 
-    // --- Repositories and workspaces ---
+    // --- Repositories and worktrees ---
 
     pub fn repos(&mut self) -> Vec<RepoInfo> {
         self.manager()
@@ -302,10 +357,10 @@ impl Control {
             .collect()
     }
 
-    fn workspace_info(repo: &SourceRepo, workspace: &Workspace, agents: &[Agent]) -> WorkspaceInfo {
+    fn worktree_info(repo: &SourceRepo, worktree: &Worktree, agents: &[Agent]) -> WorktreeInfo {
         let activity = agents
             .iter()
-            .filter(|agent| agent.terminal.is_live() && agent.workspace_path() == workspace.path)
+            .filter(|agent| agent.terminal.is_live() && agent.worktree_path() == worktree.path)
             .map(Agent::activity)
             .min_by_key(|activity| match activity {
                 ActivityLabel::NeedsInput => 0,
@@ -313,10 +368,10 @@ impl Control {
                 ActivityLabel::Idle => 2,
                 ActivityLabel::Unknown => 3,
             });
-        WorkspaceInfo {
-            id: workspace.id.clone(),
-            name: workspace.name.clone(),
-            path: workspace.path.clone(),
+        WorktreeInfo {
+            id: worktree.id.clone(),
+            name: worktree.name.clone(),
+            path: worktree.path.clone(),
             repo_id: repo.id.clone(),
             repo_name: repo.name.clone(),
             repo_path: repo.path.clone(),
@@ -338,8 +393,8 @@ impl Control {
         }
     }
 
-    pub fn workspaces(&mut self, repo: Option<&str>) -> Result<Vec<WorkspaceInfo>, ControlError> {
-        let (repos, all) = self.repos_and_workspaces();
+    pub fn worktrees(&mut self, repo: Option<&str>) -> Result<Vec<WorktreeInfo>, ControlError> {
+        let (repos, all) = self.repos_and_worktrees();
         let only = match repo.map(str::trim).filter(|repo| !repo.is_empty()) {
             Some(spec) => Some(resolve::repo(&repos, &all, Some(spec), None)?.id.clone()),
             None => None,
@@ -350,20 +405,20 @@ impl Control {
             .filter(|repo| only.as_ref().is_none_or(|id| *id == repo.id))
             .flat_map(|repo| {
                 all.iter()
-                    .filter(|workspace| workspace.repo_path == repo.path)
-                    .map(|workspace| Self::workspace_info(repo, workspace, &agents))
+                    .filter(|worktree| worktree.repo_path == repo.path)
+                    .map(|worktree| Self::worktree_info(repo, worktree, &agents))
                     .collect::<Vec<_>>()
             })
             .collect())
     }
 
-    pub fn create_workspace(
+    pub fn create_worktree(
         &mut self,
-        params: CreateWorkspaceParams,
-    ) -> Result<CreateWorkspaceResult, ControlError> {
+        params: CreateWorktreeParams,
+    ) -> Result<CreateWorktreeResult, ControlError> {
         let name = params.name.trim().to_owned();
         if name.is_empty() {
-            return Err(ControlError::bad_request("Workspace name is required"));
+            return Err(ControlError::bad_request("Worktree name is required"));
         }
         if params.plan_mode && params.agent.is_some_and(|agent| agent != AgentKind::Claude) {
             return Err(ControlError::new(
@@ -372,22 +427,22 @@ impl Control {
                 "--plan-mode is only supported for claude",
             ));
         }
-        let (repos, all) = self.repos_and_workspaces();
+        let (repos, all) = self.repos_and_worktrees();
         let context = params
-            .caller_workspace
+            .caller_worktree
             .clone()
             .or(params.cwd_fallback.clone())
             .unwrap_or_else(|| self.caller.context_path().to_owned());
         let repo = resolve::repo(&repos, &all, params.repo.as_deref(), Some(&context))?.clone();
         let created = self
             .manager()
-            .create_workspace(&repo.id, &name, params.branch.as_deref(), params.use_existing_branch)
+            .create_worktree(&repo.id, &name, params.branch.as_deref(), params.use_existing_branch)
             .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?;
         let agent = match params.agent {
             Some(agent) => Some(self.launch(LaunchAgentParams {
                 agent: Some(agent),
                 prompt: params.prompt,
-                workspace: Some(created.workspace.path.clone()),
+                worktree: Some(created.worktree.path.clone()),
                 cwd_fallback: None,
                 model: params.model,
                 effort: params.effort,
@@ -399,8 +454,8 @@ impl Control {
             })?),
             None => None,
         };
-        Ok(CreateWorkspaceResult {
-            workspace: Self::workspace_info(&repo, &created.workspace, &[]),
+        Ok(CreateWorktreeResult {
+            worktree: Self::worktree_info(&repo, &created.worktree, &[]),
             prepare_script_error: created.prepare_error,
             agent,
         })
@@ -408,28 +463,28 @@ impl Control {
 
     // --- Agents ---
 
-    /// The agents of one workspace: the one named, or else the caller's.
-    /// With `all`, or when the caller is in no workspace, every agent.
+    /// The agents of one worktree: the one named, or else the caller's.
+    /// With `all`, or when the caller is in no worktree, every agent.
     pub fn agents(
         &mut self,
-        workspace: Option<&str>,
+        worktree: Option<&str>,
         all: bool,
     ) -> Result<Vec<AgentInfo>, ControlError> {
-        let (repos, workspaces) = self.repos_and_workspaces();
+        let (repos, worktrees) = self.repos_and_worktrees();
         let only = if all {
             None
-        } else if let Some(spec) = workspace {
+        } else if let Some(spec) = worktree {
             let context = self.caller.context_path().to_owned();
-            Some(resolve::workspace(&repos, &workspaces, Some(spec), Some(&context))?.path.clone())
+            Some(resolve::worktree(&repos, &worktrees, Some(spec), Some(&context))?.path.clone())
         } else {
-            resolve::workspace_for_path(&workspaces, self.caller.context_path())
-                .map(|workspace| workspace.path.clone())
+            resolve::worktree_for_path(&worktrees, self.caller.context_path())
+                .map(|worktree| worktree.path.clone())
         };
         Ok(self
             .all_agents()?
             .iter()
-            .filter(|agent| only.as_ref().is_none_or(|path| agent.workspace_path() == *path))
-            .map(|agent| self.info(agent, &workspaces))
+            .filter(|agent| only.as_ref().is_none_or(|path| agent.worktree_path() == *path))
+            .map(|agent| self.info(agent, &worktrees))
             .collect())
     }
 
@@ -448,11 +503,11 @@ impl Control {
     }
 
     pub fn whoami(&mut self) -> Result<WhoamiResult, ControlError> {
-        let (repos, workspaces) = self.repos_and_workspaces();
-        let here = resolve::workspace_for_path(&workspaces, self.caller.context_path());
-        let repo_id = |workspace: Option<&Workspace>| {
-            let workspace = workspace?;
-            repos.iter().find(|repo| repo.path == workspace.repo_path).map(|repo| repo.id.clone())
+        let (repos, worktrees) = self.repos_and_worktrees();
+        let here = resolve::worktree_for_path(&worktrees, self.caller.context_path());
+        let repo_id = |worktree: Option<&Worktree>| {
+            let worktree = worktree?;
+            repos.iter().find(|repo| repo.path == worktree.repo_path).map(|repo| repo.id.clone())
         };
         let agent = match self.caller.agent_id.clone() {
             Some(id) => self.find_agent(&id).ok().flatten(),
@@ -461,25 +516,25 @@ impl Control {
         let Some(agent) = agent else {
             return Ok(WhoamiResult {
                 agent_id: self.caller.agent_id.clone(),
-                workspace_path: here
-                    .map(|workspace| workspace.path.clone())
-                    .or(self.caller.workspace_path.clone()),
-                workspace_id: here.map(|workspace| workspace.id.clone()),
-                workspace_name: here.map(|workspace| workspace.name.clone()),
+                worktree_path: here
+                    .map(|worktree| worktree.path.clone())
+                    .or(self.caller.worktree_path.clone()),
+                worktree_id: here.map(|worktree| worktree.id.clone()),
+                worktree_name: here.map(|worktree| worktree.name.clone()),
                 repo_id: repo_id(here),
                 ..Default::default()
             });
         };
-        let info = self.info(&agent, &workspaces);
-        let workspace = workspaces.iter().find(|workspace| workspace.path == info.workspace_path);
+        let info = self.info(&agent, &worktrees);
+        let worktree = worktrees.iter().find(|worktree| worktree.path == info.worktree_path);
         Ok(WhoamiResult {
             agent_id: Some(info.id),
             kind: Some(info.kind),
             label: Some(info.label),
-            workspace_path: Some(info.workspace_path),
-            workspace_id: info.workspace_id,
-            workspace_name: info.workspace_name,
-            repo_id: repo_id(workspace),
+            worktree_path: Some(info.worktree_path),
+            worktree_id: info.worktree_id,
+            worktree_name: info.worktree_name,
+            repo_id: repo_id(worktree),
             parent_agent_id: info.parent_agent_id,
             last_sender_agent_id: info.last_sender_agent_id,
             activity_state: Some(info.activity_state),
@@ -537,13 +592,13 @@ impl Control {
                 format!("--plan-mode is only supported for claude (not {agent})"),
             ));
         }
-        let (repos, workspaces) = self.repos_and_workspaces();
+        let (repos, worktrees) = self.repos_and_worktrees();
         let context =
             params.cwd_fallback.clone().unwrap_or_else(|| self.caller.context_path().to_owned());
-        let workspace =
-            resolve::workspace(&repos, &workspaces, params.workspace.as_deref(), Some(&context))?
+        let worktree =
+            resolve::worktree(&repos, &worktrees, params.worktree.as_deref(), Some(&context))?
                 .clone();
-        let repo = repos.iter().find(|repo| repo.path == workspace.repo_path);
+        let repo = repos.iter().find(|repo| repo.path == worktree.repo_path);
 
         let sender = self.sender(params.from_agent_id.as_deref())?;
         let prompt = params.prompt.filter(|prompt| !prompt.trim().is_empty());
@@ -560,7 +615,7 @@ impl Control {
         let command = self.build_command(
             agent,
             &LaunchParams {
-                workspace_path: workspace.path.clone(),
+                worktree_path: worktree.path.clone(),
                 terminal_id: Some(terminal_id.clone()),
                 plan_mode: params.plan_mode,
                 prompt,
@@ -580,8 +635,8 @@ impl Control {
 
         let mut env = terminal_context_env(
             &terminal_id,
-            &workspace.path,
-            Some((&workspace.id, &workspace.name)),
+            &worktree.path,
+            Some((&worktree.id, &worktree.name)),
             repo.map(|repo| repo.id.as_str()),
             agent.as_str(),
         );
@@ -601,7 +656,7 @@ impl Control {
         let mut terminal_labels = BTreeMap::from([
             (labels::OWNER.to_owned(), "1".to_owned()),
             (labels::TERMINAL.to_owned(), terminal_id.clone()),
-            (labels::WORKSPACE.to_owned(), workspace.path.clone()),
+            (labels::WORKTREE.to_owned(), worktree.path.clone()),
             (labels::KIND.to_owned(), agent.to_string()),
             (labels::LABEL.to_owned(), label.clone()),
             (labels::HOOKS.to_owned(), if hooks_active { "1" } else { "0" }.to_owned()),
@@ -621,7 +676,7 @@ impl Control {
             .hc
             .run(RunParams {
                 argv: command.command,
-                cwd: Some(workspace.path.clone()),
+                cwd: Some(worktree.path.clone()),
                 env,
                 labels: terminal_labels,
                 cols: COLS,
@@ -634,9 +689,9 @@ impl Control {
             id: terminal_id,
             kind: agent,
             label,
-            workspace_path: workspace.path,
-            workspace_id: Some(workspace.id),
-            workspace_name: Some(workspace.name),
+            worktree_path: worktree.path,
+            worktree_id: Some(worktree.id),
+            worktree_name: Some(worktree.name),
             pid: terminal.pid,
             parent_agent_id: parent,
             activity_capabilities: ActivityCapabilities::of(
@@ -739,9 +794,7 @@ impl Control {
                 id: uuid::Uuid::new_v4().to_string(),
                 from_agent_id: sender.as_ref().map(|sender| sender.id.clone()),
                 from_kind: sender.as_ref().map(|sender| sender.kind),
-                from_workspace_name: sender
-                    .as_ref()
-                    .and_then(|sender| sender.workspace_name.clone()),
+                from_worktree_name: sender.as_ref().and_then(|sender| sender.worktree_name.clone()),
                 text,
                 received_at: now.clone(),
                 status: InboxStatus::Delivered,
@@ -757,6 +810,76 @@ impl Control {
             header_attached: header.is_some(),
             reason: None,
         })
+    }
+
+    /// Paste text into an agent's prompt without submitting it, as the
+    /// user's own paste would: bracketed, so that its newlines are part of
+    /// the draft rather than Enter. The text is cleaned first. It is
+    /// refused for an agent at a permission prompt, and for a program that
+    /// has not asked for bracketed pastes (every agent Tempest launches
+    /// does), since there the text's newlines would submit it.
+    ///
+    /// The paste is not recorded in the inbox: it is not sent until the
+    /// user sends it, and what they send then is theirs.
+    pub fn paste(&mut self, target_id: &str, message: &str) -> Result<(), ControlError> {
+        let target = self.agent(target_id)?;
+        if !target.terminal.is_live() {
+            return Err(ControlError::new(
+                409,
+                "agent_not_running",
+                format!("Agent {} is not running", target.id),
+            ));
+        }
+        let text = sanitize_message(message);
+        if text.trim().is_empty() {
+            return Err(ControlError::bad_request("Nothing to paste"));
+        }
+        if target.activity() == ActivityLabel::NeedsInput {
+            return Err(ControlError::new(
+                409,
+                "agent_needs_input",
+                format!(
+                    "Agent {} is waiting at a prompt, so nothing was pasted into it.",
+                    target.id
+                ),
+            ));
+        }
+        let (sink, modes) = ModeSniffer::new();
+        let stream = self
+            .hc
+            .attach(
+                &target.terminal.address,
+                target.terminal.cols.max(1),
+                target.terminal.rows.max(1),
+                0,
+                Box::new(sink),
+            )
+            .map_err(hc_error)?;
+        // The repaint that opens the stream sets the program's modes; it
+        // may come in more than one piece.
+        let mut bracketed = None;
+        if let Ok(first) = modes.recv_timeout(Duration::from_secs(2)) {
+            bracketed = first.or(bracketed);
+            while let Ok(more) = modes.recv_timeout(Duration::from_millis(150)) {
+                bracketed = more.or(bracketed);
+            }
+        }
+        if bracketed != Some(true) {
+            stream.detach();
+            return Err(ControlError::new(
+                409,
+                "paste_unsupported",
+                format!(
+                    "Agent {} does not take bracketed pastes, so the text could not be put in its prompt without sending it.",
+                    target.id
+                ),
+            ));
+        }
+        stream.write(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+        // Let the bytes go out before the stream is closed behind them.
+        let _ = self.hc.get(&target.terminal.address);
+        stream.detach();
+        Ok(())
     }
 
     /// Answer whoever last sent the caller a message, or else whoever
@@ -906,7 +1029,7 @@ impl Control {
                     let incoming = IncomingMessage {
                         from_agent_id: agent.id.clone(),
                         from_kind: agent.kind,
-                        from_workspace_name: message.from_workspace_name.clone(),
+                        from_worktree_name: message.from_worktree_name.clone(),
                         text: message.text.clone(),
                         received_at: message.received_at.clone(),
                     };
@@ -992,5 +1115,39 @@ impl Control {
         let stopped =
             sessions.iter().filter(|terminal| self.hc.kill(&terminal.address).is_ok()).count();
         Ok((stopped, sessions.len() - stopped))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Caller, bracketed_paste_setting};
+
+    #[test]
+    fn the_caller_worktree_comes_from_either_name_of_the_variable() {
+        let caller = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, String)> =
+                vars.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+            let env = move |name: &str| {
+                vars.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())
+            };
+            Caller::from_env(&env, "/cwd".into()).worktree_path
+        };
+        assert_eq!(caller(&[("TEMPEST_WORKTREE_PATH", "/new")]).as_deref(), Some("/new"));
+        assert_eq!(caller(&[("TEMPEST_WORKSPACE_PATH", "/old")]).as_deref(), Some("/old"));
+        // An older build set only the old name; the new one was inherited.
+        let both = [("TEMPEST_WORKSPACE_PATH", "/mine"), ("TEMPEST_WORKTREE_PATH", "/inherited")];
+        assert_eq!(caller(&both).as_deref(), Some("/mine"));
+        assert_eq!(caller(&[]), None);
+    }
+
+    #[test]
+    fn bracketed_paste_is_read_from_the_last_mode_change_naming_it() {
+        assert_eq!(bracketed_paste_setting(b"plain text"), None);
+        assert_eq!(bracketed_paste_setting(b"\x1b[?2004h"), Some(true));
+        assert_eq!(bracketed_paste_setting(b"\x1b[?2004h then \x1b[?2004l"), Some(false));
+        // Among other modes, as a repaint may set them all at once.
+        assert_eq!(bracketed_paste_setting(b"\x1b[?1049;2004;25h\x1b[?25l"), Some(true));
+        assert_eq!(bracketed_paste_setting(b"\x1b[?20041h\x1b[?12004h"), None);
+        assert_eq!(bracketed_paste_setting(b"\x1b[?2004"), None);
     }
 }

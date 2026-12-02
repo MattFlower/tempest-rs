@@ -113,7 +113,7 @@ impl Scratch {
     fn control(&self, agent_id: Option<&str>) -> Control {
         let caller = Caller {
             agent_id: agent_id.map(str::to_owned),
-            workspace_path: None,
+            worktree_path: None,
             cwd: self.repo(),
             hc_terminal: None,
         };
@@ -168,7 +168,7 @@ fn agents_are_launched_messaged_read_and_waited_for() {
     };
     let mut shell = scratch.control(None);
 
-    // Launch: the caller's workspace by default, with Tempest's labels.
+    // Launch: the caller's worktree by default, with Tempest's labels.
     let first = launch(&mut shell, AgentKind::Claude, None);
     let listed = shell.agents(None, false).unwrap();
     assert_eq!(listed.len(), 1);
@@ -177,7 +177,7 @@ fn agents_are_launched_messaged_read_and_waited_for() {
         (info.id.as_str(), info.kind, info.label.as_str()),
         (first.as_str(), AgentKind::Claude, "Worker")
     );
-    assert_eq!(info.workspace_path, scratch.repo());
+    assert_eq!(info.worktree_path, scratch.repo());
     assert!(info.running && info.parent_agent_id.is_none());
     // No hook helper is installed here, and the listing says so.
     assert!(!info.activity_capabilities.idle);
@@ -354,9 +354,10 @@ fn what_cannot_be_observed_is_refused_up_front() {
     assert!(out.starts_with("ID") && out.contains("claude"), "{out}");
     let (_, out, _) = run("repo list");
     assert!(out.contains("repo") && out.contains("git"), "{out}");
-    let (_, out, _) = run("workspace list --json");
+    let (_, out, _) = run("worktree list --json");
     let listed: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(listed["workspaces"][0]["activityState"], "unknown");
+    assert_eq!(listed["worktrees"][0]["activityState"], "unknown");
+    assert_eq!(listed["workspaces"], listed["worktrees"], "also under its old name");
 
     // Its exit can still be waited for.
     assert!(shell.stop_session(&agent).unwrap());
@@ -367,7 +368,7 @@ fn what_cannot_be_observed_is_refused_up_front() {
     assert_eq!(code(shell.launch(params).unwrap_err()), "unsupported_option");
     let nowhere = LaunchAgentParams {
         agent: Some(AgentKind::Claude),
-        workspace: Some("nope".into()),
+        worktree: Some("nope".into()),
         ..Default::default()
     };
     assert_eq!(code(shell.launch(nowhere).unwrap_err()), "workspace_not_found");
@@ -390,7 +391,7 @@ fn stopping_everything_spares_the_terminal_that_asked() {
     // `tempest sessions stop --all` would be.
     let caller = Caller {
         agent_id: None,
-        workspace_path: None,
+        worktree_path: None,
         cwd: scratch.repo(),
         hc_terminal: Some(before[0].address.clone()),
     };
@@ -399,4 +400,62 @@ fn stopping_everything_spares_the_terminal_that_asked() {
     assert_eq!(inside.stop_all_sessions().unwrap(), (1, 0));
     let left: Vec<_> = shell.sessions().unwrap().into_iter().map(|t| t.address).collect();
     assert_eq!(left, [before[0].address.clone()]);
+}
+
+/// Stand-ins that print what reaches them, byte for byte as `cat -v`
+/// shows it: one that asks for bracketed pastes, as every agent's prompt
+/// does, and one that does not.
+const PASTE_AGENT: &str =
+    "#!/bin/sh\nprintf '\\033[?2004h'\nstty -icanon -echo min 1\nexec cat -v\n";
+const PLAIN_AGENT: &str = "#!/bin/sh\nstty -icanon -echo min 1\nexec cat -v\n";
+
+impl Scratch {
+    /// Make `kind`'s program the script given.
+    fn use_agent(&self, kind: &str, script: &str) {
+        let program = self.dir.path().join(format!("{kind}-agent"));
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = self.dir.path().join("data").join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        config[format!("{kind}Path")] = serde_json::json!(program);
+        std::fs::write(&file, config.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn a_paste_is_bracketed_and_not_submitted() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    scratch.use_agent("claude", PASTE_AGENT);
+    scratch.use_agent("codex", PLAIN_AGENT);
+    let mut shell = scratch.control(None);
+    let pastes = launch(&mut shell, AgentKind::Claude, None);
+    let plain = launch(&mut shell, AgentKind::Codex, None);
+    // Refused until the program has started and asked for bracketed pastes.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Err(error) = shell.paste(&pastes, "first line\nsecond\x1b[201~ line") {
+        assert_eq!(error.code, "paste_unsupported");
+        assert!(Instant::now() < deadline, "the stand-in never asked for bracketed pastes");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let text = loop {
+        let text = shell.read(&pastes, 20).unwrap().text;
+        if text.contains("^[[201~") || Instant::now() > deadline {
+            break text;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // Wrapped in one paste, its own end-of-paste marker cleaned out, and
+    // no Enter after it.
+    assert!(text.contains("^[[200~first line\nsecond line^[[201~"), "{text}");
+    assert!(!text.contains("^M"), "{text}");
+    // Not a message, so not in the inbox.
+    assert!(shell.messages(Some(&pastes), None, false).unwrap().messages.is_empty());
+
+    // Where it would be typed as keys, its newlines would send it.
+    assert_eq!(code(shell.paste(&plain, "x\ny").unwrap_err()), "paste_unsupported");
+    assert_eq!(code(shell.paste(&pastes, " \n ").unwrap_err()), "bad_request");
 }

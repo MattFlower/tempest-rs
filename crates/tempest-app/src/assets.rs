@@ -21,6 +21,9 @@ gpui_kit::assets::icon_assets!(
         FileCode,
         FolderGit2,
         LocateFixed,
+        // The browser pane's Pick button and its Send bar.
+        Crosshair,
+        Send,
     ]
 );
 

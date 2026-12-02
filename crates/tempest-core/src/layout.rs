@@ -15,9 +15,9 @@ pub struct Layout {
     pub sidebar_width: Option<f32>,
     pub session_panel_width: Option<f32>,
     pub session_panel_visible: bool,
-    /// By workspace path.
+    /// By worktree path.
     pub run_panes: BTreeMap<String, RunPaneLayout>,
-    /// The directories open in each workspace's file tree, by workspace
+    /// The directories open in each worktree's file tree, by worktree
     /// path: full paths, sorted.
     pub open_directories: BTreeMap<String, Vec<String>>,
     /// How wide the lists of the Git view and of the jj view are.

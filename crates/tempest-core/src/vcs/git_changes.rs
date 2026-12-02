@@ -185,12 +185,12 @@ pub type OpResult = Result<String, String>;
 /// Git for one working copy.
 pub struct GitChanges<'a> {
     tool: &'a Tool,
-    workspace: &'a Path,
+    worktree: &'a Path,
 }
 
 impl<'a> GitChanges<'a> {
-    pub fn new(tool: &'a Tool, workspace: &'a Path) -> Self {
-        Self { tool, workspace }
+    pub fn new(tool: &'a Tool, worktree: &'a Path) -> Self {
+        Self { tool, worktree }
     }
 
     fn output(&self, args: &[&str]) -> Result<super::Output, VcsError> {
@@ -199,7 +199,7 @@ impl<'a> GitChanges<'a> {
         let mut full =
             vec!["--literal-pathspecs", "-c", "color.ui=never", "-c", "core.quotePath=false"];
         full.extend_from_slice(args);
-        self.tool.output(&full, self.workspace)
+        self.tool.output(&full, self.worktree)
     }
 
     fn run(&self, args: &[&str]) -> Result<String, VcsError> {
@@ -304,7 +304,7 @@ impl<'a> GitChanges<'a> {
         }
         self.with_paths(&["checkout", "HEAD"], &committed)?;
         for path in untracked.iter().chain(&added) {
-            let _ = std::fs::remove_file(self.workspace.join(path));
+            let _ = std::fs::remove_file(self.worktree.join(path));
         }
         Ok(())
     }
@@ -363,7 +363,7 @@ impl<'a> GitChanges<'a> {
                 (self.show(&format!("HEAD:{file_path}")), self.show(&format!(":{file_path}")));
             return self.diff_of(file_path, original, modified);
         }
-        let modified = std::fs::read_to_string(self.workspace.join(file_path)).unwrap_or_default();
+        let modified = std::fs::read_to_string(self.worktree.join(file_path)).unwrap_or_default();
         let original = self
             .run(&["show", &format!(":{file_path}")])
             .or_else(|_| self.run(&["show", &format!("HEAD:{file_path}")]))

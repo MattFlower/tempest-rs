@@ -14,7 +14,7 @@ eventually(cx, "the tree is listed", |cx| view.read_with(cx, |app, _| /* … */)
 ```
 
 - `app_on_repo` makes a temporary directory with a config, a git repository
-  and its default workspace, and an `AppView` built with
+  and its default worktree, and an `AppView` built with
   `AppView::with_paths(paths, live = false, …)`.
 - `live = false` means: no herdr-core, no seeding from an installed Tempest,
   no usage or subscription watchers, no onboarding, no layout saves. The
@@ -93,7 +93,20 @@ three such aids. Serve the pages from 127.0.0.1 yourself:
 
 A test window has no WKWebView (`NativeView::new` fails there), so a
 harness test of the browser hands `BrowserView::page_event` the events a
-page would send; see the tests in `app_view/browser.rs`.
+page would send; see the tests in `app_view/browser.rs`. A pick is
+`PageEvent::Picked(PickMessage::parse(json))`. An agent to send it to is
+a `Hosted` entry in `app.hosted` plus an agent tab *behind* another tab:
+a selected agent tab gets a terminal, which would launch the agent.
+
+To see the picker in a smoke run, the browser tab needs a worktree: a
+scratch git repository listed in the scratch config's `repos.json` (a JSON
+array of paths). `TEMPEST_BROWSER_KEYS=cmd-shift-e` starts picking, and a
+`TEMPEST_BROWSER_SCRIPT` that waits a few seconds and then dispatches
+`PointerEvent`s on `window` hovers and picks (the picker hears the page's
+events). Capture only the app's window, `screencapture -x -o -l <id>`, with
+the id of its 1400×900 window from `CGWindowListCopyWindowInfo`; it also
+has a small 500×500 one. The capture needs Screen Recording permission,
+which the command sandbox does not have.
 
 ## Review agents
 

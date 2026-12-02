@@ -1,6 +1,6 @@
 //! Watching a pull request on someone's behalf: telling the agent that
 //! opened it about failing checks and new review feedback (auto-fix),
-//! merging it once it is ready, and archiving its workspace once it is
+//! merging it once it is ready, and archiving its worktree once it is
 //! merged or closed.
 //!
 //! What each pull request is watched for is kept in `pr-watch.json`.
@@ -30,16 +30,16 @@ pub struct Watch {
     pub auto_fix: bool,
     /// Merge once the checks pass and GitHub says it can be merged.
     pub merge_when_ready: bool,
-    /// Archive the workspace once the pull request is merged or closed.
+    /// Archive the worktree once the pull request is merged or closed.
     pub auto_archive: bool,
     /// Left out of the Session panel's list.
     pub dismissed: bool,
     /// The agent (its terminal id) auto-fix tells.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
-    /// The workspace the pull request was opened from.
+    /// The worktree the pull request was opened from.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_path: Option<String>,
+    pub worktree_path: Option<String>,
     /// When auto-fix was turned on (ISO 8601). Plain comments from before
     /// then are not sent; open review threads are, whenever they began.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -293,7 +293,7 @@ pub enum Action {
     Tell { message: String, delivery: Delivery },
     /// Merge, if the head is still this commit.
     Merge { head_oid: String },
-    /// Archive the workspace; delete its branch only after a merge. Once
+    /// Archive the worktree; delete its branch only after a merge. Once
     /// that is done, or can never be, call [`Watch::finish`].
     Archive { delete_branch: bool },
 }
@@ -504,12 +504,12 @@ pub fn fetch(
     Ok((detail, feedback))
 }
 
-/// Why archiving a workspace would lose work, if it would: changes not
+/// Why archiving a worktree would lose work, if it would: changes not
 /// committed, or commits that are not in the pull request's head (which
 /// deleting the branch would drop). `None` when it is safe.
 pub fn archive_blocker(
     tools: &Tools,
-    workspace: &Path,
+    worktree: &Path,
     vcs: VcsType,
     head_oid: &str,
 ) -> Option<&'static str> {
@@ -521,7 +521,7 @@ pub fn archive_blocker(
     }
     match vcs {
         VcsType::Git => {
-            let Ok(status) = tools.git.output(&["status", "--porcelain"], workspace) else {
+            let Ok(status) = tools.git.output(&["status", "--porcelain"], worktree) else {
                 return Some(UNSURE);
             };
             if status.code != 0 {
@@ -531,7 +531,7 @@ pub fn archive_blocker(
                 return Some(DIRTY);
             }
             let args = ["merge-base", "--is-ancestor", "HEAD", head_oid];
-            match tools.git.output(&args, workspace) {
+            match tools.git.output(&args, worktree) {
                 Ok(output) if output.code == 0 => None,
                 Ok(output) if output.code == 1 => Some(AHEAD),
                 _ => Some(UNSURE),
@@ -539,7 +539,7 @@ pub fn archive_blocker(
         }
         VcsType::Jj => {
             // The working-copy commit holds what git would call uncommitted.
-            let diff = tools.jj.output(&["diff", "-r", "@", "--summary"], workspace);
+            let diff = tools.jj.output(&["diff", "-r", "@", "--summary"], worktree);
             match diff {
                 Ok(output) if output.code == 0 && !output.stdout.trim().is_empty() => {
                     return Some(DIRTY);
@@ -550,7 +550,7 @@ pub fn archive_blocker(
             let revset = format!("@- & ::present({head_oid})");
             let args =
                 ["log", "-r", &revset, "--no-graph", "-T", "commit_id", "--ignore-working-copy"];
-            match tools.jj.output(&args, workspace) {
+            match tools.jj.output(&args, worktree) {
                 Ok(output) if output.code == 0 && output.stdout.trim().is_empty() => Some(AHEAD),
                 Ok(output) if output.code == 0 => None,
                 _ => Some(UNSURE),
@@ -777,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn a_merged_or_closed_pull_request_archives_its_workspace_once() {
+    fn a_merged_or_closed_pull_request_archives_its_worktree_once() {
         let mut watch = Watch { auto_archive: true, auto_fix: true, ..Watch::default() };
         let merged = detail(DetailState::Merged, &[("build", CheckState::Failure)]);
         assert_eq!(

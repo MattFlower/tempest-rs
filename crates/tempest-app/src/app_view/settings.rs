@@ -24,7 +24,7 @@ use crate::theme;
 type Get<T> = fn(&AppConfig) -> T;
 type Set<T> = fn(&mut AppConfig, T);
 
-/// What new workspaces can open with, as the settings file names them
+/// What new worktrees can open with, as the settings file names them
 /// and as they are shown.
 const PANE_KINDS: [(PaneTabKind, &str, &str); 9] = [
     (PaneTabKind::Claude, "claude", "Claude"),
@@ -460,10 +460,10 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
         )
         .group(
             SettingGroup::new()
-                .title("Workspaces")
+                .title("Worktrees")
                 .item(
                     SettingItem::new(
-                        "New workspaces open with",
+                        "New worktrees open with",
                         choice(
                             view,
                             &kinds,
@@ -483,22 +483,22 @@ fn pages(view: &WeakEntity<AppView>) -> Vec<SettingPage> {
                             },
                         ),
                     )
-                    .description("The first tab of a workspace that has none."),
+                    .description("The first tab of a worktree that has none."),
                 )
                 .item(
                     SettingItem::new(
-                        "Workspace root",
+                        "Worktree root",
                         text(
                             view,
-                            |config| config.workspace_root.clone().into(),
+                            |config| config.worktree_root.clone().into(),
                             |config, value| {
                                 if !value.trim().is_empty() {
-                                    config.workspace_root = value.trim().to_owned();
+                                    config.worktree_root = value.trim().to_owned();
                                 }
                             },
                         ),
                     )
-                    .description("Where new workspaces are made."),
+                    .description("Where new worktrees are made."),
                 ),
         )
         .group(
@@ -1315,14 +1315,14 @@ mod tests {
 
         // With the settings away, the keys do what they were given to do.
         cx.simulate_keystrokes("escape");
-        let workspace = scratch.workspace.clone();
+        let worktree = scratch.worktree.clone();
         cx.simulate_keystrokes("cmd-alt-r");
-        view.read_with(cx, |app, _| assert!(app.run_pane_visible(&workspace)));
+        view.read_with(cx, |app, _| assert!(app.run_pane_visible(&worktree)));
 
         // Removed, they do nothing; put back, the command has none again.
         view.update(cx, |app, cx| app.set_keybinding("run-pane.toggle", Some(None), cx));
         cx.simulate_keystrokes("cmd-alt-r");
-        view.read_with(cx, |app, _| assert!(app.run_pane_visible(&workspace)));
+        view.read_with(cx, |app, _| assert!(app.run_pane_visible(&worktree)));
         view.update(cx, |app, cx| app.set_keybinding("run-pane.toggle", None, cx));
         view.read_with(cx, |app, _| assert!(app.config.keybindings.is_none()));
         eventually(cx, "the shortcut is gone from the file", |_| !saved().contains("keybindings"));

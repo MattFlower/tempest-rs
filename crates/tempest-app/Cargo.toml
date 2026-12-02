@@ -9,6 +9,8 @@ publish.workspace = true
 anyhow = "1.0.105"
 futures = "0.3.34"
 gpui-kit = { version = "=0.12.0", features = ["tree-sitter-languages"] }
+# Already in the build through gpui; pick screenshots are saved as PNG with it.
+image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 lsp-types = "0.97.0"
 parking_lot = "0.13.0"
 serde_json = "1.0.154"

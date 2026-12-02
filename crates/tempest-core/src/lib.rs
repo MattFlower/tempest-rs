@@ -1,4 +1,4 @@
-//! Tempest's domain logic: configuration, repositories and workspaces,
+//! Tempest's domain logic: configuration, repositories and worktrees,
 //! session state. Nothing here depends on the UI toolkit.
 
 pub mod agents;
@@ -36,4 +36,4 @@ pub mod url_utils;
 pub mod usage;
 pub mod vcs;
 pub mod vim;
-pub mod workspace;
+pub mod worktree;

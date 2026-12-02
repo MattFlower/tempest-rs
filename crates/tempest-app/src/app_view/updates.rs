@@ -28,7 +28,7 @@ use tempest_core::update::{self, InstallSource, Release, Staged};
 use super::AppView;
 
 /// How long after launch the first check waits, so it never competes
-/// with opening the workspaces.
+/// with opening the worktrees.
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// How much of the release notes the question shows.

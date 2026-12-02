@@ -17,6 +17,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Entity, EventEmitter, Focusable, KeyBinding, KeyDownEvent, Window, actions, div, px,
 };
+use tempest_core::browser::pick::{
+    Attachments, PICKER_SCRIPT, Pick, PickMessage, STOP_PICKER_SCRIPT, expired_captures,
+    format_pick, is_capture_file,
+};
 use tempest_core::browser::{
     DownloadPlace, DownloadPlaces, classify_failure, failure_page, opens_in_pane, path_for_display,
 };
@@ -25,7 +29,7 @@ use tempest_core::url_utils::{host_of, is_navigable, resolve_omnibox_input};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable, Sizable};
+use gpui_kit::component::{Disableable, Selectable, Sizable};
 use tempest_core::bookmarks::{Bookmark, Bookmarks, normalize_url};
 
 use crate::theme;
@@ -36,7 +40,17 @@ const POLL: Duration = Duration::from_millis(500);
 
 actions!(
     browser,
-    [FindInPage, FindNext, FindPrevious, ZoomIn, ZoomOut, ActualSize, Reload, FocusAddress]
+    [
+        FindInPage,
+        FindNext,
+        FindPrevious,
+        ZoomIn,
+        ZoomOut,
+        ActualSize,
+        Reload,
+        FocusAddress,
+        TogglePick
+    ]
 );
 
 /// Where the browser's keys apply: anywhere inside a browser pane.
@@ -57,6 +71,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-0", ActualSize, context),
         KeyBinding::new("cmd-r", Reload, context),
         KeyBinding::new("cmd-l", FocusAddress, context),
+        KeyBinding::new("cmd-shift-e", TogglePick, context),
     ]
 }
 
@@ -94,6 +109,8 @@ pub(crate) enum PageEvent {
         id: usize,
         detail: String,
     },
+    /// The picker sent what was picked, or that the user gave up.
+    Picked(PickMessage),
 }
 
 /// The answer a download waits for: where to save, or `None` to give up.
@@ -138,6 +155,61 @@ pub enum BrowserViewEvent {
     OpenExternally(String),
     /// Open the file a viewer shows in the editor.
     EditFile(String),
+    /// The Send bar opened: it wants the agents a pick may go to
+    /// (`set_pick_agents`).
+    PickOpened,
+    /// Send a pick to an agent; the answer comes back by `pick_sent`.
+    SendPick(PickDelivery),
+}
+
+/// An agent the Send bar offers, as the app lists them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickAgent {
+    pub id: String,
+    pub label: String,
+    /// It runs on another machine, where this machine's files are not.
+    pub remote: bool,
+}
+
+/// What the Send bar asks the app to send.
+#[derive(Clone, Debug)]
+pub struct PickDelivery {
+    pub agent: PickAgent,
+    pub pick: Pick,
+    /// The screenshot saved for it, if one is to go with it.
+    pub screenshot: Option<PathBuf>,
+    /// Where the whole capture is written if the text has to be cut.
+    pub full_capture: Option<PathBuf>,
+    /// Press Enter after it (Enter), or leave it in the prompt (⇧Enter).
+    pub submit: bool,
+}
+
+/// The bar under the toolbar that sends what was picked to an agent.
+struct PickBar {
+    pick: Pick,
+    /// Names the capture's files: `<id>.png`, `<id>.json`.
+    id: String,
+    note: Entity<InputState>,
+    screenshot: Shot,
+    /// Whether the screenshot goes with it.
+    attach_screenshot: bool,
+    agents: Vec<PickAgent>,
+    target: Option<String>,
+    sending: bool,
+    /// Asked to send while the screenshot was still being saved: whether
+    /// to press Enter once it is.
+    queued: Option<bool>,
+    /// Why the last send did not go, or another word for the user.
+    notice: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shot {
+    /// None is taken: no page, or nowhere to keep it.
+    None,
+    Taking,
+    Saved(PathBuf),
+    Failed,
 }
 
 /// What the page last said about itself.
@@ -180,6 +252,14 @@ pub struct BrowserView {
     bookmark_change: u64,
     /// The bookmark being renamed, and where its new name is typed.
     renaming: Option<(String, Entity<InputState>)>,
+    /// The picker is running in the page.
+    picking: bool,
+    /// The Send bar, after a pick.
+    pick_bar: Option<PickBar>,
+    /// Where screenshots of picks are kept, once the app has said.
+    captures_dir: Option<PathBuf>,
+    /// The agent this pane last sent a pick to.
+    last_pick_target: Option<String>,
 }
 
 /// The zoom steps, as browsers have them.
@@ -256,6 +336,10 @@ impl BrowserView {
             bookmark_store: None,
             bookmark_change: 0,
             renaming: None,
+            picking: false,
+            pick_bar: None,
+            captures_dir: None,
+            last_pick_target: None,
         };
         if !url.is_empty() {
             view.navigate(url, window, cx);
@@ -273,7 +357,7 @@ impl BrowserView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::new("", window, cx);
-        let name = tempest_core::workspace::stable_id(&file.to_string_lossy());
+        let name = tempest_core::worktree::stable_id(&file.to_string_lossy());
         let preview = previews.join(format!("{name}.html"));
         view.viewer = Some(Viewer { file, markdown, preview, stamp: None, checking: false });
         view.check_viewer(window, cx);
@@ -465,10 +549,25 @@ impl BrowserView {
                 cx.emit(BrowserViewEvent::Changed);
                 cx.notify();
             }
-            PageEvent::Committed => match &mut self.failure {
-                Some(failure) if !failure.shown => failure.shown = true,
-                _ => self.failure = None,
-            },
+            PageEvent::Committed => {
+                match &mut self.failure {
+                    Some(failure) if !failure.shown => failure.shown = true,
+                    _ => self.failure = None,
+                }
+                // The picker went with the page it was in.
+                if self.picking {
+                    self.picking = false;
+                    cx.notify();
+                }
+            }
+            PageEvent::Picked(message) => {
+                self.picking = false;
+                match Pick::from_message(message) {
+                    Some(pick) => self.open_pick_bar(pick, window, cx),
+                    None => self.focus(window, cx),
+                }
+                cx.notify();
+            }
             PageEvent::NewWindow { url, from, request } => {
                 // There is no window to give it: it opens where it is.
                 if opens_in_pane(&url, &from) {
@@ -698,6 +797,264 @@ impl BrowserView {
         cx.notify();
     }
 
+    /// Keep screenshots of picks in this directory.
+    pub fn set_captures_dir(&mut self, dir: PathBuf) {
+        self.captures_dir = Some(dir);
+    }
+
+    /// Start picking an element or region in the page, or stop.
+    fn toggle_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.viewer.is_some() {
+            return;
+        }
+        if self.picking {
+            self.stop_pick(window, cx);
+            return;
+        }
+        if self.state.url.is_empty() || self.refused.is_some() {
+            return;
+        }
+        self.picking = true;
+        if let Some(page) = &self.page {
+            page.run_tempest_script(PICKER_SCRIPT);
+        }
+        // The page has the keyboard, so Escape reaches the picker there.
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn stop_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picking = false;
+        if let Some(page) = &self.page {
+            page.run_tempest_script(STOP_PICKER_SCRIPT);
+        }
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Open the Send bar for what was picked, and take its screenshot.
+    fn open_pick_bar(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+        let note = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Describe the change or bug… (Enter sends, ⇧Enter pastes)")
+        });
+        cx.subscribe(&note, |this, _, event: &InputEvent, cx| {
+            if let InputEvent::PressEnter { shift, .. } = event {
+                this.send_pick(!*shift, cx);
+            }
+        })
+        .detach();
+        note.update(cx, |input, cx| input.focus(window, cx));
+        let id = uuid::Uuid::new_v4().to_string();
+        let screenshot = self.take_screenshot(&pick, &id, cx);
+        // An earlier bar's agents stand until the app has listed them again.
+        let (agents, target) = match self.pick_bar.take() {
+            Some(bar) => (bar.agents, bar.target),
+            None => (Vec::new(), None),
+        };
+        self.pick_bar = Some(PickBar {
+            pick,
+            id,
+            note,
+            screenshot,
+            attach_screenshot: true,
+            agents,
+            target,
+            sending: false,
+            queued: None,
+            notice: None,
+        });
+        cx.emit(BrowserViewEvent::PickOpened);
+        cx.notify();
+    }
+
+    /// Ask the page for a picture of what was picked and save it, off the
+    /// main thread, as `<id>.png` among the captures.
+    fn take_screenshot(&mut self, pick: &Pick, id: &str, cx: &mut Context<Self>) -> Shot {
+        let (Some(page), Some(dir)) = (&self.page, self.captures_dir.clone()) else {
+            return Shot::None;
+        };
+        let Some(annotation) = pick.annotations.first() else {
+            return Shot::None;
+        };
+        // The picker measures in CSS pixels; the view, in points.
+        let css = annotation.target.capture_rect(pick.page.viewport);
+        if css.is_empty() {
+            return Shot::None;
+        }
+        let zoom = self.zoom;
+        let rect = tempest_core::browser::pick::Rect {
+            x: css.x * zoom,
+            y: css.y * zoom,
+            width: css.width * zoom,
+            height: css.height * zoom,
+        };
+        let (taken, tiff) = futures::channel::oneshot::channel();
+        page.snapshot(rect, move |image| {
+            let _ = taken.send(image);
+        });
+        let path = dir.join(format!("{id}.png"));
+        let id = id.to_owned();
+        cx.spawn(async move |this, cx| {
+            let tiff = tiff.await.ok().flatten();
+            let saved = match tiff {
+                Some(tiff) => {
+                    let path = path.clone();
+                    cx.background_executor()
+                        .spawn(async move { save_capture(&tiff, &path).then_some(path) })
+                        .await
+                }
+                None => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                let Some(bar) = this.pick_bar.as_mut().filter(|bar| bar.id == id) else {
+                    return;
+                };
+                bar.screenshot = match saved {
+                    Some(path) => Shot::Saved(path),
+                    None => Shot::Failed,
+                };
+                if let Some(submit) = bar.queued.take() {
+                    this.send_pick(submit, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Shot::Taking
+    }
+
+    /// The agents a pick may go to, and the one to choose unless the user
+    /// already has.
+    pub fn set_pick_agents(
+        &mut self,
+        agents: Vec<PickAgent>,
+        default: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bar) = &mut self.pick_bar else {
+            return;
+        };
+        let kept = bar.target.clone().filter(|target| agents.iter().any(|a| &a.id == target));
+        bar.target = kept.or(default);
+        bar.agents = agents;
+        cx.notify();
+    }
+
+    /// The agent this pane last sent a pick to.
+    pub fn last_pick_target(&self) -> Option<&str> {
+        self.last_pick_target.as_deref()
+    }
+
+    /// The pick as it is to be sent: with the note typed.
+    fn pick_with_note(&self, bar: &PickBar, cx: &gpui_kit::App) -> Pick {
+        let mut pick = bar.pick.clone();
+        let note = bar.note.read(cx).value().to_string();
+        if let Some(annotation) = pick.annotations.first_mut() {
+            annotation.note = note;
+        }
+        pick
+    }
+
+    /// Send the pick to the chosen agent: Enter after it if `submit`, else
+    /// left in its prompt.
+    fn send_pick(&mut self, submit: bool, cx: &mut Context<Self>) {
+        let Some(bar) = &self.pick_bar else {
+            return;
+        };
+        if bar.sending {
+            return;
+        }
+        let agent =
+            bar.target.as_ref().and_then(|target| bar.agents.iter().find(|a| &a.id == target));
+        let Some(agent) = agent.cloned() else {
+            let bar = self.pick_bar.as_mut().unwrap();
+            bar.notice =
+                Some("No agent is running in this worktree. Copy the pick instead.".into());
+            cx.notify();
+            return;
+        };
+        if bar.screenshot == Shot::Taking && bar.attach_screenshot {
+            self.pick_bar.as_mut().unwrap().queued = Some(submit);
+            return;
+        }
+        let pick = self.pick_with_note(bar, cx);
+        let screenshot = match &bar.screenshot {
+            Shot::Saved(path) if bar.attach_screenshot => Some(path.clone()),
+            _ => None,
+        };
+        let full_capture =
+            self.captures_dir.as_ref().map(|dir| dir.join(format!("{}.json", bar.id)));
+        let bar = self.pick_bar.as_mut().unwrap();
+        bar.sending = true;
+        bar.notice = None;
+        cx.emit(BrowserViewEvent::SendPick(PickDelivery {
+            agent,
+            pick,
+            screenshot,
+            full_capture,
+            submit,
+        }));
+        cx.notify();
+    }
+
+    /// How a send went: the bar closes when it went, and says why when it
+    /// did not, keeping the note so it can be sent again.
+    pub fn pick_sent(
+        &mut self,
+        agent: &str,
+        result: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bar) = &mut self.pick_bar else {
+            return;
+        };
+        bar.sending = false;
+        match result {
+            Ok(()) => {
+                self.last_pick_target = Some(agent.to_owned());
+                self.pick_bar = None;
+                self.focus(window, cx);
+            }
+            Err(why) => bar.notice = Some(why),
+        }
+        cx.notify();
+    }
+
+    /// Copy the pick's text, as it would be sent here, to the clipboard.
+    fn copy_pick(&mut self, cx: &mut Context<Self>) {
+        let Some(bar) = &self.pick_bar else {
+            return;
+        };
+        let pick = self.pick_with_note(bar, cx);
+        let screenshot = match &bar.screenshot {
+            Shot::Saved(path) if bar.attach_screenshot => Some(path.clone()),
+            _ => None,
+        };
+        let full = self.captures_dir.as_ref().map(|dir| dir.join(format!("{}.json", bar.id)));
+        cx.spawn(async move |this, cx| {
+            let text = cx
+                .background_executor()
+                .spawn(async move { pick_text(&pick, screenshot.as_deref(), full.as_deref()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                if let Some(bar) = &mut this.pick_bar {
+                    bar.notice = Some("Copied.".into());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn close_pick_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_bar = None;
+        self.focus(window, cx);
+        cx.notify();
+    }
+
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.check_viewer(window, cx);
         let Some(page) = &self.page else {
@@ -717,6 +1074,68 @@ impl BrowserView {
         cx.emit(BrowserViewEvent::Changed);
         cx.notify();
     }
+}
+
+/// Save a page's picture (TIFF, as WebKit gives it) as PNG, and let go of
+/// captures that are old or too many. Off the main thread.
+fn save_capture(tiff: &[u8], path: &Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let saved = image::load_from_memory_with_format(tiff, image::ImageFormat::Tiff)
+        .and_then(|image| image.save_with_format(path, image::ImageFormat::Png))
+        .is_ok();
+    expire_captures(dir);
+    saved
+}
+
+/// Delete the captures beyond those kept (see `expired_captures`).
+pub(crate) fn expire_captures(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let files: Vec<(String, std::time::SystemTime)> = entries
+        .flatten()
+        .filter(|entry| is_capture_file(&entry.path()))
+        .filter_map(|entry| {
+            let written = entry.metadata().ok()?.modified().ok()?;
+            Some((entry.file_name().to_string_lossy().into_owned(), written))
+        })
+        .collect();
+    for name in expired_captures(&files, std::time::SystemTime::now()) {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+/// The text for a pick, naming the files given; the whole capture is
+/// written to `full_capture` when the text had to be cut. Off the main
+/// thread. For an agent on another machine, pass no files.
+pub(crate) fn pick_text(
+    pick: &Pick,
+    screenshot: Option<&Path>,
+    full_capture: Option<&Path>,
+) -> String {
+    let show = |path: &Path| path.to_string_lossy().into_owned();
+    let mut attachments = Attachments {
+        screenshots: vec![screenshot.map(show)],
+        full_capture: full_capture.map(show),
+    };
+    let formatted = format_pick(pick, &attachments);
+    let Some(full) = full_capture.filter(|_| formatted.truncated) else {
+        return formatted.text;
+    };
+    let written = serde_json::to_vec_pretty(pick).ok().is_some_and(|json| {
+        full.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+            && std::fs::write(full, json).is_ok()
+    });
+    if written {
+        return formatted.text;
+    }
+    attachments.full_capture = None;
+    format_pick(pick, &attachments).text
 }
 
 impl Render for BrowserView {
@@ -813,6 +1232,12 @@ impl Render for BrowserView {
                         ),
                     )
             })
+            .child(
+                tool("browser-pick", IconName::Crosshair, "Pick an Element or Region (⌘⇧E)")
+                    .selected(self.picking)
+                    .disabled(self.state.url.is_empty())
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_pick(window, cx))),
+            )
             .child(tool("browser-more", IconName::Ellipsis, "More").dropdown_menu(
                 move |menu, _, _| {
                     let act = |label: String,
@@ -929,6 +1354,7 @@ impl Render for BrowserView {
                     },
                 )))
         });
+        let pick_bar = self.pick_bar.as_ref().map(|bar| self.render_pick_bar(bar, cx));
         // A viewer has the file's name where a browser has its toolbar.
         let toolbar = match &self.viewer {
             None => toolbar,
@@ -1030,15 +1456,189 @@ impl Render for BrowserView {
             .on_action(
                 cx.listener(|this, _: &FocusAddress, window, cx| this.focus_address(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &TogglePick, window, cx| this.toggle_pick(window, cx)))
+            // Escape gives up picking when the pane, not the page, has the
+            // keyboard; in the page the picker hears it itself.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.picking && event.keystroke.key == "escape" {
+                    this.stop_pick(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(toolbar)
             .children(find_bar)
             .children(rename_bar)
+            .children(pick_bar)
             .child(div().flex_1().overflow_hidden().child(body))
+    }
+}
+
+impl BrowserView {
+    /// The Send bar: what was picked, the screenshot's toggle, the note,
+    /// the agent, and Send, Copy and Cancel.
+    fn render_pick_bar(&self, bar: &PickBar, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let tool = |id: &'static str, icon: IconName, tip: &'static str| {
+            Button::new(id).ghost().small().icon(icon).tooltip(tip)
+        };
+        let summary = bar.pick.annotations.first().map(|a| a.target.summary()).unwrap_or_default();
+        let chosen = bar.target.as_ref().and_then(|id| bar.agents.iter().find(|a| &a.id == id));
+        let remote = chosen.is_some_and(|agent| agent.remote);
+        let (shot_tip, shot_on) = match (&bar.screenshot, remote) {
+            (Shot::None | Shot::Failed, _) => ("No screenshot", false),
+            (_, true) => ("Screenshot left out: the agent is on another machine", false),
+            (Shot::Taking, _) => ("Taking the screenshot…", bar.attach_screenshot),
+            (Shot::Saved(_), _) if bar.attach_screenshot => {
+                ("Screenshot attached (click to leave it out)", true)
+            }
+            (Shot::Saved(_), _) => ("Screenshot left out (click to attach it)", false),
+        };
+        let can_toggle = !remote && matches!(bar.screenshot, Shot::Taking | Shot::Saved(_));
+        let view = cx.entity().downgrade();
+        let agents = bar.agents.clone();
+        let target = bar.target.clone();
+        let agent_label = match chosen {
+            Some(agent) => agent.label.clone(),
+            None if bar.agents.is_empty() => "No agent running".to_owned(),
+            None => "Choose an agent".to_owned(),
+        };
+        let row = div()
+            .h(px(32.))
+            .flex_none()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(12.))
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(220.))
+                    .truncate()
+                    .px_2()
+                    .rounded_md()
+                    .bg(theme::surface0())
+                    .child(summary),
+            )
+            .child(
+                tool("browser-pick-shot", IconName::Image, shot_tip)
+                    .selected(shot_on)
+                    .disabled(!can_toggle)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(bar) = &mut this.pick_bar {
+                            bar.attach_screenshot = !bar.attach_screenshot;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(120.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme::surface1())
+                    .child(Input::new(&bar.note).appearance(false)),
+            )
+            .child(
+                Button::new("browser-pick-agent")
+                    .ghost()
+                    .small()
+                    .label(agent_label)
+                    .disabled(bar.agents.is_empty())
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for agent in &agents {
+                            let (view, id) = (view.clone(), agent.id.clone());
+                            let checked = target.as_deref() == Some(agent.id.as_str());
+                            menu = menu.item(
+                                PopupMenuItem::new(agent.label.clone()).checked(checked).on_click(
+                                    move |_, _, cx| {
+                                        let id = id.clone();
+                                        let _ = view.update(cx, |this, cx| {
+                                            if let Some(bar) = &mut this.pick_bar {
+                                                bar.target = Some(id);
+                                                bar.notice = None;
+                                                cx.notify();
+                                            }
+                                        });
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .child(
+                tool(
+                    "browser-pick-send",
+                    IconName::Send,
+                    "Send (Enter) · Paste without sending (⇧Enter)",
+                )
+                .disabled(chosen.is_none() || bar.sending)
+                .on_click(cx.listener(
+                    |this, event: &gpui_kit::ClickEvent, _, cx| {
+                        this.send_pick(!event.modifiers().shift, cx)
+                    },
+                )),
+            )
+            .child(
+                tool("browser-pick-copy", IconName::Copy, "Copy")
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_pick(cx))),
+            )
+            .child(
+                tool("browser-pick-close", IconName::X, "Cancel (Esc)")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_pick_bar(window, cx))),
+            );
+        let notice = bar.notice.clone().or_else(|| {
+            bar.sending.then(|| "Sending… (it waits while you are typing to the agent)".to_owned())
+        });
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(theme::surface0())
+            // Escape in the bar puts it away.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_pick_bar(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(row)
+            .children(notice.map(|notice| {
+                div().px_3().pb_1().text_size(px(11.)).text_color(theme::overlay()).child(notice)
+            }))
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 impl BrowserView {
+    pub(crate) fn is_picking(&self) -> bool {
+        self.picking
+    }
+
+    /// The Send bar's agents and chosen agent, if it is open.
+    pub(crate) fn pick_bar_agents(&self) -> Option<(Vec<PickAgent>, Option<String>)> {
+        self.pick_bar.as_ref().map(|bar| (bar.agents.clone(), bar.target.clone()))
+    }
+
+    pub(crate) fn pick_bar_notice(&self) -> Option<String> {
+        self.pick_bar.as_ref().and_then(|bar| bar.notice.clone())
+    }
+
+    pub(crate) fn pick_note_is_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.pick_bar
+            .as_ref()
+            .is_some_and(|bar| bar.note.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub(crate) fn choose_pick_agent(&mut self, id: &str) {
+        if let Some(bar) = &mut self.pick_bar {
+            bar.target = Some(id.to_owned());
+        }
+    }
+
     pub(crate) fn find_is_open(&self) -> bool {
         self.find.is_some()
     }
@@ -1084,11 +1684,22 @@ mod tests {
             })
             .collect();
         taken.sort();
-        // Find, find again, zoom, reload and the address field. Copy,
-        // paste, undo, select all and the rest stay the page's.
+        // Find, find again, zoom, reload, the address field and picking.
+        // Copy, paste, undo, select all and the rest stay the page's.
         assert_eq!(
             taken,
-            ["cmd-+", "cmd--", "cmd-0", "cmd-=", "cmd-f", "cmd-g", "cmd-l", "cmd-r", "cmd-shift-g"]
+            [
+                "cmd-+",
+                "cmd--",
+                "cmd-0",
+                "cmd-=",
+                "cmd-f",
+                "cmd-g",
+                "cmd-l",
+                "cmd-r",
+                "cmd-shift-e",
+                "cmd-shift-g"
+            ]
         );
     }
 
@@ -1117,14 +1728,17 @@ mod native {
     use std::rc::Rc;
 
     use block2::Block;
+    use block2::RcBlock;
     use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
     use gpui_kit::prelude::*;
     use gpui_kit::{AnyElement, App, Focusable as _, NativeView, Window};
+    use objc2::encode::{Encode, Encoding};
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyObject, Bool, NSObject};
     use objc2::{
         DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel,
     };
+    use tempest_core::browser::pick::{CONTENT_WORLD, MESSAGE_HANDLER, PickMessage, Rect};
     use tempest_core::browser::{is_download, page_may_go_to};
 
     use super::{DownloadReply, PageEvent, PageState};
@@ -1139,6 +1753,32 @@ mod native {
         /// The web view holds its delegates weakly; this keeps the one
         /// object that is all three of them.
         delegate: Retained<Delegate>,
+        /// The content world of Tempest's own scripts (the picker), which
+        /// the page's scripts cannot see into. Its message handler is
+        /// registered in it alone.
+        world: Retained<AnyObject>,
+    }
+
+    /// `CGRect`, as WebKit takes it.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgRect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    }
+
+    // SAFETY: the layout and encoding of CGRect on a 64-bit Mac: a point
+    // and a size, each two doubles.
+    unsafe impl Encode for CgRect {
+        const ENCODING: Encoding = Encoding::Struct(
+            "CGRect",
+            &[
+                Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]),
+                Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]),
+            ],
+        );
     }
 
     /// A request as WebKit made it for a new window: its address, its
@@ -1415,6 +2055,34 @@ mod native {
                 self.tell(PageEvent::DownloadFinished(download as usize));
             }
 
+            /// The picker posted what was picked, as JSON text. Only a
+            /// script in the pane's own content world can reach this
+            /// handler; anything that is not text, or not a pick, is
+            /// ignored.
+            #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+            fn script_message(&self, _: *mut AnyObject, message: *mut AnyObject) {
+                if message.is_null() {
+                    return;
+                }
+                // SAFETY: `message` is a live WKScriptMessage; its body is
+                // asked whether it is a string before it is read as one.
+                let text = unsafe {
+                    let body: *mut AnyObject = msg_send![message, body];
+                    let string: Bool = if body.is_null() {
+                        Bool::NO
+                    } else {
+                        msg_send![body, isKindOfClass: class!(NSString)]
+                    };
+                    if !string.as_bool() {
+                        return;
+                    }
+                    text_of(body)
+                };
+                if let Some(pick) = PickMessage::parse(&text) {
+                    self.tell(PageEvent::Picked(pick));
+                }
+            }
+
             #[unsafe(method(download:didFailWithError:resumeData:))]
             fn download_failed(
                 &self,
@@ -1504,11 +2172,33 @@ mod native {
             cx: &mut App,
         ) -> Option<(Self, UnboundedReceiver<PageEvent>)> {
             let main = MainThreadMarker::new()?;
-            // SAFETY: WKWebView is an NSView subclass from the linked WebKit
-            // framework, created on the main thread and attached nowhere else.
-            let web_view: Retained<AnyObject> = unsafe {
+            let (events, heard) = unbounded();
+            let delegate = Delegate::new(events, navigations, main);
+            let world_name = ns_string(CONTENT_WORLD)?;
+            let handler_name = ns_string(MESSAGE_HANDLER)?;
+            // SAFETY: WebKit classes from the linked framework, made on the
+            // main thread. The content world is a shared object WebKit
+            // keeps by name; it is retained here. The user content
+            // controller retains its handler, which holds nothing of the
+            // web view, so nothing is kept alive in a cycle.
+            let (web_view, world): (Retained<AnyObject>, Retained<AnyObject>) = unsafe {
+                let configuration: Retained<AnyObject> =
+                    msg_send![class!(WKWebViewConfiguration), new];
+                let world: *mut AnyObject =
+                    msg_send![class!(WKContentWorld), worldWithName: &*world_name];
+                let world = Retained::retain(world)?;
+                let content: *mut AnyObject = msg_send![&*configuration, userContentController];
+                let _: () = msg_send![
+                    content,
+                    addScriptMessageHandler: &*delegate,
+                    contentWorld: &*world,
+                    name: &*handler_name
+                ];
                 let allocated: Allocated<AnyObject> = msg_send![class!(WKWebView), alloc];
-                msg_send![allocated, init]
+                let zero = CgRect { x: 0., y: 0., width: 0., height: 0. };
+                let web_view: Retained<AnyObject> =
+                    msg_send![allocated, initWithFrame: zero, configuration: &*configuration];
+                (web_view, world)
             };
             // SAFETY: the pointer is to a live NSView, retained by `web_view`
             // for as long as the `NativeView` made from it.
@@ -1525,8 +2215,7 @@ mod native {
             view.reserve_action::<super::ActualSize>();
             view.reserve_action::<super::Reload>();
             view.reserve_action::<super::FocusAddress>();
-            let (events, heard) = unbounded();
-            let delegate = Delegate::new(events, navigations, main);
+            view.reserve_action::<super::TogglePick>();
             // SAFETY: WebKit calls on the main thread, on the view just
             // made. Both delegates are held weakly; `Page` keeps the
             // object. Two fingers swiped sideways go back and forward, as
@@ -1537,7 +2226,7 @@ mod native {
                 let _: () =
                     msg_send![&*web_view, setAllowsBackForwardNavigationGestures: Bool::YES];
             }
-            Some((Self { view, web_view, delegate }, heard))
+            Some((Self { view, web_view, delegate, world }, heard))
         }
 
         pub fn element(&self) -> AnyElement {
@@ -1636,6 +2325,69 @@ mod native {
             }
         }
 
+        /// Run a script in the pane's own content world, wanting nothing
+        /// back: the page's scripts do not see it, nor it them.
+        pub fn run_tempest_script(&self, script: &str) {
+            let Some(text) = ns_string(script) else {
+                return;
+            };
+            // SAFETY: a WebKit call on the main thread (macOS 11 and
+            // later); a nil frame is the main frame, and a nil completion
+            // handler means the result is not wanted.
+            unsafe {
+                let none: *const AnyObject = std::ptr::null();
+                let _: () = msg_send![
+                    &*self.web_view,
+                    evaluateJavaScript: &*text,
+                    inFrame: none,
+                    inContentWorld: &*self.world,
+                    completionHandler: none
+                ];
+            }
+        }
+
+        /// A picture of part of the page, `rect` in the view's points, as
+        /// TIFF data; `None` if WebKit could not take one. `done` is
+        /// called once, later, on the main thread.
+        pub fn snapshot(&self, rect: Rect, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
+            let done = RefCell::new(Some(done));
+            let block = RcBlock::new(move |image: *mut AnyObject, _error: *mut AnyObject| {
+                let Some(done) = done.borrow_mut().take() else {
+                    return;
+                };
+                if image.is_null() {
+                    return done(None);
+                }
+                // SAFETY: `image` is a live NSImage; the TIFF data's bytes
+                // are copied out before it can go.
+                let tiff = unsafe {
+                    let data: *mut AnyObject = msg_send![image, TIFFRepresentation];
+                    if data.is_null() {
+                        None
+                    } else {
+                        let length: usize = msg_send![data, length];
+                        let bytes: *const u8 = msg_send![data, bytes];
+                        (!bytes.is_null())
+                            .then(|| std::slice::from_raw_parts(bytes, length).to_vec())
+                    }
+                };
+                done(tiff);
+            });
+            let area = CgRect { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+            // SAFETY: WebKit calls on the main thread; WebKit copies the
+            // block and calls it once.
+            unsafe {
+                let configuration: Retained<AnyObject> =
+                    msg_send![class!(WKSnapshotConfiguration), new];
+                let _: () = msg_send![&*configuration, setRect: area];
+                let _: () = msg_send![
+                    &*self.web_view,
+                    takeSnapshotWithConfiguration: &*configuration,
+                    completionHandler: &*block
+                ];
+            }
+        }
+
         pub fn state(&self) -> PageState {
             // SAFETY: property reads on the main thread; `URL` and `title`
             // may be nil, which `text_of` and `address_of` take as empty.
@@ -1652,6 +2404,30 @@ mod native {
                     can_go_back: back.as_bool(),
                     can_go_forward: forward.as_bool(),
                 }
+            }
+        }
+    }
+
+    impl Drop for Page {
+        /// The handler goes with the page, so that nothing the page posts
+        /// after this reaches a pane that has gone.
+        fn drop(&mut self) {
+            let Some(name) = ns_string(MESSAGE_HANDLER) else {
+                return;
+            };
+            // SAFETY: WebKit calls on the main thread, on the page's own
+            // configuration.
+            unsafe {
+                let configuration: *mut AnyObject = msg_send![&*self.web_view, configuration];
+                if configuration.is_null() {
+                    return;
+                }
+                let content: *mut AnyObject = msg_send![configuration, userContentController];
+                let _: () = msg_send![
+                    content,
+                    removeScriptMessageHandlerForName: &*name,
+                    contentWorld: &*self.world
+                ];
             }
         }
     }
@@ -1693,6 +2469,14 @@ mod native {
         pub fn stop(&self) {}
         pub fn set_zoom(&self, _: f64) {}
         pub fn run_script(&self, _: &str) {}
+        pub fn run_tempest_script(&self, _: &str) {}
+        pub fn snapshot(
+            &self,
+            _: tempest_core::browser::pick::Rect,
+            done: impl FnOnce(Option<Vec<u8>>) + 'static,
+        ) {
+            done(None)
+        }
         pub fn state(&self) -> PageState {
             PageState::default()
         }

@@ -1,4 +1,4 @@
-//! Pull requests for the selected workspace: opening one, pushing more
+//! Pull requests for the selected worktree: opening one, pushing more
 //! to it, and showing it in the browser.
 
 use std::path::PathBuf;
@@ -7,65 +7,65 @@ use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Window};
 use tempest_core::config::PathResolver;
-use tempest_core::pane::{PaneTab, default_workspace_tab};
+use tempest_core::pane::{PaneTab, default_worktree_tab};
 use tempest_core::pr::{self, NewPr, Tools};
 use tempest_core::session_state::OpenPrState;
 use tempest_core::types::VcsType;
 use tempest_core::vcs::git_changes::GitChanges;
-use tempest_core::workspace::Workspace;
+use tempest_core::worktree::Worktree;
 
 use super::AppView;
 use super::dialogs::Dialog;
 
 impl AppView {
-    /// The selected workspace and how its history is kept.
-    fn pr_workspace(&self) -> Option<(Workspace, VcsType)> {
+    /// The selected worktree and how its history is kept.
+    fn pr_worktree(&self) -> Option<(Worktree, VcsType)> {
         let path = self.selected.as_deref()?;
-        let workspace =
-            self.workspaces.values().flatten().find(|workspace| workspace.path == path)?.clone();
+        let worktree =
+            self.worktrees.values().flatten().find(|worktree| worktree.path == path)?.clone();
         let vcs = self
             .repos
             .iter()
-            .find(|repo| repo.path == workspace.repo_path)
+            .find(|repo| repo.path == worktree.repo_path)
             .map_or(VcsType::Git, |repo| repo.vcs_type);
-        Some((workspace, vcs))
+        Some((worktree, vcs))
     }
 
     pub(super) fn pr_tools(&self) -> Tools {
         Tools::new(&self.config, &PathResolver::default())
     }
 
-    /// Make an existing pull request the workspace's, and show it.
+    /// Make an existing pull request the worktree's, and show it.
     pub(super) fn link_pr(
         &mut self,
-        workspace_path: &str,
+        worktree_path: &str,
         url: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let pr = OpenPrState { bookmark_name: None, pr_url: url.clone() };
-        self.remember_pr(workspace_path, pr, cx);
+        self.remember_pr(worktree_path, pr, cx);
         // What was known was about another pull request, or none.
-        self.pr_details.remove(workspace_path);
+        self.pr_details.remove(worktree_path);
         self.open_in_browser_tab(&url, window, cx);
     }
 
-    fn remember_pr(&mut self, workspace_path: &str, pr: OpenPrState, cx: &mut Context<Self>) {
+    fn remember_pr(&mut self, worktree_path: &str, pr: OpenPrState, cx: &mut Context<Self>) {
         if let Some(session) = &mut self.session {
-            session.save_pr_state(workspace_path, Some(pr));
+            session.save_pr_state(worktree_path, Some(pr));
         }
         self.schedule_save(cx);
         cx.notify();
     }
 
-    /// Ask which pull request of the workspace's repository to check
+    /// Ask which pull request of the worktree's repository to check
     /// out for review.
     pub(super) fn open_review_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((workspace, _)) = self.pr_workspace() else {
+        let Some((worktree, _)) = self.pr_worktree() else {
             return;
         };
         let Some(repo_id) =
-            self.repos.iter().find(|repo| repo.path == workspace.repo_path).map(|r| r.id.clone())
+            self.repos.iter().find(|repo| repo.path == worktree.repo_path).map(|r| r.id.clone())
         else {
             return;
         };
@@ -73,18 +73,18 @@ impl AppView {
         self.open_dialog(Dialog::ReviewPr { repo_id, number }, window, cx);
     }
 
-    /// Ask for the address of a pull request that is to be the workspace's.
+    /// Ask for the address of a pull request that is to be the worktree's.
     pub(super) fn open_link_pr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(workspace) = self.selected.clone() else {
+        let Some(worktree) = self.selected.clone() else {
             return;
         };
         let url = cx.new(|cx| {
             InputState::new(window, cx).placeholder("https://github.com/owner/repo/pull/12")
         });
-        self.open_dialog(Dialog::LinkPr { workspace, url }, window, cx);
+        self.open_dialog(Dialog::LinkPr { worktree, url }, window, cx);
     }
 
-    /// Push to the workspace's pull request if it has one that is still
+    /// Push to the worktree's pull request if it has one that is still
     /// open; otherwise ask what a new one should say (a draft or not).
     pub(super) fn open_or_update_pr(
         &mut self,
@@ -92,17 +92,17 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((workspace, vcs)) = self.pr_workspace() else {
+        let Some((worktree, vcs)) = self.pr_worktree() else {
             return;
         };
         let known = self
             .session
             .as_ref()
-            .and_then(|session| session.pr_state(&workspace.path))
+            .and_then(|session| session.pr_state(&worktree.path))
             .filter(|known| !self.pr_is_done(&known.pr_url))
             .cloned();
         let tools = self.pr_tools();
-        let path = PathBuf::from(&workspace.path);
+        let path = PathBuf::from(&worktree.path);
         if let Some(known) = known {
             self.notice = Some("Pushing to the pull request…".to_owned());
             cx.spawn(async move |this, cx| {
@@ -127,23 +127,23 @@ impl AppView {
         self.open_pr_dialog(draft, window, cx);
     }
 
-    /// Ask what a new pull request for the workspace should say.
+    /// Ask what a new pull request for the worktree should say.
     pub(super) fn open_pr_dialog(
         &mut self,
         draft: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((workspace, vcs)) = self.pr_workspace() else {
+        let Some((worktree, vcs)) = self.pr_worktree() else {
             return;
         };
         let tools = self.pr_tools();
-        let path = PathBuf::from(&workspace.path);
+        let path = PathBuf::from(&worktree.path);
         let bookmark = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. my-feature"));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("PR title"));
         let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("PR description"));
         let dialog = Dialog::OpenPr {
-            workspace: workspace.clone(),
+            worktree: worktree.clone(),
             vcs,
             bookmark: bookmark.clone(),
             title: title.clone(),
@@ -179,11 +179,11 @@ impl AppView {
                 let Some(state) = &mut this.dialog else {
                     return;
                 };
-                let Dialog::OpenPr { workspace: shown, uncommitted: count, .. } = &mut state.dialog
+                let Dialog::OpenPr { worktree: shown, uncommitted: count, .. } = &mut state.dialog
                 else {
                     return;
                 };
-                if shown.path != workspace.path {
+                if shown.path != worktree.path {
                     return;
                 }
                 *count = uncommitted;
@@ -208,7 +208,7 @@ impl AppView {
     /// Push the work and open the pull request the dialog describes.
     pub(super) fn create_pr(
         &mut self,
-        workspace: Workspace,
+        worktree: Worktree,
         vcs: VcsType,
         new: NewPr,
         window: &mut Window,
@@ -217,8 +217,7 @@ impl AppView {
         let tools = self.pr_tools();
         cx.spawn_in(window, async move |this, cx| {
             let bookmark_name = new.bookmark_name.clone();
-            let (path, repo) =
-                (PathBuf::from(&workspace.path), PathBuf::from(&workspace.repo_path));
+            let (path, repo) = (PathBuf::from(&worktree.path), PathBuf::from(&worktree.repo_path));
             let opened = cx
                 .background_executor()
                 .spawn(async move { pr::open_pr(&tools, &path, &repo, vcs, &new) })
@@ -227,8 +226,8 @@ impl AppView {
                 Ok(pr_url) => {
                     this.close_dialog(window, cx);
                     this.open_in_browser_tab(&pr_url, window, cx);
-                    this.pr_details.remove(&workspace.path);
-                    this.remember_pr(&workspace.path, OpenPrState { bookmark_name, pr_url }, cx);
+                    this.pr_details.remove(&worktree.path);
+                    this.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
                 }
                 Err(error) => this.fail_dialog(error.0, cx),
             });
@@ -236,23 +235,22 @@ impl AppView {
         .detach();
     }
 
-    /// Ask GitHub about the selected workspace's pull request, if what is
+    /// Ask GitHub about the selected worktree's pull request, if what is
     /// known is more than a minute old.
     pub(super) fn refresh_pr_detail(&mut self, cx: &mut Context<Self>) {
         const FRESH: std::time::Duration = std::time::Duration::from_secs(60);
-        let Some((workspace, vcs)) = self.pr_workspace() else {
+        let Some((worktree, vcs)) = self.pr_worktree() else {
             return;
         };
-        if self.pr_details.get(&workspace.path).is_some_and(|(asked, _)| asked.elapsed() < FRESH) {
+        if self.pr_details.get(&worktree.path).is_some_and(|(asked, _)| asked.elapsed() < FRESH) {
             return;
         }
         // Marked as asked now, so that painting does not ask again meanwhile.
-        let known = self.pr_details.get(&workspace.path).and_then(|(_, detail)| detail.clone());
-        self.pr_details.insert(workspace.path.clone(), (std::time::Instant::now(), known));
+        let known = self.pr_details.get(&worktree.path).and_then(|(_, detail)| detail.clone());
+        self.pr_details.insert(worktree.path.clone(), (std::time::Instant::now(), known));
         let tools = self.pr_tools();
         cx.spawn(async move |this, cx| {
-            let (path, repo) =
-                (PathBuf::from(&workspace.path), PathBuf::from(&workspace.repo_path));
+            let (path, repo) = (PathBuf::from(&worktree.path), PathBuf::from(&worktree.repo_path));
             let detail = cx
                 .background_executor()
                 .spawn(async move {
@@ -262,12 +260,12 @@ impl AppView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                // A pull request found this way is the workspace's from now
+                // A pull request found this way is the worktree's from now
                 // on, so that Update PR pushes to it.
                 let known = this
                     .session
                     .as_ref()
-                    .and_then(|s| s.pr_state(&workspace.path))
+                    .and_then(|s| s.pr_state(&worktree.path))
                     .map(|known| known.pr_url.clone());
                 if let Some((detail, head)) = &detail
                     && known.as_deref() != Some(detail.url.as_str())
@@ -275,24 +273,24 @@ impl AppView {
                 {
                     let bookmark_name = (vcs == VcsType::Jj).then(|| head.clone());
                     let pr = OpenPrState { bookmark_name, pr_url: detail.url.clone() };
-                    this.remember_pr(&workspace.path, pr, cx);
+                    this.remember_pr(&worktree.path, pr, cx);
                 }
                 let detail = detail.map(|(detail, _)| detail);
-                this.pr_details.insert(workspace.path.clone(), (std::time::Instant::now(), detail));
+                this.pr_details.insert(worktree.path.clone(), (std::time::Instant::now(), detail));
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// Show the workspace's pull request: the one opened from here, or
+    /// Show the worktree's pull request: the one opened from here, or
     /// the one GitHub has for its branch.
     pub(super) fn view_pr_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((workspace, vcs)) = self.pr_workspace() else {
+        let Some((worktree, vcs)) = self.pr_worktree() else {
             return;
         };
         if let Some(known) =
-            self.session.as_ref().and_then(|session| session.pr_state(&workspace.path))
+            self.session.as_ref().and_then(|session| session.pr_state(&worktree.path))
         {
             let url = known.pr_url.clone();
             self.open_in_browser_tab(&url, window, cx);
@@ -300,13 +298,12 @@ impl AppView {
         }
         let tools = self.pr_tools();
         cx.spawn_in(window, async move |this, cx| {
-            let (path, repo) =
-                (PathBuf::from(&workspace.path), PathBuf::from(&workspace.repo_path));
+            let (path, repo) = (PathBuf::from(&worktree.path), PathBuf::from(&worktree.repo_path));
             let found = cx
                 .background_executor()
                 .spawn(async move {
                     let head = pr::current_head(&tools, &path, vcs)
-                        .ok_or_else(|| "This workspace is not on a branch.".to_owned())?;
+                        .ok_or_else(|| "This worktree is not on a branch.".to_owned())?;
                     let url = pr::lookup_pr_url(&tools, &repo, &head)?;
                     Ok::<_, String>((url, (vcs == VcsType::Jj).then_some(head)))
                 })
@@ -314,7 +311,7 @@ impl AppView {
             let _ = this.update_in(cx, |this, window, cx| match found {
                 Ok((pr_url, bookmark_name)) => {
                     this.open_in_browser_tab(&pr_url, window, cx);
-                    this.remember_pr(&workspace.path, OpenPrState { bookmark_name, pr_url }, cx);
+                    this.remember_pr(&worktree.path, OpenPrState { bookmark_name, pr_url }, cx);
                 }
                 Err(error) => {
                     this.notice = Some(error);
@@ -325,7 +322,7 @@ impl AppView {
         .detach();
     }
 
-    /// The repositories and workspaces here, for finding where a pull
+    /// The repositories and worktrees here, for finding where a pull
     /// request is checked out.
     fn local_repos(&self) -> Vec<pr::review::LocalRepo> {
         self.repos
@@ -335,17 +332,17 @@ impl AppView {
                 name: repo.name.clone(),
                 path: repo.path.clone(),
                 vcs: repo.vcs_type,
-                workspaces: self
-                    .workspaces
+                worktrees: self
+                    .worktrees
                     .get(&repo.id)
                     .into_iter()
                     .flatten()
-                    .map(|workspace| {
+                    .map(|worktree| {
                         let branch = self
                             .sidebar_info
-                            .get(&workspace.path)
+                            .get(&worktree.path)
                             .and_then(|info| info.bookmark_name.clone());
-                        (workspace.name.clone(), workspace.path.clone(), branch)
+                        (worktree.name.clone(), worktree.path.clone(), branch)
                     })
                     .collect(),
             })
@@ -353,7 +350,7 @@ impl AppView {
     }
 
     /// Make the Code Review view when one of its tabs is in front, and
-    /// keep it told about the workspaces here.
+    /// keep it told about the worktrees here.
     pub(super) fn sync_code_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::code_review_view::{CodeReviewEvent, CodeReviewView};
         use tempest_core::types::PaneTabKind;
@@ -387,24 +384,24 @@ impl AppView {
                         CodeReviewEvent::OpenUrl(url) => {
                             this.open_in_browser_tab(&url.clone(), window, cx)
                         }
-                        CodeReviewEvent::ShowWorkspace(path) => {
+                        CodeReviewEvent::ShowWorktree(path) => {
                             let path = path.clone();
-                            this.select_workspace(&path, window, cx);
+                            this.select_worktree(&path, window, cx);
                         }
                         CodeReviewEvent::CheckOut { repo_id, slug, number } => {
                             let slug = Some(slug.clone());
                             this.check_out_pr(repo_id.clone(), slug, *number, window, cx)
                         }
-                        CodeReviewEvent::AskAgent { workspace, kind, label, prompt } => {
-                            // A new agent tab in the pull request's workspace,
+                        CodeReviewEvent::AskAgent { worktree, kind, label, prompt } => {
+                            // A new agent tab in the pull request's worktree,
                             // started with the question.
-                            this.select_workspace(&workspace.clone(), window, cx);
+                            this.select_worktree(&worktree.clone(), window, cx);
                             let Some(pane_id) = this.current_pane().map(|pane| pane.id.clone())
                             else {
                                 return;
                             };
                             let mut tab = PaneTab::new(*kind, label.clone());
-                            tab.terminal_id = default_workspace_tab(Some(*kind)).terminal_id;
+                            tab.terminal_id = default_worktree_tab(Some(*kind)).terminal_id;
                             if let Some(terminal) = &tab.terminal_id {
                                 this.first_prompts.insert(terminal.clone(), prompt.clone());
                             }
@@ -421,11 +418,11 @@ impl AppView {
         }
     }
 
-    /// Fetch a pull request's head and make a workspace on it, then go
+    /// Fetch a pull request's head and make a worktree on it, then go
     /// there. Without a `slug` (`owner/repo`) the pull request is one of
     /// the repository's `origin`.
     ///
-    /// Making the workspace runs the repository's prepare script in the
+    /// Making the worktree runs the repository's prepare script in the
     /// pull request's files, which may be anyone's: when there is such a
     /// script the user is asked first, wherever the check-out was asked
     /// for (Code Review's Check Out, or the Session panel's Review…).
@@ -443,7 +440,7 @@ impl AppView {
             return;
         };
         // A second click while the first is at work would make a second
-        // workspace, or fail and hide what the first did.
+        // worktree, or fail and hide what the first did.
         let checking_out = (slug.clone().unwrap_or_default(), number);
         if !self.checking_out.insert(checking_out.clone()) {
             return;
@@ -451,7 +448,7 @@ impl AppView {
         let tools = self.pr_tools();
         cx.spawn_in(window, async move |this, cx| {
             // What would be run is asked of where it is kept, which is
-            // what making the workspace reads.
+            // what making the worktree reads.
             let prepare = {
                 let (manager, path) = (manager.clone(), repo.path.clone());
                 cx.background_executor()
@@ -499,14 +496,14 @@ impl AppView {
                         )?;
                         let mut manager = manager.lock();
                         let created = manager
-                            .create_workspace(
+                            .create_worktree(
                                 &repo_id,
-                                &review.workspace_name,
+                                &review.worktree_name,
                                 Some(&review.branch),
                                 true,
                             )
                             .map_err(|error| error.0)?;
-                        Ok::<_, String>((created, manager.workspaces(&repo_id)))
+                        Ok::<_, String>((created, manager.worktrees(&repo_id)))
                     })
                     .await
             };
@@ -522,17 +519,17 @@ impl AppView {
     fn finish_check_out(
         &mut self,
         repo_id: String,
-        made: Result<(tempest_core::workspace::CreatedWorkspace, Vec<Workspace>), String>,
+        made: Result<(tempest_core::worktree::CreatedWorktree, Vec<Worktree>), String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let this = self;
         {
             match made {
-                Ok((created, workspaces)) => {
-                    this.workspaces.insert(repo_id, workspaces);
-                    this.select_workspace(&created.workspace.path, window, cx);
-                    // The workspace exists even if its prepare script failed.
+                Ok((created, worktrees)) => {
+                    this.worktrees.insert(repo_id, worktrees);
+                    this.select_worktree(&created.worktree.path, window, cx);
+                    // The worktree exists even if its prepare script failed.
                     this.notice = created.prepare_error;
                     cx.notify();
                 }
@@ -577,7 +574,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_palette_asks_which_pull_request_to_review(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
-        // The Session panel sums the workspace's changes up instead.
+        // The Session panel sums the worktree's changes up instead.
         view.update_in(cx, |app, window, cx| app.run_command("session-panel.toggle", window, cx));
         eventually(cx, "the panel sums up the changes", |cx| {
             cx.debug_bounds("panel-changes-summary").is_some()
@@ -627,7 +624,7 @@ mod tests {
     #[gpui_kit::test]
     fn reviewing_a_pull_request_asks_before_the_prepare_script_runs_in_it(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        // The repository prepares its workspaces with a script. Were it
+        // The repository prepares its worktrees with a script. Were it
         // run, it would leave this file.
         let ran = scratch.config.join("prepare-ran");
         let (repo, manager) =
@@ -658,7 +655,7 @@ mod tests {
         view.read_with(cx, |app, _| {
             assert!(app.checking_out.is_empty());
             assert_eq!(app.notice, None);
-            assert_eq!(app.workspaces[&repo.id].len(), 1);
+            assert_eq!(app.worktrees[&repo.id].len(), 1);
         });
         assert!(!ran.exists());
     }

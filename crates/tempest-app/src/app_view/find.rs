@@ -1,5 +1,5 @@
 //! Find in Files: a panel over the window that searches the current
-//! workspace as the query is typed and opens the match that is chosen.
+//! worktree as the query is typed and opens the match that is chosen.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -31,10 +31,10 @@ pub(super) struct FindPanel {
     request: u64,
 }
 
-/// A path as shown in the results: relative to the workspace.
-fn shown_path(workspace: &str, file_path: &str) -> String {
+/// A path as shown in the results: relative to the worktree.
+fn shown_path(worktree: &str, file_path: &str) -> String {
     file_path
-        .strip_prefix(workspace)
+        .strip_prefix(worktree)
         .map(|below| below.trim_start_matches('/'))
         .unwrap_or(file_path)
         .to_owned()
@@ -49,7 +49,7 @@ impl AppView {
         }
         self.palette = None;
         let placeholder =
-            if self.selected.is_some() { "Find in files…" } else { "Select a workspace first" };
+            if self.selected.is_some() { "Find in files…" } else { "Select a worktree first" };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::Change => this.find_changed(cx),
@@ -89,7 +89,7 @@ impl AppView {
     /// The query or its options changed: search again once typing pauses.
     fn find_changed(&mut self, cx: &mut Context<Self>) {
         // Never a folder on another machine: there is nothing here to search.
-        let workspace =
+        let worktree =
             self.selected.clone().filter(|path| !tempest_core::hosts::is_host_path(path));
         let Some(panel) = &mut self.find else {
             return;
@@ -97,7 +97,7 @@ impl AppView {
         panel.request += 1;
         let request = panel.request;
         let text = panel.input.read(cx).value().trim().to_owned();
-        let Some(workspace) = workspace.filter(|_| !text.is_empty()) else {
+        let Some(worktree) = worktree.filter(|_| !text.is_empty()) else {
             panel.result = None;
             panel.searching = false;
             cx.notify();
@@ -118,7 +118,7 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     find_in_files::search(
-                        &PathBuf::from(workspace),
+                        &PathBuf::from(worktree),
                         &query,
                         &PathResolver::default(),
                     )
@@ -180,7 +180,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let panel = self.find.as_ref()?;
-        let workspace = self.selected.clone().unwrap_or_default();
+        let worktree = self.selected.clone().unwrap_or_default();
         let toggle = |id: &'static str, label: &'static str, on: bool| {
             div()
                 .id(id)
@@ -238,7 +238,7 @@ impl AppView {
                                     .text_color(theme::subtext())
                                     .child(format!(
                                         "{}:{}",
-                                        shown_path(&workspace, &found.file_path),
+                                        shown_path(&worktree, &found.file_path),
                                         found.line_number
                                     )),
                             )
@@ -307,7 +307,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn result_paths_are_shown_relative_to_the_workspace() {
+    fn result_paths_are_shown_relative_to_the_worktree() {
         assert_eq!(shown_path("/ws/app", "/ws/app/src/main.rs"), "src/main.rs");
         assert_eq!(shown_path("/ws/app/", "/ws/app/src/main.rs"), "src/main.rs");
         assert_eq!(shown_path("/ws/app", "/elsewhere/x.rs"), "/elsewhere/x.rs");

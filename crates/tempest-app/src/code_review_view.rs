@@ -35,12 +35,12 @@ const TOAST_TIME: Duration = Duration::from_secs(4);
 pub enum CodeReviewEvent {
     /// Open this address in a browser.
     OpenUrl(String),
-    /// Go to the workspace that has the pull request checked out.
-    ShowWorkspace(String),
-    /// Make a workspace for reviewing a pull request of this repository.
+    /// Go to the worktree that has the pull request checked out.
+    ShowWorktree(String),
+    /// Make a worktree for reviewing a pull request of this repository.
     CheckOut { repo_id: String, slug: String, number: u64 },
-    /// Start an agent in the pull request's workspace with this prompt.
-    AskAgent { workspace: String, kind: PaneTabKind, label: String, prompt: String },
+    /// Start an agent in the pull request's worktree with this prompt.
+    AskAgent { worktree: String, kind: PaneTabKind, label: String, prompt: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -198,7 +198,7 @@ impl CodeReviewView {
         view
     }
 
-    /// The repositories and workspaces on this machine, as they are now.
+    /// The repositories and worktrees on this machine, as they are now.
     /// Where the chosen pull request is checked out is worked out again
     /// when they change.
     pub fn set_repos(&mut self, repos: Vec<LocalRepo>, cx: &mut Context<Self>) {
@@ -294,7 +294,7 @@ impl CodeReviewView {
 
     fn load_diff(&mut self, cx: &mut Context<Self>) {
         // Its own count: reading the details again (which every change to
-        // the workspaces does) must not throw away a diff on its way.
+        // the worktrees does) must not throw away a diff on its way.
         self.diff_request += 1;
         let request = self.diff_request;
         let Some((owner, repo, number)) = self.selected.clone() else {
@@ -590,13 +590,13 @@ impl CodeReviewView {
         // Where it is checked out here.
         if let Some(local) = &detail.local {
             let mut asking = None;
-            let line = match (&local.workspace_path, local.up_to_date) {
+            let line = match (&local.worktree_path, local.up_to_date) {
                 (Some(_), Some(false)) => {
                     format!("Checked out in {}, behind the pull request", local.repo_name)
                 }
                 (Some(_), _) => format!("Checked out in {}", local.repo_name),
                 (None, _) => {
-                    format!("{} is in Tempest; no workspace has this pull request", local.repo_name)
+                    format!("{} is in Tempest; no worktree has this pull request", local.repo_name)
                 }
             };
             let mut row = div()
@@ -606,12 +606,11 @@ impl CodeReviewView {
                 .text_size(px(12.))
                 .text_color(theme::subtext())
                 .child(line);
-            if let Some(path) = local.workspace_path.clone() {
+            if let Some(path) = local.worktree_path.clone() {
                 let shown = path.clone();
-                row =
-                    row.child(button("review-workspace", "Go to Workspace").on_click(cx.listener(
-                        move |_, _, _, cx| cx.emit(CodeReviewEvent::ShowWorkspace(shown.clone())),
-                    )));
+                row = row.child(button("review-worktree", "Go to Worktree").on_click(cx.listener(
+                    move |_, _, _, cx| cx.emit(CodeReviewEvent::ShowWorktree(shown.clone())),
+                )));
                 // An agent can be asked once the work is here to look at.
                 let mut ask = div().flex().items_center().gap_2().child(
                     div()
@@ -627,13 +626,13 @@ impl CodeReviewView {
                     ("review-ask-pi", "Ask Pi", PaneTabKind::Pi),
                 ];
                 for (id, label, kind) in agents {
-                    let (workspace, detail) = (path.clone(), detail.clone());
+                    let (worktree, detail) = (path.clone(), detail.clone());
                     ask = ask.child(button(id, label).on_click(cx.listener(
                         move |this, _, window, cx| {
                             let question = this.question.read(cx).value().to_string();
                             this.question.update(cx, |input, cx| input.set_value("", window, cx));
                             cx.emit(CodeReviewEvent::AskAgent {
-                                workspace: workspace.clone(),
+                                worktree: worktree.clone(),
                                 kind,
                                 label: format!("PR #{}", detail.number),
                                 prompt: review::agent_prompt(&detail, &question),

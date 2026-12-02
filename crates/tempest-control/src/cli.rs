@@ -11,10 +11,11 @@ use tempest_hc::labels;
 use crate::args::{self, Command, Launch};
 use crate::format;
 use crate::manual::{HELP_TEXT, SKILL_MANUAL};
+use crate::old_names;
 use crate::service::Control;
 use crate::time::iso8601;
 use crate::types::{
-    ControlError, CreateWorkspaceParams, ExitCode, LaunchAgentParams, SendMessageParams,
+    ControlError, CreateWorktreeParams, ExitCode, LaunchAgentParams, SendMessageParams,
 };
 
 /// Where a command reads and writes.
@@ -32,7 +33,9 @@ impl Io<'_> {
     }
 
     fn json(&mut self, value: &impl Serialize) {
-        let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".to_owned());
+        let text = serde_json::to_value(value)
+            .and_then(|value| serde_json::to_string_pretty(&old_names::add(value)))
+            .unwrap_or_else(|_| "null".to_owned());
         let _ = writeln!(self.out, "{text}");
     }
 
@@ -71,13 +74,13 @@ fn prompt_of(launch: &Launch, io: &mut Io) -> Result<Option<String>, ControlErro
 
 fn launch_params(
     launch: &Launch,
-    workspace: Option<String>,
+    worktree: Option<String>,
     io: &mut Io,
 ) -> Result<LaunchAgentParams, ControlError> {
     Ok(LaunchAgentParams {
         agent: launch.agent,
         prompt: prompt_of(launch, io)?,
-        workspace,
+        worktree,
         cwd_fallback: None,
         model: launch.model.clone(),
         effort: launch.effort.clone(),
@@ -104,20 +107,20 @@ fn execute(
             let repos = connect()?.repos();
             io.show(json, &json!({ "repos": repos }), format::repos(&repos));
         }
-        Command::WorkspaceList { repo } => {
-            let workspaces = connect()?.workspaces(repo.as_deref())?;
-            io.show(json, &json!({ "workspaces": workspaces }), format::workspaces(&workspaces));
+        Command::WorktreeList { repo } => {
+            let worktrees = connect()?.worktrees(repo.as_deref())?;
+            io.show(json, &json!({ "worktrees": worktrees }), format::worktrees(&worktrees));
         }
-        Command::WorkspaceCreate { name, repo, branch, use_existing_branch, launch } => {
+        Command::WorktreeCreate { name, repo, branch, use_existing_branch, launch } => {
             let agent = match &launch {
                 Some(launch) => Some(launch_params(launch, None, io)?),
                 None => None,
             };
             let agent = agent.unwrap_or_default();
-            let created = connect()?.create_workspace(CreateWorkspaceParams {
+            let created = connect()?.create_worktree(CreateWorktreeParams {
                 name,
                 repo,
-                caller_workspace: None,
+                caller_worktree: None,
                 cwd_fallback: None,
                 branch,
                 use_existing_branch,
@@ -131,15 +134,15 @@ fn execute(
                 from_agent_id: agent.from_agent_id,
                 no_header: agent.no_header,
             })?;
-            io.show(json, &created, format::created_workspace(&created));
+            io.show(json, &created, format::created_worktree(&created));
         }
-        Command::AgentLaunch { workspace, launch } => {
-            let params = launch_params(&launch, workspace, io)?;
+        Command::AgentLaunch { worktree, launch } => {
+            let params = launch_params(&launch, worktree, io)?;
             let agent = connect()?.launch(params)?;
             io.show(json, &json!({ "agent": agent }), format::launched_agent(&agent));
         }
-        Command::AgentList { workspace, all } => {
-            let agents = connect()?.agents(workspace.as_deref(), all)?;
+        Command::AgentList { worktree, all } => {
+            let agents = connect()?.agents(worktree.as_deref(), all)?;
             io.show(json, &json!({ "agents": agents }), format::agents(&agents));
         }
         Command::AgentWhoami => {
@@ -207,7 +210,7 @@ fn execute(
                         "id": label(labels::TERMINAL).unwrap_or_else(|| terminal.address.clone()),
                         "pid": terminal.pid,
                         "kind": label(labels::KIND).unwrap_or_else(|| "terminal".into()),
-                        "workspace": label(labels::WORKSPACE).unwrap_or_else(|| "-".into()),
+                        "worktree": label(labels::WORKTREE).unwrap_or_else(|| "-".into()),
                         "startedAt": iso8601(terminal.created_ms),
                         "channel": session,
                     })
@@ -226,14 +229,14 @@ fn execute(
                 let rows: Vec<Vec<String>> = sessions
                     .iter()
                     .map(|session| {
-                        ["id", "pid", "kind", "workspace", "startedAt", "channel"]
+                        ["id", "pid", "kind", "worktree", "startedAt", "channel"]
                             .iter()
                             .map(|field| text(&session[*field]))
                             .collect()
                     })
                     .collect();
                 io.line(&format::table(
-                    &["ID", "PID", "KIND", "WORKSPACE", "STARTED", "CHANNEL"],
+                    &["ID", "PID", "KIND", "WORKTREE", "STARTED", "CHANNEL"],
                     &rows,
                 ));
             }

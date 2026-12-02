@@ -19,6 +19,7 @@ pub mod pi;
 pub mod pi_store;
 pub mod provider;
 pub mod ripgrep;
+pub mod stream;
 
 pub use message::{MessageKind, ParsedMessage, ToolCall};
 pub use provider::{

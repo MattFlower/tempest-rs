@@ -6,7 +6,7 @@
 //! spelled as Claude spells them (`shell` is `Bash`, `apply_patch` is
 //! `Edit`) so that what reads them need not know which agent it was.
 
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::message::{
     MessageKind, ParsedMessage, ToolCall, pretty_input, searchable_text, string_field,
 };
+use crate::stream::{self, Budget, ZstdFrames};
 
 const PLAIN_SUFFIX: &str = ".jsonl";
 const ZSTD_SUFFIX: &str = ".jsonl.zst";
@@ -41,37 +42,21 @@ pub fn rollout_stem(path: &str) -> &str {
     name.strip_suffix(ZSTD_SUFFIX).or_else(|| name.strip_suffix(PLAIN_SUFFIX)).unwrap_or(name)
 }
 
-/// Up to `limit` bytes of what a zstd stream holds, frame after frame.
-fn decompress(mut compressed: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
-    let mut plain = Vec::new();
-    while !compressed.is_empty() && (plain.len() as u64) < limit {
-        let mut decoder = ruzstd::decoding::StreamingDecoder::new(&mut compressed)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        decoder.by_ref().take(limit - plain.len() as u64).read_to_end(&mut plain)?;
-    }
-    Ok(plain)
-}
-
-/// A whole rollout as text, decompressed if need be.
-pub fn read_rollout_text(path: &Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
-    let bytes = if is_compressed_rollout(&path.to_string_lossy()) {
-        decompress(&bytes, u64::MAX)?
+/// A rollout's text, decompressed as it is read if need be. Fails at
+/// once if a compressed rollout is not zstd.
+pub fn open_rollout(path: &Path) -> std::io::Result<Box<dyn Read + Send>> {
+    let file = std::fs::File::open(path)?;
+    Ok(if is_compressed_rollout(&path.to_string_lossy()) {
+        Box::new(ZstdFrames::new(BufReader::new(file))?)
     } else {
-        bytes
-    };
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Box::new(file)
+    })
 }
 
 /// The first `limit` bytes of a rollout's text, cut at a line end.
 pub fn read_rollout_head(path: &Path, limit: u64) -> std::io::Result<String> {
-    let mut bytes = if is_compressed_rollout(&path.to_string_lossy()) {
-        decompress(&std::fs::read(path)?, limit)?
-    } else {
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?.take(limit).read_to_end(&mut bytes)?;
-        bytes
-    };
+    let mut bytes = Vec::new();
+    open_rollout(path)?.take(limit).read_to_end(&mut bytes)?;
     if bytes.len() as u64 == limit
         && let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n')
     {
@@ -179,17 +164,25 @@ pub fn parse_line(line: &str) -> Option<Parsed> {
 
 /// Every message in the text of a rollout.
 pub fn parse_text(text: &str) -> Vec<ParsedMessage> {
-    text.lines()
-        .filter_map(|line| match parse_line(line)? {
-            Parsed::Message(message) => Some(message),
-            Parsed::Header(_) => None,
-        })
-        .collect()
+    text.lines().filter_map(message_of).collect()
 }
 
-/// Every message in a rollout file.
+/// Every message in a rollout file, read a line at a time as far as
+/// [`Budget::WHOLE`] goes.
 pub fn parse_file(path: &Path) -> std::io::Result<Vec<ParsedMessage>> {
-    Ok(parse_text(&read_rollout_text(path)?))
+    parse_file_within(path, Budget::WHOLE)
+}
+
+/// [`parse_file`] within another budget.
+pub fn parse_file_within(path: &Path, budget: Budget) -> std::io::Result<Vec<ParsedMessage>> {
+    stream::collect(open_rollout(path)?, budget, message_of)
+}
+
+fn message_of(line: &str) -> Option<ParsedMessage> {
+    match parse_line(line)? {
+        Parsed::Message(message) => Some(message),
+        Parsed::Header(_) => None,
+    }
 }
 
 /// The session header, if this line is one.
@@ -683,5 +676,31 @@ pub(crate) mod tests {
         std::fs::write(&packed, b"not zstd").unwrap();
         assert!(parse_file(&packed).is_err());
         assert!(parse_file(&dir.path().join("rollout-missing.jsonl")).is_err());
+    }
+
+    #[test]
+    fn a_compressed_rollout_is_expanded_only_as_far_as_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let packed = dir.path().join("rollout-3-big.jsonl.zst");
+        let line = |text: &str| {
+            json!({"type": "response_item", "item": {"type": "message", "role": "user", "content": text}})
+                .to_string()
+                + "\n"
+        };
+        // Some 30 MB of text, of which only the start is read.
+        let filler = line(&"z".repeat(1000)).repeat(30_000);
+        let text = line("first") + &filler + &line("last");
+        let compressed = ruzstd::encoding::compress_to_vec(
+            text.as_bytes(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        std::fs::write(&packed, compressed).unwrap();
+        let messages = parse_file_within(&packed, Budget { bytes: 64 * 1024, line: 4096 }).unwrap();
+        assert_eq!(messages[0].text_content.as_deref(), Some("first"));
+        assert!(messages.len() < 100);
+        // Under the default budget, all of it.
+        let messages = parse_file(&packed).unwrap();
+        assert_eq!(messages.len(), 30_002);
+        assert_eq!(messages.last().unwrap().text_content.as_deref(), Some("last"));
     }
 }

@@ -18,9 +18,10 @@ use super::{
 };
 use crate::antigravity::transcript_paths_for;
 use crate::claude_cache::file_stamp;
-use crate::codex::{is_compressed_rollout, is_rollout_file, read_rollout_text};
+use crate::codex::{is_compressed_rollout, is_rollout_file, open_rollout};
 use crate::lru::Lru;
 use crate::provider::Aggregator;
+use crate::stream::{self, Budget};
 
 const CHARS_PER_TOKEN: f64 = 4.0;
 const MAX_CACHED: usize = 24;
@@ -340,22 +341,34 @@ impl Service {
                 ingest(acc, &record);
             }
         };
+        // Whether all there is was read; if not, the rest is read next time.
+        let mut caught_up = true;
         if incremental {
-            entry.offset = read_appended_lines(Path::new(path), entry.offset, size, |line| {
-                take(&mut entry.acc, line)
-            })?;
+            let (offset, complete) = read_appended_lines(
+                Path::new(path),
+                entry.offset,
+                size,
+                Budget::APPENDED,
+                |line| take(&mut entry.acc, line),
+            )?;
+            entry.offset = offset;
+            caught_up = complete;
         } else if kind == AgentKind::Codex {
-            let text = read_rollout_text(Path::new(path)).ok()?;
-            text.lines()
-                .filter(|line| !line.is_empty())
-                .for_each(|line| take(&mut entry.acc, line));
+            let rollout = open_rollout(Path::new(path)).ok()?;
+            stream::for_each_line(rollout, Budget::WHOLE, true, |line| {
+                if !line.is_empty() {
+                    take(&mut entry.acc, line);
+                }
+            })
+            .ok()?;
             entry.offset = size;
         } else {
             ingest_messages(&mut entry.acc, aggregator, path);
             entry.offset = size;
         }
         entry.size = size;
-        entry.mtime = mtime;
+        // A stamp no file has, so that the next look reads on.
+        entry.mtime = if caught_up { mtime } else { 0 };
         self.cache.insert(path.to_owned(), entry);
         Some(path.to_owned())
     }
@@ -384,29 +397,29 @@ fn ingest_messages(acc: &mut Accumulator, aggregator: &mut Aggregator, path: &st
     }
 }
 
-/// Hand each whole line between `offset` and `size` to `on_line`, and
-/// return where the last whole line ended. A line still being written
-/// waits for its end.
+/// Hand each whole line between `offset` and `size` to `on_line`, as far
+/// as `budget` goes, and return where the last whole line ended and
+/// whether that is all there was. A line still being written waits for
+/// its end; one longer than the budget allows is passed over.
 fn read_appended_lines(
     path: &Path,
     offset: u64,
     size: u64,
+    budget: Budget,
     mut on_line: impl FnMut(&str),
-) -> Option<u64> {
+) -> Option<(u64, bool)> {
     if size <= offset {
-        return Some(offset);
+        return Some((offset, true));
     }
     let mut file = std::fs::File::open(path).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut bytes = Vec::with_capacity((size - offset) as usize);
-    file.take(size - offset).read_to_end(&mut bytes).ok()?;
-    let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
-        return Some(offset);
-    };
-    for line in bytes[..end].split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
-        on_line(&String::from_utf8_lossy(line));
-    }
-    Some(offset + end as u64 + 1)
+    let lines = stream::for_each_line(file.take(size - offset), budget, false, |line| {
+        if !line.is_empty() {
+            on_line(line);
+        }
+    })
+    .ok()?;
+    Some((offset + lines.consumed, lines.complete))
 }
 
 /// How the context window is filled. Each kind of content is estimated
@@ -1020,5 +1033,24 @@ mod tests {
         // An overwrite cannot be undone, and nothing is committed here.
         assert_eq!(baseline(&lost), Baseline::Unknown);
         assert_eq!(baseline(&path("untouched.txt")), Baseline::Unknown);
+    }
+
+    #[test]
+    fn appended_lines_over_the_budget_are_read_over_several_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        std::fs::write(&path, "aaaa\nbbbb\ncccc\ndd").unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let budget = Budget { bytes: 11, line: 100 };
+        let mut seen = Vec::new();
+        let mut read = |offset| {
+            read_appended_lines(&path, offset, size, budget, |line| seen.push(line.to_owned()))
+                .unwrap()
+        };
+        assert_eq!(read(0), (10, false));
+        // The rest, and the line still being written waits.
+        assert_eq!(read(10), (15, true));
+        assert_eq!(read(15), (15, true));
+        assert_eq!(seen, ["aaaa", "bbbb", "cccc"]);
     }
 }

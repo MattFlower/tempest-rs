@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use crate::message::{
     MessageKind, ParsedMessage, ToolCall, pretty_input, searchable_text, string_field,
 };
+use crate::stream::{self, Budget};
 
 /// Records that are bookkeeping, not conversation.
 const SKIP_TYPES: [&str; 3] = ["queue-operation", "progress", "file-history-snapshot"];
@@ -55,9 +56,15 @@ pub fn parse_text(text: &str) -> Vec<ParsedMessage> {
 }
 
 /// Read every message in a session file. Bytes that are not UTF-8 are
-/// replaced, so one bad character does not lose the session.
+/// replaced, so one bad character does not lose the session. The file is
+/// read a line at a time, as far as [`Budget::WHOLE`] goes.
 pub fn parse_file(path: &Path) -> std::io::Result<Vec<ParsedMessage>> {
-    Ok(parse_text(&String::from_utf8_lossy(&std::fs::read(path)?)))
+    parse_file_within(path, Budget::WHOLE)
+}
+
+/// [`parse_file`] within another budget.
+pub fn parse_file_within(path: &Path, budget: Budget) -> std::io::Result<Vec<ParsedMessage>> {
+    stream::collect_file(path, budget, parse_line)
 }
 
 /// The one thing worth showing about a tool call.
@@ -309,5 +316,28 @@ mod tests {
         std::fs::write(&path, "\n\n  \n").unwrap();
         assert!(parse_file(&path).unwrap().is_empty());
         assert!(parse_file(&dir.path().join("missing.jsonl")).is_err());
+    }
+
+    #[test]
+    fn a_file_over_the_budget_is_read_as_far_as_it_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let user = |text: &str| json!({"type": "user", "message": {"content": text}}).to_string();
+        let long = user(&"x".repeat(500));
+        let lines = [user("one"), long, user("two"), user("three")];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let texts = |budget| -> Vec<String> {
+            parse_file_within(&path, budget)
+                .unwrap()
+                .into_iter()
+                .filter_map(|message| message.text_content)
+                .collect()
+        };
+        // Under the budget, all of it; the long line is passed over.
+        assert_eq!(texts(Budget { bytes: 10_000, line: 200 }), ["one", "two", "three"]);
+        // Over it, the lines that fit.
+        let fits = (lines[0].len() + lines[1].len() + lines[2].len() + 3) as u64;
+        assert_eq!(texts(Budget { bytes: fits + 5, line: 200 }), ["one", "two"]);
+        assert_eq!(parse_file(&path).unwrap().len(), 4);
     }
 }

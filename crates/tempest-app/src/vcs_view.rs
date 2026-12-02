@@ -53,17 +53,52 @@ enum BranchOp {
     Rebase,
 }
 
+/// A diff row prepared off the main thread: tabs already expanded to 4-column
+/// visual stops, long lines capped, and syntax + word-mark runs pre-merged.
+#[derive(Clone)]
+pub(crate) struct PreparedRow {
+    pub kind: RowKind,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub text: SharedString,
+    pub runs: Vec<(Range<usize>, gpui_kit::HighlightStyle)>,
+}
+
+/// Prepared unified and split rows produced off the main thread for one theme.
+pub(crate) struct PreparedParts {
+    pub rows: Vec<PreparedRow>,
+    pub pairs: Vec<(Option<PreparedRow>, Option<PreparedRow>)>,
+    pub max_cols: usize,
+    pub is_light: bool,
+}
+
+/// Shared, paint-ready diff rows for the virtual list.
+#[derive(Clone)]
+pub(crate) struct PreparedDiff {
+    pub rows: Rc<Vec<PreparedRow>>,
+    pub pairs: Rc<Vec<(Option<PreparedRow>, Option<PreparedRow>)>>,
+    pub max_cols: usize,
+    pub is_light: bool,
+}
+
+impl From<PreparedParts> for PreparedDiff {
+    fn from(parts: PreparedParts) -> Self {
+        Self {
+            rows: Rc::new(parts.rows),
+            pairs: Rc::new(parts.pairs),
+            max_cols: parts.max_cols,
+            is_light: parts.is_light,
+        }
+    }
+}
+
 pub(crate) struct ShownDiff {
     pub path: String,
-    rows: Rc<Vec<Row>>,
-    pairs: Rc<Vec<(Option<Row>, Option<Row>)>>,
     pub added: usize,
     pub removed: usize,
     /// Neither side could be read as text, or both are empty.
     empty: bool,
-    colours: Rc<Colours>,
-    /// Widest shown line in the diff, for horizontal scrolling.
-    longest: Rc<String>,
+    prepared: PreparedDiff,
     /// Horizontal scroll state, shared with the diff viewer across paints.
     scroll: DiffScroll,
 }
@@ -71,11 +106,10 @@ pub(crate) struct ShownDiff {
 /// A diff laid out off the main thread, ready to be shown.
 pub(crate) struct DiffParts {
     path: String,
-    rows: Vec<Row>,
-    pairs: Vec<(Option<Row>, Option<Row>)>,
+    added: usize,
+    removed: usize,
     empty: bool,
-    colours: Colours,
-    longest: String,
+    prepared: PreparedParts,
 }
 
 /// The syntax colours of one line: stretches of its shown text.
@@ -124,27 +158,28 @@ impl Colours {
 /// Files longer than this are shown without syntax colours.
 const MAX_COLOURED_BYTES: usize = 400_000;
 
-/// Up to this many hunks in a patch are highlighted individually so an
-/// unclosed delimiter in one hunk cannot affect the next.
-const MAX_SEPARATE_HUNKS: usize = 16;
+/// Up to this many hunks in a patch are highlighted independently; any hunks
+/// beyond this cap stay plain rather than being joined across hunk boundaries.
+const MAX_COLOURED_HUNKS: usize = 48;
 
 /// Colour a file's text by its syntax, line by line. The offsets are into
-/// each line as it is shown, with tabs widened.
+/// each line as it is shown, with tabs expanded to 4-column visual stops.
 pub(crate) fn colour_lines(path: &str, text: &str) -> Vec<LineColours> {
+    colour_lines_for_theme(path, text, theme::is_light())
+}
+
+fn colour_lines_for_theme(path: &str, text: &str, is_light: bool) -> Vec<LineColours> {
     use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
     let language = crate::editor_view::highlighter_language(path);
     if language == "text" || text.is_empty() || text.len() > MAX_COLOURED_BYTES {
         return Vec::new();
     }
-    let text = shown_text(text);
+    let text = diff::expand_tabs_text(text);
     let rope = gpui_kit::component::Rope::from_str(&text);
     let mut highlighter = SyntaxHighlighter::new(language);
     highlighter.update(None, &rope, None);
-    let theme = if theme::is_light() {
-        HighlightTheme::default_light()
-    } else {
-        HighlightTheme::default_dark()
-    };
+    let theme =
+        if is_light { HighlightTheme::default_light() } else { HighlightTheme::default_dark() };
     let mut styles = highlighter
         .styles(&(0..text.len()), &*theme)
         .into_iter()
@@ -177,8 +212,14 @@ pub(crate) fn colour_lines(path: &str, text: &str) -> Vec<LineColours> {
 
 /// Colour a diff patch when only its hunks are available (Code Review).
 /// Each hunk's old and new sides are reconstructed with their context lines
-/// and run through the editor's highlighter.
-pub(crate) fn colour_patch(path: &str, old_path: Option<&str>, rows: &[Row]) -> Colours {
+/// and run independently through the editor's highlighter within byte and hunk
+/// caps so an unclosed delimiter in one hunk cannot leak into another.
+pub(crate) fn colour_patch_for_theme(
+    path: &str,
+    old_path: Option<&str>,
+    rows: &[Row],
+    is_light: bool,
+) -> Colours {
     let old_file = old_path.unwrap_or(path);
     let has_old_lang = crate::editor_view::highlighter_language(old_file) != "text";
     let has_new_lang = crate::editor_view::highlighter_language(path) != "text";
@@ -190,23 +231,20 @@ pub(crate) fn colour_patch(path: &str, old_path: Option<&str>, rows: &[Row]) -> 
     if total_bytes > MAX_COLOURED_BYTES {
         return Colours::default();
     }
-    let hunks: Vec<&[Row]> =
-        rows.split(|row| row.kind == RowKind::Gap).filter(|hunk| !hunk.is_empty()).collect();
+    let hunks: Vec<&[Row]> = rows
+        .split(|row| row.kind == RowKind::Gap && !row.text.starts_with('\\'))
+        .filter(|hunk| !hunk.is_empty())
+        .take(MAX_COLOURED_HUNKS)
+        .collect();
 
     let mut old_map: HashMap<usize, LineColours> = HashMap::new();
     let mut new_map: HashMap<usize, LineColours> = HashMap::new();
 
-    let colour_side = |file_path: &str,
-                       chunks: &[&[Row]],
-                       is_old: bool,
-                       target: &mut HashMap<usize, LineColours>| {
-        let mut lines: Vec<(Option<usize>, &str)> = Vec::new();
-        let mut has_owned = false;
-        for hunk in chunks {
-            if !lines.is_empty() {
-                lines.push((None, ""));
-            }
-            for row in *hunk {
+    let colour_hunk =
+        |file_path: &str, hunk: &[Row], is_old: bool, target: &mut HashMap<usize, LineColours>| {
+            let mut lines: Vec<(Option<usize>, &str)> = Vec::new();
+            let mut has_owned = false;
+            for row in hunk {
                 match (is_old, row.kind) {
                     (true, RowKind::Removed) => {
                         has_owned = true;
@@ -223,55 +261,124 @@ pub(crate) fn colour_patch(path: &str, old_path: Option<&str>, rows: &[Row]) -> 
                     _ => {}
                 }
             }
-        }
-        if !has_owned || lines.is_empty() {
-            return;
-        }
-        let joined: String = lines
-            .iter()
-            .enumerate()
-            .flat_map(|(i, (_, text))| [if i > 0 { "\n" } else { "" }, *text])
-            .collect();
-        for ((line_no, _), colours) in lines.into_iter().zip(colour_lines(file_path, &joined)) {
-            if let Some(line_no) = line_no
-                && !colours.is_empty()
+            if !has_owned || lines.is_empty() {
+                return;
+            }
+            let joined: String = lines
+                .iter()
+                .enumerate()
+                .flat_map(|(i, (_, text))| [if i > 0 { "\n" } else { "" }, *text])
+                .collect();
+            for ((line_no, _), colours) in
+                lines.into_iter().zip(colour_lines_for_theme(file_path, &joined, is_light))
             {
-                target.insert(line_no, colours);
+                if let Some(line_no) = line_no
+                    && !colours.is_empty()
+                {
+                    target.insert(line_no, colours);
+                }
             }
-        }
-    };
+        };
 
-    if hunks.len() <= MAX_SEPARATE_HUNKS {
-        for hunk in &hunks {
-            if has_old_lang {
-                colour_side(old_file, &[*hunk], true, &mut old_map);
-            }
-            if has_new_lang {
-                colour_side(path, &[*hunk], false, &mut new_map);
-            }
-        }
-    } else {
+    for hunk in &hunks {
         if has_old_lang {
-            colour_side(old_file, &hunks, true, &mut old_map);
+            colour_hunk(old_file, hunk, true, &mut old_map);
         }
         if has_new_lang {
-            colour_side(path, &hunks, false, &mut new_map);
+            colour_hunk(path, hunk, false, &mut new_map);
         }
     }
 
     Colours { old: SideColours::Sparse(old_map), new: SideColours::Sparse(new_map) }
 }
 
-/// Pick the widest non-gap row's shown text, for measuring how far a diff
-/// needs to scroll horizontally.
-pub(crate) fn longest_line(rows: &[Row]) -> String {
-    rows.iter()
-        .filter(|row| row.kind != RowKind::Gap)
-        .map(|row| shown_text(&row.text))
-        .max_by_key(|text| {
-            text.chars().map(|c| if c.is_ascii() { 1usize } else { 2 }).sum::<usize>()
+/// Prepare a single row off the main thread: expand tabs to 4-column visual
+/// stops, cap display width, and merge syntax colours with word marks.
+fn prepare_row(row: &Row, colours: Option<&Colours>, is_light: bool) -> (PreparedRow, usize) {
+    if row.kind == RowKind::Gap {
+        return (
+            PreparedRow {
+                kind: RowKind::Gap,
+                old_line: None,
+                new_line: None,
+                text: SharedString::from(row.text.clone()),
+                runs: Vec::new(),
+            },
+            0,
+        );
+    }
+    let expanded = diff::expand_tabs_line(&row.text, Some(diff::MAX_DISPLAY_COLS));
+    let bg = expanded.map_raw_ranges(&row.marks);
+    let fg: &[(Range<usize>, Hsla)] =
+        colours.and_then(|colours| colours.of(row)).map_or(&[], Vec::as_slice);
+    let runs = merge_highlights(
+        &expanded.text,
+        expanded.content_byte_len(),
+        fg,
+        &bg,
+        word_mark_color(row.kind, is_light),
+    );
+    let cols = expanded.cols;
+    (
+        PreparedRow {
+            kind: row.kind,
+            old_line: row.old_line,
+            new_line: row.new_line,
+            text: SharedString::from(expanded.text),
+            runs,
+        },
+        cols,
+    )
+}
+
+fn prepare_rows_and_pairs(
+    rows: &[Row],
+    pairs: &[(Option<Row>, Option<Row>)],
+    colours: &Colours,
+    is_light: bool,
+) -> PreparedParts {
+    let mut max_cols = 0usize;
+    let prepared_rows: Vec<PreparedRow> = rows
+        .iter()
+        .map(|row| {
+            let (prepared, cols) = prepare_row(row, Some(colours), is_light);
+            max_cols = max_cols.max(cols);
+            prepared
         })
-        .unwrap_or_default()
+        .collect();
+    let prepared_pairs: Vec<(Option<PreparedRow>, Option<PreparedRow>)> = pairs
+        .iter()
+        .map(|(left, right)| {
+            let left = left.as_ref().map(|row| {
+                let (prepared, cols) = prepare_row(row, Some(colours), is_light);
+                max_cols = max_cols.max(cols);
+                prepared
+            });
+            let right = right.as_ref().map(|row| {
+                let (prepared, cols) = prepare_row(row, Some(colours), is_light);
+                max_cols = max_cols.max(cols);
+                prepared
+            });
+            (left, right)
+        })
+        .collect();
+    PreparedParts { rows: prepared_rows, pairs: prepared_pairs, max_cols, is_light }
+}
+
+/// Prepare a single Code Review patch file off the main thread: word marks,
+/// aligned split pairs, patch syntax colours, visual tab expansion, and
+/// pre-merged text highlight runs.
+pub(crate) fn prepare_patch_diff(
+    path: &str,
+    old_path: Option<&str>,
+    rows: &[Row],
+    is_light: bool,
+) -> PreparedParts {
+    let mut marked = rows.to_vec();
+    diff::mark_words(&mut marked);
+    let pairs = diff::side_by_side(&marked);
+    let colours = colour_patch_for_theme(path, old_path, &marked, is_light);
+    prepare_rows_and_pairs(&marked, &pairs, &colours, is_light)
 }
 
 #[derive(Default)]
@@ -282,8 +389,8 @@ struct DiffScrollState {
     viewport: f32,
     /// Last measured width of the widest line plus right padding.
     content: f32,
-    /// Cached `(longest_line, measured_px)` to avoid reshaping on every paint.
-    measured: Option<(String, f32)>,
+    /// Cached advance width of one Menlo 12px column (shaped once from `"m"`).
+    char_width: Option<f32>,
     /// Active scrollbar thumb drag: `(start_mouse_x, start_offset, travel)`.
     drag: Option<(f32, f32, f32)>,
 }
@@ -296,7 +403,6 @@ impl DiffScroll {
     pub(crate) fn reset(&self) {
         let mut state = self.0.borrow_mut();
         state.offset = 0.;
-        state.measured = None;
         state.drag = None;
     }
 
@@ -321,20 +427,11 @@ impl DiffScroll {
         }
     }
 
-    fn update_metrics(&self, viewport: f32, longest: &str, window: &Window) -> bool {
+    fn update_metrics(&self, viewport: f32, max_cols: usize, window: &Window) -> bool {
         let mut state = self.0.borrow_mut();
-        let content = match &state.measured {
-            Some((cached, width)) if cached == longest => *width,
-            _ => {
-                let width = if longest.is_empty() {
-                    0.
-                } else {
-                    measure_line_width(longest, window) + DIFF_RIGHT_PAD
-                };
-                state.measured = Some((longest.to_owned(), width));
-                width
-            }
-        };
+        let char_width = *state.char_width.get_or_insert_with(|| measure_char_width(window));
+        let content =
+            if max_cols == 0 { 0. } else { max_cols as f32 * char_width + DIFF_RIGHT_PAD };
         let max = (content - viewport).max(0.);
         let clamped = state.offset.clamp(0., max);
         let changed = (state.viewport - viewport).abs() > 0.5
@@ -347,49 +444,53 @@ impl DiffScroll {
     }
 }
 
-fn measure_line_width(text: &str, window: &Window) -> f32 {
-    if text.is_empty() {
-        return 0.;
-    }
+/// Measure one monospace column in Menlo 12px once, avoiding shaping long
+/// lines on the main thread during paint.
+fn measure_char_width(window: &Window) -> f32 {
     let font = gpui_kit::Font { family: SharedString::from("Menlo"), ..gpui_kit::Font::default() };
     let run = gpui_kit::TextRun {
-        len: text.len(),
+        len: 1,
         font,
         color: theme::text(),
         background_color: None,
         underline: None,
         strikethrough: None,
     };
-    let shaped =
-        window.text_system().shape_line(SharedString::from(text.to_owned()), px(12.), &[run], None);
-    f32::from(shaped.width)
+    let shaped = window.text_system().shape_line(SharedString::from("m"), px(12.), &[run], None);
+    f32::from(shaped.width).max(7.2)
 }
 
 /// Lay out the two sides of a file. This is the slow part; run it in the background.
 pub(crate) fn lay_out(sides: FileDiff) -> DiffParts {
+    let is_light = theme::is_light();
     let rows = diff::unified(&sides.original_content, &sides.modified_content, diff::CONTEXT);
     let pairs = diff::side_by_side(&rows);
+    let (added, removed) = diff::totals(&rows);
     let empty = sides.original_content.is_empty() && sides.modified_content.is_empty();
     let colours = Colours {
-        old: SideColours::Dense(colour_lines(&sides.file_path, &sides.original_content)),
-        new: SideColours::Dense(colour_lines(&sides.file_path, &sides.modified_content)),
+        old: SideColours::Dense(colour_lines_for_theme(
+            &sides.file_path,
+            &sides.original_content,
+            is_light,
+        )),
+        new: SideColours::Dense(colour_lines_for_theme(
+            &sides.file_path,
+            &sides.modified_content,
+            is_light,
+        )),
     };
-    let longest = longest_line(&rows);
-    DiffParts { path: sides.file_path, rows, pairs, empty, colours, longest }
+    let prepared = prepare_rows_and_pairs(&rows, &pairs, &colours, is_light);
+    DiffParts { path: sides.file_path, added, removed, empty, prepared }
 }
 
 impl From<DiffParts> for ShownDiff {
     fn from(parts: DiffParts) -> Self {
-        let (added, removed) = diff::totals(&parts.rows);
         Self {
             path: parts.path,
-            rows: Rc::new(parts.rows),
-            pairs: Rc::new(parts.pairs),
-            added,
-            removed,
+            added: parts.added,
+            removed: parts.removed,
             empty: parts.empty,
-            colours: Rc::new(parts.colours),
-            longest: Rc::new(parts.longest),
+            prepared: parts.prepared.into(),
             scroll: DiffScroll::default(),
         }
     }
@@ -427,6 +528,8 @@ pub struct GitView {
     /// The menu of a changed file: where, which file, and whether staged.
     file_menu: Option<(gpui_kit::Point<gpui_kit::Pixels>, String, bool)>,
     ai: AiContext,
+    /// The theme in which `diff` was prepared; a mismatch triggers a refresh.
+    theme_light: bool,
 }
 
 impl EventEmitter<GitViewEvent> for GitView {}
@@ -450,9 +553,10 @@ fn split_path(path: &str) -> (&str, &str) {
     }
 }
 
-/// Tabs take no fixed width in a text run; show them as spaces.
+/// Tabs take no fixed width in a text run; expand them to 4-column visual stops.
+#[cfg(test)]
 fn shown_text(text: &str) -> String {
-    text.replace('\t', "    ")
+    diff::expand_tabs_text(text)
 }
 
 impl GitView {
@@ -491,6 +595,7 @@ impl GitView {
             status_request: 0,
             file_menu: None,
             ai: AiContext::new(history),
+            theme_light: theme::is_light(),
         };
         // Development aids, for screenshots: TEMPEST_VCS_SELECT=path chooses
         // a changed file, TEMPEST_VCS_SPLIT=1 shows the diff in two columns,
@@ -1441,15 +1546,12 @@ pub(crate) fn render_diff(shown: Option<&ShownDiff>, side_by_side: bool) -> AnyE
         .child(div().truncate().child(shown.path.clone()))
         .child(div().text_color(theme::green()).child(format!("+{}", shown.added)))
         .child(div().text_color(theme::red()).child(format!("−{}", shown.removed)));
-    let body: AnyElement = if shown.rows.is_empty() {
+    let body: AnyElement = if shown.prepared.rows.is_empty() {
         message(if shown.empty { "Nothing to show for this file" } else { "No differences" })
     } else {
         render_diff_rows(
             SharedString::from(if side_by_side { "diff-split" } else { "diff-unified" }),
-            shown.rows.clone(),
-            shown.pairs.clone(),
-            shown.colours.clone(),
-            shown.longest.clone(),
+            &shown.prepared,
             shown.scroll.clone(),
             side_by_side,
         )
@@ -1463,27 +1565,25 @@ pub(crate) fn render_diff(shown: Option<&ShownDiff>, side_by_side: bool) -> AnyE
         .into_any_element()
 }
 
-/// The scrollable rows of a diff, in one column or two, with horizontal
-/// scrolling of long lines and a horizontal scrollbar when any line overflows.
+/// The scrollable rows of a prepared diff, in one column or two, with
+/// horizontal scrolling of long lines and a horizontal scrollbar on overflow.
 pub(crate) fn render_diff_rows(
     id: SharedString,
-    rows: Rc<Vec<Row>>,
-    pairs: Rc<Vec<(Option<Row>, Option<Row>)>>,
-    colours: Rc<Colours>,
-    longest: Rc<String>,
+    prepared: &PreparedDiff,
     scroll: DiffScroll,
     side_by_side: bool,
 ) -> AnyElement {
     let h_scroll = scroll.offset();
+    let max_cols = prepared.max_cols;
     let mut list = if side_by_side {
+        let pairs = prepared.pairs.clone();
         uniform_list(id, pairs.len(), move |range, _, _| {
-            range.map(|index| split_row(&pairs[index], &colours, h_scroll)).collect::<Vec<_>>()
+            range.map(|index| split_row(&pairs[index], h_scroll)).collect::<Vec<_>>()
         })
     } else {
+        let rows = prepared.rows.clone();
         uniform_list(id, rows.len(), move |range, _, _| {
-            range
-                .map(|index| unified_row(&rows[index], Some(&colours), h_scroll))
-                .collect::<Vec<_>>()
+            range.map(|index| unified_row(&rows[index], h_scroll)).collect::<Vec<_>>()
         })
     }
     .size_full();
@@ -1501,7 +1601,7 @@ pub(crate) fn render_diff_rows(
                 (total - UNIFIED_GUTTER).max(0.)
             };
             let current_view = window.current_view();
-            if measure_scroll.update_metrics(viewport, &longest, window) {
+            if measure_scroll.update_metrics(viewport, max_cols, window) {
                 // `cx.notify` during paint does not mark the window dirty;
                 // defer it so the scrollbar and clamped offset repaint next frame.
                 cx.defer(move |cx| cx.notify(current_view));
@@ -1678,110 +1778,141 @@ fn row_colors(kind: RowKind) -> (Option<Hsla>, &'static str) {
     }
 }
 
-fn word_mark_color(kind: RowKind) -> Option<Hsla> {
+fn word_mark_color(kind: RowKind, is_light: bool) -> Option<Hsla> {
+    let tint = |dark: u32, light: u32| -> Hsla {
+        let base: Hsla = gpui_kit::rgb(if is_light { light } else { dark }).into();
+        base.opacity(0.32)
+    };
     match kind {
-        RowKind::Added => Some(theme::green().opacity(0.32)),
-        RowKind::Removed => Some(theme::red().opacity(0.32)),
+        RowKind::Added => Some(tint(0x5ec85e, 0x2c9e2c)),
+        RowKind::Removed => Some(tint(0xeb6f92, 0xd20f39)),
         RowKind::Context | RowKind::Gap => None,
     }
 }
 
-/// Map byte ranges from `raw` into `shown_text(raw)`, where each tab is
-/// widened from 1 byte to 4 spaces.
-fn expand_tabs_ranges(raw: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
-    if ranges.is_empty() {
-        return Vec::new();
-    }
-    if !raw.as_bytes().contains(&b'\t') {
-        return ranges.to_vec();
-    }
-    let bytes = raw.as_bytes();
-    let map_offset = |pos: usize| {
-        let clamped = pos.min(bytes.len());
-        let tabs = bytes[..clamped].iter().filter(|&&b| b == b'\t').count();
-        clamped + tabs * 3
-    };
-    ranges.iter().map(|range| map_offset(range.start)..map_offset(range.end)).collect()
-}
-
-/// Combine syntax foreground runs and word-diff background ranges into
-/// disjoint, sorted `HighlightStyle` runs for `StyledText`.
+/// Combine sorted syntax foreground runs and sorted word-diff background
+/// ranges into disjoint, sorted `HighlightStyle` runs in O(F + B) time.
 fn merge_highlights(
     text: &str,
+    content_limit: usize,
     fg: &[(Range<usize>, Hsla)],
     bg: &[Range<usize>],
     bg_color: Option<Hsla>,
 ) -> Vec<(Range<usize>, gpui_kit::HighlightStyle)> {
-    let valid = |range: &Range<usize>| {
-        range.start < range.end
-            && range.end <= text.len()
-            && text.is_char_boundary(range.start)
-            && text.is_char_boundary(range.end)
+    let limit = content_limit.min(text.len());
+    let clamp = |range: &Range<usize>| -> Option<Range<usize>> {
+        let start = range.start.min(limit);
+        let end = range.end.min(limit);
+        (start < end && text.is_char_boundary(start) && text.is_char_boundary(end))
+            .then_some(start..end)
     };
     let bg = if bg_color.is_some() { bg } else { &[] };
     if bg.is_empty() {
-        return fg
-            .iter()
-            .filter(|(range, _)| valid(range))
-            .map(|(range, colour)| (range.clone(), gpui_kit::HighlightStyle::color(*colour)))
-            .collect();
+        let mut runs = Vec::with_capacity(fg.len());
+        let mut cursor = 0usize;
+        for (range, colour) in fg {
+            if let Some(mut r) = clamp(range) {
+                if r.start < cursor {
+                    r.start = cursor;
+                }
+                if r.start < r.end && text.is_char_boundary(r.start) {
+                    runs.push((r.clone(), gpui_kit::HighlightStyle::color(*colour)));
+                    cursor = r.end;
+                }
+            }
+        }
+        return runs;
     }
-    let mut points: Vec<usize> = Vec::with_capacity((fg.len() + bg.len()) * 2);
-    for (range, _) in fg {
-        if valid(range) {
-            points.push(range.start);
-            points.push(range.end);
+
+    let mut fg_clean: Vec<(Range<usize>, Hsla)> = Vec::with_capacity(fg.len());
+    let mut fg_end = 0usize;
+    for (range, colour) in fg {
+        if let Some(mut r) = clamp(range) {
+            if r.start < fg_end {
+                r.start = fg_end;
+            }
+            if r.start < r.end && text.is_char_boundary(r.start) {
+                fg_end = r.end;
+                fg_clean.push((r, *colour));
+            }
         }
     }
+    let mut bg_clean: Vec<Range<usize>> = Vec::with_capacity(bg.len());
+    let mut bg_end = 0usize;
     for range in bg {
-        if valid(range) {
-            points.push(range.start);
-            points.push(range.end);
+        if let Some(mut r) = clamp(range) {
+            if r.start < bg_end {
+                r.start = bg_end;
+            }
+            if r.start < r.end && text.is_char_boundary(r.start) {
+                bg_end = r.end;
+                bg_clean.push(r);
+            }
         }
     }
-    points.sort_unstable();
-    points.dedup();
 
     let mut runs: Vec<(Range<usize>, gpui_kit::HighlightStyle)> = Vec::new();
-    for pair in points.windows(2) {
-        let (start, end) = (pair[0], pair[1]);
-        if start >= end {
-            continue;
+    let (mut fi, mut bi, mut pos) = (0usize, 0usize, 0usize);
+    while fi < fg_clean.len() || bi < bg_clean.len() {
+        while fi < fg_clean.len() && fg_clean[fi].0.end <= pos {
+            fi += 1;
         }
-        let color = fg
-            .iter()
-            .rev()
-            .find(|(range, _)| valid(range) && range.start <= start && end <= range.end)
-            .map(|(_, colour)| *colour);
-        let marked =
-            bg.iter().any(|range| valid(range) && range.start <= start && end <= range.end);
-        let background_color = marked.then_some(bg_color).flatten();
-        if color.is_none() && background_color.is_none() {
-            continue;
+        while bi < bg_clean.len() && bg_clean[bi].end <= pos {
+            bi += 1;
         }
-        let style = gpui_kit::HighlightStyle { color, background_color, ..Default::default() };
-        match runs.last_mut() {
-            Some((last_range, last_style)) if last_range.end == start && *last_style == style => {
-                last_range.end = end;
+        let cur_fg = fg_clean.get(fi);
+        let cur_bg = bg_clean.get(bi);
+        let next_start = match (cur_fg, cur_bg) {
+            (Some((f, _)), Some(b)) => f.start.min(b.start),
+            (Some((f, _)), None) => f.start,
+            (None, Some(b)) => b.start,
+            (None, None) => break,
+        };
+        if pos < next_start {
+            pos = next_start;
+        }
+        let fg_active = cur_fg.filter(|(f, _)| f.start <= pos && pos < f.end);
+        let bg_active = cur_bg.filter(|b| b.start <= pos && pos < b.end);
+        let mut next_pos = usize::MAX;
+        if let Some((f, _)) = cur_fg {
+            next_pos = next_pos.min(if f.start > pos { f.start } else { f.end });
+        }
+        if let Some(b) = cur_bg {
+            next_pos = next_pos.min(if b.start > pos { b.start } else { b.end });
+        }
+        if next_pos <= pos || next_pos == usize::MAX {
+            break;
+        }
+        let color = fg_active.map(|(_, c)| *c);
+        let background_color = bg_active.and(bg_color);
+        if color.is_some() || background_color.is_some() {
+            let style = gpui_kit::HighlightStyle { color, background_color, ..Default::default() };
+            match runs.last_mut() {
+                Some((last_range, last_style)) if last_range.end == pos && *last_style == style => {
+                    last_range.end = next_pos;
+                }
+                _ => runs.push((pos..next_pos, style)),
             }
-            _ => runs.push((start..end, style)),
         }
+        pos = next_pos;
     }
     runs
 }
 
-/// A row's text, in its syntax colours when they are known and with word-level
-/// marks on changed parts.
-fn row_text(row: &Row, colours: Option<&Colours>) -> gpui_kit::StyledText {
-    let text = shown_text(&row.text);
-    let fg: &[(Range<usize>, Hsla)] =
-        colours.and_then(|colours| colours.of(row)).map_or(&[], Vec::as_slice);
-    let bg = expand_tabs_ranges(&row.text, &row.marks);
-    let runs = merge_highlights(&text, fg, &bg, word_mark_color(row.kind));
-    gpui_kit::StyledText::new(text).with_highlights(runs)
+/// Paint a pre-prepared row's text (no tab expansion or highlight merging on
+/// the main thread).
+fn prepared_text(row: &PreparedRow) -> gpui_kit::StyledText {
+    gpui_kit::StyledText::new(row.text.clone()).with_highlights(row.runs.clone())
 }
 
-pub(crate) fn unified_row(row: &Row, colours: Option<&Colours>, h_scroll: f32) -> gpui_kit::Div {
+/// Render an unprepared row without syntax colours (used by AI Context's
+/// small inline diff cards).
+pub(crate) fn plain_unified_row(row: &Row) -> gpui_kit::Div {
+    let (prepared, _) = prepare_row(row, None, theme::is_light());
+    unified_row(&prepared, 0.)
+}
+
+pub(crate) fn unified_row(row: &PreparedRow, h_scroll: f32) -> gpui_kit::Div {
     let (background, mark) = row_colors(row.kind);
     let line = div().w_full().h(px(ROW_HEIGHT)).flex().items_center().text_size(px(12.));
     if row.kind == RowKind::Gap {
@@ -1796,16 +1927,15 @@ pub(crate) fn unified_row(row: &Row, colours: Option<&Colours>, h_scroll: f32) -
         .child(line_number(row.new_line))
         .child(div().w(px(14.)).flex_none().text_color(theme::subtext()).child(mark))
         .child(div().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden().child(
-            div().flex_none().whitespace_nowrap().ml(px(-h_scroll)).child(row_text(row, colours)),
+            div().flex_none().whitespace_nowrap().ml(px(-h_scroll)).child(prepared_text(row)),
         ))
 }
 
 pub(crate) fn split_row(
-    pair: &(Option<Row>, Option<Row>),
-    colours: &Colours,
+    pair: &(Option<PreparedRow>, Option<PreparedRow>),
     h_scroll: f32,
 ) -> gpui_kit::Div {
-    let side = |row: &Option<Row>, old: bool| {
+    let side = |row: &Option<PreparedRow>, old: bool| {
         let half = div().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden();
         let Some(row) = row else {
             return half.bg(theme::crust());
@@ -1815,22 +1945,16 @@ pub(crate) fn split_row(
                 div().pl(px(52.)).whitespace_nowrap().child(if old {
                     row.text.clone()
                 } else {
-                    String::new()
+                    SharedString::default()
                 }),
             );
         }
         let (background, _) = row_colors(row.kind);
         half.when_some(background, |half, background| half.bg(background))
             .child(line_number(if old { row.old_line } else { row.new_line }))
-            .child(
-                div().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden().child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .ml(px(-h_scroll))
-                        .child(row_text(row, Some(colours))),
-                ),
-            )
+            .child(div().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden().child(
+                div().flex_none().whitespace_nowrap().ml(px(-h_scroll)).child(prepared_text(row)),
+            ))
     };
     div()
         .w_full()
@@ -1844,6 +1968,13 @@ pub(crate) fn split_row(
 
 impl Render for GitView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_light = theme::is_light();
+        if self.theme_light != is_light {
+            self.theme_light = is_light;
+            if self.diff.is_some() {
+                self.load_diff(cx);
+            }
+        }
         let left = div()
             .w(px(self.left_width))
             .flex_none()
@@ -1994,7 +2125,7 @@ mod tests {
         view.read_with(cx, |view, _| {
             let shown = view.diff.as_ref().unwrap();
             assert_eq!((shown.path.as_str(), shown.added, shown.removed), ("a.txt", 1, 1));
-            assert_eq!(shown.pairs.len(), 2);
+            assert_eq!(shown.prepared.pairs.len(), 2);
         });
 
         // Staging moves it to the other list, and the selection follows.
@@ -2153,15 +2284,15 @@ mod tests {
     #[test]
     fn tabs_and_word_marks_merge_with_syntax_colours() {
         let raw = "\tlet x = old_name + \"café\";";
-        let shown = shown_text(raw);
+        let expanded = diff::expand_tabs_line(raw, None);
         let mark_start = raw.find("old_name").unwrap();
         let mark_end = mark_start + "old_name".len();
         let cafe_start = raw.find("café").unwrap();
         let cafe_end = cafe_start + "café".len();
-        let expanded = expand_tabs_ranges(raw, &[0..1, mark_start..mark_end, cafe_start..cafe_end]);
-        assert_eq!(&shown[expanded[0].clone()], "    ");
-        assert_eq!(&shown[expanded[1].clone()], "old_name");
-        assert_eq!(&shown[expanded[2].clone()], "café");
+        let mapped = expanded.map_raw_ranges(&[0..1, mark_start..mark_end, cafe_start..cafe_end]);
+        assert_eq!(&expanded.text[mapped[0].clone()], "    ");
+        assert_eq!(&expanded.text[mapped[1].clone()], "old_name");
+        assert_eq!(&expanded.text[mapped[2].clone()], "café");
 
         // Overlapping syntax colour and word mark produce disjoint sorted runs
         // that keep both foreground colour and word-mark background.
@@ -2170,6 +2301,7 @@ mod tests {
         let bg = theme::green().opacity(0.32);
         let runs = merge_highlights(
             "abcdef",
+            6,
             &[(0..4, fg_a), (4..6, fg_b)],
             std::slice::from_ref(&(2..5)),
             Some(bg),
@@ -2201,39 +2333,48 @@ mod tests {
 
     #[test]
     fn patch_hunks_are_coloured_by_syntax() {
-        let patch = "\
-diff --git a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs
-+++ b/src/lib.rs
-@@ -10,4 +10,4 @@
- fn first() {
--\tlet old = \"hi\";
-+\tlet new = \"hi\";
- /* unclosed comment in hunk 1
-@@ -40,3 +40,3 @@
- fn second() {
--    return 1;
-+    return 2;
- }
-";
-        let files = tempest_core::pr::unified_diff::parse_unified_diff(patch);
+        let mut patch = String::from(
+            "diff --git a/src/lib.rs b/src/lib.rs\n\
+             --- a/src/lib.rs\n\
+             +++ b/src/lib.rs\n\
+             @@ -10,4 +10,4 @@\n\
+             \x20fn first() {\n\
+             -\tlet old = \"hi\";\n\
+             +\tlet new = \"hi\";\n\
+             \x20/* unclosed comment in hunk 1\n",
+        );
+        // Include 18 independent hunks so we verify many-hunk patches never
+        // concatenate across hunk boundaries and leak unclosed comments.
+        for h in 0..18 {
+            let line = 40 + h * 20;
+            patch.push_str(&format!(
+                "@@ -{line},3 +{line},3 @@\n\
+                 \x20fn hunk_{h}() {{\n\
+                 -    return 1;\n\
+                 +    return 2;\n\
+                 \x20}}\n"
+            ));
+        }
+        let files = tempest_core::pr::unified_diff::parse_unified_diff(&patch);
         let file = &files[0];
-        let colours = colour_patch(&file.path, file.old_path.as_deref(), &file.rows);
+        let colours =
+            colour_patch_for_theme(&file.path, file.old_path.as_deref(), &file.rows, false);
 
         let removed_1 = file.rows.iter().find(|r| r.old_line == Some(11)).unwrap();
         let added_1 = file.rows.iter().find(|r| r.new_line == Some(11)).unwrap();
-        let hunk2_fn = file.rows.iter().find(|r| r.new_line == Some(40)).unwrap();
-        let hunk2_ret = file.rows.iter().find(|r| r.new_line == Some(41)).unwrap();
+        let last_line = 40 + 17 * 20;
+        let last_fn = file.rows.iter().find(|r| r.new_line == Some(last_line)).unwrap();
+        let last_ret = file.rows.iter().find(|r| r.new_line == Some(last_line + 1)).unwrap();
 
-        // Tab is widened to 4 spaces before highlighting, so `let` starts at byte 4.
+        // Tab is expanded to 4-column stop, so `let` starts at byte 4.
         assert!(colours.of(removed_1).unwrap().iter().any(|(r, _)| *r == (4..7)));
         assert!(colours.of(added_1).unwrap().iter().any(|(r, _)| *r == (4..7)));
-        // Hunk 2 is highlighted independently, so hunk 1's unclosed `/*` does not swallow `fn`.
-        assert!(colours.of(hunk2_fn).unwrap().iter().any(|(r, _)| *r == (0..2)));
-        assert!(colours.of(hunk2_ret).unwrap().iter().any(|(r, _)| *r == (4..10)));
+        // Hunk 18 is highlighted independently, so hunk 1's unclosed `/*` does not swallow `fn`.
+        assert!(colours.of(last_fn).unwrap().iter().any(|(r, _)| *r == (0..2)));
+        assert!(colours.of(last_ret).unwrap().iter().any(|(r, _)| *r == (4..10)));
 
         // Plaintext patches produce no syntax colours.
-        let plain = colour_patch("LICENSE", None, &file.rows);
+        let plain = colour_patch_for_theme("LICENSE", None, &file.rows, false);
         assert!(plain.of(added_1).is_none());
     }
 

@@ -481,6 +481,7 @@ pub struct AppView {
     /// Each worktree's Run pane, once it has been used.
     run_panes: HashMap<String, run::RunPane>,
     run_counter: u64,
+    cancelled_runs: HashSet<String>,
     /// The scripts each worktree offers, for the toolbar's menu, and the
     /// worktrees being searched for theirs.
     scripts: HashMap<String, Arc<Vec<crate::palette::ScriptChoice>>>,
@@ -723,6 +724,7 @@ impl AppView {
             session_panel_visible: false,
             run_panes: HashMap::new(),
             run_counter: 0,
+            cancelled_runs: HashSet::new(),
             scripts: HashMap::new(),
             scripts_loading: HashSet::new(),
             run_pane_drag: None,
@@ -1744,6 +1746,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         match event {
+            TerminalViewEvent::SpawnFailed(_) | TerminalViewEvent::Exited(_) => {}
             TerminalViewEvent::CloseRequested => {
                 let Some((path, pane_id, tab_id)) = self.locate_terminal(terminal_id) else {
                     return;
@@ -1979,12 +1982,9 @@ impl AppView {
         }
         if self.dialog.is_some() {
             // A dialog sits above settings and takes the keyboard; only its own keys do anything.
-            match event.keystroke.key.as_str() {
-                "escape" => self.close_dialog(window, cx),
-                "enter" => self.submit_dialog(window, cx),
-                _ => return,
+            if self.dialog_key(event, window, cx) {
+                cx.stop_propagation();
             }
-            cx.stop_propagation();
             return;
         }
         if self.settings_open {

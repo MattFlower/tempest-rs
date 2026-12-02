@@ -89,6 +89,10 @@ pub fn shell_quoted(path: &str) -> String {
 /// What a terminal view tells whoever hosts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalViewEvent {
+    /// Starting the program failed before a child process could run.
+    SpawnFailed(String),
+    /// The process has exited.
+    Exited(Option<u32>),
     /// The process has exited and the user pressed a key.
     CloseRequested,
     /// A web address was clicked; with ⌘ held it is for a pane of ours.
@@ -182,12 +186,16 @@ impl TerminalView {
                             this.last_reported_cell = None;
                         }
                         TerminalEvent::Bell | TerminalEvent::Title(_) => {}
+                        TerminalEvent::SpawnFailed(message) => {
+                            cx.emit(TerminalViewEvent::SpawnFailed(message));
+                        }
                         TerminalEvent::Exit(code) => {
                             this.exit_code = Some(code);
-                            let code = code.map_or(-1, i64::from);
+                            let shown = code.map_or(-1, i64::from);
                             this.terminal.print(&format!(
-                                "\r\n\x1b[33m[Process exited with code {code}. Press any key to close.]\x1b[0m"
+                                "\r\n\x1b[33m[Process exited with code {shown}. Press any key to close.]\x1b[0m"
                             ));
+                            cx.emit(TerminalViewEvent::Exited(code));
                         }
                         TerminalEvent::Cwd(path) => cx.emit(TerminalViewEvent::Cwd(path)),
                         // As when copying in an editor over ssh.

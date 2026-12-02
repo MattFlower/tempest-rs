@@ -207,6 +207,19 @@ impl AppView {
         self.run_panes.get(worktree).and_then(|pane| pane.height).unwrap_or(HEIGHT)
     }
 
+    /// Plain text currently painted in the active tab of a worktree's Run pane.
+    #[cfg(test)]
+    pub(super) fn run_pane_output(&self, worktree: &str, cx: &gpui_kit::App) -> String {
+        let Some(pane) = self.run_panes.get(worktree) else {
+            return String::new();
+        };
+        let Some(tab) = pane.tabs.iter().find(|tab| Some(&tab.id) == pane.active.as_ref()) else {
+            return String::new();
+        };
+        let snapshot = tab.view.read(cx).terminal().snapshot();
+        snapshot.runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
     /// Which Run panes are showing and how tall, to be kept.
     pub(super) fn run_pane_layouts(&self) -> std::collections::BTreeMap<String, RunPaneLayout> {
         self.run_panes
@@ -294,7 +307,8 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if choice.parameters.is_empty() {
-            return self.start_script(worktree, choice, BTreeMap::new(), cx);
+            self.start_script(worktree, choice, BTreeMap::new(), cx);
+            return;
         }
         let values = choice
             .parameters
@@ -307,32 +321,52 @@ impl AppView {
         self.open_dialog(Dialog::ScriptParameters { worktree, choice, values }, window, cx);
     }
 
-    /// Start a script in a new tab of the worktree's Run pane.
+    /// Start a script in a new tab of the worktree's Run pane. Returns the
+    /// new tab's id so callers (such as Test Run) can follow its status.
     pub(super) fn start_script(
         &mut self,
         worktree_path: String,
         choice: ScriptChoice,
         parameters: BTreeMap<String, String>,
         cx: &mut Context<Self>,
-    ) {
-        let Some(worktree) =
-            self.worktrees.values().flatten().find(|w| w.path == worktree_path).cloned()
-        else {
-            return;
-        };
+    ) -> Option<String> {
+        let worktree =
+            self.worktrees.values().flatten().find(|w| w.path == worktree_path).cloned()?;
+        self.run_counter += 1;
+        let id = format!("run-{}", self.run_counter);
+        let tab_id = id.clone();
         let manager = self.manager.clone();
         cx.spawn(async move |this, cx| {
-            // The remotes are asked of git the first time.
+            // The remotes and resolved PATH are fetched off the main thread.
             let repo_path = worktree.repo_path.clone();
-            let remotes = cx
+            let (remotes, resolved_path) = cx
                 .background_executor()
                 .spawn(async move {
-                    manager
+                    let remotes = manager
                         .map(|manager| manager.lock().remote_repos(&repo_path))
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    let path = tempest_core::config::resolved_path().to_owned();
+                    (remotes, path)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                // Cancelled before the PTY started.
+                if this.cancelled_runs.remove(&id) {
+                    return;
+                }
+                // Revalidate that the worktree is still registered (not archived
+                // or removed while remotes were loading).
+                let still_exists = this
+                    .worktrees
+                    .values()
+                    .flatten()
+                    .any(|w| w.path == worktree.path && w.repo_path == worktree.repo_path);
+                if !still_exists {
+                    let message = format!("Worktree {} is no longer available", worktree.name);
+                    this.on_test_run_failed(&id, &message, cx);
+                    this.notice = Some(message);
+                    return cx.notify();
+                }
                 let launch = scripts::launch(
                     &worktree.path,
                     &worktree.name,
@@ -341,24 +375,32 @@ impl AppView {
                     choice.script_path.as_deref(),
                     &parameters,
                     &tempest_core::config::home_dir(),
-                );
+                )
+                .map(|launch| launch.with_default_path(&resolved_path));
                 let Some(launch) = launch else {
-                    this.notice = Some(format!("{} has nothing to run", choice.name));
+                    let message = format!("{} has nothing to run", choice.name);
+                    this.on_test_run_failed(&id, &message, cx);
+                    this.notice = Some(message);
                     return cx.notify();
                 };
-                this.run_counter += 1;
-                let id = format!("run-{}", this.run_counter);
                 // A script that cannot start says so in its tab.
                 let view = this.spawn_run_terminal(&worktree.path, &id, &launch, cx);
                 let pane = this.run_panes.entry(worktree.path.clone()).or_default();
                 pane.tabs.push(RunTab { id: id.clone(), label: choice.name, launch, view });
-                pane.active = Some(id);
+                pane.active = Some(id.clone());
                 pane.visible = true;
+                this.on_test_run_started(&worktree.path, &id);
                 this.save_layout(cx);
                 cx.notify();
             });
         })
         .detach();
+        Some(tab_id)
+    }
+
+    /// Cancel a pending script launch before its Run tab is created.
+    pub(super) fn cancel_pending_run(&mut self, tab_id: &str) {
+        self.cancelled_runs.insert(tab_id.to_owned());
     }
 
     /// A terminal running a script. It belongs to the app: closing its tab,
@@ -382,12 +424,25 @@ impl AppView {
         let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
         let (worktree, tab_id) = (worktree.to_owned(), tab_id.to_owned());
         cx.subscribe(&view, move |this, view, event: &TerminalViewEvent, cx| {
-            // A key pressed after the script has ended closes its tab,
-            // unless the tab has been given a new run since.
-            if *event == TerminalViewEvent::CloseRequested
-                && this.run_tab(&worktree, &tab_id).is_some_and(|tab| tab.view == view)
-            {
-                this.close_run_tab(&worktree, &tab_id, cx);
+            let is_current = this.run_tab(&worktree, &tab_id).is_some_and(|tab| tab.view == view);
+            if !is_current {
+                return;
+            }
+            match event {
+                // A key pressed after the script has ended closes its tab,
+                // unless the tab has been given a new run since.
+                TerminalViewEvent::CloseRequested => {
+                    this.close_run_tab(&worktree, &tab_id, cx);
+                }
+                TerminalViewEvent::SpawnFailed(message) => {
+                    this.on_test_run_failed(&tab_id, message, cx);
+                    cx.notify();
+                }
+                TerminalViewEvent::Exited(code) => {
+                    this.on_test_run_exited(&tab_id, *code, cx);
+                    cx.notify();
+                }
+                _ => {}
             }
         })
         .detach();
@@ -411,7 +466,7 @@ impl AppView {
     }
 
     /// End a tab's script, leaving what it printed.
-    fn stop_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn stop_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
         if let Some(tab) = self.run_tab(worktree, tab_id) {
             tab.view.read(cx).terminal().kill();
         }
@@ -419,6 +474,11 @@ impl AppView {
 
     /// Run a tab's script again, from the start.
     fn restart_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
+        if !self.worktrees.values().flatten().any(|w| w.path == worktree) {
+            self.notice = Some("Worktree is no longer available".to_owned());
+            cx.notify();
+            return;
+        }
         let Some(launch) = self.run_tab(worktree, tab_id).map(|tab| tab.launch.clone()) else {
             return;
         };

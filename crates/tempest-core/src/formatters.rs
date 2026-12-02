@@ -17,7 +17,7 @@ use crate::editorconfig;
 #[derive(Clone, Copy, Debug)]
 pub struct FormatContext<'a> {
     pub file_path: &'a str,
-    pub workspace_path: Option<&'a str>,
+    pub worktree_path: Option<&'a str>,
     /// Tempest's language id, as [`crate::files::infer_language`] gives it.
     pub language_id: &'a str,
     pub content: &'a str,
@@ -39,7 +39,7 @@ pub enum FormatResult {
 enum Applies {
     /// Whenever the program is installed.
     Installed,
-    /// When one of these files is found between the file and the workspace.
+    /// When one of these files is found between the file and the worktree.
     ConfigFile(&'static [&'static str]),
     /// As [`Applies::ConfigFile`], or when a file of this name contains one
     /// of the markers (a `[tool.x]` table in `pyproject.toml`).
@@ -190,15 +190,15 @@ pub const PROVIDERS: &[Provider] = &[
 ];
 
 /// The first of `names` found in the file's directory or one above it, up
-/// to the workspace.
-pub fn find_up(file: &Path, names: &[&str], workspace: Option<&Path>) -> Option<PathBuf> {
+/// to the worktree.
+pub fn find_up(file: &Path, names: &[&str], worktree: Option<&Path>) -> Option<PathBuf> {
     let mut dir = file.parent();
     while let Some(current) = dir {
         if let Some(found) = names.iter().map(|name| current.join(name)).find(|path| path.is_file())
         {
             return Some(found);
         }
-        if workspace == Some(current) {
+        if worktree == Some(current) {
             return None;
         }
         dir = current.parent();
@@ -211,7 +211,7 @@ fn find_up_with_marker(
     file: &Path,
     name: &str,
     markers: &[&str],
-    workspace: Option<&Path>,
+    worktree: Option<&Path>,
 ) -> Option<PathBuf> {
     let mut dir = file.parent();
     while let Some(current) = dir {
@@ -225,7 +225,7 @@ fn find_up_with_marker(
                 return Some(candidate);
             }
         }
-        if workspace == Some(current) {
+        if worktree == Some(current) {
             return None;
         }
         dir = current.parent();
@@ -341,10 +341,10 @@ pub fn resolve_for_file(
     repo: Option<&RepoSettings>,
     language_id: &str,
     file: &Path,
-    workspace: Option<&Path>,
+    worktree: Option<&Path>,
 ) -> ResolvedFormatting {
     let mut resolved = resolve_formatting(config, repo, language_id);
-    let from_file = editorconfig::resolve(file, workspace);
+    let from_file = editorconfig::resolve(file, worktree);
     if let Some(flag) = from_file.trim_trailing_whitespace {
         resolved.trim_trailing_whitespace = flag;
     }
@@ -397,10 +397,10 @@ impl Formatters {
         Formatters { search_path: search_path.into() }
     }
 
-    fn binary(&self, provider: &Provider, workspace: Option<&str>) -> Option<PathBuf> {
-        let project = workspace
+    fn binary(&self, provider: &Provider, worktree: Option<&str>) -> Option<PathBuf> {
+        let project = worktree
             .filter(|_| provider.prefer_project)
-            .map(|workspace| Path::new(workspace).join("node_modules/.bin").join(provider.binary))
+            .map(|worktree| Path::new(worktree).join("node_modules/.bin").join(provider.binary))
             .filter(|path| executable(path));
         project.or_else(|| {
             self.search_path
@@ -414,22 +414,22 @@ impl Formatters {
     /// Whether a formatter is installed and the file is its to format.
     pub fn applies(&self, provider: &Provider, ctx: &FormatContext) -> bool {
         if !provider.languages.contains(&ctx.language_id)
-            || self.binary(provider, ctx.workspace_path).is_none()
+            || self.binary(provider, ctx.worktree_path).is_none()
         {
             return false;
         }
         let file = Path::new(ctx.file_path);
-        let workspace = ctx.workspace_path.map(Path::new);
+        let worktree = ctx.worktree_path.map(Path::new);
         match provider.applies {
             Applies::Installed => true,
-            Applies::ConfigFile(names) => find_up(file, names, workspace).is_some(),
+            Applies::ConfigFile(names) => find_up(file, names, worktree).is_some(),
             Applies::ConfigOrMarker(names, marked, markers) => {
-                find_up(file, names, workspace).is_some()
-                    || find_up_with_marker(file, marked, markers, workspace).is_some()
+                find_up(file, names, worktree).is_some()
+                    || find_up_with_marker(file, marked, markers, worktree).is_some()
             }
             Applies::Prettier => {
-                find_up(file, PRETTIER_CONFIGS, workspace).is_some()
-                    || find_up(file, &["package.json"], workspace).is_some_and(|package| {
+                find_up(file, PRETTIER_CONFIGS, worktree).is_some()
+                    || find_up(file, &["package.json"], worktree).is_some_and(|package| {
                         std::fs::read(package)
                             .ok()
                             .and_then(|bytes| {
@@ -475,7 +475,7 @@ impl Formatters {
 
     fn run(&self, provider: &Provider, ctx: &FormatContext, timeout: Duration) -> FormatResult {
         let name = provider.display_name;
-        let Some(binary) = self.binary(provider, ctx.workspace_path) else {
+        let Some(binary) = self.binary(provider, ctx.worktree_path) else {
             return FormatResult::Error(format!("{} not on PATH", provider.binary));
         };
         let mut command = Command::new(binary);
@@ -487,8 +487,8 @@ impl Formatters {
             .stderr(Stdio::piped())
             // Its own process group, so a timeout can stop all of it.
             .process_group(0);
-        if let Some(workspace) = ctx.workspace_path {
-            command.current_dir(workspace);
+        if let Some(worktree) = ctx.worktree_path {
+            command.current_dir(worktree);
         }
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -616,20 +616,20 @@ mod tests {
             Formatters::new(format!("{}:/bin:/usr/bin", self.dir.path().join("bin").display()))
         }
 
-        fn workspace(&self) -> String {
+        fn worktree(&self) -> String {
             self.dir.path().join("ws").to_string_lossy().into_owned()
         }
     }
 
     fn ctx<'a>(
         file: &'a str,
-        workspace: &'a str,
+        worktree: &'a str,
         language: &'a str,
         content: &'a str,
     ) -> FormatContext<'a> {
         FormatContext {
             file_path: file,
-            workspace_path: Some(workspace),
+            worktree_path: Some(worktree),
             language_id: language,
             content,
             tab_size: 4,
@@ -642,7 +642,7 @@ mod tests {
     #[test]
     fn a_formatter_applies_when_installed_and_the_project_opts_in() {
         let project = Project::new();
-        let ws = project.workspace();
+        let ws = project.worktree();
         let file = project.write("ws/src/app.py", "");
         let formatters = project.formatters();
         let python = ctx(&file, &ws, "python", "");
@@ -661,7 +661,7 @@ mod tests {
             .map(|(provider, applies)| (provider.id, *applies))
             .collect();
         assert_eq!(described, [("ruff", true), ("black", true)]);
-        // A config above the workspace does not count.
+        // A config above the worktree does not count.
         project.write("pyproject.toml", "[tool.ruff]\n");
         std::fs::remove_file(project.dir.path().join("ws/pyproject.toml")).unwrap();
         assert!(formatters.pick(&python).is_none());
@@ -674,7 +674,7 @@ mod tests {
     #[test]
     fn prettier_prefers_the_projects_own_copy_and_needs_a_config() {
         let project = Project::new();
-        let ws = project.workspace();
+        let ws = project.worktree();
         let file = project.write("ws/src/app.ts", "");
         let formatters = project.formatters();
         let typescript = ctx(&file, &ws, "typescript", "let  a");
@@ -707,7 +707,7 @@ mod tests {
     #[test]
     fn running_a_formatter() {
         let project = Project::new();
-        let ws = project.workspace();
+        let ws = project.worktree();
         let file = project.write("ws/main.go", "");
         let formatters = project.formatters();
         std::fs::create_dir_all(&ws).unwrap();
@@ -763,7 +763,7 @@ mod tests {
     #[test]
     fn a_configured_formatter_is_used_or_explains_why_not() {
         let project = Project::new();
-        let ws = project.workspace();
+        let ws = project.worktree();
         let file = project.write("ws/a.py", "");
         let formatters = project.formatters();
         let python = ctx(&file, &ws, "python", "x");
@@ -855,7 +855,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let ws = project.workspace();
+        let ws = project.worktree();
         let resolved =
             resolve_for_file(&config, None, "markdown", Path::new(&file), Some(Path::new(&ws)));
         assert!(!resolved.trim_trailing_whitespace && resolved.insert_final_newline);

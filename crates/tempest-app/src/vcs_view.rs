@@ -1,4 +1,4 @@
-//! The Git view: what has changed in a workspace, with the diff of the
+//! The Git view: what has changed in a worktree, with the diff of the
 //! file that is chosen, staging and committing on the left, and the
 //! branch operations across the top.
 //!
@@ -161,7 +161,7 @@ impl From<DiffParts> for ShownDiff {
 }
 
 pub struct GitView {
-    workspace: PathBuf,
+    worktree: PathBuf,
     tool: Tool,
     scope: DiffScope,
     status: Option<Status>,
@@ -222,7 +222,7 @@ fn shown_text(text: &str) -> String {
 
 impl GitView {
     pub fn new(
-        workspace: PathBuf,
+        worktree: PathBuf,
         tool: Tool,
         history: Option<History>,
         window: &mut Window,
@@ -230,7 +230,7 @@ impl GitView {
     ) -> Self {
         let message = cx.new(|cx| TextareaState::new(window, cx).placeholder("Commit message"));
         let mut view = Self {
-            workspace,
+            worktree,
             tool,
             scope: DiffScope::CurrentChange,
             status: None,
@@ -283,11 +283,11 @@ impl GitView {
         work: impl FnOnce(&GitChanges) -> T + Send + 'static,
         done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
-        let (tool, workspace) = (self.tool.clone(), self.workspace.clone());
+        let (tool, worktree) = (self.tool.clone(), self.worktree.clone());
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { work(&GitChanges::new(&tool, &workspace)) })
+                .spawn(async move { work(&GitChanges::new(&tool, &worktree)) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 done(this, result, cx);
@@ -309,7 +309,7 @@ impl GitView {
 
     /// Whether an agent changed a listed file, for its marker.
     fn agent_changed(&self, path: &str) -> bool {
-        self.ai.is_marked(&self.workspace.join(path).to_string_lossy())
+        self.ai.is_marked(&self.worktree.join(path).to_string_lossy())
     }
 
     /// Find out which of the listed files agents changed.
@@ -322,10 +322,10 @@ impl GitView {
         };
         let files = paths
             .into_iter()
-            .map(|path| self.workspace.join(path).to_string_lossy().into_owned())
+            .map(|path| self.worktree.join(path).to_string_lossy().into_owned())
             .collect();
-        let workspace = self.workspace.to_string_lossy().into_owned();
-        ai_context_view::mark(self, cx, |view| &mut view.ai, files, workspace);
+        let worktree = self.worktree.to_string_lossy().into_owned();
+        ai_context_view::mark(self, cx, |view| &mut view.ai, files, worktree);
     }
 
     /// Read everything the current scope shows again.
@@ -464,9 +464,9 @@ impl GitView {
         // What agents did to the file is shown under its diff.
         let file = target
             .as_ref()
-            .map(|(path, _)| self.workspace.join(path).to_string_lossy().into_owned());
-        let workspace = self.workspace.to_string_lossy().into_owned();
-        ai_context_view::load(self, cx, |view| &mut view.ai, file, workspace);
+            .map(|(path, _)| self.worktree.join(path).to_string_lossy().into_owned());
+        let worktree = self.worktree.to_string_lossy().into_owned();
+        ai_context_view::load(self, cx, |view| &mut view.ai, file, worktree);
         let Some((path, staged)) = target else {
             self.diff = None;
             return;
@@ -565,7 +565,7 @@ impl GitView {
             .child(item("git-menu-open", "Open File", false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.file_menu = None;
-                    let full = this.workspace.join(&open);
+                    let full = this.worktree.join(&open);
                     cx.emit(GitViewEvent::OpenFile(full.to_string_lossy().into_owned()));
                     cx.notify();
                 },
@@ -581,7 +581,7 @@ impl GitView {
             .child(item("git-menu-copy", "Copy Path", false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.file_menu = None;
-                    let full = this.workspace.join(&copy);
+                    let full = this.worktree.join(&copy);
                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
                         full.to_string_lossy().into_owned(),
                     ));
@@ -837,7 +837,7 @@ impl GitView {
                     )
                     .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
                         if event.click_count() > 1 {
-                            let full = this.workspace.join(&open);
+                            let full = this.worktree.join(&open);
                             cx.emit(GitViewEvent::OpenFile(full.to_string_lossy().into_owned()));
                             return;
                         }
@@ -1079,7 +1079,7 @@ pub(crate) fn button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    // Shaped as the small outlined buttons of the workspace toolbar are.
+    // Shaped as the small outlined buttons of the worktree toolbar are.
     div()
         .id(id.into())
         .h(px(22.))

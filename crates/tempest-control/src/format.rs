@@ -1,8 +1,8 @@
 //! What the `tempest` command line prints when `--json` is not given.
 
 use crate::types::{
-    AgentInfo, AgentMessagesResult, CreateWorkspaceResult, Delivery, LaunchAgentResult, RepoInfo,
-    SendMessageResult, WaitResult, WaitStatus, WhoamiResult, WorkspaceInfo,
+    AgentInfo, AgentMessagesResult, CreateWorktreeResult, Delivery, LaunchAgentResult, RepoInfo,
+    SendMessageResult, WaitResult, WaitStatus, WhoamiResult, WorktreeInfo,
 };
 
 /// Columns padded to their widest cell, with no trailing spaces.
@@ -39,11 +39,11 @@ pub fn repos(repos: &[RepoInfo]) -> String {
     table(&["NAME", "VCS", "ID", "PATH"], &rows)
 }
 
-pub fn workspaces(workspaces: &[WorkspaceInfo]) -> String {
-    if workspaces.is_empty() {
-        return "No workspaces found.".to_owned();
+pub fn worktrees(worktrees: &[WorktreeInfo]) -> String {
+    if worktrees.is_empty() {
+        return "No worktrees found.".to_owned();
     }
-    let rows: Vec<Vec<String>> = workspaces
+    let rows: Vec<Vec<String>> = worktrees
         .iter()
         .map(|ws| {
             vec![
@@ -55,7 +55,7 @@ pub fn workspaces(workspaces: &[WorkspaceInfo]) -> String {
             ]
         })
         .collect();
-    table(&["REPO", "WORKSPACE", "ACTIVITY", "ID", "PATH"], &rows)
+    table(&["REPO", "WORKTREE", "ACTIVITY", "ID", "PATH"], &rows)
 }
 
 fn activity_notes(agent: &LaunchAgentResult, prefix: &str) -> Vec<String> {
@@ -68,12 +68,12 @@ fn activity_notes(agent: &LaunchAgentResult, prefix: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn created_workspace(result: &CreateWorkspaceResult) -> String {
-    let workspace = &result.workspace;
+pub fn created_worktree(result: &CreateWorktreeResult) -> String {
+    let worktree = &result.worktree;
     let mut lines = vec![
-        format!("Created workspace {}/{}", workspace.repo_name, workspace.name),
-        format!("  id:   {}", workspace.id),
-        format!("  path: {}", workspace.path),
+        format!("Created worktree {}/{}", worktree.repo_name, worktree.name),
+        format!("  id:   {}", worktree.id),
+        format!("  path: {}", worktree.path),
     ];
     if let Some(error) = &result.prepare_script_error {
         lines.push(format!("  warning: {error}"));
@@ -104,21 +104,21 @@ pub fn agents(agents: &[AgentInfo]) -> String {
                 agent.kind.to_string(),
                 activity_word(agent.activity_state),
                 if agent.running { "yes" } else { "no" }.to_owned(),
-                agent.workspace_name.clone().unwrap_or_else(|| agent.workspace_path.clone()),
+                agent.worktree_name.clone().unwrap_or_else(|| agent.worktree_path.clone()),
                 agent.label.clone(),
                 agent.parent_agent_id.clone().unwrap_or_else(|| "-".to_owned()),
             ]
         })
         .collect();
-    table(&["ID", "AGENT", "STATE", "RUNNING", "WORKSPACE", "LABEL", "PARENT"], &rows)
+    table(&["ID", "AGENT", "STATE", "RUNNING", "WORKTREE", "LABEL", "PARENT"], &rows)
 }
 
 pub fn launched_agent(agent: &LaunchAgentResult) -> String {
-    let workspace = agent.workspace_name.as_deref().unwrap_or(&agent.workspace_path);
+    let worktree = agent.worktree_name.as_deref().unwrap_or(&agent.worktree_path);
     let mut lines = vec![
         format!("Launched {} agent", agent.kind),
         format!("  id:        {}", agent.id),
-        format!("  workspace: {workspace} ({})", agent.workspace_path),
+        format!("  worktree:  {worktree} ({})", agent.worktree_path),
     ];
     if let Some(pid) = agent.pid {
         lines.push(format!("  pid:       {pid}"));
@@ -150,13 +150,13 @@ pub fn waited(result: &WaitResult) -> String {
     let mut lines = Vec::new();
     match (result.status, &result.message) {
         (WaitStatus::Message, Some(message)) => {
-            let workspace = message
-                .from_workspace_name
+            let worktree = message
+                .from_worktree_name
                 .as_ref()
                 .map(|name| format!(" ({name})"))
                 .unwrap_or_default();
             lines.push(format!(
-                "Message from {} agent {}{workspace}:",
+                "Message from {} agent {}{worktree}:",
                 message.from_kind, message.from_agent_id
             ));
             lines.push(message.text.clone());
@@ -197,8 +197,8 @@ pub fn whoami(info: &WhoamiResult) -> String {
         }
     };
     field("kind", info.kind.map(|kind| kind.to_string()));
-    field("workspace", info.workspace_name.clone());
-    field("workspacePath", info.workspace_path.clone());
+    field("worktree", info.worktree_name.clone());
+    field("worktreePath", info.worktree_path.clone());
     field("parentAgentId", info.parent_agent_id.clone());
     field("lastSenderAgentId", info.last_sender_agent_id.clone());
     field("activityState", info.activity_state.map(activity_word));
@@ -217,12 +217,12 @@ pub fn messages(result: &AgentMessagesResult) -> String {
             let sender = match &message.from_agent_id {
                 Some(id) => {
                     let kind = message.from_kind.map(|kind| kind.to_string());
-                    let workspace = message
-                        .from_workspace_name
+                    let worktree = message
+                        .from_worktree_name
                         .as_ref()
                         .map(|name| format!(" ({name})"))
                         .unwrap_or_default();
-                    format!("{} {id}{workspace}", kind.as_deref().unwrap_or("agent"))
+                    format!("{} {id}{worktree}", kind.as_deref().unwrap_or("agent"))
                 }
                 None => "external caller".to_owned(),
             };
@@ -251,9 +251,9 @@ mod tests {
             id: "a1".into(),
             kind: AgentKind::Antigravity,
             label: "Antigravity".into(),
-            workspace_path: "/ws/api".into(),
-            workspace_id: Some("w1".into()),
-            workspace_name: Some("api".into()),
+            worktree_path: "/ws/api".into(),
+            worktree_id: Some("w1".into()),
+            worktree_name: Some("api".into()),
             pid: Some(42),
             parent_agent_id: Some("p1".into()),
             activity_capabilities: ActivityCapabilities::of(
@@ -285,7 +285,7 @@ mod tests {
         let rows = vec![vec!["api".to_owned(), "git".to_owned(), "".to_owned()]];
         assert_eq!(table(&["NAME", "VCS", "ID"], &rows), "NAME  VCS  ID\napi   git");
         assert_eq!(repos(&[]), "No repositories configured.");
-        assert_eq!(workspaces(&[]), "No workspaces found.");
+        assert_eq!(worktrees(&[]), "No worktrees found.");
         assert_eq!(agents(&[]), "No agent sessions found.");
     }
 
@@ -293,13 +293,13 @@ mod tests {
     fn a_launch_lists_what_cannot_be_observed() {
         assert_eq!(
             launched_agent(&launched()),
-            "Launched antigravity agent\n  id:        a1\n  workspace: api (/ws/api)\n  pid:       42\n  parent:    p1\n  note:      Antigravity (agy) has no permission-prompt hook; pending approvals appear as working"
+            "Launched antigravity agent\n  id:        a1\n  worktree:  api (/ws/api)\n  pid:       42\n  parent:    p1\n  note:      Antigravity (agy) has no permission-prompt hook; pending approvals appear as working"
         );
     }
 
     #[test]
-    fn a_created_workspace() {
-        let workspace = WorkspaceInfo {
+    fn a_created_worktree() {
+        let worktree = WorktreeInfo {
             id: "w1".into(),
             name: "fix".into(),
             path: "/ws/fix".into(),
@@ -309,14 +309,14 @@ mod tests {
             activity_state: "none".into(),
             status: "idle".into(),
         };
-        let result = CreateWorkspaceResult {
-            workspace,
+        let result = CreateWorktreeResult {
+            worktree,
             prepare_script_error: Some("prepare failed".into()),
             agent: None,
         };
         assert_eq!(
-            created_workspace(&result),
-            "Created workspace api/fix\n  id:   w1\n  path: /ws/fix\n  warning: prepare failed"
+            created_worktree(&result),
+            "Created worktree api/fix\n  id:   w1\n  path: /ws/fix\n  warning: prepare failed"
         );
     }
 
@@ -337,7 +337,7 @@ mod tests {
         let message = IncomingMessage {
             from_agent_id: "b2".into(),
             from_kind: AgentKind::Claude,
-            from_workspace_name: Some("api".into()),
+            from_worktree_name: Some("api".into()),
             text: "Which branch?".into(),
             received_at: "2026-01-01T00:00:00Z".into(),
         };
@@ -376,14 +376,14 @@ mod tests {
         let me = WhoamiResult {
             agent_id: Some("a1".into()),
             kind: Some(AgentKind::Pi),
-            workspace_name: Some("api".into()),
+            worktree_name: Some("api".into()),
             last_sender_agent_id: Some("b2".into()),
             activity_state: Some(ActivityLabel::NeedsInput),
             ..Default::default()
         };
         assert_eq!(
             whoami(&me),
-            "agentId:           a1\nkind:              pi\nworkspace:         api\nlastSenderAgentId: b2\nactivityState:     needs_input"
+            "agentId:           a1\nkind:              pi\nworktree:          api\nlastSenderAgentId: b2\nactivityState:     needs_input"
         );
     }
 
@@ -393,7 +393,7 @@ mod tests {
             id: "m".into(),
             from_agent_id: from.map(str::to_owned),
             from_kind: from.map(|_| AgentKind::Codex),
-            from_workspace_name: None,
+            from_worktree_name: None,
             text: text.into(),
             received_at: "T1".into(),
             status: InboxStatus::Delivered,

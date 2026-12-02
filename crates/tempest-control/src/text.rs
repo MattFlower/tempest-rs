@@ -9,17 +9,17 @@ use crate::types::AgentKind;
 pub struct Sender {
     pub id: String,
     pub kind: AgentKind,
-    pub workspace_name: Option<String>,
+    pub worktree_name: Option<String>,
 }
 
 /// The first prompt of an agent launched by another, with a header saying
 /// who launched it and how to answer. `mcp_hint` mentions the MCP tool,
 /// which works where a sandbox blocks the command line's socket.
 pub fn launch_prompt_with_header(prompt: &str, sender: &Sender, mcp_hint: bool) -> String {
-    let workspace = sender
-        .workspace_name
+    let worktree = sender
+        .worktree_name
         .as_ref()
-        .map(|name| format!(" (workspace: {name})"))
+        .map(|name| format!(" (worktree: {name})"))
         .unwrap_or_default();
     let id = &sender.id;
     let reply = if mcp_hint {
@@ -30,18 +30,15 @@ pub fn launch_prompt_with_header(prompt: &str, sender: &Sender, mcp_hint: bool) 
         format!("run: tempest agent reply \"<message>\" or tempest agent send {id} \"<message>\"")
     };
     format!(
-        "[Tempest message from {} agent {id}{workspace}]\n[To reply back to this agent, {reply}]\n\n{prompt}",
+        "[Tempest message from {} agent {id}{worktree}]\n[To reply back to this agent, {reply}]\n\n{prompt}",
         sender.kind
     )
 }
 
 /// A message to a running agent, with a header saying who sent it.
 pub fn message_with_header(message: &str, sender: &Sender, mcp_hint: bool) -> String {
-    let workspace = sender
-        .workspace_name
-        .as_ref()
-        .map(|name| format!(", workspace: {name}"))
-        .unwrap_or_default();
+    let worktree =
+        sender.worktree_name.as_ref().map(|name| format!(", worktree: {name}")).unwrap_or_default();
     let id = &sender.id;
     let reply = if mcp_hint {
         format!(
@@ -52,7 +49,7 @@ pub fn message_with_header(message: &str, sender: &Sender, mcp_hint: bool) -> St
             "reply with: tempest agent reply \"<message>\" or tempest agent send {id} \"<message>\""
         )
     };
-    let header = format!("[Tempest message from {} agent {id}{workspace} — {reply}]", sender.kind);
+    let header = format!("[Tempest message from {} agent {id}{worktree} — {reply}]", sender.kind);
     if message.contains(['\n', '\r']) {
         format!("{header}\n{message}")
     } else {
@@ -185,7 +182,7 @@ mod tests {
         Sender {
             id: "claude-parent".into(),
             kind: AgentKind::Claude,
-            workspace_name: Some("api".into()),
+            worktree_name: Some("api".into()),
         }
     }
 
@@ -226,16 +223,16 @@ mod tests {
     fn headers_say_who_sent_a_message_and_how_to_reply() {
         assert_eq!(
             message_with_header("status?", &sender(), true),
-            "[Tempest message from claude agent claude-parent, workspace: api — reply with reply_to_agent MCP tool or: tempest agent reply \"<message>\" / tempest agent send claude-parent \"<message>\"]: status?"
+            "[Tempest message from claude agent claude-parent, worktree: api — reply with reply_to_agent MCP tool or: tempest agent reply \"<message>\" / tempest agent send claude-parent \"<message>\"]: status?"
         );
-        let plain = Sender { workspace_name: None, ..sender() };
+        let plain = Sender { worktree_name: None, ..sender() };
         assert_eq!(
             message_with_header("two\nlines", &plain, false),
             "[Tempest message from claude agent claude-parent — reply with: tempest agent reply \"<message>\" or tempest agent send claude-parent \"<message>\"]\ntwo\nlines"
         );
         assert_eq!(
             launch_prompt_with_header("Review the diff", &sender(), false),
-            "[Tempest message from claude agent claude-parent (workspace: api)]\n[To reply back to this agent, run: tempest agent reply \"<message>\" or tempest agent send claude-parent \"<message>\"]\n\nReview the diff"
+            "[Tempest message from claude agent claude-parent (worktree: api)]\n[To reply back to this agent, run: tempest agent reply \"<message>\" or tempest agent send claude-parent \"<message>\"]\n\nReview the diff"
         );
         assert!(
             launch_prompt_with_header("x", &sender(), true)

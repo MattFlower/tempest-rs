@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use tempest_core::config::{Paths, write_atomic};
 
+use crate::old_names;
 use crate::types::InboxMessage;
 
 /// How many messages an inbox keeps.
@@ -27,7 +28,8 @@ pub fn read(paths: &Paths, agent_id: &str) -> Vec<InboxMessage> {
     std::fs::read_to_string(file(paths, agent_id))
         .unwrap_or_default()
         .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|line| serde_json::from_value(old_names::drop(line)).ok())
         .collect()
 }
 
@@ -64,7 +66,8 @@ pub fn append(paths: &Paths, agent_id: &str, message: &InboxMessage) -> std::io:
     let skip = messages.len().saturating_sub(MAX_MESSAGES);
     let text: String = messages[skip..]
         .iter()
-        .filter_map(|message| serde_json::to_string(message).ok())
+        .filter_map(|message| serde_json::to_value(message).ok())
+        .filter_map(|message| serde_json::to_string(&old_names::add(message)).ok())
         .map(|line| line + "\n")
         .collect();
     write_atomic(&path, text.as_bytes())
@@ -80,7 +83,7 @@ mod tests {
             id: text.into(),
             from_agent_id: Some("sender".into()),
             from_kind: None,
-            from_workspace_name: None,
+            from_worktree_name: None,
             text: text.into(),
             received_at: "2026-01-01T00:00:00.000Z".into(),
             status: InboxStatus::Delivered,

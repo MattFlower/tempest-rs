@@ -14,7 +14,7 @@ eventually(cx, "the tree is listed", |cx| view.read_with(cx, |app, _| /* … */)
 ```
 
 - `app_on_repo` makes a temporary directory with a config, a git repository
-  and its default workspace, and an `AppView` built with
+  and its default worktree, and an `AppView` built with
   `AppView::with_paths(paths, live = false, …)`.
 - `live = false` means: no herdr-core, no seeding from an installed Tempest,
   no usage or subscription watchers, no onboarding, no layout saves. The

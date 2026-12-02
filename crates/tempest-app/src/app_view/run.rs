@@ -1,5 +1,5 @@
 //! Scripts, and the Run pane their output shows in: a panel under the
-//! workspace's panes with a tab for each script that was started.
+//! worktree's panes with a tab for each script that was started.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -38,7 +38,7 @@ pub(super) struct RunTab {
     view: Entity<TerminalView>,
 }
 
-/// A workspace's Run pane.
+/// A worktree's Run pane.
 #[derive(Default)]
 pub(super) struct RunPane {
     tabs: Vec<RunTab>,
@@ -48,7 +48,7 @@ pub(super) struct RunPane {
     height: Option<f32>,
 }
 
-/// The scripts a workspace offers: the repository's own, then those its
+/// The scripts a worktree offers: the repository's own, then those its
 /// build files declare, less any the repository has turned off or hidden.
 /// Reads the build files: call it off the main thread.
 pub(super) fn gather_scripts(settings: &RepoSettings, dir: &std::path::Path) -> Vec<ScriptChoice> {
@@ -111,18 +111,18 @@ pub(super) fn gather_scripts(settings: &RepoSettings, dir: &std::path::Path) -> 
 }
 
 impl AppView {
-    /// A workspace's repository settings, as they stand.
-    fn workspace_repo_settings(&self, workspace_path: &str) -> RepoSettings {
-        self.workspaces
+    /// A worktree's repository settings, as they stand.
+    fn worktree_repo_settings(&self, worktree_path: &str) -> RepoSettings {
+        self.worktrees
             .values()
             .flatten()
-            .find(|workspace| workspace.path == workspace_path)
-            .and_then(|workspace| self.repo_settings.get(&workspace.repo_path).cloned())
+            .find(|worktree| worktree.path == worktree_path)
+            .and_then(|worktree| self.repo_settings.get(&worktree.repo_path).cloned())
             .unwrap_or_default()
     }
 
-    /// Find the scripts of the workspace in front again, for the toolbar's
-    /// menu. One search at a time for each workspace.
+    /// Find the scripts of the worktree in front again, for the toolbar's
+    /// menu. One search at a time for each worktree.
     pub(super) fn refresh_scripts(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.selected.clone() else {
             return;
@@ -134,7 +134,7 @@ impl AppView {
         if !self.scripts_loading.insert(root.clone()) {
             return;
         }
-        let settings = self.workspace_repo_settings(&root);
+        let settings = self.worktree_repo_settings(&root);
         cx.spawn(async move |this, cx| {
             let dir = PathBuf::from(&root);
             let choices = cx
@@ -150,14 +150,14 @@ impl AppView {
         .detach();
     }
 
-    /// Look for the scripts of a workspace seen for the first time.
+    /// Look for the scripts of a worktree seen for the first time.
     pub(super) fn ensure_scripts(&mut self, cx: &mut Context<Self>) {
         if self.selected.as_ref().is_some_and(|path| !self.scripts.contains_key(path)) {
             self.refresh_scripts(cx);
         }
     }
 
-    /// Show or hide the Run pane of the workspace in front.
+    /// Show or hide the Run pane of the worktree in front.
     pub(super) fn toggle_run_pane(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.selected.clone() {
             let pane = self.run_panes.entry(path).or_default();
@@ -191,20 +191,20 @@ impl AppView {
         true
     }
 
-    /// A workspace has gone: its scripts end with it.
-    pub(super) fn forget_run_pane(&mut self, workspace: &str) {
-        // Its Git or jj view too: a workspace made later at the same place
+    /// A worktree has gone: its scripts end with it.
+    pub(super) fn forget_run_pane(&mut self, worktree: &str) {
+        // Its Git or jj view too: a worktree made later at the same place
         // starts afresh.
-        self.git_views.remove(workspace);
-        self.jj_views.remove(workspace);
-        self.run_panes.remove(workspace);
-        self.scripts.remove(workspace);
+        self.git_views.remove(worktree);
+        self.jj_views.remove(worktree);
+        self.run_panes.remove(worktree);
+        self.scripts.remove(worktree);
     }
 
-    /// How tall a workspace's Run pane is.
+    /// How tall a worktree's Run pane is.
     #[cfg(test)]
-    pub(super) fn run_pane_height(&self, workspace: &str) -> f32 {
-        self.run_panes.get(workspace).and_then(|pane| pane.height).unwrap_or(HEIGHT)
+    pub(super) fn run_pane_height(&self, worktree: &str) -> f32 {
+        self.run_panes.get(worktree).and_then(|pane| pane.height).unwrap_or(HEIGHT)
     }
 
     /// Which Run panes are showing and how tall, to be kept.
@@ -233,17 +233,17 @@ impl AppView {
         }
     }
 
-    pub(super) fn run_pane_visible(&self, workspace: &str) -> bool {
-        self.run_panes.get(workspace).is_some_and(|pane| pane.visible)
+    pub(super) fn run_pane_visible(&self, worktree: &str) -> bool {
+        self.run_panes.get(worktree).is_some_and(|pane| pane.visible)
     }
 
-    /// "Run Script": the palette, choosing among the workspace's scripts,
+    /// "Run Script": the palette, choosing among the worktree's scripts,
     /// the repository's own and those its build files declare.
     pub(super) fn open_script_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.selected.clone() else {
             return;
         };
-        let settings = self.workspace_repo_settings(&root);
+        let settings = self.worktree_repo_settings(&root);
         let list = FileList {
             root: root.clone(),
             editor: None,
@@ -284,17 +284,17 @@ impl AppView {
         .detach();
     }
 
-    /// Run a script in the workspace, asking for its parameters first if
+    /// Run a script in the worktree, asking for its parameters first if
     /// it has any.
     pub(super) fn run_script(
         &mut self,
-        workspace: String,
+        worktree: String,
         choice: ScriptChoice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if choice.parameters.is_empty() {
-            return self.start_script(workspace, choice, BTreeMap::new(), cx);
+            return self.start_script(worktree, choice, BTreeMap::new(), cx);
         }
         let values = choice
             .parameters
@@ -304,26 +304,26 @@ impl AppView {
                 cx.new(|cx| InputState::new(window, cx).placeholder(name))
             })
             .collect();
-        self.open_dialog(Dialog::ScriptParameters { workspace, choice, values }, window, cx);
+        self.open_dialog(Dialog::ScriptParameters { worktree, choice, values }, window, cx);
     }
 
-    /// Start a script in a new tab of the workspace's Run pane.
+    /// Start a script in a new tab of the worktree's Run pane.
     pub(super) fn start_script(
         &mut self,
-        workspace_path: String,
+        worktree_path: String,
         choice: ScriptChoice,
         parameters: BTreeMap<String, String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) =
-            self.workspaces.values().flatten().find(|w| w.path == workspace_path).cloned()
+        let Some(worktree) =
+            self.worktrees.values().flatten().find(|w| w.path == worktree_path).cloned()
         else {
             return;
         };
         let manager = self.manager.clone();
         cx.spawn(async move |this, cx| {
             // The remotes are asked of git the first time.
-            let repo_path = workspace.repo_path.clone();
+            let repo_path = worktree.repo_path.clone();
             let remotes = cx
                 .background_executor()
                 .spawn(async move {
@@ -334,8 +334,8 @@ impl AppView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let launch = scripts::launch(
-                    &workspace.path,
-                    &workspace.name,
+                    &worktree.path,
+                    &worktree.name,
                     &remotes,
                     choice.script.as_deref(),
                     choice.script_path.as_deref(),
@@ -348,9 +348,9 @@ impl AppView {
                 };
                 this.run_counter += 1;
                 let id = format!("run-{}", this.run_counter);
-                match this.spawn_run_terminal(&workspace.path, &id, &launch, cx) {
+                match this.spawn_run_terminal(&worktree.path, &id, &launch, cx) {
                     Some(view) => {
-                        let pane = this.run_panes.entry(workspace.path.clone()).or_default();
+                        let pane = this.run_panes.entry(worktree.path.clone()).or_default();
                         pane.tabs.push(RunTab { id: id.clone(), label: choice.name, launch, view });
                         pane.active = Some(id);
                         pane.visible = true;
@@ -368,7 +368,7 @@ impl AppView {
     /// or the app, ends the script.
     fn spawn_run_terminal(
         &mut self,
-        workspace: &str,
+        worktree: &str,
         tab_id: &str,
         launch: &Launch,
         cx: &mut Context<Self>,
@@ -381,27 +381,27 @@ impl AppView {
         };
         let (terminal, events) = Terminal::spawn(options, TermSize::new(120, 14)).ok()?;
         let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
-        let (workspace, tab_id) = (workspace.to_owned(), tab_id.to_owned());
+        let (worktree, tab_id) = (worktree.to_owned(), tab_id.to_owned());
         cx.subscribe(&view, move |this, view, event: &TerminalViewEvent, cx| {
             // A key pressed after the script has ended closes its tab,
             // unless the tab has been given a new run since.
             if *event == TerminalViewEvent::CloseRequested
-                && this.run_tab(&workspace, &tab_id).is_some_and(|tab| tab.view == view)
+                && this.run_tab(&worktree, &tab_id).is_some_and(|tab| tab.view == view)
             {
-                this.close_run_tab(&workspace, &tab_id, cx);
+                this.close_run_tab(&worktree, &tab_id, cx);
             }
         })
         .detach();
         Some(view)
     }
 
-    fn run_tab(&self, workspace: &str, tab_id: &str) -> Option<&RunTab> {
-        self.run_panes.get(workspace)?.tabs.iter().find(|tab| tab.id == tab_id)
+    fn run_tab(&self, worktree: &str, tab_id: &str) -> Option<&RunTab> {
+        self.run_panes.get(worktree)?.tabs.iter().find(|tab| tab.id == tab_id)
     }
 
     /// Close a tab of the Run pane, ending its script.
-    fn close_run_tab(&mut self, workspace: &str, tab_id: &str, cx: &mut Context<Self>) {
-        let Some(pane) = self.run_panes.get_mut(workspace) else {
+    fn close_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(pane) = self.run_panes.get_mut(worktree) else {
             return;
         };
         pane.tabs.retain(|tab| tab.id != tab_id);
@@ -412,26 +412,26 @@ impl AppView {
     }
 
     /// End a tab's script, leaving what it printed.
-    fn stop_run_tab(&mut self, workspace: &str, tab_id: &str, cx: &mut Context<Self>) {
-        if let Some(tab) = self.run_tab(workspace, tab_id) {
+    fn stop_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(tab) = self.run_tab(worktree, tab_id) {
             tab.view.read(cx).terminal().kill();
         }
     }
 
     /// Run a tab's script again, from the start.
-    fn restart_run_tab(&mut self, workspace: &str, tab_id: &str, cx: &mut Context<Self>) {
-        let Some(launch) = self.run_tab(workspace, tab_id).map(|tab| tab.launch.clone()) else {
+    fn restart_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(launch) = self.run_tab(worktree, tab_id).map(|tab| tab.launch.clone()) else {
             return;
         };
         // The old run is asked to end before the new one starts, so that
         // a port or a lock it holds has the best chance of being free.
-        if let Some(tab) = self.run_tab(workspace, tab_id) {
+        if let Some(tab) = self.run_tab(worktree, tab_id) {
             tab.view.read(cx).terminal().kill();
         }
-        let view = self.spawn_run_terminal(workspace, tab_id, &launch, cx);
+        let view = self.spawn_run_terminal(worktree, tab_id, &launch, cx);
         let tab = self
             .run_panes
-            .get_mut(workspace)
+            .get_mut(worktree)
             .and_then(|pane| pane.tabs.iter_mut().find(|tab| tab.id == tab_id));
         if let (Some(tab), Some(view)) = (tab, view) {
             // Dropping the old terminal ends the old run.
@@ -440,16 +440,16 @@ impl AppView {
         cx.notify();
     }
 
-    /// The Run pane of a workspace, when it is showing.
+    /// The Run pane of a worktree, when it is showing.
     pub(super) fn render_run_pane(
         &self,
-        workspace: &str,
+        worktree: &str,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let pane = self.run_panes.get(workspace).filter(|pane| pane.visible)?;
+        let pane = self.run_panes.get(worktree).filter(|pane| pane.visible)?;
         let active = pane.tabs.iter().find(|tab| Some(&tab.id) == pane.active.as_ref());
         let running = |tab: &RunTab| tab.view.read(cx).exit_code().is_none();
-        let path = workspace.to_owned();
+        let path = worktree.to_owned();
 
         let tool = |id: &'static str, icon: IconName, tip: &'static str| {
             Button::new(id).ghost().xsmall().icon(icon).tooltip(tip)
@@ -486,14 +486,14 @@ impl AppView {
                     ),
             );
         if let Some(tab) = active {
-            let (workspace, id) = (path.clone(), tab.id.clone());
+            let (worktree, id) = (path.clone(), tab.id.clone());
             toolbar = toolbar.child(tool("run-restart", IconName::RotateCw, "Restart").on_click(
-                cx.listener(move |this, _, _, cx| this.restart_run_tab(&workspace, &id, cx)),
+                cx.listener(move |this, _, _, cx| this.restart_run_tab(&worktree, &id, cx)),
             ));
             if running(tab) {
-                let (workspace, id) = (path.clone(), tab.id.clone());
+                let (worktree, id) = (path.clone(), tab.id.clone());
                 toolbar = toolbar.child(tool("run-stop", IconName::Square, "Stop").on_click(
-                    cx.listener(move |this, _, _, cx| this.stop_run_tab(&workspace, &id, cx)),
+                    cx.listener(move |this, _, _, cx| this.stop_run_tab(&worktree, &id, cx)),
                 ));
             }
         }
@@ -684,9 +684,9 @@ mod tests {
     use super::*;
     use gpui_kit::{TestAppContext, VisualTestContext};
 
-    fn output(view: &Entity<AppView>, workspace: &str, cx: &mut VisualTestContext) -> String {
+    fn output(view: &Entity<AppView>, worktree: &str, cx: &mut VisualTestContext) -> String {
         view.read_with(cx, |app, cx| {
-            let pane = &app.run_panes[workspace];
+            let pane = &app.run_panes[worktree];
             let tab = pane.tabs.iter().find(|tab| Some(&tab.id) == pane.active.as_ref()).unwrap();
             let snapshot = tab.view.read(cx).terminal().snapshot();
             snapshot.runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>().join(" ")
@@ -696,11 +696,11 @@ mod tests {
     #[gpui_kit::test]
     fn a_script_file_named_like_an_option_is_run_as_a_file(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let workspace = scratch.workspace.clone();
-        // The file Edit would have made for this path: in the workspace.
+        let worktree = scratch.worktree.clone();
+        // The file Edit would have made for this path: in the worktree.
         let file =
-            tempest_core::scripts::script_file("-n", &workspace, &tempest_core::config::home_dir());
-        assert_eq!(file, std::path::Path::new(&workspace).join("-n"));
+            tempest_core::scripts::script_file("-n", &worktree, &tempest_core::config::home_dir());
+        assert_eq!(file, std::path::Path::new(&worktree).join("-n"));
         std::fs::write(&file, "echo \"ran the $0 file\"\n").unwrap();
         let choice = ScriptChoice {
             source: "Custom",
@@ -709,66 +709,66 @@ mod tests {
             script_path: Some("-n".to_owned()),
             parameters: Vec::new(),
         };
-        view.update_in(cx, |app, window, cx| app.run_script(workspace.clone(), choice, window, cx));
+        view.update_in(cx, |app, window, cx| app.run_script(worktree.clone(), choice, window, cx));
         // zsh given `-n` alone would read it as "do not run commands".
         eventually(cx, "the file is run", |cx| {
-            view.read_with(cx, |app, _| app.run_pane_visible(&workspace))
-                && output(&view, &workspace, cx).contains("ran the /")
+            view.read_with(cx, |app, _| app.run_pane_visible(&worktree))
+                && output(&view, &worktree, cx).contains("ran the /")
         });
     }
 
     #[gpui_kit::test]
     fn a_script_runs_in_the_run_pane_and_can_be_run_again(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let workspace = scratch.workspace.clone();
+        let worktree = scratch.worktree.clone();
         // A script with a parameter asks for it first.
         let choice = ScriptChoice {
             source: "Custom",
             name: "greet".to_owned(),
-            script: Some("echo \"hello $WHO from $WORKSPACE_NAME\"; sleep 30".to_owned()),
+            script: Some("echo \"hello $WHO from $WORKTREE_NAME\"; sleep 30".to_owned()),
             script_path: None,
             parameters: vec![tempest_core::config::ScriptParameter {
                 name: "WHO".to_owned(),
                 display_name: "Who".to_owned(),
             }],
         };
-        view.update_in(cx, |app, window, cx| app.run_script(workspace.clone(), choice, window, cx));
+        view.update_in(cx, |app, window, cx| app.run_script(worktree.clone(), choice, window, cx));
         cx.run_until_parked();
         cx.simulate_input("tester");
         cx.simulate_keystrokes("enter");
         eventually(cx, "the script prints", |cx| {
-            view.read_with(cx, |app, _| app.run_pane_visible(&workspace))
-                && output(&view, &workspace, cx).contains("hello tester from default")
+            view.read_with(cx, |app, _| app.run_pane_visible(&worktree))
+                && output(&view, &worktree, cx).contains("hello tester from default")
         });
         let tab = view.read_with(cx, |app, cx| {
-            let tab = &app.run_panes[&workspace].tabs[0];
+            let tab = &app.run_panes[&worktree].tabs[0];
             assert_eq!(tab.label, "greet");
             assert_eq!(tab.view.read(cx).exit_code(), None);
             tab.id.clone()
         });
 
         // Stop ends it and leaves what it printed.
-        view.update_in(cx, |app, _, cx| app.stop_run_tab(&workspace, &tab, cx));
+        view.update_in(cx, |app, _, cx| app.stop_run_tab(&worktree, &tab, cx));
         eventually(cx, "the script has ended", |cx| {
             view.read_with(cx, |app, cx| {
-                app.run_panes[&workspace].tabs[0].view.read(cx).exit_code().is_some()
+                app.run_panes[&worktree].tabs[0].view.read(cx).exit_code().is_some()
             })
         });
-        assert!(output(&view, &workspace, cx).contains("hello tester"));
+        assert!(output(&view, &worktree, cx).contains("hello tester"));
 
         // Restart runs it again, in the same tab, with the same parameter.
-        view.update_in(cx, |app, _, cx| app.restart_run_tab(&workspace, &tab, cx));
+        view.update_in(cx, |app, _, cx| app.restart_run_tab(&worktree, &tab, cx));
         eventually(cx, "the script prints again", |cx| {
             view.read_with(cx, |app, cx| {
-                app.run_panes[&workspace].tabs[0].view.read(cx).exit_code().is_none()
-            }) && output(&view, &workspace, cx).contains("hello tester from default")
+                app.run_panes[&worktree].tabs[0].view.read(cx).exit_code().is_none()
+            }) && output(&view, &worktree, cx).contains("hello tester from default")
         });
-        view.read_with(cx, |app, _| assert_eq!(app.run_panes[&workspace].tabs.len(), 1));
+        view.read_with(cx, |app, _| assert_eq!(app.run_panes[&worktree].tabs.len(), 1));
 
         // Closing the tab leaves the pane open and empty.
-        view.update_in(cx, |app, _, cx| app.close_run_tab(&workspace, &tab, cx));
+        view.update_in(cx, |app, _, cx| app.close_run_tab(&worktree, &tab, cx));
         view.read_with(cx, |app, _| {
-            let pane = &app.run_panes[&workspace];
+            let pane = &app.run_panes[&worktree];
             assert!(pane.tabs.is_empty() && pane.active.is_none() && pane.visible);
         });
     }

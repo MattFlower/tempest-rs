@@ -8,7 +8,7 @@
 //! - Codex: `-c hooks=…` overrides, with the trust hashes Codex itself
 //!   reports for them.
 //! - Antigravity: `.agents/hooks.json` in a private directory passed with
-//!   `--add-dir`, and `--settings` for session-only workspace trust.
+//!   `--add-dir`, and `--settings` for session-only worktree trust.
 //! - Pi: an extension loaded with `-e`.
 //!
 //! Building a command can run a subprocess (the Codex probe) and read the
@@ -86,23 +86,28 @@ fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
 // --- The environment every terminal gets ---
 
 /// The `TEMPEST_*` variables that tell a program in a terminal where it
-/// is: which terminal, workspace and repository, and, for an agent, its
+/// is: which terminal, worktree and repository, and, for an agent, its
 /// agent id. Variables that do not apply are set empty, so a value
 /// inherited from a Tempest that started this one cannot leak in.
 pub fn terminal_context_env(
     terminal_id: &str,
-    workspace_path: &str,
-    workspace: Option<(&str, &str)>,
+    worktree_path: &str,
+    worktree: Option<(&str, &str)>,
     repo_id: Option<&str>,
     kind: &str,
 ) -> BTreeMap<String, String> {
-    let (workspace_id, workspace_name) = workspace.unwrap_or_default();
+    let (worktree_id, worktree_name) = worktree.unwrap_or_default();
     let agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity");
     [
         ("TEMPEST_TERMINAL_ID", terminal_id),
-        ("TEMPEST_WORKSPACE_PATH", workspace_path),
-        ("TEMPEST_WORKSPACE_ID", workspace_id),
-        ("TEMPEST_WORKSPACE_NAME", workspace_name),
+        ("TEMPEST_WORKTREE_PATH", worktree_path),
+        ("TEMPEST_WORKTREE_ID", worktree_id),
+        ("TEMPEST_WORKTREE_NAME", worktree_name),
+        // The same, under the names they had before worktrees were called
+        // that, for scripts and hooks that still read them.
+        ("TEMPEST_WORKSPACE_PATH", worktree_path),
+        ("TEMPEST_WORKSPACE_ID", worktree_id),
+        ("TEMPEST_WORKSPACE_NAME", worktree_name),
         ("TEMPEST_REPO_ID", repo_id.unwrap_or_default()),
         ("TEMPEST_AGENT_ID", if agent { terminal_id } else { "" }),
         ("TEMPEST_AGENT_KIND", if agent { kind } else { "" }),
@@ -151,23 +156,23 @@ fn write_settings_file(paths: &Paths, settings: &Value) -> std::io::Result<PathB
     Ok(path)
 }
 
-/// The name of a workspace's directory under `~/.claude/projects`: its
+/// The name of a worktree's directory under `~/.claude/projects`: its
 /// path with every character that is not a letter or a digit as a dash.
-pub fn claude_project_dir_name(workspace_path: &str) -> String {
-    workspace_path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+pub fn claude_project_dir_name(worktree_path: &str) -> String {
+    worktree_path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
 /// The plan a Claude session is working to, if it has written one:
 /// `~/.claude/plans/<slug>.md`, where the slug is in the session's
 /// transcript.
-pub fn claude_plan_path(session_id: &str, workspace_path: &str) -> Option<PathBuf> {
-    claude_plan_path_in(&home_dir().join(".claude"), session_id, workspace_path)
+pub fn claude_plan_path(session_id: &str, worktree_path: &str) -> Option<PathBuf> {
+    claude_plan_path_in(&home_dir().join(".claude"), session_id, worktree_path)
 }
 
 pub fn claude_plan_path_in(
     claude_dir: &Path,
     session_id: &str,
-    workspace_path: &str,
+    worktree_path: &str,
 ) -> Option<PathBuf> {
     use std::io::BufRead as _;
     // The id names one file, and nothing outside the projects directory.
@@ -176,7 +181,7 @@ pub fn claude_plan_path_in(
     }
     let transcript = claude_dir
         .join("projects")
-        .join(claude_project_dir_name(workspace_path))
+        .join(claude_project_dir_name(worktree_path))
         .join(format!("{session_id}.jsonl"));
     // The slug is not on every line; it is near the top when it is there.
     // No more than the first hundred lines, or half a megabyte, are read.
@@ -195,16 +200,16 @@ pub fn claude_plan_path_in(
 }
 
 /// Whether Claude still has a session, so `--resume` will not fail.
-pub fn claude_session_exists(session_id: &str, workspace_path: &str) -> bool {
-    claude_session_exists_in(&home_dir().join(".claude/projects"), session_id, workspace_path)
+pub fn claude_session_exists(session_id: &str, worktree_path: &str) -> bool {
+    claude_session_exists_in(&home_dir().join(".claude/projects"), session_id, worktree_path)
 }
 
-fn claude_session_exists_in(projects: &Path, session_id: &str, workspace_path: &str) -> bool {
+fn claude_session_exists_in(projects: &Path, session_id: &str, worktree_path: &str) -> bool {
     let file = format!("{session_id}.jsonl");
-    if projects.join(claude_project_dir_name(workspace_path)).join(&file).is_file() {
+    if projects.join(claude_project_dir_name(worktree_path)).join(&file).is_file() {
         return true;
     }
-    // The workspace may have been renamed since; look in every project.
+    // The worktree may have been renamed since; look in every project.
     std::fs::read_dir(projects)
         .map(|entries| entries.flatten().any(|entry| entry.path().join(&file).is_file()))
         .unwrap_or(false)
@@ -405,10 +410,10 @@ pub fn antigravity_hooks_json(hook_binary: &Path) -> String {
 }
 
 /// True when every spelling of `injection_dir` (as given and with links
-/// resolved) sorts after every spelling of `workspace_path`. agy sorts its
-/// workspace directories by path and works in the first, so the injected
-/// directory must come after the real workspace.
-pub fn injection_sorts_after_workspace(injection_dir: &Path, workspace_path: &Path) -> bool {
+/// resolved) sorts after every spelling of `worktree_path`. agy sorts its
+/// worktree directories by path and works in the first, so the injected
+/// directory must come after the real worktree.
+pub fn injection_sorts_after_worktree(injection_dir: &Path, worktree_path: &Path) -> bool {
     let variants = |path: &Path| {
         let mut all = vec![path.to_owned()];
         if let Ok(real) = path.canonicalize()
@@ -418,17 +423,17 @@ pub fn injection_sorts_after_workspace(injection_dir: &Path, workspace_path: &Pa
         }
         all
     };
-    let workspaces = variants(workspace_path);
+    let worktrees = variants(worktree_path);
     variants(injection_dir).iter().all(|injected| {
-        workspaces.iter().all(|workspace| {
-            injected.as_os_str().as_encoded_bytes() > workspace.as_os_str().as_encoded_bytes()
+        worktrees.iter().all(|worktree| {
+            injected.as_os_str().as_encoded_bytes() > worktree.as_os_str().as_encoded_bytes()
         })
     })
 }
 
 /// True when the user's own Antigravity arguments pass `--settings`.
 /// `agy` keeps only the last `--settings` flag, so Tempest omits its own
-/// workspace-trust override when the user supplied one.
+/// worktree-trust override when the user supplied one.
 pub fn antigravity_args_override_settings(args: &[String]) -> bool {
     for arg in args {
         if arg == "--" {
@@ -445,22 +450,22 @@ pub fn antigravity_args_override_settings(args: &[String]) -> bool {
     false
 }
 
-/// The `--settings` JSON that trusts `workspace_path` for this `agy`
+/// The `--settings` JSON that trusts `worktree_path` for this `agy`
 /// session only (never saved to `~/.gemini/antigravity-cli/settings.json`),
 /// skipping the folder-trust prompt without changing tool permissions.
 ///
-/// Includes the symlink-resolved path when it differs from `workspace_path`,
+/// Includes the symlink-resolved path when it differs from `worktree_path`,
 /// because `agy` compares against its canonicalized working directory.
-pub fn antigravity_trust_settings(workspace_path: &str) -> Option<String> {
-    if workspace_path.is_empty() {
+pub fn antigravity_trust_settings(worktree_path: &str) -> Option<String> {
+    if worktree_path.is_empty() {
         return None;
     }
     let mut paths = Vec::with_capacity(2);
-    if let Ok(real) = Path::new(workspace_path).canonicalize() {
+    if let Ok(real) = Path::new(worktree_path).canonicalize() {
         paths.push(real.to_string_lossy().into_owned());
     }
-    if !paths.iter().any(|p| p == workspace_path) {
-        paths.push(workspace_path.to_owned());
+    if !paths.iter().any(|p| p == worktree_path) {
+        paths.push(worktree_path.to_owned());
     }
     Some(json!({ "trustedWorkspaces": paths }).to_string())
 }
@@ -602,7 +607,7 @@ fn pi_extension_path(paths: &Paths) -> std::io::Result<PathBuf> {
 /// What every agent launch can take.
 #[derive(Clone, Debug, Default)]
 pub struct LaunchParams {
-    pub workspace_path: String,
+    pub worktree_path: String,
     /// The terminal this is for, which names its private files.
     pub terminal_id: Option<String>,
     /// Continue a session: the one named by `session_id`, or the most recent.
@@ -695,7 +700,7 @@ impl<'a> AgentLauncher<'a> {
         match (&params.session_id, params.resume) {
             // A session that no longer exists would make `--resume` fail;
             // start afresh instead.
-            (Some(id), true) if claude_session_exists(id, &params.workspace_path) => {
+            (Some(id), true) if claude_session_exists(id, &params.worktree_path) => {
                 parts.extend(["--resume".to_owned(), id.clone()]);
             }
             (Some(_), true) => {}
@@ -752,7 +757,7 @@ impl<'a> AgentLauncher<'a> {
             // Codex skips a hook whose hash is not recorded as trusted. Ask
             // it for the hashes of ours and pass them back in the same override.
             let trust = self.codex_trust.and_then(|probe| {
-                probe(Path::new(&codex), &codex_hooks_toml(hook, None), &params.workspace_path)
+                probe(Path::new(&codex), &codex_hooks_toml(hook, None), &params.worktree_path)
             });
             // An answer to the probe is also the evidence that this Codex is
             // recent enough to take an MCP server from an override.
@@ -815,17 +820,17 @@ impl<'a> AgentLauncher<'a> {
         let mut hooks_disabled_reason = None;
         let mut mcp_active = false;
         if let Some(hook) = self.hook_binary {
-            // agy takes hooks from `.agents/hooks.json` in any workspace
+            // agy takes hooks from `.agents/hooks.json` in any worktree
             // directory, including one added with `--add-dir`.
             let root = self.antigravity_root.map(Path::to_owned).unwrap_or_else(std::env::temp_dir);
-            let mut injection = root.join("tempest-agy").join(short_hash(&params.workspace_path));
+            let mut injection = root.join("tempest-agy").join(short_hash(&params.worktree_path));
             if let Some(terminal_id) = params.terminal_id.as_ref().filter(|id| is_uuid(id)) {
                 injection.push(terminal_id);
             }
-            if !injection_sorts_after_workspace(&injection, Path::new(&params.workspace_path)) {
+            if !injection_sorts_after_worktree(&injection, Path::new(&params.worktree_path)) {
                 // agy would take the injected directory as where to work.
                 hooks_disabled_reason = Some(
-                    "Antigravity hook directory sorts before workspace path; hooks were not injected"
+                    "Antigravity hook directory sorts before worktree path; hooks were not injected"
                         .to_owned(),
                 );
             } else if write_antigravity_injection(
@@ -846,7 +851,7 @@ impl<'a> AgentLauncher<'a> {
 
         let user_args = self.config.antigravity_args.clone().unwrap_or_default();
         if !antigravity_args_override_settings(&user_args)
-            && let Some(settings) = antigravity_trust_settings(&params.workspace_path)
+            && let Some(settings) = antigravity_trust_settings(&params.worktree_path)
         {
             parts.extend(["--settings".to_owned(), settings]);
         }
@@ -919,7 +924,7 @@ mod tests {
         assert_eq!(found("s1"), None);
         std::fs::write(claude.join("plans/quiet-river.md"), "# Plan").unwrap();
         assert_eq!(found("s1"), Some(claude.join("plans/quiet-river.md")));
-        // Another session, another workspace, an id that is a path: nothing.
+        // Another session, another worktree, an id that is a path: nothing.
         assert_eq!(found("s2"), None);
         assert_eq!(claude_plan_path_in(claude, "s1", "/ws/other"), None);
         assert_eq!(found("../s1"), None);
@@ -986,8 +991,10 @@ mod tests {
             "codex",
         );
         assert_eq!(env["TEMPEST_TERMINAL_ID"], "term-1");
+        assert_eq!(env["TEMPEST_WORKTREE_PATH"], "/ws/app");
+        assert_eq!(env["TEMPEST_WORKTREE_ID"], "ws-id");
+        assert_eq!(env["TEMPEST_WORKTREE_NAME"], "app");
         assert_eq!(env["TEMPEST_WORKSPACE_PATH"], "/ws/app");
-        assert_eq!(env["TEMPEST_WORKSPACE_ID"], "ws-id");
         assert_eq!(env["TEMPEST_WORKSPACE_NAME"], "app");
         assert_eq!(env["TEMPEST_REPO_ID"], "repo-id");
         assert_eq!(env["TEMPEST_AGENT_ID"], "term-1");
@@ -997,7 +1004,7 @@ mod tests {
         let shell = terminal_context_env("term-2", "/elsewhere", None, None, "shell");
         assert_eq!(shell["TEMPEST_AGENT_ID"], "");
         assert_eq!(shell["TEMPEST_AGENT_KIND"], "");
-        assert_eq!(shell["TEMPEST_WORKSPACE_ID"], "");
+        assert_eq!(shell["TEMPEST_WORKTREE_ID"], "");
         assert_eq!(shell["TEMPEST_PARENT_AGENT_ID"], "");
         assert_eq!(shell.len(), env.len());
     }
@@ -1186,7 +1193,7 @@ mod tests {
             ..fixture.launcher()
         };
         let params = LaunchParams {
-            workspace_path: "/ws/app".into(),
+            worktree_path: "/ws/app".into(),
             session_id: Some("sess-1".into()),
             effort: Some("high".into()),
             prompt: Some("go".into()),
@@ -1265,8 +1272,8 @@ mod tests {
         let fixture = Fixture::new();
         let trusted = |_: &Path, _: &str, _: &str| Some(full_trust());
         let late = fixture.dir.path().join("zzz");
-        let workspace = fixture.dir.path().join("aaa");
-        std::fs::create_dir_all(&workspace).unwrap();
+        let worktree = fixture.dir.path().join("aaa");
+        std::fs::create_dir_all(&worktree).unwrap();
         let launcher = AgentLauncher {
             hook_binary: Some(Path::new(HOOK)),
             mcp_binary: Some(Path::new(TEMPEST)),
@@ -1275,7 +1282,7 @@ mod tests {
             ..fixture.launcher()
         };
         let params = LaunchParams {
-            workspace_path: workspace.to_string_lossy().into_owned(),
+            worktree_path: worktree.to_string_lossy().into_owned(),
             ..Default::default()
         };
 
@@ -1393,27 +1400,27 @@ mod tests {
     }
 
     #[test]
-    fn the_injected_directory_must_sort_after_the_workspace() {
-        assert!(injection_sorts_after_workspace(
+    fn the_injected_directory_must_sort_after_the_worktree() {
+        assert!(injection_sorts_after_worktree(
             Path::new("/tmp/tempest-agy/x"),
             Path::new("/Users/me/ws")
         ));
-        assert!(!injection_sorts_after_workspace(
+        assert!(!injection_sorts_after_worktree(
             Path::new("/tmp/tempest-agy/x"),
             Path::new("/var/ws")
         ));
-        assert!(!injection_sorts_after_workspace(Path::new("/same"), Path::new("/same")));
+        assert!(!injection_sorts_after_worktree(Path::new("/same"), Path::new("/same")));
     }
 
     #[test]
     fn antigravity_injects_hooks_through_a_private_directory() {
         let fixture = Fixture::new();
-        // A root that sorts after the workspace, and one that does not.
+        // A root that sorts after the worktree, and one that does not.
         let late = fixture.dir.path().join("zzz");
-        let workspace = fixture.dir.path().join("aaa-workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
+        let worktree = fixture.dir.path().join("aaa-worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
         let params = LaunchParams {
-            workspace_path: workspace.to_string_lossy().into_owned(),
+            worktree_path: worktree.to_string_lossy().into_owned(),
             terminal_id: Some("11111111-2222-3333-4444-555555555555".into()),
             resume: true,
             prompt: Some("hello".into()),
@@ -1436,7 +1443,7 @@ mod tests {
         let settings: Value = serde_json::from_str(value_after(line, "--settings")).unwrap();
         let trusted = settings["trustedWorkspaces"].as_array().unwrap();
         assert!(trusted.iter().any(
-            |entry| entry.as_str() == Some(workspace.canonicalize().unwrap().to_str().unwrap())
+            |entry| entry.as_str() == Some(worktree.canonicalize().unwrap().to_str().unwrap())
         ));
         let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&injected), 0o700);
@@ -1458,22 +1465,22 @@ mod tests {
         };
         let command = launcher.antigravity(&params).unwrap();
         assert!(!command.hooks_active);
-        assert!(command.hooks_disabled_reason.as_ref().unwrap().contains("sorts before workspace"));
+        assert!(command.hooks_disabled_reason.as_ref().unwrap().contains("sorts before worktree"));
         assert!(!shell_line(&command).contains("--add-dir"));
-        // Workspace trust does not depend on hook injection.
+        // Worktree trust does not depend on hook injection.
         assert!(shell_line(&command).contains("'--settings' '"));
     }
 
     #[test]
-    fn antigravity_trusts_only_the_workspace_for_this_session() {
+    fn antigravity_trusts_only_the_worktree_for_this_session() {
         let fixture = Fixture::new();
-        let real_ws = fixture.dir.path().join("real-workspace");
-        let link_ws = fixture.dir.path().join("link-workspace");
+        let real_ws = fixture.dir.path().join("real-worktree");
+        let link_ws = fixture.dir.path().join("link-worktree");
         std::fs::create_dir_all(&real_ws).unwrap();
         std::os::unix::fs::symlink(&real_ws, &link_ws).unwrap();
 
         let params = LaunchParams {
-            workspace_path: link_ws.to_string_lossy().into_owned(),
+            worktree_path: link_ws.to_string_lossy().into_owned(),
             ..Default::default()
         };
         let command = fixture.launcher().antigravity(&params).unwrap();
@@ -1491,17 +1498,17 @@ mod tests {
         assert!(trusted.contains(&canonical.as_str()));
         assert!(trusted.contains(&link_ws.to_string_lossy().as_ref()));
 
-        // No workspace path: no --settings flag.
+        // No worktree path: no --settings flag.
         let empty = fixture.launcher().antigravity(&LaunchParams::default()).unwrap();
         assert!(!shell_line(&empty).contains("--settings"));
 
         // Special characters (spaces and single quote) survive shell quoting and JSON escaping.
-        let tricky = fixture.dir.path().join("it's a workspace");
+        let tricky = fixture.dir.path().join("it's a worktree");
         std::fs::create_dir_all(&tricky).unwrap();
         let tricky_cmd = fixture
             .launcher()
             .antigravity(&LaunchParams {
-                workspace_path: tricky.to_string_lossy().into_owned(),
+                worktree_path: tricky.to_string_lossy().into_owned(),
                 ..Default::default()
             })
             .unwrap();
@@ -1525,12 +1532,12 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture.config.antigravity_args =
             Some(vec!["--settings".into(), r#"{"effort":"high"}"#.into()]);
-        let workspace = fixture.dir.path().join("ws");
-        std::fs::create_dir_all(&workspace).unwrap();
+        let worktree = fixture.dir.path().join("ws");
+        std::fs::create_dir_all(&worktree).unwrap();
         let command = fixture
             .launcher()
             .antigravity(&LaunchParams {
-                workspace_path: workspace.to_string_lossy().into_owned(),
+                worktree_path: worktree.to_string_lossy().into_owned(),
                 ..Default::default()
             })
             .unwrap();

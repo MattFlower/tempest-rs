@@ -1,7 +1,10 @@
-//! Working out which repository or workspace a command means, from an id,
+//! Working out which repository or worktree a command means, from an id,
 //! a name, a path, or where the caller is.
+//!
+//! Error codes keep tempest2's names (`workspace_not_found`, ...), which
+//! scripts check for.
 
-use tempest_core::workspace::{SourceRepo, Workspace};
+use tempest_core::worktree::{SourceRepo, Worktree};
 
 use crate::types::ControlError;
 
@@ -9,20 +12,19 @@ fn trimmed(path: &str) -> &str {
     path.trim_end_matches('/')
 }
 
-/// The workspace a path is in: the one at that path, or failing that the
+/// The worktree a path is in: the one at that path, or failing that the
 /// deepest one containing it (a shell or agent working in a subdirectory).
-pub fn workspace_for_path<'a>(all: &'a [Workspace], path: &str) -> Option<&'a Workspace> {
+pub fn worktree_for_path<'a>(all: &'a [Worktree], path: &str) -> Option<&'a Worktree> {
     if path.is_empty() {
         return None;
     }
     let path = trimmed(path);
-    all.iter().find(|workspace| trimmed(&workspace.path) == path).or_else(|| {
+    all.iter().find(|worktree| trimmed(&worktree.path) == path).or_else(|| {
         all.iter()
-            .filter(|workspace| {
-                path.strip_prefix(trimmed(&workspace.path))
-                    .is_some_and(|rest| rest.starts_with('/'))
+            .filter(|worktree| {
+                path.strip_prefix(trimmed(&worktree.path)).is_some_and(|rest| rest.starts_with('/'))
             })
-            .max_by_key(|workspace| trimmed(&workspace.path).len())
+            .max_by_key(|worktree| trimmed(&worktree.path).len())
     })
 }
 
@@ -30,7 +32,7 @@ pub fn workspace_for_path<'a>(all: &'a [Workspace], path: &str) -> Option<&'a Wo
 /// caller's own, or else the only one there is.
 pub fn repo<'a>(
     repos: &'a [SourceRepo],
-    workspaces: &[Workspace],
+    worktrees: &[Worktree],
     spec: Option<&str>,
     caller_path: Option<&str>,
 ) -> Result<&'a SourceRepo, ControlError> {
@@ -62,74 +64,74 @@ pub fn repo<'a>(
         };
     }
     let callers = caller_path
-        .and_then(|path| workspace_for_path(workspaces, path))
-        .and_then(|workspace| repos.iter().find(|repo| repo.path == workspace.repo_path));
+        .and_then(|path| worktree_for_path(worktrees, path))
+        .and_then(|worktree| repos.iter().find(|repo| repo.path == worktree.repo_path));
     match (callers, repos) {
         (Some(repo), _) => Ok(repo),
         (None, [only]) => Ok(only),
         _ => Err(ControlError::new(
             400,
             "repo_required",
-            "Specify --repo <id|name> (no workspace context and multiple repositories are configured)",
+            "Specify --repo <id|name> (no worktree context and multiple repositories are configured)",
         )),
     }
 }
 
-/// The workspace named by `spec`: an id, a path (or a path inside one),
-/// `<repo>/<workspace>`, or a name. Without `spec`, the caller's own.
-pub fn workspace<'a>(
+/// The worktree named by `spec`: an id, a path (or a path inside one),
+/// `<repo>/<worktree>`, or a name. Without `spec`, the caller's own.
+pub fn worktree<'a>(
     repos: &[SourceRepo],
-    all: &'a [Workspace],
+    all: &'a [Worktree],
     spec: Option<&str>,
     caller_path: Option<&str>,
-) -> Result<&'a Workspace, ControlError> {
-    let callers = || caller_path.and_then(|path| workspace_for_path(all, path));
+) -> Result<&'a Worktree, ControlError> {
+    let callers = || caller_path.and_then(|path| worktree_for_path(all, path));
     let Some(spec) = spec.map(str::trim).filter(|spec| !spec.is_empty()) else {
         return callers().ok_or_else(|| {
             ControlError::new(
                 400,
                 "workspace_required",
-                "Specify --workspace <id|name|path> (caller is not inside a known Tempest workspace)",
+                "Specify --worktree <id|name|path> (caller is not inside a known Tempest worktree)",
             )
         });
     };
     let query = trimmed(spec);
     if let Some(found) =
-        all.iter().find(|workspace| workspace.id == query || trimmed(&workspace.path) == query)
+        all.iter().find(|worktree| worktree.id == query || trimmed(&worktree.path) == query)
     {
         return Ok(found);
     }
     if query.starts_with('/')
-        && let Some(found) = workspace_for_path(all, query)
+        && let Some(found) = worktree_for_path(all, query)
     {
         return Ok(found);
     }
     if let Some((repo_name, name)) = query.split_once('/')
         && let Some(repo) = repos.iter().find(|repo| repo.name == repo_name || repo.id == repo_name)
         && let Some(found) =
-            all.iter().find(|workspace| workspace.repo_path == repo.path && workspace.name == name)
+            all.iter().find(|worktree| worktree.repo_path == repo.path && worktree.name == name)
     {
         return Ok(found);
     }
-    let named: Vec<&Workspace> = all.iter().filter(|workspace| workspace.name == query).collect();
+    let named: Vec<&Worktree> = all.iter().filter(|worktree| worktree.name == query).collect();
     match named.as_slice() {
         [only] => Ok(only),
         [] => Err(ControlError::not_found(
             "workspace_not_found",
-            format!("Workspace not found: {spec}"),
+            format!("Worktree not found: {spec}"),
         )),
         many => {
             // Several repositories have one by this name: prefer the caller's.
             let same_repo = callers().and_then(|caller| {
-                many.iter().find(|workspace| workspace.repo_path == caller.repo_path).copied()
+                many.iter().find(|worktree| worktree.repo_path == caller.repo_path).copied()
             });
             same_repo.ok_or_else(|| {
-                let paths: Vec<&str> = many.iter().map(|workspace| workspace.path.as_str()).collect();
+                let paths: Vec<&str> = many.iter().map(|worktree| worktree.path.as_str()).collect();
                 ControlError::new(
                     400,
                     "ambiguous_workspace",
                     format!(
-                        "Workspace name '{query}' matches multiple repos. Specify --workspace with a path, id, or <repo>/<workspace>: {}",
+                        "Worktree name '{query}' matches multiple repos. Specify --worktree with a path, id, or <repo>/<worktree>: {}",
                         paths.join(", ")
                     ),
                 )
@@ -154,18 +156,18 @@ mod tests {
         vec![repo("r1", "api"), repo("r2", "web")]
     }
 
-    fn workspaces() -> Vec<Workspace> {
-        let workspace = |id: &str, name: &str, path: &str, repo: &str| Workspace {
+    fn worktrees() -> Vec<Worktree> {
+        let worktree = |id: &str, name: &str, path: &str, repo: &str| Worktree {
             id: id.into(),
             name: name.into(),
             path: path.into(),
             repo_path: format!("/code/{repo}"),
         };
         vec![
-            workspace("w1", "default", "/code/api", "api"),
-            workspace("w2", "fix-login", "/ws/api/fix-login", "api"),
-            workspace("w3", "default", "/code/web", "web"),
-            workspace("w4", "nested", "/ws/api/fix-login/vendor/nested", "api"),
+            worktree("w1", "default", "/code/api", "api"),
+            worktree("w2", "fix-login", "/ws/api/fix-login", "api"),
+            worktree("w3", "default", "/code/web", "web"),
+            worktree("w4", "nested", "/ws/api/fix-login/vendor/nested", "api"),
         ]
     }
 
@@ -174,9 +176,9 @@ mod tests {
     }
 
     #[test]
-    fn a_path_belongs_to_the_deepest_workspace_containing_it() {
-        let all = workspaces();
-        let id = |path: &str| workspace_for_path(&all, path).map(|workspace| workspace.id.as_str());
+    fn a_path_belongs_to_the_deepest_worktree_containing_it() {
+        let all = worktrees();
+        let id = |path: &str| worktree_for_path(&all, path).map(|worktree| worktree.id.as_str());
         assert_eq!(id("/ws/api/fix-login/"), Some("w2"));
         assert_eq!(id("/ws/api/fix-login/src/auth"), Some("w2"));
         assert_eq!(id("/ws/api/fix-login/vendor/nested/lib"), Some("w4"));
@@ -186,7 +188,7 @@ mod tests {
 
     #[test]
     fn repositories_resolve_by_id_name_or_where_the_caller_is() {
-        let (repos, all) = (repos(), workspaces());
+        let (repos, all) = (repos(), worktrees());
         let id = |spec: Option<&str>, caller: Option<&str>| {
             repo(&repos, &all, spec, caller).map(|repo| repo.id.clone())
         };
@@ -201,10 +203,10 @@ mod tests {
     }
 
     #[test]
-    fn workspaces_resolve_by_id_path_qualified_name_or_name() {
-        let (repos, all) = (repos(), workspaces());
+    fn worktrees_resolve_by_id_path_qualified_name_or_name() {
+        let (repos, all) = (repos(), worktrees());
         let id = |spec: Option<&str>, caller: Option<&str>| {
-            workspace(&repos, &all, spec, caller).map(|workspace| workspace.id.clone())
+            worktree(&repos, &all, spec, caller).map(|worktree| worktree.id.clone())
         };
         assert_eq!(id(Some("w2"), None).unwrap(), "w2");
         assert_eq!(id(Some("/ws/api/fix-login/"), None).unwrap(), "w2");
@@ -221,7 +223,7 @@ mod tests {
             "the caller's repository wins"
         );
         assert_eq!(id(Some("missing"), None).unwrap_err().code, "workspace_not_found");
-        assert_eq!(code(workspace(&repos, &all, None, Some("/elsewhere"))), "workspace_required");
-        assert_eq!(code(workspace(&repos, &all, Some("  "), None)), "workspace_required");
+        assert_eq!(code(worktree(&repos, &all, None, Some("/elsewhere"))), "workspace_required");
+        assert_eq!(code(worktree(&repos, &all, Some("  "), None)), "workspace_required");
     }
 }

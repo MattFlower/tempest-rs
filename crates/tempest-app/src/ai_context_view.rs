@@ -216,8 +216,8 @@ fn conversation(context: &FileContext, timeline: &Timeline, now: u64) -> Convers
     laid
 }
 
-fn gather(history: &History, file_path: &str, workspace: &str) -> Option<Conversation> {
-    let context = ai_context::context_for_file(&mut history.lock(), file_path, Some(workspace))?;
+fn gather(history: &History, file_path: &str, worktree: &str) -> Option<Conversation> {
+    let context = ai_context::context_for_file(&mut history.lock(), file_path, Some(worktree))?;
     let timeline = ai_context::timeline_of(&context);
     Some(conversation(&context, &timeline, now_ms()))
 }
@@ -313,14 +313,14 @@ impl AiContext {
     }
 }
 
-/// Find out what agents did to a file (an absolute path) in a workspace,
+/// Find out what agents did to a file (an absolute path) in a worktree,
 /// for the view whose AI Context `get` returns. `None` clears the panel.
 pub(crate) fn load<V: 'static>(
     view: &mut V,
     cx: &mut Context<V>,
     get: fn(&mut V) -> &mut AiContext,
     file_path: Option<String>,
-    workspace: String,
+    worktree: String,
 ) {
     let state = get(view);
     if state.wanted == file_path {
@@ -342,7 +342,7 @@ pub(crate) fn load<V: 'static>(
         let asked = file_path.clone();
         let gathered = cx
             .background_executor()
-            .spawn(async move { gather(&history, &asked, &workspace) })
+            .spawn(async move { gather(&history, &asked, &worktree) })
             .await;
         let _ = this.update(cx, |view, cx| {
             let state = get(view);
@@ -386,7 +386,7 @@ pub(crate) fn mark<V: 'static>(
     cx: &mut Context<V>,
     get: fn(&mut V) -> &mut AiContext,
     mut files: Vec<String>,
-    workspace: String,
+    worktree: String,
 ) {
     files.sort_unstable();
     files.dedup();
@@ -407,7 +407,7 @@ pub(crate) fn mark<V: 'static>(
             .spawn(async move {
                 // The history is let go between sessions, for the
                 // others that ask it things.
-                ai_context::files_with_context(|| history.lock(), &files, Some(&workspace))
+                ai_context::files_with_context(|| history.lock(), &files, Some(&worktree))
             })
             .await;
         let _ = this.update(cx, |view, cx| {
@@ -754,20 +754,20 @@ pub(crate) mod tests {
     /// something long, edited `file` twice and wrote `other`.
     pub(crate) fn history_with_a_session(
         dir: &Path,
-        workspace: &Path,
+        worktree: &Path,
         file: &str,
         other: &str,
     ) -> History {
-        let workspace = workspace.to_string_lossy().into_owned();
+        let worktree = worktree.to_string_lossy().into_owned();
         let project = dir
             .join("claude/projects")
-            .join(tempest_history::claude_cache::encode_workspace_path(&workspace));
+            .join(tempest_history::claude_cache::encode_workspace_path(&worktree));
         std::fs::create_dir_all(&project).unwrap();
-        let path = |name: &str| format!("{workspace}/{name}");
+        let path = |name: &str| format!("{worktree}/{name}");
         let edit = |old: &str, new: &str| json!({"type": "tool_use", "name": "Edit", "input": {"file_path": path(file), "old_string": old, "new_string": new}});
         let long = "Please look at this carefully. ".repeat(20);
         let lines = [
-            json!({"type": "user", "timestamp": "2026-01-01T10:00:00Z", "cwd": workspace, "gitBranch": "main", "message": {"content": long}}),
+            json!({"type": "user", "timestamp": "2026-01-01T10:00:00Z", "cwd": worktree, "gitBranch": "main", "message": {"content": long}}),
             json!({"type": "assistant", "timestamp": "2026-01-01T10:01:00Z", "message": {"content": [{"type": "text", "text": "Editing."}, edit("two", "TWO")]}}),
             json!({"type": "user", "timestamp": "2026-01-01T10:02:00Z", "message": {"content": "And the first line"}}),
             json!({"type": "assistant", "timestamp": "2026-01-01T10:03:00Z", "message": {"content": [{"type": "text", "text": "Again."}, edit("one", "ONE"), {"type": "tool_use", "name": "Write", "input": {"file_path": path(other), "content": "new\n"}}]}}),

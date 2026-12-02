@@ -44,7 +44,7 @@ pub const BREW_UPGRADE: &str = "brew upgrade --cask tempest";
 
 /// The version of this build.
 pub fn current_version() -> Version {
-    Version::parse(env!("CARGO_PKG_VERSION")).expect("the workspace version is a version")
+    Version::parse(env!("CARGO_PKG_VERSION")).expect("the worktree version is a version")
 }
 
 /// A version as releases are tagged: `1.2.3`, with an optional `v` in

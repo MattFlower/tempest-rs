@@ -1,4 +1,4 @@
-//! `tempest`: control coding agents and workspaces from a terminal.
+//! `tempest`: control coding agents and worktrees from a terminal.
 //! Everything it does is in `tempest-control`; this finds herdr-core and
 //! hands over.
 

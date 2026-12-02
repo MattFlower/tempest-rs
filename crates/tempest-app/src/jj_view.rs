@@ -55,7 +55,7 @@ enum Overlay {
 }
 
 pub struct JjView {
-    workspace: PathBuf,
+    worktree: PathBuf,
     tool: Tool,
     window: AnyWindowHandle,
     preset: Preset,
@@ -99,7 +99,7 @@ impl EventEmitter<JjViewEvent> for JjView {}
 
 impl JjView {
     pub fn new(
-        workspace: PathBuf,
+        worktree: PathBuf,
         tool: Tool,
         history: Option<History>,
         window: &mut Window,
@@ -123,7 +123,7 @@ impl JjView {
         })
         .detach();
         let mut view = Self {
-            workspace,
+            worktree,
             tool,
             window: window.window_handle(),
             preset: Preset::SinceBranch,
@@ -175,11 +175,11 @@ impl JjView {
         work: impl FnOnce(&JjChanges) -> T + Send + 'static,
         done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
-        let (tool, workspace) = (self.tool.clone(), self.workspace.clone());
+        let (tool, worktree) = (self.tool.clone(), self.worktree.clone());
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { work(&JjChanges::new(&tool, &workspace)) })
+                .spawn(async move { work(&JjChanges::new(&tool, &worktree)) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 done(this, result, cx);
@@ -377,10 +377,10 @@ impl JjView {
                 let listed = this
                     .files
                     .iter()
-                    .map(|file| this.workspace.join(&file.path).to_string_lossy().into_owned())
+                    .map(|file| this.worktree.join(&file.path).to_string_lossy().into_owned())
                     .collect();
-                let workspace = this.workspace.to_string_lossy().into_owned();
-                ai_context_view::mark(this, cx, |view| &mut view.ai, listed, workspace);
+                let worktree = this.worktree.to_string_lossy().into_owned();
+                ai_context_view::mark(this, cx, |view| &mut view.ai, listed, worktree);
                 this.load_diff(cx);
             },
         );
@@ -392,9 +392,9 @@ impl JjView {
         let file = self
             .selected_file
             .as_ref()
-            .map(|path| self.workspace.join(path).to_string_lossy().into_owned());
-        let workspace = self.workspace.to_string_lossy().into_owned();
-        ai_context_view::load(self, cx, |view| &mut view.ai, file, workspace);
+            .map(|path| self.worktree.join(path).to_string_lossy().into_owned());
+        let worktree = self.worktree.to_string_lossy().into_owned();
+        ai_context_view::load(self, cx, |view| &mut view.ai, file, worktree);
         let Some(path) = self.selected_file.clone() else {
             self.diff = None;
             return;
@@ -929,11 +929,11 @@ impl JjView {
                     &file.path,
                     file.change_type,
                     selected,
-                    self.ai.is_marked(&self.workspace.join(&file.path).to_string_lossy()),
+                    self.ai.is_marked(&self.worktree.join(&file.path).to_string_lossy()),
                 )
                 .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
                     if event.click_count() > 1 {
-                        let full = this.workspace.join(&open);
+                        let full = this.worktree.join(&open);
                         cx.emit(JjViewEvent::OpenFile(full.to_string_lossy().into_owned()));
                         return;
                     }

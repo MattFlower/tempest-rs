@@ -28,13 +28,13 @@ pub enum SessionPanelEvent {
     OpenFile(String),
     /// Open this address in a browser.
     OpenUrl(String),
-    /// Open a pull request for the workspace, or push to the one it has.
+    /// Open a pull request for the worktree, or push to the one it has.
     OpenOrUpdatePr,
-    /// Show the workspace's pull request in a browser.
+    /// Show the worktree's pull request in a browser.
     ViewPr,
-    /// Ask for the address of a pull request that is the workspace's.
+    /// Ask for the address of a pull request that is the worktree's.
     LinkPr,
-    /// Ask which pull request to check out into a workspace of its own.
+    /// Ask which pull request to check out into a worktree of its own.
     ReviewPr,
 }
 
@@ -44,11 +44,11 @@ pub struct Target {
     pub request: Request,
     /// The tab's label, shown until the session has a title.
     pub label: String,
-    /// The pull request opened from the workspace, if one was.
+    /// The pull request opened from the worktree, if one was.
     pub pr_url: Option<String>,
-    /// What GitHub says about the pull request of the workspace's branch.
+    /// What GitHub says about the pull request of the worktree's branch.
     pub pr: Option<tempest_core::pr::detail::PrDetail>,
-    /// The web pages open in the workspace's browser tabs: address and label.
+    /// The web pages open in the worktree's browser tabs: address and label.
     pub browser_urls: Vec<(String, String)>,
 }
 
@@ -443,9 +443,9 @@ impl SessionPanel {
             body = body.child(row);
         }
 
-        // Pull requests: the one opened from this workspace, and those the
+        // Pull requests: the one opened from this worktree, and those the
         // session opened itself.
-        let workspace_pr = self.target.as_ref().and_then(|target| target.pr_url.clone());
+        let worktree_pr = self.target.as_ref().and_then(|target| target.pr_url.clone());
         body = body.child(Self::section("Pull Requests", None));
         let detail = self.target.as_ref().and_then(|target| target.pr.clone());
         if let Some(detail) = &detail {
@@ -458,7 +458,7 @@ impl SessionPanel {
             };
             let open = detail.url.clone();
             body = body.child(
-                Self::row("workspace-pr".into())
+                Self::row("worktree-pr".into())
                     .cursor_pointer()
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(SessionPanelEvent::OpenUrl(open.clone()))
@@ -500,22 +500,22 @@ impl SessionPanel {
                 }
                 body = body.child(line);
             }
-        } else if let Some(url) = &workspace_pr {
+        } else if let Some(url) = &worktree_pr {
             let (_, rest) = url_label(url);
             let open = url.clone();
             body = body.child(
-                Self::row("workspace-pr".into())
+                Self::row("worktree-pr".into())
                     .cursor_pointer()
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(SessionPanelEvent::OpenUrl(open.clone()))
                     }))
-                    .child(div().flex_none().text_color(theme::blue()).child("this workspace"))
+                    .child(div().flex_none().text_color(theme::blue()).child("this worktree"))
                     .child(div().flex_1().truncate().text_color(theme::subtext()).child(rest)),
             );
         }
-        // The address of the workspace's own, to say which of the
+        // The address of the worktree's own, to say which of the
         // session's it is.
-        let linked = detail.as_ref().map(|detail| &detail.url).or(workspace_pr.as_ref());
+        let linked = detail.as_ref().map(|detail| &detail.url).or(worktree_pr.as_ref());
         for pull_request in &insights.pull_requests {
             let url = pull_request.url.clone();
             let is_linked = linked == Some(&pull_request.url);
@@ -556,7 +556,7 @@ impl SessionPanel {
                 .debug_selector(move || id.to_owned())
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(event())))
         };
-        let has_pr = workspace_pr.is_some() || self.target.as_ref().is_some_and(|t| t.pr.is_some());
+        let has_pr = worktree_pr.is_some() || self.target.as_ref().is_some_and(|t| t.pr.is_some());
         body = body.child(
             div()
                 .px_3()
@@ -575,7 +575,7 @@ impl SessionPanel {
         );
 
         // Sources: what the session searched for and fetched, and the
-        // pages open in the workspace's browser tabs.
+        // pages open in the worktree's browser tabs.
         let browser_urls =
             self.target.as_ref().map(|target| target.browser_urls.clone()).unwrap_or_default();
         let source_count = insights.sources.len() + browser_urls.len();
@@ -678,7 +678,7 @@ impl Render for SessionPanel {
                     .justify_center()
                     .gap_1()
                     .text_color(theme::overlay())
-                    .child(div().text_size(px(13.)).child("No workspace selected")),
+                    .child(div().text_size(px(13.)).child("No worktree selected")),
             );
         };
         let agent = match target.request.agent_kind {
@@ -690,7 +690,7 @@ impl Render for SessionPanel {
         };
         let title = self.insights.as_ref().and_then(|insights| insights.title.clone());
         let session = match (&target.request.agent_kind, &target.request.session_id) {
-            (None, _) => "No agent in this workspace".to_owned(),
+            (None, _) => "No agent in this worktree".to_owned(),
             (Some(_), Some(id)) => format!("{agent} · {}", id.rsplit('/').next().unwrap_or(id)),
             (Some(_), None) => format!("{agent} · no session yet"),
         };
@@ -784,7 +784,7 @@ mod tests {
         cx.run_until_parked();
         // What a session would have looked up and opened.
         panel.update(cx, |panel, cx| {
-            let insights = panel.insights.as_mut().expect("the workspace was read");
+            let insights = panel.insights.as_mut().expect("the worktree was read");
             insights.sources = vec![Source {
                 target: "gpui list & scroll".into(),
                 kind: SourceKind::Search,

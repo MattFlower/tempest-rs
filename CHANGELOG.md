@@ -17,6 +17,9 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Changed
 
+- **Workspaces are now called worktrees**, everywhere Tempest names them: the sidebar, menus, settings, the command palette, the `tempest` command line and the MCP tools. Jujutsu workspaces are still made with `jj workspace`; only the name in Tempest changed. The old names keep working: `tempest workspace list` and `tempest workspace create`, `--workspace`, the `list_workspaces` and `create_workspace` MCP tools and their `workspace` argument, and the `workspaceRoot` and `notifications.mutedWorkspacePaths` settings are all still understood. Terminals get `TEMPEST_WORKTREE_PATH`, `TEMPEST_WORKTREE_ID` and `TEMPEST_WORKTREE_NAME`, and still get the `TEMPEST_WORKSPACE_*` variables too. Scripts in the Run pane get `WORKTREE_NAME` as well as `WORKSPACE_NAME`. JSON from the command line and the MCP tools has each key under both names (`worktrees` and `workspaces`, `worktreePath` and `workspacePath`, ...), error codes keep their old names (`workspace_not_found`), the MCP tools are listed under both names, and settings are saved with both `worktreeRoot` and `workspaceRoot`, so tempest2 and older builds still read them. Command ids such as `sidebar.workspaces` are unchanged, so custom shortcuts keep working.
+- New worktrees go in `~/tempest/worktrees` by default. If you already have `~/tempest/workspaces` and have not set a folder of your own, Tempest keeps using it.
+
 ### Removed
 
 ## [0.28.0] - 2026-12-01

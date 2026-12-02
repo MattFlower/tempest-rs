@@ -1,6 +1,6 @@
 //! Version control: detecting which system manages a repository, and the
-//! workspace-level operations Tempest needs from it (worktrees for Git,
-//! workspaces for Jujutsu). Both are driven through their command lines.
+//! worktree-level operations Tempest needs from it (git worktrees,
+//! jj workspaces). Both are driven through their command lines.
 //!
 //! Every call here runs a subprocess and blocks; keep them off the main thread.
 
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{AppConfig, PathResolver};
 use crate::types::VcsType;
 
-/// A failed VCS or workspace operation, with a message fit to show the user.
+/// A failed VCS or worktree operation, with a message fit to show the user.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 #[error("{0}")]
 pub struct VcsError(pub String);
@@ -64,11 +64,11 @@ pub fn detect_vcs(
     }
 }
 
-/// A workspace as the VCS reports it.
+/// A worktree as the VCS reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkspaceEntry {
+pub struct WorktreeEntry {
     pub name: String,
-    /// The root of the worktree or workspace.
+    /// The root of the worktree or worktree.
     pub path: PathBuf,
 }
 
@@ -93,10 +93,10 @@ pub trait VcsProvider: Send + Sync {
     fn vcs_type(&self) -> VcsType;
     fn repo_path(&self) -> &Path;
 
-    /// Create a workspace at `at_path`. With `use_existing_branch` the
-    /// workspace starts on `branch`; otherwise Git creates a new branch
+    /// Create a worktree at `at_path`. With `use_existing_branch` the
+    /// worktree starts on `branch`; otherwise Git creates a new branch
     /// named `branch` (or `name`).
-    fn create_workspace(
+    fn create_worktree(
         &self,
         name: &str,
         at_path: &Path,
@@ -104,40 +104,36 @@ pub trait VcsProvider: Send + Sync {
         use_existing_branch: bool,
     ) -> Result<(), VcsError>;
 
-    /// Every workspace the VCS knows. `workspace_root` is where Tempest
-    /// keeps this repository's workspaces; Jujutsu needs it because it does
-    /// not record workspace paths.
-    fn list_workspaces(&self, workspace_root: &Path) -> Result<Vec<WorkspaceEntry>, VcsError>;
+    /// Every worktree the VCS knows. `worktree_root` is where Tempest
+    /// keeps this repository's worktrees; Jujutsu needs it because it does
+    /// not record worktree paths.
+    fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError>;
 
-    fn archive_workspace(&self, name: &str, path: &Path) -> Result<(), VcsError>;
+    fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError>;
 
-    fn rename_workspace(
-        &self,
-        path: &Path,
-        new_name: &str,
-        new_path: &Path,
-    ) -> Result<(), VcsError>;
+    fn rename_worktree(&self, path: &Path, new_name: &str, new_path: &Path)
+    -> Result<(), VcsError>;
 
-    /// The branch (Git) or first bookmark (Jujutsu) a workspace is on.
-    fn bookmark_name(&self, workspace_path: &Path) -> Result<Option<String>, VcsError>;
+    /// The branch (Git) or first bookmark (Jujutsu) a worktree is on.
+    fn bookmark_name(&self, worktree_path: &Path) -> Result<Option<String>, VcsError>;
 
     /// The branch (Git) or local bookmark (Jujutsu) that may be deleted when
-    /// archiving this workspace, or `None` if there is none or it must be kept
+    /// archiving this worktree, or `None` if there is none or it must be kept
     /// (such as the repository's default branch or the branch checked out in
     /// the main worktree).
-    fn deletable_branch(&self, workspace_path: &Path) -> Option<String>;
+    fn deletable_branch(&self, worktree_path: &Path) -> Option<String>;
 
     /// Delete a local branch (Git) or forget a local bookmark (Jujutsu) after
-    /// its workspace has been removed.
+    /// its worktree has been removed.
     fn delete_branch(&self, branch: &str) -> Result<(), VcsError>;
 
     /// Changes relative to the trunk.
-    fn diff_stats(&self, workspace_path: &Path) -> Result<DiffStats, VcsError>;
+    fn diff_stats(&self, worktree_path: &Path) -> Result<DiffStats, VcsError>;
 
     /// `None` when it cannot be determined.
-    fn branch_health(&self, workspace_path: &Path) -> Option<BranchHealth>;
+    fn branch_health(&self, worktree_path: &Path) -> Option<BranchHealth>;
 
-    /// Branches a new workspace could start from, sorted.
+    /// Branches a new worktree could start from, sorted.
     fn list_branches(&self) -> Result<Vec<String>, VcsError>;
 
     /// Whether `branch` exists on the remote, so a link to it would resolve.

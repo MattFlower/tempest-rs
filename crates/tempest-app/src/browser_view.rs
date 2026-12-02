@@ -273,7 +273,7 @@ impl BrowserView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::new("", window, cx);
-        let name = tempest_core::workspace::stable_id(&file.to_string_lossy());
+        let name = tempest_core::worktree::stable_id(&file.to_string_lossy());
         let preview = previews.join(format!("{name}.html"));
         view.viewer = Some(Viewer { file, markdown, preview, stamp: None, checking: false });
         view.check_viewer(window, cx);

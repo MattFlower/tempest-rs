@@ -18,7 +18,7 @@ use crate::{Backend, Feeder, TermSize, Terminal, TerminalEvent};
 
 pub use tempest_hc::labels::{
     KIND as LABEL_KIND, OWNER as LABEL_OWNER, TERMINAL as LABEL_TERMINAL,
-    WORKSPACE as LABEL_WORKSPACE,
+    WORKTREE as LABEL_WORKTREE,
 };
 
 /// Lines of history the core replays above the screen on attach.
@@ -32,7 +32,7 @@ pub struct OpenSpec {
     pub command: Vec<String>,
     pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
-    pub workspace: String,
+    pub worktree: String,
     /// The tab kind: shell, claude, and so on.
     pub kind: String,
     /// Anything else to record on the terminal when it is started.
@@ -250,7 +250,7 @@ impl SessionHost {
                 let mut labels = spec.labels.clone();
                 labels.extend(Self::ours());
                 labels.insert(LABEL_TERMINAL.to_owned(), spec.terminal_id.clone());
-                labels.insert(LABEL_WORKSPACE.to_owned(), spec.workspace.clone());
+                labels.insert(LABEL_WORKTREE.to_owned(), spec.worktree.clone());
                 labels.insert(LABEL_KIND.to_owned(), spec.kind.clone());
                 self.client.run(RunParams {
                     argv: spec.command.clone(),
@@ -435,7 +435,7 @@ mod tests {
             command: vec!["/bin/sh".into(), "-c".into(), script.into()],
             cwd: Some("/tmp".into()),
             env: BTreeMap::new(),
-            workspace: "/ws/a".into(),
+            worktree: "/ws/a".into(),
             kind: "shell".into(),
             labels: BTreeMap::new(),
             machine: None,
@@ -613,7 +613,7 @@ mod tests {
 
         let hosted = host.hosted().unwrap();
         assert_eq!(hosted.len(), 1);
-        assert_eq!(hosted[ID].labels[LABEL_WORKSPACE], "/ws/a");
+        assert_eq!(hosted[ID].labels[LABEL_WORKTREE], "/ws/a");
         assert_eq!(hosted[ID].labels[LABEL_KIND], "shell");
         let pid = hosted[ID].pid;
 

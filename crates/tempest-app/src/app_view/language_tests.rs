@@ -36,7 +36,7 @@ fn references_and_rename_work_across_tabs(cx: &mut TestAppContext) {
     };
     view.update(cx, |app, _| app.lsp = Some(registry.clone()));
     let (first, second) =
-        (format!("{}/first.txt", scratch.workspace), format!("{}/second.txt", scratch.workspace));
+        (format!("{}/first.txt", scratch.worktree), format!("{}/second.txt", scratch.worktree));
     std::fs::write(&first, "alpha - beta\n").unwrap();
     std::fs::write(&second, "more\nsee beta\n").unwrap();
 

@@ -1,4 +1,4 @@
-//! Workspace dialogs (new, rename, archive) and the sidebar's context menu.
+//! Worktree dialogs (new, rename, archive) and the sidebar's context menu.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,7 +12,7 @@ use gpui_kit::{
 use tempest_core::config::{CustomScript, RepoSettings};
 use tempest_core::types::VcsType;
 use tempest_core::vcs::VcsError;
-use tempest_core::workspace::{SourceRepo, Workspace};
+use tempest_core::worktree::{SourceRepo, Worktree};
 
 use super::AppView;
 use crate::theme;
@@ -21,7 +21,7 @@ static NEXT_DIALOG_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ArchiveBranchState {
-    /// Waiting for the VCS to report whether this workspace has a deletable
+    /// Waiting for the VCS to report whether this worktree has a deletable
     /// branch or bookmark.
     Pending,
     /// VCS answered: `Some(name)` if deletable, `None` if there is none or it
@@ -38,14 +38,14 @@ pub(super) enum Dialog {
         branches: Vec<String>,
     },
     Rename {
-        workspace: Workspace,
+        worktree: Worktree,
         name: Entity<InputState>,
     },
     Archive {
-        workspace: Workspace,
+        worktree: Worktree,
         vcs: VcsType,
         /// The branch (Git) or local bookmark (Jujutsu) that may be deleted
-        /// with the workspace, once the VCS answers.
+        /// with the worktree, once the VCS answers.
         branch: ArchiveBranchState,
         /// Checked by default; only takes effect when `branch` is `Ready(Some(_))`.
         delete_branch: bool,
@@ -92,18 +92,18 @@ pub(super) enum Dialog {
         machine: String,
         path: Entity<InputState>,
     },
-    /// The address of an existing pull request, to make it the workspace's.
+    /// The address of an existing pull request, to make it the worktree's.
     LinkPr {
-        workspace: String,
+        worktree: String,
         url: Entity<InputState>,
     },
     /// The number of a pull request of this repository (or one named in
-    /// full), to check out into a workspace for review.
+    /// full), to check out into a worktree for review.
     ReviewPr {
         repo_id: String,
         number: Entity<InputState>,
     },
-    /// The first run: where workspaces go, and which tools were found.
+    /// The first run: where worktrees go, and which tools were found.
     Onboarding {
         root: Entity<InputState>,
         /// Each program, whether it was found, and whether it can be done without.
@@ -111,7 +111,7 @@ pub(super) enum Dialog {
     },
     /// The values of a script's parameters, before it runs.
     ScriptParameters {
-        workspace: String,
+        worktree: String,
         choice: crate::palette::ScriptChoice,
         values: Vec<Entity<InputState>>,
     },
@@ -122,7 +122,7 @@ pub(super) enum Dialog {
         name: Entity<InputState>,
     },
     OpenPr {
-        workspace: Workspace,
+        worktree: Worktree,
         vcs: VcsType,
         /// jj: the bookmark the pull request is opened from.
         bookmark: Entity<InputState>,
@@ -144,13 +144,13 @@ pub(super) struct DialogState {
     pub then_edit: Option<String>,
 }
 
-/// The menu shown by right-clicking a workspace.
+/// The menu shown by right-clicking a worktree.
 pub(super) struct ContextMenu {
     pub position: Point<Pixels>,
-    pub workspace: Workspace,
+    pub worktree: Worktree,
 }
 
-/// The characters a workspace name may not contain, as in tempest2.
+/// The characters a worktree name may not contain, as in tempest2.
 fn invalid_name(name: &str) -> bool {
     name.is_empty() || name.chars().any(|c| "/\\:*?\"<>|. ".contains(c))
 }
@@ -242,7 +242,7 @@ impl AppView {
         }
     }
 
-    pub(super) fn open_new_workspace(
+    pub(super) fn open_new_worktree(
         &mut self,
         repo_id: &str,
         window: &mut Window,
@@ -283,34 +283,34 @@ impl AppView {
         .detach();
     }
 
-    pub(super) fn open_rename_workspace(
+    pub(super) fn open_rename_worktree(
         &mut self,
-        workspace: Workspace,
+        worktree: Worktree,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = workspace.name.clone();
+        let current = worktree.name.clone();
         let name = cx.new(|cx| InputState::new(window, cx).default_value(current));
-        self.open_dialog(Dialog::Rename { workspace, name }, window, cx);
+        self.open_dialog(Dialog::Rename { worktree, name }, window, cx);
     }
 
-    pub(super) fn open_archive_workspace(
+    pub(super) fn open_archive_worktree(
         &mut self,
-        workspace: Workspace,
+        worktree: Worktree,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let vcs = self
             .repos
             .iter()
-            .find(|repo| repo.path == workspace.repo_path)
+            .find(|repo| repo.path == worktree.repo_path)
             .map(|repo| repo.vcs_type)
             .unwrap_or(VcsType::Git);
-        let workspace_path = workspace.path.clone();
+        let worktree_path = worktree.path.clone();
         let Some(manager) = self.manager.clone() else {
             self.open_dialog(
                 Dialog::Archive {
-                    workspace,
+                    worktree,
                     vcs,
                     branch: ArchiveBranchState::Ready(None),
                     delete_branch: true,
@@ -322,7 +322,7 @@ impl AppView {
         };
         self.open_dialog(
             Dialog::Archive {
-                workspace,
+                worktree,
                 vcs,
                 branch: ArchiveBranchState::Pending,
                 delete_branch: true,
@@ -335,7 +335,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let deletable = cx
                 .background_executor()
-                .spawn(async move { manager.lock().deletable_branch(&workspace_path) })
+                .spawn(async move { manager.lock().deletable_branch(&worktree_path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(DialogState { id, dialog: Dialog::Archive { branch, .. }, .. }) =
@@ -383,22 +383,22 @@ impl AppView {
                             .spawn(async move {
                                 let mut manager = manager.lock();
                                 let branch = (!branch.is_empty()).then_some(branch.as_str());
-                                let created = manager.create_workspace(
+                                let created = manager.create_worktree(
                                     &repo_id,
                                     &name,
                                     branch,
                                     use_existing,
                                 )?;
-                                Ok::<_, VcsError>((created, manager.workspaces(&repo_id)))
+                                Ok::<_, VcsError>((created, manager.worktrees(&repo_id)))
                             })
                             .await
                     };
                     let _ = this.update_in(cx, |this, window, cx| match created {
-                        Ok((created, workspaces)) => {
-                            this.workspaces.insert(repo_id, workspaces);
+                        Ok((created, worktrees)) => {
+                            this.worktrees.insert(repo_id, worktrees);
                             this.dialog = None;
-                            this.select_workspace(&created.workspace.path, window, cx);
-                            // The workspace exists even if its prepare script failed.
+                            this.select_worktree(&created.worktree.path, window, cx);
+                            // The worktree exists even if its prepare script failed.
                             this.notice = created.prepare_error;
                         }
                         Err(error) => this.fail_dialog(error.0, cx),
@@ -406,9 +406,9 @@ impl AppView {
                 })
                 .detach();
             }
-            Dialog::Rename { workspace, name } => {
+            Dialog::Rename { worktree, name } => {
                 let new_name = name.read(cx).value().trim().to_owned();
-                let workspace_id = workspace.id.clone();
+                let worktree_id = worktree.id.clone();
                 state.busy = true;
                 state.error = None;
                 cx.spawn_in(window, async move |this, cx| {
@@ -416,15 +416,15 @@ impl AppView {
                         .background_executor()
                         .spawn(async move {
                             let mut manager = manager.lock();
-                            let renamed = manager.rename_workspace(&workspace_id, &new_name)?;
-                            let workspaces = manager.workspaces(&renamed.repo_id);
-                            Ok::<_, VcsError>((renamed, workspaces))
+                            let renamed = manager.rename_worktree(&worktree_id, &new_name)?;
+                            let worktrees = manager.worktrees(&renamed.repo_id);
+                            Ok::<_, VcsError>((renamed, worktrees))
                         })
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| match renamed {
-                        Ok((renamed, workspaces)) => {
-                            this.workspaces.insert(renamed.repo_id.clone(), workspaces);
-                            this.workspace_moved(&renamed.old_path, &renamed.new_path, cx);
+                        Ok((renamed, worktrees)) => {
+                            this.worktrees.insert(renamed.repo_id.clone(), worktrees);
+                            this.worktree_moved(&renamed.old_path, &renamed.new_path, cx);
                             this.close_dialog(window, cx);
                         }
                         Err(error) => this.fail_dialog(error.0, cx),
@@ -544,20 +544,20 @@ impl AppView {
                             };
                             let mut manager = manager.lock();
                             let repo = manager.clone_repo(vcs, &url, &local, colocate)?;
-                            let workspaces = manager.workspaces(&repo.id);
-                            Ok::<_, tempest_core::vcs::VcsError>((repo, workspaces))
+                            let worktrees = manager.worktrees(&repo.id);
+                            Ok::<_, tempest_core::vcs::VcsError>((repo, worktrees))
                         })
                         .await;
                     let _ = this.update_in(cx, |this, window, cx| match cloned {
-                        Ok((repo, workspaces)) => {
+                        Ok((repo, worktrees)) => {
                             if !this.repos.iter().any(|existing| existing.id == repo.id) {
                                 this.repos.push(repo.clone());
                             }
-                            let first = workspaces.first().map(|workspace| workspace.path.clone());
-                            this.workspaces.insert(repo.id, workspaces);
+                            let first = worktrees.first().map(|worktree| worktree.path.clone());
+                            this.worktrees.insert(repo.id, worktrees);
                             this.close_dialog(window, cx);
                             if let Some(path) = first {
-                                this.select_workspace(&path, window, cx);
+                                this.select_worktree(&path, window, cx);
                             }
                             cx.notify();
                         }
@@ -574,7 +574,7 @@ impl AppView {
                 let (machine, path) = (machine.clone(), path.read(cx).value().trim().to_owned());
                 self.submit_add_host_folder(machine, path, window, cx);
             }
-            Dialog::LinkPr { workspace, url } => {
+            Dialog::LinkPr { worktree, url } => {
                 let url = url.read(cx).value().trim().to_owned();
                 // An address, or `owner/repo#12`; kept as the address.
                 let Some((owner, repo, number)) =
@@ -583,9 +583,9 @@ impl AppView {
                     return self.fail_dialog("That is not a pull request's address", cx);
                 };
                 let url = format!("https://github.com/{owner}/{repo}/pull/{number}");
-                let workspace = workspace.clone();
+                let worktree = worktree.clone();
                 self.close_dialog(window, cx);
-                self.link_pr(&workspace, url, window, cx);
+                self.link_pr(&worktree, url, window, cx);
             }
             Dialog::ReviewPr { repo_id, number } => {
                 let text = number.read(cx).value().to_string();
@@ -604,10 +604,10 @@ impl AppView {
                         .fail_dialog("Install the missing tools, then start Tempest again", cx);
                 }
                 if root.is_empty() {
-                    return self.fail_dialog("Choose where workspaces are kept", cx);
+                    return self.fail_dialog("Choose where worktrees are kept", cx);
                 }
                 let mut config = self.config.clone();
-                config.workspace_root = root;
+                config.worktree_root = root;
                 state.busy = true;
                 state.error = None;
                 cx.spawn_in(window, async move |this, cx| {
@@ -626,7 +626,7 @@ impl AppView {
                 })
                 .detach();
             }
-            Dialog::ScriptParameters { workspace, choice, values } => {
+            Dialog::ScriptParameters { worktree, choice, values } => {
                 let parameters = choice
                     .parameters
                     .iter()
@@ -635,9 +635,9 @@ impl AppView {
                         (parameter.name.clone(), value.read(cx).value().to_string())
                     })
                     .collect();
-                let (workspace, choice) = (workspace.clone(), choice.clone());
+                let (worktree, choice) = (worktree.clone(), choice.clone());
                 self.close_dialog(window, cx);
-                self.start_script(workspace, choice, parameters, cx);
+                self.start_script(worktree, choice, parameters, cx);
             }
             Dialog::NewEntry { dir, folder, name } => {
                 let (dir, folder) = (std::path::PathBuf::from(dir), *folder);
@@ -668,7 +668,7 @@ impl AppView {
                 })
                 .detach();
             }
-            Dialog::OpenPr { workspace, vcs, bookmark, title, body, draft, .. } => {
+            Dialog::OpenPr { worktree, vcs, bookmark, title, body, draft, .. } => {
                 let new = tempest_core::pr::NewPr {
                     title: title.read(cx).value().trim().to_owned(),
                     body: body.read(cx).value().to_string(),
@@ -682,60 +682,60 @@ impl AppView {
                 if *vcs == VcsType::Jj && new.bookmark_name.is_none() {
                     return self.fail_dialog("Name the bookmark to open it from", cx);
                 }
-                let (workspace, vcs) = (workspace.clone(), *vcs);
+                let (worktree, vcs) = (worktree.clone(), *vcs);
                 state.busy = true;
                 state.error = None;
-                self.create_pr(workspace, vcs, new, window, cx);
+                self.create_pr(worktree, vcs, new, window, cx);
             }
-            Dialog::Archive { workspace, branch, delete_branch, .. } => {
+            Dialog::Archive { worktree, branch, delete_branch, .. } => {
                 let ArchiveBranchState::Ready(branch) = branch else {
                     // Do not archive before the branch lookup completes, or
                     // branch deletion would be silently skipped.
                     return;
                 };
-                let workspace = workspace.clone();
+                let worktree = worktree.clone();
                 let expected_branch = (*delete_branch).then(|| branch.clone()).flatten();
                 let dialog_id = state.id;
                 state.busy = true;
                 state.error = None;
                 // Its terminals go first, so nothing is running inside the
                 // directory while it is removed.
-                self.forget_workspace(&workspace.path);
+                self.forget_worktree(&worktree.path);
                 cx.spawn_in(window, async move |this, cx| {
                     let archived = {
-                        let workspace = workspace.clone();
+                        let worktree = worktree.clone();
                         cx.background_executor()
                             .spawn(async move {
                                 let mut manager = manager.lock();
-                                let archived = manager.archive_workspace_deleting_branch(
-                                    &workspace.id,
+                                let archived = manager.archive_worktree_deleting_branch(
+                                    &worktree.id,
                                     expected_branch.as_deref(),
                                 )?;
                                 let repo_id =
-                                    tempest_core::workspace::stable_id(&workspace.repo_path);
-                                let workspaces = manager.workspaces(&repo_id);
-                                Ok::<_, VcsError>((repo_id, workspaces, archived))
+                                    tempest_core::worktree::stable_id(&worktree.repo_path);
+                                let worktrees = manager.worktrees(&repo_id);
+                                Ok::<_, VcsError>((repo_id, worktrees, archived))
                             })
                             .await
                     };
                     let _ = this.update_in(cx, |this, window, cx| match archived {
-                        Ok((repo_id, workspaces, archived)) => {
-                            this.workspaces.insert(repo_id, workspaces);
+                        Ok((repo_id, worktrees, archived)) => {
+                            this.worktrees.insert(repo_id, worktrees);
                             let same_dialog =
                                 this.dialog.as_ref().is_some_and(|state| state.id == dialog_id);
                             if same_dialog {
                                 this.dialog = None;
                             }
-                            if this.selected.as_deref() == Some(workspace.path.as_str()) {
+                            if this.selected.as_deref() == Some(worktree.path.as_str()) {
                                 this.selected = None;
                                 let next = this
-                                    .workspaces
+                                    .worktrees
                                     .values()
                                     .flatten()
                                     .next()
                                     .map(|ws| ws.path.clone());
                                 if let Some(next) = next {
-                                    this.select_workspace(&next, window, cx);
+                                    this.select_worktree(&next, window, cx);
                                 }
                             }
                             if let Some(error) = archived.branch_delete_error {
@@ -762,8 +762,8 @@ impl AppView {
         cx.notify();
     }
 
-    /// Carry a renamed workspace's layout, selection and saved state to its new path.
-    fn workspace_moved(&mut self, old_path: &str, new_path: &str, cx: &mut Context<Self>) {
+    /// Carry a renamed worktree's layout, selection and saved state to its new path.
+    fn worktree_moved(&mut self, old_path: &str, new_path: &str, cx: &mut Context<Self>) {
         if let Some(tree) = self.trees.remove(old_path) {
             self.trees.insert(new_path.to_owned(), tree);
         }
@@ -779,13 +779,13 @@ impl AppView {
             self.selected = Some(new_path.to_owned());
         }
         if let Some(session) = &mut self.session {
-            session.migrate_workspace_path(old_path, new_path);
+            session.migrate_worktree_path(old_path, new_path);
         }
         self.schedule_save(cx);
     }
 
-    /// Drop everything held for a workspace, ending its terminals.
-    fn forget_workspace(&mut self, path: &str) {
+    /// Drop everything held for a worktree, ending its terminals.
+    fn forget_worktree(&mut self, path: &str) {
         self.trees.remove(path);
         self.forget_run_pane(path);
         self.focused_panes.remove(path);
@@ -860,9 +860,9 @@ impl AppView {
                     .child(field(branch))
                     .children(branch_suggestions(branches, typed, branch, cx))
                     .into_any_element();
-                (format!("New Workspace in {}", repo.name).into(), body, "Create")
+                (format!("New Worktree in {}", repo.name).into(), body, "Create")
             }
-            Dialog::Rename { workspace, name } => {
+            Dialog::Rename { worktree, name } => {
                 let body = div()
                     .flex()
                     .flex_col()
@@ -870,9 +870,9 @@ impl AppView {
                     .child(label("New name"))
                     .child(field(name))
                     .into_any_element();
-                (format!("Rename {}", workspace.name).into(), body, "Rename")
+                (format!("Rename {}", worktree.name).into(), body, "Rename")
             }
-            Dialog::Archive { workspace, vcs, branch, delete_branch } => {
+            Dialog::Archive { worktree, vcs, branch, delete_branch } => {
                 let branch_row = match branch {
                     ArchiveBranchState::Pending => Some(
                         div()
@@ -913,12 +913,12 @@ impl AppView {
                     .flex_col()
                     .gap_3()
                     .child(div().text_size(px(13.)).text_color(theme::subtext()).child(format!(
-                        "This removes the workspace and its directory, including uncommitted changes:\n{}",
-                        workspace.path
+                        "This removes the worktree and its directory, including uncommitted changes:\n{}",
+                        worktree.path
                     )))
                     .children(branch_row)
                     .into_any_element();
-                (format!("Archive {}?", workspace.name).into(), body, "Archive")
+                (format!("Archive {}?", worktree.name).into(), body, "Archive")
             }
             Dialog::RepoSettings {
                 repo,
@@ -971,9 +971,9 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(label("Prepare workspace script"))
+                    .child(label("Prepare worktree script"))
                     .child(area(prepare))
-                    .child(label("Archive workspace script"))
+                    .child(label("Archive worktree script"))
                     .child(area(archive))
                     .child(label("Scripts offered by Run Script (click one to hide it)"))
                     .child(toggle(
@@ -1280,7 +1280,7 @@ impl AppView {
                         div()
                             .text_size(px(11.))
                             .text_color(theme::overlay())
-                            .child("It is fetched and checked out into a workspace of its own."),
+                            .child("It is fetched and checked out into a worktree of its own."),
                     )
                     .into_any_element();
                 ("Review a Pull Request".into(), body, "Check Out")
@@ -1294,9 +1294,9 @@ impl AppView {
                         div()
                             .text_size(px(12.))
                             .text_color(theme::overlay())
-                            .child("Parallel coding agents, each in their own workspace."),
+                            .child("Parallel coding agents, each in their own worktree."),
                     )
-                    .child(label("Workspace Root"))
+                    .child(label("Worktree Root"))
                     .child(
                         div()
                             .flex()
@@ -1361,7 +1361,7 @@ impl AppView {
                 let what = if *folder { "Folder" } else { "File" };
                 (format!("New {what} in {shown}").into(), body, "Create")
             }
-            Dialog::OpenPr { workspace, vcs, bookmark, title, body, draft, uncommitted } => {
+            Dialog::OpenPr { worktree, vcs, bookmark, title, body, draft, uncommitted } => {
                 let is_jj = *vcs == VcsType::Jj;
                 let draft = *draft;
                 let mut form = div().flex().flex_col().gap_2().child(
@@ -1417,7 +1417,7 @@ impl AppView {
                             .child("Open as a draft"),
                     )
                     .into_any_element();
-                (format!("Open PR for {}", workspace.name).into(), body, "Open PR")
+                (format!("Open PR for {}", worktree.name).into(), body, "Open PR")
             }
         };
 
@@ -1520,10 +1520,10 @@ impl AppView {
                 this.repo_menu = None;
                 cx.notify();
             }))
-            .child(item("repo-new-workspace", "New Workspace…", false).on_click(cx.listener(
+            .child(item("repo-new-worktree", "New Worktree…", false).on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.repo_menu = None;
-                    this.open_new_workspace(&new_in, window, cx);
+                    this.open_new_worktree(&new_in, window, cx);
                 },
             )))
             .child(item("repo-settings", "Repository Settings…", false).on_click(cx.listener({
@@ -1533,10 +1533,10 @@ impl AppView {
                     this.open_repo_settings(repo.clone(), window, cx);
                 }
             })))
-            .child(item("repo-refresh", "Refresh Workspaces", false).on_click(cx.listener(
+            .child(item("repo-refresh", "Refresh Worktrees", false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.repo_menu = None;
-                    this.refresh_repo_workspaces(refresh.clone(), cx);
+                    this.refresh_repo_worktrees(refresh.clone(), cx);
                 },
             )))
             .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
@@ -1575,7 +1575,7 @@ impl AppView {
         let script_name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         let script_command = cx.new(|cx| InputState::new(window, cx).placeholder("Command"));
         let script_file = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("/path/to/script.sh, or one in the workspace")
+            InputState::new(window, cx).placeholder("/path/to/script.sh, or one in the worktree")
         });
         let script_parameters = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1688,7 +1688,7 @@ impl AppView {
 
     /// Open a custom script's file in an editor tab, making it first if
     /// it is not there yet. A path that is not absolute is in the
-    /// workspace, where the script is run from; one kept with a `~` is
+    /// worktree, where the script is run from; one kept with a `~` is
     /// in the home directory.
     pub(super) fn edit_script_file(
         &mut self,
@@ -1697,21 +1697,21 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The workspace in front, if it is one of this repository's.
-        let workspace = self
-            .selected
-            .as_ref()
-            .filter(|selected| {
-                self.workspaces.values().flatten().any(|workspace| {
-                    &workspace.path == *selected && workspace.repo_path == repo_path
+        // The worktree in front, if it is one of this repository's.
+        let worktree =
+            self.selected
+                .as_ref()
+                .filter(|selected| {
+                    self.worktrees.values().flatten().any(|worktree| {
+                        &worktree.path == *selected && worktree.repo_path == repo_path
+                    })
                 })
-            })
-            .cloned()
-            .unwrap_or_else(|| repo_path.to_owned());
+                .cloned()
+                .unwrap_or_else(|| repo_path.to_owned());
         // The file Run runs: both ask `script_file` where it is.
         let file = tempest_core::scripts::script_file(
             &script_path,
-            &workspace,
+            &worktree,
             &tempest_core::config::home_dir(),
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -1741,19 +1741,19 @@ impl AppView {
         self.open_dialog(Dialog::Clone { url, path, with_jj: false, colocate: false }, window, cx);
     }
 
-    /// Ask version control again which workspaces a repository has.
-    fn refresh_repo_workspaces(&mut self, repo_id: String, cx: &mut Context<Self>) {
+    /// Ask version control again which worktrees a repository has.
+    fn refresh_repo_worktrees(&mut self, repo_id: String, cx: &mut Context<Self>) {
         let Some(manager) = self.manager.clone() else {
             return;
         };
         cx.spawn(async move |this, cx| {
             let id = repo_id.clone();
-            let workspaces = cx
+            let worktrees = cx
                 .background_executor()
-                .spawn(async move { manager.lock().refresh_workspaces(&id) })
+                .spawn(async move { manager.lock().refresh_worktrees(&id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.workspaces.insert(repo_id, workspaces);
+                this.worktrees.insert(repo_id, worktrees);
                 cx.notify();
             });
         })
@@ -1762,7 +1762,7 @@ impl AppView {
     }
 
     /// Take a repository out of Tempest, once the user has agreed. Its
-    /// files, and its workspaces on disk, are left as they are.
+    /// files, and its worktrees on disk, are left as they are.
     fn remove_repository(&mut self, repo: SourceRepo, window: &mut Window, cx: &mut Context<Self>) {
         let Some(manager) = self.manager.clone() else {
             return;
@@ -1770,7 +1770,7 @@ impl AppView {
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
             &format!("Remove “{}” from Tempest?", repo.name),
-            Some("The repository and its workspaces stay on disk."),
+            Some("The repository and its worktrees stay on disk."),
             &["Remove", "Cancel"],
             cx,
         );
@@ -1789,14 +1789,14 @@ impl AppView {
             let _ = this.update(cx, |this, cx| {
                 match removed {
                     Ok(repos) => {
-                        // Its workspace is no longer the one in front.
-                        let gone = this.workspaces.remove(&repo.id).unwrap_or_default();
-                        for workspace in &gone {
-                            this.forget_run_pane(&workspace.path);
+                        // Its worktree is no longer the one in front.
+                        let gone = this.worktrees.remove(&repo.id).unwrap_or_default();
+                        for worktree in &gone {
+                            this.forget_run_pane(&worktree.path);
                         }
                         if gone
                             .iter()
-                            .any(|workspace| Some(&workspace.path) == this.selected.as_ref())
+                            .any(|worktree| Some(&worktree.path) == this.selected.as_ref())
                         {
                             this.selected = None;
                         }
@@ -1826,8 +1826,8 @@ impl AppView {
                 .hover(|style| style.bg(theme::surface1()))
                 .child(label)
         };
-        let is_default = menu.workspace.name == "default";
-        let (rename_target, archive_target) = (menu.workspace.clone(), menu.workspace.clone());
+        let is_default = menu.worktree.name == "default";
+        let (rename_target, archive_target) = (menu.worktree.clone(), menu.worktree.clone());
         let mut list = div()
             .min_w(px(180.))
             .py_1()
@@ -1841,9 +1841,9 @@ impl AppView {
                 this.context_menu = None;
                 cx.notify();
             }));
-        // Open the workspace's directory in whatever is installed.
+        // Open the worktree's directory in whatever is installed.
         for app in &self.installed_apps {
-            let (id, target) = (app.id, menu.workspace.path.clone());
+            let (id, target) = (app.id, menu.worktree.path.clone());
             list = list.child(
                 div()
                     .id(SharedString::from(format!("menu-open-{id}")))
@@ -1854,7 +1854,7 @@ impl AppView {
                     .hover(|style| style.bg(theme::surface1()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.context_menu = None;
-                        this.open_workspace_in(id, &target, window, cx);
+                        this.open_worktree_in(id, &target, window, cx);
                     }))
                     .child(format!("Open in {}", app.name)),
             );
@@ -1865,7 +1865,7 @@ impl AppView {
         // The branch the sidebar shows, already read in the background; a
         // detached HEAD or a change with no bookmark has none to copy.
         let branch =
-            self.sidebar_info.get(&menu.workspace.path).and_then(|info| info.bookmark_name.clone());
+            self.sidebar_info.get(&menu.worktree.path).and_then(|info| info.bookmark_name.clone());
         if let Some(branch) = branch {
             list = list.child(item("menu-copy-branch", "Copy Branch Name", false).on_click(
                 cx.listener(move |this, _, _, cx| {
@@ -1875,17 +1875,17 @@ impl AppView {
                 }),
             ));
         }
-        let hide_target = menu.workspace.path.clone();
-        let is_hidden = self.is_workspace_hidden(&hide_target);
+        let hide_target = menu.worktree.path.clone();
+        let is_hidden = self.is_worktree_hidden(&hide_target);
         list = list.child(
             item("menu-hide", if is_hidden { "Show in Sidebar" } else { "Hide in Sidebar" }, false)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
-                    this.set_workspace_hidden(&hide_target, !is_hidden, cx);
+                    this.set_worktree_hidden(&hide_target, !is_hidden, cx);
                 })),
         );
-        let mute_target = menu.workspace.path.clone();
-        let mute_label = if self.is_workspace_muted(&mute_target) {
+        let mute_target = menu.worktree.path.clone();
+        let mute_label = if self.is_worktree_muted(&mute_target) {
             "Unmute Notifications"
         } else {
             "Mute Notifications"
@@ -1894,7 +1894,7 @@ impl AppView {
             .child(item("menu-mute", mute_label, false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.context_menu = None;
-                    this.toggle_workspace_muted(&mute_target, cx);
+                    this.toggle_worktree_muted(&mute_target, cx);
                 },
             )))
             .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()));
@@ -1906,19 +1906,19 @@ impl AppView {
                     .py_1p5()
                     .text_size(px(12.))
                     .text_color(theme::overlay())
-                    .child("Default workspace"),
+                    .child("Default worktree"),
             );
         } else {
             list = list
                 .child(item("menu-rename", "Rename…", false).on_click(cx.listener(
                     move |this, _, window, cx| {
-                        this.open_rename_workspace(rename_target.clone(), window, cx)
+                        this.open_rename_worktree(rename_target.clone(), window, cx)
                     },
                 )))
                 .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
                 .child(item("menu-archive", "Archive…", true).on_click(cx.listener(
                     move |this, _, window, cx| {
-                        this.open_archive_workspace(archive_target.clone(), window, cx)
+                        this.open_archive_worktree(archive_target.clone(), window, cx)
                     },
                 )));
         }
@@ -2089,7 +2089,7 @@ fn matching_branches<'a>(branches: &'a [String], typed: &str) -> Vec<&'a str> {
 }
 
 impl AppView {
-    /// On the first run (no config file yet), ask where workspaces go and
+    /// On the first run (no config file yet), ask where worktrees go and
     /// say which tools were found.
     pub(super) fn offer_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let config = self.config.clone();
@@ -2119,7 +2119,7 @@ impl AppView {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                let default = this.config.workspace_root.clone();
+                let default = this.config.worktree_root.clone();
                 let root = cx.new(|cx| InputState::new(window, cx).default_value(default));
                 this.open_dialog(Dialog::Onboarding { root, programs }, window, cx);
             });
@@ -2164,9 +2164,9 @@ mod tests {
     #[gpui_kit::test]
     fn files_opened_lately_are_offered_once_closed(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let notes = format!("{}/notes.txt", scratch.workspace);
+        let notes = format!("{}/notes.txt", scratch.worktree);
         std::fs::write(scratch.repo.join("other.txt"), "other\n").unwrap();
-        let other = format!("{}/other.txt", scratch.workspace);
+        let other = format!("{}/other.txt", scratch.worktree);
         for file in [&notes, &other] {
             view.update_in(cx, |app, window, cx| app.open_file(file, None, None, window, cx));
             cx.run_until_parked();
@@ -2273,14 +2273,14 @@ mod tests {
         view.read_with(cx, |app, _| assert_eq!(app.session_panel_width, 340.));
 
         // The Run pane's top edge: dragging up makes it taller.
-        let workspace = scratch.workspace.clone();
+        let worktree = scratch.worktree.clone();
         view.update_in(cx, |app, window, cx| app.run_command("run-pane.toggle", window, cx));
         cx.run_until_parked();
-        let before = view.read_with(cx, |app, _| app.run_pane_height(&workspace));
+        let before = view.read_with(cx, |app, _| app.run_pane_height(&worktree));
         // Above the status bar by the pane's height.
         let top = height - px(34.) - px(before);
         drag(point(px(600.), top + px(1.)), point(px(600.), top - px(49.)), cx);
-        view.read_with(cx, |app, _| assert_eq!(app.run_pane_height(&workspace), before + 50.));
+        view.read_with(cx, |app, _| assert_eq!(app.run_pane_height(&worktree), before + 50.));
     }
 
     #[gpui_kit::test]
@@ -2322,7 +2322,7 @@ mod tests {
             view.read_with(cx, |app, _| app.dialog.is_none() && app.repos.len() == 2)
         });
         assert!(target.join(".git").exists());
-        // Its own workspace is the one in front.
+        // Its own worktree is the one in front.
         let real = target.canonicalize().unwrap();
         view.read_with(cx, |app, _| {
             let selected = std::path::PathBuf::from(app.selected.clone().unwrap());
@@ -2333,7 +2333,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_missing_claude_settings_file_is_made_when_agreed_to(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let file = std::path::PathBuf::from(&scratch.workspace).join(".claude/settings.json");
+        let file = std::path::PathBuf::from(&scratch.worktree).join(".claude/settings.json");
         let ask = |cx: &mut gpui_kit::VisualTestContext| {
             view.update_in(cx, |app, window, cx| {
                 app.run_command("open-workspace-claude-settings", window, cx)
@@ -2490,7 +2490,7 @@ mod tests {
     fn a_script_can_be_kept_in_a_file_and_edited_in_a_tab(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let repo = view.read_with(cx, |app, _| app.repos[0].clone());
-        // One as tempest2 writes it: a file in the workspace, by a relative path.
+        // One as tempest2 writes it: a file in the worktree, by a relative path.
         let from_tempest2: RepoSettings = serde_json::from_value(serde_json::json!({
             "prepareScript": "", "archiveScript": "",
             "customScripts": [{ "id": "a", "name": "deploy", "script": "", "scriptPath": "scripts/deploy.sh" }],
@@ -2608,14 +2608,14 @@ mod tests {
         // What the settings do not show is kept.
         assert!(saved.contains(r#""defaultPaneKind": "shell""#), "{saved}");
 
-        // A worktree made outside Tempest appears on Refresh Workspaces.
+        // A worktree made outside Tempest appears on Refresh Worktrees.
         let repo = view.read_with(cx, |app, _| app.repos[0].clone());
         let other = scratch.repo.parent().unwrap().join("other");
         git(&scratch.repo, &["worktree", "add", "-q", "-b", "other", &other.to_string_lossy()]);
-        view.read_with(cx, |app, _| assert_eq!(app.workspaces[&repo.id].len(), 1));
-        view.update_in(cx, |app, _, cx| app.refresh_repo_workspaces(repo.id.clone(), cx));
+        view.read_with(cx, |app, _| assert_eq!(app.worktrees[&repo.id].len(), 1));
+        view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(repo.id.clone(), cx));
         eventually(cx, "the worktree is listed", |cx| {
-            view.read_with(cx, |app, _| app.workspaces[&repo.id].len() == 2)
+            view.read_with(cx, |app, _| app.worktrees[&repo.id].len() == 2)
         });
 
         // Removing asks first, and leaves the files alone.
@@ -2679,21 +2679,21 @@ mod tests {
             &["worktree", "add", "-q", "-b", "switched-a", &switched_dir.to_string_lossy()],
         );
 
-        view.update_in(cx, |app, _, cx| app.refresh_repo_workspaces(repo.id.clone(), cx));
+        view.update_in(cx, |app, _, cx| app.refresh_repo_worktrees(repo.id.clone(), cx));
         eventually(cx, "the worktrees are listed", |cx| {
-            view.read_with(cx, |app, _| app.workspaces[&repo.id].len() == 7)
+            view.read_with(cx, |app, _| app.worktrees[&repo.id].len() == 7)
         });
-        let workspace_named = |name: &str, cx: &mut gpui_kit::VisualTestContext| {
+        let worktree_named = |name: &str, cx: &mut gpui_kit::VisualTestContext| {
             view.read_with(cx, |app, _| {
-                app.workspaces[&repo.id].iter().find(|ws| ws.name == name).unwrap().clone()
+                app.worktrees[&repo.id].iter().find(|ws| ws.name == name).unwrap().clone()
             })
         };
 
         // 0. Submitting while branch lookup is still Pending is ignored, and
-        // reopening the same workspace allocates a distinct dialog instance id.
-        let ws_delete = workspace_named("delete-me", cx);
+        // reopening the same worktree allocates a distinct dialog instance id.
+        let ws_delete = worktree_named("delete-me", cx);
         view.update_in(cx, |app, window, cx| {
-            app.open_archive_workspace(ws_delete.clone(), window, cx);
+            app.open_archive_worktree(ws_delete.clone(), window, cx);
             let first_id = app.dialog.as_ref().unwrap().id;
             assert!(matches!(
                 &app.dialog,
@@ -2707,7 +2707,7 @@ mod tests {
             // Still pending and not busy: submit was guarded.
             assert!(!app.dialog.as_ref().unwrap().busy);
             app.close_dialog(window, cx);
-            app.open_archive_workspace(ws_delete.clone(), window, cx);
+            app.open_archive_worktree(ws_delete.clone(), window, cx);
             assert_ne!(app.dialog.as_ref().unwrap().id, first_id);
         });
 
@@ -2739,8 +2739,8 @@ mod tests {
         view.read_with(cx, |app, _| assert_eq!(app.notice, None));
 
         // 2. Unchecking the checkbox via click keeps the branch.
-        let ws_keep = workspace_named("keep-me", cx);
-        view.update_in(cx, |app, window, cx| app.open_archive_workspace(ws_keep, window, cx));
+        let ws_keep = worktree_named("keep-me", cx);
+        view.update_in(cx, |app, window, cx| app.open_archive_worktree(ws_keep, window, cx));
         eventually(cx, "keep-me branch is loaded", |cx| {
             view.read_with(cx, |app, _| {
                 matches!(
@@ -2786,8 +2786,8 @@ mod tests {
         view.read_with(cx, |app, _| assert_eq!(app.notice, None));
 
         // 3. Detached HEAD completes lookup with Ready(None) and hides the checkbox.
-        let ws_detached = workspace_named("detached", cx);
-        view.update_in(cx, |app, window, cx| app.open_archive_workspace(ws_detached, window, cx));
+        let ws_detached = worktree_named("detached", cx);
+        view.update_in(cx, |app, window, cx| app.open_archive_worktree(ws_detached, window, cx));
         eventually(cx, "detached branch lookup completes", |cx| {
             view.read_with(cx, |app, _| {
                 matches!(
@@ -2805,8 +2805,8 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
 
         // 4. Switching branches after the dialog opens preserves both branches and shows a notice.
-        let ws_switched = workspace_named("switched", cx);
-        view.update_in(cx, |app, window, cx| app.open_archive_workspace(ws_switched, window, cx));
+        let ws_switched = worktree_named("switched", cx);
+        view.update_in(cx, |app, window, cx| app.open_archive_worktree(ws_switched, window, cx));
         eventually(cx, "switched-a branch is loaded", |cx| {
             view.read_with(cx, |app, _| {
                 matches!(
@@ -2837,8 +2837,8 @@ mod tests {
         view.update(cx, |app, _| app.notice = None);
 
         // 5. If deleting the branch fails, the archive still finishes and shows a notice.
-        let ws_shared = workspace_named("shared-a", cx);
-        view.update_in(cx, |app, window, cx| app.open_archive_workspace(ws_shared, window, cx));
+        let ws_shared = worktree_named("shared-a", cx);
+        view.update_in(cx, |app, window, cx| app.open_archive_worktree(ws_shared, window, cx));
         eventually(cx, "shared branch is loaded", |cx| {
             view.read_with(cx, |app, _| {
                 matches!(
@@ -2863,21 +2863,21 @@ mod tests {
         view.read_with(cx, |app, _| {
             let notice = app.notice.as_deref().expect("branch delete error is shown");
             assert!(notice.contains("shared"), "{notice}");
-            assert!(!app.workspaces[&repo.id].iter().any(|ws| ws.name == "shared-a"));
+            assert!(!app.worktrees[&repo.id].iter().any(|ws| ws.name == "shared-a"));
         });
     }
 
-    /// Right-click the workspace's row in the sidebar.
-    fn open_workspace_menu(
+    /// Right-click the worktree's row in the sidebar.
+    fn open_worktree_menu(
         view: &gpui_kit::Entity<AppView>,
         path: &str,
         cx: &mut gpui_kit::VisualTestContext,
     ) {
         let id = view.read_with(cx, |app, _| {
-            app.workspaces.values().flatten().find(|ws| ws.path == path).unwrap().id.clone()
+            app.worktrees.values().flatten().find(|ws| ws.path == path).unwrap().id.clone()
         });
-        let row: &'static str = format!("workspace-{id}").leak();
-        let place = cx.debug_bounds(row).expect("the workspace's row is drawn").center();
+        let row: &'static str = format!("worktree-{id}").leak();
+        let place = cx.debug_bounds(row).expect("the worktree's row is drawn").center();
         cx.simulate_mouse_down(place, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::default());
         cx.simulate_mouse_up(place, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::default());
         cx.run_until_parked();
@@ -2885,9 +2885,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_workspaces_branch_name_is_copied_from_its_menu(cx: &mut TestAppContext) {
+    fn a_worktrees_branch_name_is_copied_from_its_menu(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let path = scratch.workspace.clone();
+        let path = scratch.worktree.clone();
         eventually(cx, "the sidebar knows the branch", |cx| {
             view.read_with(cx, |app, _| {
                 app.sidebar_info.get(&path).and_then(|info| info.bookmark_name.as_deref())
@@ -2895,7 +2895,7 @@ mod tests {
             })
         });
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
-        open_workspace_menu(&view, &path, cx);
+        open_worktree_menu(&view, &path, cx);
         let item = cx.debug_bounds("menu-copy-branch").expect("the item is offered").center();
         cx.simulate_click(item, gpui_kit::Modifiers::default());
         cx.run_until_parked();
@@ -2907,7 +2907,7 @@ mod tests {
     #[gpui_kit::test]
     fn no_branch_name_is_offered_for_a_detached_head(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let path = scratch.workspace.clone();
+        let path = scratch.worktree.clone();
         eventually(cx, "the sidebar knows the branch", |cx| {
             view.read_with(cx, |app, _| app.sidebar_info.contains_key(&path))
         });
@@ -2915,7 +2915,7 @@ mod tests {
         // Read again as the sidebar's refresh does, without waiting for it.
         let target = view.read_with(cx, |app, _| {
             let manager = app.manager.as_ref().unwrap().lock();
-            manager.sidebar_targets().into_iter().find(|t| t.workspace_path == path).unwrap()
+            manager.sidebar_targets().into_iter().find(|t| t.worktree_path == path).unwrap()
         });
         let info = target.info().expect("git answers");
         assert_eq!(info.bookmark_name, None);
@@ -2923,7 +2923,7 @@ mod tests {
             app.sidebar_info.insert(path.clone(), info);
             cx.notify();
         });
-        open_workspace_menu(&view, &path, cx);
+        open_worktree_menu(&view, &path, cx);
         assert!(cx.debug_bounds("menu-copy-branch").is_none(), "nothing to copy");
         assert!(cx.debug_bounds("menu-hide").is_some(), "the rest of the menu is there");
     }

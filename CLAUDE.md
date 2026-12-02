@@ -18,7 +18,7 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 - `crates/tempest-app`: the GPUI application. `examples/` holds the Phase 0 spikes.
 - `website/`: gotempest.net, deployed to GitHub Pages by `.github/workflows/pages.yml` on every push that changes it. Screenshots in `website/static/` come from a scratch home and demo checkout, never from real data.
 - `docs/phase0-spikes.md`: benchmark results and the technology decisions they led to.
-- `AI_DOCS/`: how the parts that are easy to get wrong work. `terminals-and-agents.md` (herdr-core, sessions, labels, status, the path from output to paint), `ssh-hosts.md` (other machines: herdr-core's machines, host folders as workspaces, what is and is not offered there, how to test without a real host) and `testing-and-smoke-runs.md` (the test harness, and the rules for running the app for a screenshot).
+- `AI_DOCS/`: how the parts that are easy to get wrong work. `terminals-and-agents.md` (herdr-core, sessions, labels, status, the path from output to paint), `ssh-hosts.md` (other machines: herdr-core's machines, host folders as worktrees, what is and is not offered there, how to test without a real host) and `testing-and-smoke-runs.md` (the test harness, and the rules for running the app for a screenshot).
 
 ## Rules
 

@@ -23,8 +23,8 @@ pub enum PaneTabKind {
 }
 
 impl PaneTabKind {
-    /// Kinds a new workspace may open with.
-    pub const DEFAULT_WORKSPACE_KINDS: [PaneTabKind; 9] = [
+    /// Kinds a new worktree may open with.
+    pub const DEFAULT_WORKTREE_KINDS: [PaneTabKind; 9] = [
         PaneTabKind::Claude,
         PaneTabKind::Pi,
         PaneTabKind::Codex,

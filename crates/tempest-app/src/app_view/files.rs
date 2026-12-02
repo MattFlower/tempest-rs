@@ -1,4 +1,4 @@
-//! The file tree in the sidebar: the current workspace's files, kept up
+//! The file tree in the sidebar: the current worktree's files, kept up
 //! to date as they change on disk. Listing and watching happen off the
 //! main thread; this holds what was last listed.
 
@@ -23,13 +23,13 @@ use gpui_kit::component::{Icon, Sizable as _};
 use super::AppView;
 use crate::theme;
 
-/// One workspace's tree, as far as it has been opened.
+/// One worktree's tree, as far as it has been opened.
 pub(super) struct FileTree {
     /// Directories whose children are shown.
     expanded: HashSet<String>,
     /// The children of each directory listed so far, or why it could not be.
     children: HashMap<String, Result<Vec<DirEntry>, String>>,
-    /// Kept so the workspace goes on being watched; dropping it stops that.
+    /// Kept so the worktree goes on being watched; dropping it stops that.
     _watcher: Option<TreeWatcher>,
     /// What version control says of each changed file, by full path:
     /// M, A, D, R, or U for one it does not know.
@@ -46,7 +46,7 @@ pub(super) struct FileMenu {
 }
 
 impl AppView {
-    /// Show the files of the current workspace in the sidebar, starting to
+    /// Show the files of the current worktree in the sidebar, starting to
     /// watch it if this is the first time.
     pub(super) fn show_files(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.selected.clone() else {
@@ -76,7 +76,7 @@ impl AppView {
                     badges_stale: false,
                 },
             );
-            let workspace = root.clone();
+            let worktree = root.clone();
             cx.spawn(async move |this, cx| {
                 use futures::StreamExt;
                 while let Some(dir) = heard.next().await {
@@ -85,13 +85,13 @@ impl AppView {
                         // Only what is on show needs listing again.
                         let listed = this
                             .file_trees
-                            .get(&workspace)
+                            .get(&worktree)
                             .is_some_and(|tree| tree.children.contains_key(&dir));
                         if listed {
-                            this.list_directory(&workspace, &dir, cx);
+                            this.list_directory(&worktree, &dir, cx);
                         }
                         // A change on disk is how an edit is noticed.
-                        this.read_file_badges(&workspace, cx);
+                        this.read_file_badges(&worktree, cx);
                     });
                     if alive.is_err() {
                         return;
@@ -112,9 +112,9 @@ impl AppView {
 
     /// Ask version control which files have changed, to mark them in the
     /// tree. One question at a time; changes meanwhile ask once more.
-    fn read_file_badges(&mut self, workspace: &str, cx: &mut Context<Self>) {
-        let vcs = self.workspace_vcs(workspace);
-        let Some(tree) = self.file_trees.get_mut(workspace) else {
+    fn read_file_badges(&mut self, worktree: &str, cx: &mut Context<Self>) {
+        let vcs = self.worktree_vcs(worktree);
+        let Some(tree) = self.file_trees.get_mut(worktree) else {
             return;
         };
         if tree.reading_badges {
@@ -123,7 +123,7 @@ impl AppView {
         }
         tree.reading_badges = true;
         let tools = Tools::new(&self.config, &PathResolver::default());
-        let root = workspace.to_owned();
+        let root = worktree.to_owned();
         cx.spawn(async move |this, cx| {
             let dir = PathBuf::from(&root);
             let badges = cx
@@ -189,7 +189,7 @@ impl AppView {
         else {
             return;
         };
-        let vcs = self.workspace_vcs(&root);
+        let vcs = self.worktree_vcs(&root);
         let tools = Tools::new(&self.config, &PathResolver::default());
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
@@ -230,10 +230,10 @@ impl AppView {
     }
 
     /// Read a directory's children in the background and show them.
-    fn list_directory(&mut self, workspace: &str, dir: &str, cx: &mut Context<Self>) {
-        let (workspace, dir) = (workspace.to_owned(), dir.to_owned());
+    fn list_directory(&mut self, worktree: &str, dir: &str, cx: &mut Context<Self>) {
+        let (worktree, dir) = (worktree.to_owned(), dir.to_owned());
         cx.spawn(async move |this, cx| {
-            let (root, target) = (workspace.clone(), dir.clone());
+            let (root, target) = (worktree.clone(), dir.clone());
             let listed = cx
                 .background_executor()
                 .spawn(async move {
@@ -242,9 +242,9 @@ impl AppView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(tree) = this.file_trees.get_mut(&workspace) {
+                if let Some(tree) = this.file_trees.get_mut(&worktree) {
                     // A directory that has gone is no longer expanded.
-                    if listed.is_err() && dir != workspace {
+                    if listed.is_err() && dir != worktree {
                         tree.expanded.remove(&dir);
                         tree.children.remove(&dir);
                     } else {
@@ -257,14 +257,14 @@ impl AppView {
         .detach();
     }
 
-    fn toggle_directory(&mut self, workspace: &str, dir: &str, cx: &mut Context<Self>) {
-        let Some(tree) = self.file_trees.get_mut(workspace) else {
+    fn toggle_directory(&mut self, worktree: &str, dir: &str, cx: &mut Context<Self>) {
+        let Some(tree) = self.file_trees.get_mut(worktree) else {
             return;
         };
         if !tree.expanded.remove(dir) {
             tree.expanded.insert(dir.to_owned());
             if !tree.children.contains_key(dir) {
-                self.list_directory(workspace, dir, cx);
+                self.list_directory(worktree, dir, cx);
             }
         }
         // Remembered for the next run.
@@ -272,20 +272,20 @@ impl AppView {
         cx.notify();
     }
 
-    /// The directories open in each workspace's tree, to be remembered:
+    /// The directories open in each worktree's tree, to be remembered:
     /// those of the trees shown this run, and for the rest what was
     /// remembered before. A tree's are capped, so that the file stays small.
     pub(super) fn open_directories(&self) -> std::collections::BTreeMap<String, Vec<String>> {
         const MOST: usize = 200;
         let mut all = self.remembered_directories.clone();
-        for (workspace, tree) in &self.file_trees {
+        for (worktree, tree) in &self.file_trees {
             let mut open: Vec<String> = tree.expanded.iter().cloned().collect();
             open.sort();
             open.truncate(MOST);
             if open.is_empty() {
-                all.remove(workspace);
+                all.remove(worktree);
             } else {
-                all.insert(workspace.clone(), open);
+                all.insert(worktree.clone(), open);
             }
         }
         all
@@ -318,7 +318,7 @@ impl AppView {
     }
 
     fn delete_entry(&mut self, entry: DirEntry, window: &mut Window, cx: &mut Context<Self>) {
-        // Never the workspace itself, whatever asked.
+        // Never the worktree itself, whatever asked.
         if self.selected.as_deref() == Some(entry.full_path.as_str()) {
             return;
         }
@@ -351,13 +351,13 @@ impl AppView {
 
     fn render_entries(
         &self,
-        workspace: &str,
+        worktree: &str,
         dir: &str,
         depth: usize,
         rows: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
-        let Some(tree) = self.file_trees.get(workspace) else {
+        let Some(tree) = self.file_trees.get(worktree) else {
             return;
         };
         let indent = px(8. + depth as f32 * 14.);
@@ -395,7 +395,7 @@ impl AppView {
                 (true, false) => Some(IconName::ChevronRight),
                 (false, _) => None,
             };
-            let (click_workspace, clicked) = (workspace.to_owned(), entry.clone());
+            let (click_worktree, clicked) = (worktree.to_owned(), entry.clone());
             let menu_entry = entry.clone();
             rows.push(
                 div()
@@ -435,7 +435,7 @@ impl AppView {
                             // A directory keeps the keys in the tree; a file
                             // takes them with it to its tab.
                             this.tree_focus.focus(window, cx);
-                            this.toggle_directory(&click_workspace, &clicked.full_path, cx);
+                            this.toggle_directory(&click_worktree, &clicked.full_path, cx);
                         } else {
                             this.open_file(&clicked.full_path, None, None, window, cx);
                         }
@@ -485,7 +485,7 @@ impl AppView {
                     .into_any_element(),
             );
             if expanded {
-                self.render_entries(workspace, &entry.full_path, depth + 1, rows, cx);
+                self.render_entries(worktree, &entry.full_path, depth + 1, rows, cx);
             }
         }
     }
@@ -509,11 +509,11 @@ impl AppView {
         let Some(inside) = file.strip_prefix(&format!("{root}/")) else {
             return;
         };
-        // Nothing outside the workspace is opened up.
+        // Nothing outside the worktree is opened up.
         if inside.split('/').any(|part| part == "..") {
             return;
         }
-        // Every directory between the workspace and the file.
+        // Every directory between the worktree and the file.
         let mut dir = root.clone();
         let mut ancestors = Vec::new();
         for part in inside
@@ -544,7 +544,7 @@ impl AppView {
 
     /// The entries the tree shows, top to bottom, each with the directory
     /// it is in.
-    fn visible_entries(&self, workspace: &str) -> Vec<(String, DirEntry)> {
+    fn visible_entries(&self, worktree: &str) -> Vec<(String, DirEntry)> {
         fn walk(tree: &FileTree, dir: &str, into: &mut Vec<(String, DirEntry)>) {
             let Some(Ok(entries)) = tree.children.get(dir) else {
                 return;
@@ -557,8 +557,8 @@ impl AppView {
             }
         }
         let mut shown = Vec::new();
-        if let Some(tree) = self.file_trees.get(workspace) {
-            walk(tree, workspace, &mut shown);
+        if let Some(tree) = self.file_trees.get(worktree) {
+            walk(tree, worktree, &mut shown);
         }
         shown
     }
@@ -575,10 +575,10 @@ impl AppView {
         if modifiers.platform || modifiers.control || modifiers.alt {
             return;
         }
-        let Some(workspace) = self.selected.clone() else {
+        let Some(worktree) = self.selected.clone() else {
             return;
         };
-        let shown = self.visible_entries(&workspace);
+        let shown = self.visible_entries(&worktree);
         let at = self
             .tree_cursor
             .as_ref()
@@ -597,7 +597,7 @@ impl AppView {
         let expanded = entry.is_directory
             && self
                 .file_trees
-                .get(&workspace)
+                .get(&worktree)
                 .is_some_and(|t| t.expanded.contains(&entry.full_path));
         let move_to = |this: &mut Self, index: usize| {
             this.tree_cursor = shown.get(index).map(|(_, entry)| entry.full_path.clone());
@@ -606,7 +606,7 @@ impl AppView {
             "down" => move_to(self, (at + 1).min(shown.len() - 1)),
             "up" => move_to(self, at.saturating_sub(1)),
             "right" if entry.is_directory && !expanded => {
-                self.toggle_directory(&workspace, &entry.full_path, cx)
+                self.toggle_directory(&worktree, &entry.full_path, cx)
             }
             // Into an open directory: to its first entry, if it has one.
             "right" if entry.is_directory => {
@@ -614,11 +614,11 @@ impl AppView {
                     move_to(self, at + 1);
                 }
             }
-            "left" if expanded => self.toggle_directory(&workspace, &entry.full_path, cx),
+            "left" if expanded => self.toggle_directory(&worktree, &entry.full_path, cx),
             // Out of a directory, to the directory itself.
-            "left" if parent != workspace => self.tree_cursor = Some(parent),
+            "left" if parent != worktree => self.tree_cursor = Some(parent),
             "enter" | "space" if entry.is_directory => {
-                self.toggle_directory(&workspace, &entry.full_path, cx)
+                self.toggle_directory(&worktree, &entry.full_path, cx)
             }
             "enter" => self.open_file(&entry.full_path, None, None, window, cx),
             _ => return,
@@ -627,7 +627,7 @@ impl AppView {
         cx.notify();
     }
 
-    /// The sidebar's file tree for the current workspace.
+    /// The sidebar's file tree for the current worktree.
     pub(super) fn render_file_tree(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = Vec::new();
         let title = match &self.selected {
@@ -640,7 +640,7 @@ impl AppView {
                     div()
                         .p_2()
                         .text_color(theme::overlay())
-                        .child("No workspace selected.")
+                        .child("No worktree selected.")
                         .into_any_element(),
                 );
                 "FILES".to_owned()
@@ -693,7 +693,7 @@ impl AppView {
                     .id("file-tree")
                     .track_focus(&self.tree_focus)
                     .on_key_down(cx.listener(Self::tree_key))
-                    // On the empty part, the menu is the workspace's own
+                    // On the empty part, the menu is the worktree's own
                     // directory's: a new file or folder at the top.
                     .on_mouse_down(
                         gpui_kit::MouseButton::Right,
@@ -742,7 +742,7 @@ impl AppView {
         };
         let (reveal, copy, delete) = (menu.entry.clone(), menu.entry.clone(), menu.entry.clone());
         let revert = menu.entry.clone();
-        let is_workspace = self.selected.as_deref() == Some(menu.entry.full_path.as_str());
+        let is_worktree = self.selected.as_deref() == Some(menu.entry.full_path.as_str());
         // Only a file version control sees a change in can be reverted.
         let changed =
             self.file_trees.values().any(|tree| tree.badges.contains_key(&menu.entry.full_path));
@@ -797,8 +797,8 @@ impl AppView {
                     },
                 )))
             })
-            // The workspace's own directory is not to be thrown away from here.
-            .when(!is_workspace, |list| {
+            // The worktree's own directory is not to be thrown away from here.
+            .when(!is_worktree, |list| {
                 list.child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1())).child(
                     item("file-delete", "Move to Trash…", true).on_click(cx.listener(
                         move |this, _, window, cx| {
@@ -825,7 +825,7 @@ mod tests {
     #[gpui_kit::test]
     fn open_directories_are_remembered(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let root = scratch.workspace.clone();
+        let root = scratch.worktree.clone();
         std::fs::create_dir_all(scratch.repo.join("src/deep")).unwrap();
         let (src, deep, gone) =
             (format!("{root}/src"), format!("{root}/src/deep"), format!("{root}/gone"));
@@ -854,7 +854,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_arrows_move_through_the_tree(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let root = scratch.workspace.clone();
+        let root = scratch.worktree.clone();
         std::fs::create_dir_all(scratch.repo.join("src")).unwrap();
         std::fs::write(scratch.repo.join("src/inner.txt"), "text\n").unwrap();
         view.update_in(cx, |app, window, cx| {
@@ -896,7 +896,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_open_file_is_revealed_in_the_tree(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let root = scratch.workspace.clone();
+        let root = scratch.worktree.clone();
         std::fs::create_dir_all(scratch.repo.join("src/deep")).unwrap();
         std::fs::write(scratch.repo.join("src/deep/file.txt"), "text\n").unwrap();
         let file = format!("{root}/src/deep/file.txt");
@@ -929,7 +929,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_tree_marks_changes_makes_files_and_reverts(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
-        let (root, notes) = (scratch.workspace.clone(), format!("{}/notes.txt", scratch.workspace));
+        let (root, notes) = (scratch.worktree.clone(), format!("{}/notes.txt", scratch.worktree));
         std::fs::write(&notes, "one\nTWO\n").unwrap();
         std::fs::write(scratch.repo.join("extra.txt"), "new\n").unwrap();
 

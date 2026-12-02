@@ -1,10 +1,10 @@
-//! Git: workspaces are worktrees.
+//! Git: worktrees are worktrees.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::{
-    BranchHealth, DiffStats, Tool, VcsError, VcsProvider, WorkspaceEntry, parse_diff_stat_summary,
+    BranchHealth, DiffStats, Tool, VcsError, VcsProvider, WorktreeEntry, parse_diff_stat_summary,
 };
 use crate::types::VcsType;
 
@@ -139,7 +139,7 @@ impl VcsProvider for GitProvider {
         &self.repo_path
     }
 
-    fn create_workspace(
+    fn create_worktree(
         &self,
         name: &str,
         at_path: &Path,
@@ -156,19 +156,19 @@ impl VcsProvider for GitProvider {
         self.run(args, &self.repo_path).map(drop)
     }
 
-    fn list_workspaces(&self, _workspace_root: &Path) -> Result<Vec<WorkspaceEntry>, VcsError> {
+    fn list_worktrees(&self, _worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {
         self.run(&["worktree", "list", "--porcelain"], &self.repo_path)
             .map(|out| parse_worktree_list(&out))
     }
 
-    fn archive_workspace(&self, _name: &str, path: &Path) -> Result<(), VcsError> {
+    fn archive_worktree(&self, _name: &str, path: &Path) -> Result<(), VcsError> {
         if path == self.repo_path {
             return Err(VcsError::new("Cannot archive main worktree"));
         }
         self.run(&["worktree", "remove", "--force", path_str(path)], &self.repo_path).map(drop)
     }
 
-    fn rename_workspace(
+    fn rename_worktree(
         &self,
         path: &Path,
         _new_name: &str,
@@ -178,18 +178,18 @@ impl VcsProvider for GitProvider {
             .map(drop)
     }
 
-    fn bookmark_name(&self, workspace_path: &Path) -> Result<Option<String>, VcsError> {
-        let output = self.run(&["rev-parse", "--abbrev-ref", "HEAD"], workspace_path)?;
+    fn bookmark_name(&self, worktree_path: &Path) -> Result<Option<String>, VcsError> {
+        let output = self.run(&["rev-parse", "--abbrev-ref", "HEAD"], worktree_path)?;
         let branch = output.trim();
         // A detached HEAD prints "HEAD".
         Ok((branch != "HEAD").then(|| branch.to_owned()))
     }
 
-    fn deletable_branch(&self, workspace_path: &Path) -> Option<String> {
-        if workspace_path == self.repo_path {
+    fn deletable_branch(&self, worktree_path: &Path) -> Option<String> {
+        if worktree_path == self.repo_path {
             return None;
         }
-        let branch = self.exact_head_branch(workspace_path).ok()??;
+        let branch = self.exact_head_branch(worktree_path).ok()??;
         (!self.is_protected_branch(&branch).ok()?).then_some(branch)
     }
 
@@ -200,19 +200,19 @@ impl VcsProvider for GitProvider {
         self.run(&["branch", "-D", "--", branch], &self.repo_path).map(drop)
     }
 
-    fn diff_stats(&self, workspace_path: &Path) -> Result<DiffStats, VcsError> {
-        let base = self.base_branch(workspace_path);
-        self.run(&["diff", "--stat", base], workspace_path).map(|out| parse_diff_stat_summary(&out))
+    fn diff_stats(&self, worktree_path: &Path) -> Result<DiffStats, VcsError> {
+        let base = self.base_branch(worktree_path);
+        self.run(&["diff", "--stat", base], worktree_path).map(|out| parse_diff_stat_summary(&out))
     }
 
-    fn branch_health(&self, workspace_path: &Path) -> Option<BranchHealth> {
-        let unmerged = self.run(&["ls-files", "--unmerged"], workspace_path).ok()?;
+    fn branch_health(&self, worktree_path: &Path) -> Option<BranchHealth> {
+        let unmerged = self.run(&["ls-files", "--unmerged"], worktree_path).ok()?;
         if !unmerged.trim().is_empty() {
             return Some(BranchHealth::HasConflicts);
         }
-        let base = self.base_branch(workspace_path);
+        let base = self.base_branch(worktree_path);
         // Exit 1 means the base is not an ancestor of HEAD.
-        Some(match self.run(&["merge-base", "--is-ancestor", base, "HEAD"], workspace_path) {
+        Some(match self.run(&["merge-base", "--is-ancestor", base, "HEAD"], worktree_path) {
             Ok(_) => BranchHealth::Ok,
             Err(_) => BranchHealth::NeedsRebase,
         })
@@ -227,7 +227,7 @@ impl VcsProvider for GitProvider {
         )?;
         // Worktree directory names stand in for the branches already checked out.
         let taken: HashSet<String> =
-            self.list_workspaces(Path::new(""))?.into_iter().map(|entry| entry.name).collect();
+            self.list_worktrees(Path::new(""))?.into_iter().map(|entry| entry.name).collect();
 
         let mut seen = HashSet::new();
         let mut branches: Vec<String> = refs
@@ -259,8 +259,8 @@ impl VcsProvider for GitProvider {
 
 /// Parse `git worktree list --porcelain`. The first block is the main
 /// worktree, named "default". The rest are named after their directory, so
-/// workspace names do not depend on branch names.
-pub fn parse_worktree_list(output: &str) -> Vec<WorkspaceEntry> {
+/// worktree names do not depend on branch names.
+pub fn parse_worktree_list(output: &str) -> Vec<WorktreeEntry> {
     output
         .split("\n\n")
         .filter(|block| !block.trim().is_empty())
@@ -268,12 +268,12 @@ pub fn parse_worktree_list(output: &str) -> Vec<WorkspaceEntry> {
         .filter_map(|(index, block)| {
             let path = block.lines().find_map(|line| line.strip_prefix("worktree ")).unwrap_or("");
             if index == 0 {
-                return Some(WorkspaceEntry {
+                return Some(WorktreeEntry {
                     name: "default".to_owned(),
                     path: PathBuf::from(path),
                 });
             }
-            (!path.is_empty()).then(|| WorkspaceEntry {
+            (!path.is_empty()).then(|| WorktreeEntry {
                 name: path.rsplit('/').next().unwrap_or(path).to_owned(),
                 path: PathBuf::from(path),
             })
@@ -308,19 +308,19 @@ mod tests {
         let (_guard, root) = scratch();
         let repo = git_repo(&root, "app");
         let git = GitProvider::new(&repo, tool("git"));
-        let workspaces = root.join("workspaces");
-        std::fs::create_dir_all(&workspaces).unwrap();
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(&worktrees).unwrap();
 
         sh(&repo, "git branch existing && git branch zebra && git branch Apple");
         assert_eq!(git.list_branches().unwrap(), ["Apple", "existing", "main", "zebra"]);
 
-        let feature = workspaces.join("feature");
-        git.create_workspace("feature", &feature, None, false).unwrap();
-        let reused = workspaces.join("reused");
-        git.create_workspace("reused", &reused, Some("existing"), true).unwrap();
+        let feature = worktrees.join("feature");
+        git.create_worktree("feature", &feature, None, false).unwrap();
+        let reused = worktrees.join("reused");
+        git.create_worktree("reused", &reused, Some("existing"), true).unwrap();
 
         let names: Vec<String> =
-            git.list_workspaces(&workspaces).unwrap().into_iter().map(|e| e.name).collect();
+            git.list_worktrees(&worktrees).unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["default", "feature", "reused"]);
         assert_eq!(git.bookmark_name(&feature).unwrap().as_deref(), Some("feature"));
         assert_eq!(git.bookmark_name(&reused).unwrap().as_deref(), Some("existing"));
@@ -350,21 +350,21 @@ mod tests {
         sh(&feature, "git checkout -q --detach");
         assert_eq!(git.bookmark_name(&feature).unwrap(), None);
 
-        let renamed = workspaces.join("renamed");
-        git.rename_workspace(&feature, "renamed", &renamed).unwrap();
+        let renamed = worktrees.join("renamed");
+        git.rename_worktree(&feature, "renamed", &renamed).unwrap();
         assert!(renamed.join("file.txt").exists() && !feature.exists());
 
         // Removal is forced: uncommitted work does not block it.
         sh(&renamed, "echo dirty > dirty.txt");
-        git.archive_workspace("renamed", &renamed).unwrap();
+        git.archive_worktree("renamed", &renamed).unwrap();
         assert!(!renamed.exists());
         assert_eq!(
-            git.archive_workspace("default", &repo),
+            git.archive_worktree("default", &repo),
             Err(VcsError::new("Cannot archive main worktree"))
         );
 
         assert!(!git.is_branch_pushed("main"));
-        let error = git.create_workspace("reused", &reused, Some("existing"), true).unwrap_err();
+        let error = git.create_worktree("reused", &reused, Some("existing"), true).unwrap_err();
         assert!(error.0.starts_with("git worktree add "), "{error}");
         assert!(error.0.contains("failed (exit "), "{error}");
     }
@@ -389,37 +389,37 @@ mod tests {
         sh(&root, "git clone -q upstream clone");
         let repo = root.join("clone");
         let git = GitProvider::new(&repo, tool("git"));
-        let workspaces = root.join("workspaces");
-        std::fs::create_dir_all(&workspaces).unwrap();
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(&worktrees).unwrap();
 
         // Main worktree itself is never deletable.
         assert_eq!(git.deletable_branch(&repo), None);
 
         // Normal feature worktree: deletable, and `delete_branch` removes even unmerged commits.
-        let feature = workspaces.join("feature");
-        git.create_workspace("feature", &feature, None, false).unwrap();
+        let feature = worktrees.join("feature");
+        git.create_worktree("feature", &feature, None, false).unwrap();
         sh(&feature, "echo unmerged > u.txt && git add . && git commit -q -m unmerged");
         assert_eq!(git.deletable_branch(&feature).as_deref(), Some("feature"));
-        git.archive_workspace("feature", &feature).unwrap();
+        git.archive_worktree("feature", &feature).unwrap();
         git.delete_branch("feature").unwrap();
         assert!(!git.list_branches().unwrap().contains(&"feature".to_owned()));
 
         // Detached HEAD has no branch to delete.
-        let detached = workspaces.join("detached");
-        git.create_workspace("detached", &detached, None, false).unwrap();
+        let detached = worktrees.join("detached");
+        git.create_worktree("detached", &detached, None, false).unwrap();
         sh(&detached, "git checkout -q --detach");
         assert_eq!(git.deletable_branch(&detached), None);
 
         // A worktree checked out on the repository's default branch (`origin/HEAD` = `develop`)
         // is protected even if the main checkout switched to another branch.
         sh(&repo, "git checkout -q -b main-checkout-branch");
-        let on_default = workspaces.join("on-default");
-        git.create_workspace("on-default", &on_default, Some("develop"), true).unwrap();
+        let on_default = worktrees.join("on-default");
+        git.create_worktree("on-default", &on_default, Some("develop"), true).unwrap();
         assert_eq!(git.deletable_branch(&on_default), None);
         assert!(git.delete_branch("develop").is_err());
 
         // A branch checked out in the main checkout is also protected.
-        let same_as_main = workspaces.join("same-as-main");
+        let same_as_main = worktrees.join("same-as-main");
         sh(
             &repo,
             &format!("git worktree add -q --force {} main-checkout-branch", same_as_main.display()),
@@ -428,21 +428,21 @@ mod tests {
         assert!(git.delete_branch("main-checkout-branch").is_err());
 
         // A branch sharing a name with a tag is resolved cleanly (not `heads/dup`).
-        let dup = workspaces.join("dup");
-        git.create_workspace("dup", &dup, None, false).unwrap();
+        let dup = worktrees.join("dup");
+        git.create_worktree("dup", &dup, None, false).unwrap();
         sh(&repo, "git tag dup");
         assert_eq!(git.deletable_branch(&dup).as_deref(), Some("dup"));
-        git.archive_workspace("dup", &dup).unwrap();
+        git.archive_worktree("dup", &dup).unwrap();
         git.delete_branch("dup").unwrap();
 
         // Trailing Unicode whitespace (U+00A0) is preserved so it never conflates
         // with a separate plain `topic` branch.
         sh(&repo, "git branch topic");
         let nbsp_branch = "topic\u{00A0}";
-        let nbsp_ws = workspaces.join("nbsp");
-        git.create_workspace("nbsp", &nbsp_ws, Some(nbsp_branch), false).unwrap();
+        let nbsp_ws = worktrees.join("nbsp");
+        git.create_worktree("nbsp", &nbsp_ws, Some(nbsp_branch), false).unwrap();
         assert_eq!(git.deletable_branch(&nbsp_ws).as_deref(), Some(nbsp_branch));
-        git.archive_workspace("nbsp", &nbsp_ws).unwrap();
+        git.archive_worktree("nbsp", &nbsp_ws).unwrap();
         git.delete_branch(nbsp_branch).unwrap();
         assert!(git.ref_exists("refs/heads/topic").unwrap(), "plain `topic` stayed untouched");
         assert!(!git.ref_exists(&format!("refs/heads/{nbsp_branch}")).unwrap());
@@ -459,13 +459,13 @@ mod tests {
             "git init -q -b master && echo one > f && git add . && git commit -q -m first && git tag main",
         );
         let git = GitProvider::new(&repo, tool("git"));
-        let workspaces = root.join("workspaces");
-        std::fs::create_dir_all(&workspaces).unwrap();
+        let worktrees = root.join("worktrees");
+        std::fs::create_dir_all(&worktrees).unwrap();
 
         // Switch main checkout away from `master`, then check out `master` in a worktree.
         sh(&repo, "git checkout -q -b side");
-        let on_master = workspaces.join("on-master");
-        git.create_workspace("on-master", &on_master, Some("master"), true).unwrap();
+        let on_master = worktrees.join("on-master");
+        git.create_worktree("on-master", &on_master, Some("master"), true).unwrap();
         assert_eq!(git.deletable_branch(&on_master), None, "tag `main` must not unprotect master");
         assert!(git.delete_branch("master").is_err());
 

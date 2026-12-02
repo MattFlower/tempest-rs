@@ -427,7 +427,7 @@ fn a_rename_goes_by_the_servers_versions_and_stays_in_the_workspace(cx: &mut Tes
         (
             None,
             Some(format!(
-                "Not renamed: {} leads to {}, outside the workspace.",
+                "Not renamed: {} leads to {}, outside the worktree.",
                 link.display(),
                 theirs.display()
             ))
@@ -545,10 +545,7 @@ fn an_answer_is_made_only_where_every_file_is_as_the_server_knew_it(cx: &mut Tes
     let asked = stand(&view, cx);
     let reaching = answer(&served, &[("a.txt", 0), ("../theirs.txt", 0), ("c.txt", 0)]);
     let made = make(&view, reaching, asked, cx).unwrap_err();
-    assert!(
-        made.why.ends_with(&format!("{}, outside the workspace", theirs.display())),
-        "{made:?}"
-    );
+    assert!(made.why.ends_with(&format!("{}, outside the worktree", theirs.display())), "{made:?}");
     assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "old, but theirs\n");
     untouched(cx);
 

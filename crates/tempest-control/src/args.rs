@@ -10,10 +10,10 @@ pub enum Command {
     /// The agent-readable manual.
     Skill,
     RepoList,
-    WorkspaceList {
+    WorktreeList {
         repo: Option<String>,
     },
-    WorkspaceCreate {
+    WorktreeCreate {
         name: String,
         repo: Option<String>,
         branch: Option<String>,
@@ -21,11 +21,11 @@ pub enum Command {
         launch: Option<Launch>,
     },
     AgentLaunch {
-        workspace: Option<String>,
+        worktree: Option<String>,
         launch: Launch,
     },
     AgentList {
-        workspace: Option<String>,
+        worktree: Option<String>,
         all: bool,
     },
     AgentSend {
@@ -68,7 +68,7 @@ pub enum Command {
     },
 }
 
-/// The options shared by `agent launch` and `workspace create --agent`.
+/// The options shared by `agent launch` and `worktree create --agent`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Launch {
     pub agent: Option<AgentKind>,
@@ -105,6 +105,12 @@ struct Flag(&'static str, Option<char>, bool);
 
 const JSON: Flag = Flag("json", None, false);
 
+/// A long option by its current name: `--workspace` is what `--worktree`
+/// was called before worktrees were called that, and still works.
+fn current_name(name: &str) -> &str {
+    if name == "workspace" { "worktree" } else { name }
+}
+
 struct Flags {
     values: Vec<(&'static str, String)>,
     positionals: Vec<String>,
@@ -130,7 +136,7 @@ fn is_option(word: &str, spec: &[Flag]) -> bool {
     }
     if let Some(long) = word.strip_prefix("--") {
         let name = long.split_once('=').map_or(long, |(name, _)| name);
-        return spec.iter().any(|flag| flag.0 == name);
+        return spec.iter().any(|flag| flag.0 == current_name(name));
     }
     let mut letters = word.strip_prefix('-').unwrap_or_default().chars();
     match (letters.next(), letters.next()) {
@@ -173,7 +179,7 @@ fn parse_flags(args: &[String], spec: &[Flag]) -> Result<Flags, ArgError> {
                 }
             }
         };
-        let Some(flag) = spec.iter().find(|flag| flag.0 == name) else {
+        let Some(flag) = spec.iter().find(|flag| flag.0 == current_name(&name)) else {
             return fail(format!("Unknown option: --{name}"));
         };
         let value = if flag.2 {
@@ -293,13 +299,13 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             fail(format!("Unknown repo command '{}'. Expected: list", verb.unwrap_or_default()))
         }
 
-        ("workspace", Some("list")) => {
+        ("worktree" | "workspace", Some("list")) => {
             let mut flags = parse_flags(rest, &[Flag("repo", Some('r'), true), JSON])?;
             let json = flags.has("json");
             no_extra(&flags.positionals, json)?;
-            done(Command::WorkspaceList { repo: flags.take("repo") }, json)
+            done(Command::WorktreeList { repo: flags.take("repo") }, json)
         }
-        ("workspace", Some("create")) => {
+        ("worktree" | "workspace", Some("create")) => {
             let mut spec = vec![
                 Flag("repo", Some('r'), true),
                 Flag("branch", Some('b'), true),
@@ -312,7 +318,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             let json = flags.has("json");
             let Some(name) = flags.positionals.first().cloned() else {
                 return Err(ArgError {
-                    message: "Usage: tempest workspace create <name> [options]".into(),
+                    message: "Usage: tempest worktree create <name> [options]".into(),
                     json,
                 });
             };
@@ -332,7 +338,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 });
             }
             done(
-                Command::WorkspaceCreate {
+                Command::WorktreeCreate {
                     name,
                     repo: flags.take("repo"),
                     branch: flags.take("branch"),
@@ -342,13 +348,13 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 json,
             )
         }
-        ("workspace", verb) => fail(format!(
-            "Unknown workspace command '{}'. Expected: list, create",
+        ("worktree" | "workspace", verb) => fail(format!(
+            "Unknown worktree command '{}'. Expected: list, create",
             verb.unwrap_or_default()
         )),
 
         ("agent", Some("launch")) => {
-            let mut spec = vec![Flag("workspace", Some('w'), true), JSON];
+            let mut spec = vec![Flag("worktree", Some('w'), true), JSON];
             spec.extend(LAUNCH_FLAGS);
             let mut flags = parse_flags(rest, &spec)?;
             let json = flags.has("json");
@@ -374,17 +380,17 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                     launch.prompt = Some(words.join(" "));
                 }
             }
-            done(Command::AgentLaunch { workspace: flags.take("workspace"), launch }, json)
+            done(Command::AgentLaunch { worktree: flags.take("worktree"), launch }, json)
         }
         ("agent", Some("list")) => {
             let mut flags = parse_flags(
                 rest,
-                &[Flag("workspace", Some('w'), true), Flag("all", None, false), JSON],
+                &[Flag("worktree", Some('w'), true), Flag("all", None, false), JSON],
             )?;
             let json = flags.has("json");
             no_extra(&flags.positionals, json)?;
             done(
-                Command::AgentList { workspace: flags.take("workspace"), all: flags.has("all") },
+                Command::AgentList { worktree: flags.take("worktree"), all: flags.has("all") },
                 json,
             )
         }
@@ -615,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn repos_and_workspaces() {
+    fn repos_and_worktrees() {
         assert_eq!(
             run("repo list --json").unwrap(),
             Parsed { command: Command::RepoList, json: true }
@@ -623,21 +629,36 @@ mod tests {
         assert_eq!(error("repo"), "Unknown repo command ''. Expected: list");
         assert_eq!(error("repo list extra"), "Unexpected arguments: extra");
         assert_eq!(
-            command("workspace list -r api"),
-            Command::WorkspaceList { repo: Some("api".into()) }
+            command("worktree list -r api"),
+            Command::WorktreeList { repo: Some("api".into()) }
         );
         assert_eq!(
-            command("workspace list --repo api"),
-            Command::WorkspaceList { repo: Some("api".into()) }
+            command("worktree list --repo api"),
+            Command::WorktreeList { repo: Some("api".into()) }
         );
-        assert!(error("workspace list -r=api").starts_with("Unknown option: -r=api"));
+        assert!(error("worktree list -r=api").starts_with("Unknown option: -r=api"));
     }
 
     #[test]
-    fn creating_a_workspace_with_and_without_an_agent() {
+    fn the_names_from_before_worktrees_still_work() {
+        assert_eq!(command("workspace list"), command("worktree list"));
+        assert_eq!(command("workspace create x -r api"), command("worktree create x -r api"));
         assert_eq!(
-            command("workspace create fix-login --repo api -b main --use-existing-branch"),
-            Command::WorkspaceCreate {
+            command("agent launch claude --workspace api"),
+            command("agent launch claude --worktree api")
+        );
+        assert_eq!(command("agent list --workspace=api"), command("agent list -w api"));
+        // `--workspace` is an option, not the value of `--prompt`.
+        assert!(error("agent launch claude --prompt --workspace api").contains("--prompt"));
+        // A mistake names the option as it was typed.
+        assert_eq!(error("agent list --workspace"), "Missing value for --workspace");
+    }
+
+    #[test]
+    fn creating_a_worktree_with_and_without_an_agent() {
+        assert_eq!(
+            command("worktree create fix-login --repo api -b main --use-existing-branch"),
+            Command::WorktreeCreate {
                 name: "fix-login".into(),
                 repo: Some("api".into()),
                 branch: Some("main".into()),
@@ -645,27 +666,27 @@ mod tests {
                 launch: None,
             }
         );
-        let Command::WorkspaceCreate { launch: Some(launch), .. } =
-            command("workspace create x --agent codex --prompt go --focus")
+        let Command::WorktreeCreate { launch: Some(launch), .. } =
+            command("worktree create x --agent codex --prompt go --focus")
         else {
             panic!("expected an agent");
         };
         assert_eq!(launch.agent, Some(AgentKind::Codex));
         assert_eq!(launch.prompt.as_deref(), Some("go"));
         assert!(launch.focus);
-        assert_eq!(error("workspace create"), "Usage: tempest workspace create <name> [options]");
-        assert!(error("workspace create x --prompt go").ends_with("require --agent"));
-        assert!(error("workspace create x --agent gpt").starts_with("Unsupported agent 'gpt'"));
+        assert_eq!(error("worktree create"), "Usage: tempest worktree create <name> [options]");
+        assert!(error("worktree create x --prompt go").ends_with("require --agent"));
+        assert!(error("worktree create x --agent gpt").starts_with("Unsupported agent 'gpt'"));
     }
 
     #[test]
     fn launching_an_agent() {
-        let Command::AgentLaunch { workspace, launch } = command(
+        let Command::AgentLaunch { worktree, launch } = command(
             "agent launch claude review the diff -w api -m opus --effort=high --plan-mode --label Reviewer --no-header",
         ) else {
             panic!("expected a launch");
         };
-        assert_eq!(workspace.as_deref(), Some("api"));
+        assert_eq!(worktree.as_deref(), Some("api"));
         assert_eq!(launch.prompt.as_deref(), Some("review the diff"));
         assert_eq!(
             (launch.model.as_deref(), launch.effort.as_deref()),
@@ -781,7 +802,7 @@ mod tests {
         assert_eq!(command("agent whoami"), Command::AgentWhoami);
         assert_eq!(
             command("agent list --all -w api"),
-            Command::AgentList { workspace: Some("api".into()), all: true }
+            Command::AgentList { worktree: Some("api".into()), all: true }
         );
         assert!(error("agent dance").starts_with("Unknown agent command 'dance'"));
     }

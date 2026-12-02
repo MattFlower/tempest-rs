@@ -1,5 +1,5 @@
 //! Reading `.editorconfig` files: the settings that apply to one file,
-//! from every `.editorconfig` between it and the workspace root.
+//! from every `.editorconfig` between it and the worktree root.
 
 use std::path::{Path, PathBuf};
 
@@ -244,8 +244,8 @@ fn apply(settings: &mut Settings, props: &[(String, String)]) {
 }
 
 /// The `.editorconfig` files that apply to a file, nearest first, up to
-/// the workspace (or the filesystem root) or the first marked `root`.
-fn config_files(file: &Path, workspace: Option<&Path>) -> Vec<(PathBuf, Parsed)> {
+/// the worktree (or the filesystem root) or the first marked `root`.
+fn config_files(file: &Path, worktree: Option<&Path>) -> Vec<(PathBuf, Parsed)> {
     let mut found = Vec::new();
     let mut dir = file.parent();
     while let Some(current) = dir {
@@ -258,7 +258,7 @@ fn config_files(file: &Path, workspace: Option<&Path>) -> Vec<(PathBuf, Parsed)>
                 break;
             }
         }
-        if workspace == Some(current) {
+        if worktree == Some(current) {
             break;
         }
         dir = current.parent();
@@ -268,9 +268,9 @@ fn config_files(file: &Path, workspace: Option<&Path>) -> Vec<(PathBuf, Parsed)>
 
 /// The settings for `file`. Files nearer to it win over those further up,
 /// and later sections of one file over earlier ones.
-pub fn resolve(file: &Path, workspace: Option<&Path>) -> Settings {
+pub fn resolve(file: &Path, worktree: Option<&Path>) -> Settings {
     let mut settings = Settings::default();
-    for (path, parsed) in config_files(file, workspace).into_iter().rev() {
+    for (path, parsed) in config_files(file, worktree).into_iter().rev() {
         let Some(relative) = path.parent().and_then(|dir| file.strip_prefix(dir).ok()) else {
             continue;
         };
@@ -339,7 +339,7 @@ mod tests {
         assert!(!parse("[*]\nroot = true\n").root);
     }
 
-    fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
+    fn worktree(files: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         for (path, contents) in files {
             let path = dir.path().join(path);
@@ -351,13 +351,13 @@ mod tests {
 
     #[test]
     fn no_editorconfig_means_no_settings() {
-        let ws = workspace(&[("src/foo.ts", "")]);
+        let ws = worktree(&[("src/foo.ts", "")]);
         assert_eq!(resolve(&ws.path().join("src/foo.ts"), Some(ws.path())), Settings::default());
     }
 
     #[test]
     fn sections_apply_by_pattern_and_later_ones_win() {
-        let ws = workspace(&[(
+        let ws = worktree(&[(
             ".editorconfig",
             "root = true\n[*]\nindent_style = space\nindent_size = 2\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n[*.py]\nindent_size = 4\n",
         )]);
@@ -371,7 +371,7 @@ mod tests {
 
     #[test]
     fn a_nearer_file_overrides_one_further_up() {
-        let ws = workspace(&[
+        let ws = worktree(&[
             (
                 ".editorconfig",
                 "[*]\nindent_style = space\nindent_size = 2\ntrim_trailing_whitespace = true\n",
@@ -385,8 +385,8 @@ mod tests {
     }
 
     #[test]
-    fn root_stops_the_search_and_the_workspace_bounds_it() {
-        let ws = workspace(&[
+    fn root_stops_the_search_and_the_worktree_bounds_it() {
+        let ws = worktree(&[
             (".editorconfig", "[*]\nend_of_line = crlf\nindent_style = space\n"),
             ("ws/.editorconfig", "[*]\nend_of_line = lf\n"),
             ("ws/inner/.editorconfig", "root = true\n[*]\nindent_style = tab\n"),
@@ -394,7 +394,7 @@ mod tests {
         let inner = resolve(&ws.path().join("ws/inner/a.c"), Some(&ws.path().join("ws")));
         assert_eq!(inner.end_of_line, None, "nothing above a root file applies");
         assert_eq!(inner.indent_style, Some(IndentStyle::Tab));
-        // Above the workspace is not looked at.
+        // Above the worktree is not looked at.
         let outer = resolve(&ws.path().join("ws/b.c"), Some(&ws.path().join("ws")));
         assert_eq!(outer.end_of_line, Some(EndOfLine::Lf));
         assert_eq!(outer.indent_style, None);
@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn indent_size_tab_takes_the_tab_width() {
-        let ws = workspace(&[(
+        let ws = worktree(&[(
             ".editorconfig",
             "[*]\nindent_style = tab\nindent_size = tab\ntab_width = 8\n",
         )]);
@@ -412,7 +412,7 @@ mod tests {
             (Some(IndentStyle::Tab), Some(8), Some(8))
         );
         // Out-of-range and nonsense values are ignored.
-        let ws = workspace(&[(
+        let ws = worktree(&[(
             ".editorconfig",
             "[*]\ntab_width = 4\nindent_size = tab\n[*.x]\nindent_size = 99\ntab_width = many\n",
         )]);

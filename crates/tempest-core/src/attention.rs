@@ -33,8 +33,8 @@ impl Activity {
 /// Who a terminal's agent is, for the text of a notification.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Subject {
-    pub workspace_path: String,
-    pub workspace_name: Option<String>,
+    pub worktree_path: String,
+    pub worktree_name: Option<String>,
     /// The tab kind: claude, codex, pi, antigravity, shell.
     pub kind: String,
     /// The tab's label, if the user gave it one.
@@ -42,13 +42,9 @@ pub struct Subject {
 }
 
 impl Subject {
-    pub fn workspace_display(&self) -> String {
-        self.workspace_name.clone().unwrap_or_else(|| {
-            self.workspace_path
-                .rsplit('/')
-                .find(|part| !part.is_empty())
-                .unwrap_or("Tempest")
-                .into()
+    pub fn worktree_display(&self) -> String {
+        self.worktree_name.clone().unwrap_or_else(|| {
+            self.worktree_path.rsplit('/').find(|part| !part.is_empty()).unwrap_or("Tempest").into()
         })
     }
 
@@ -74,7 +70,7 @@ pub struct Notification {
     pub identifier: String,
     pub title: String,
     pub body: String,
-    pub workspace_path: String,
+    pub worktree_path: String,
     pub terminal_id: Option<String>,
 }
 
@@ -220,7 +216,7 @@ impl Attention {
             .records
             .values()
             .filter(|record| record.state.is_waiting())
-            .filter(|record| !config.muted_workspace_paths.contains(&record.subject.workspace_path))
+            .filter(|record| !config.muted_worktree_paths.contains(&record.subject.worktree_path))
             .count();
         let badge =
             if config.show_dock_badge && count > 0 { count.to_string() } else { String::new() };
@@ -386,7 +382,7 @@ impl Attention {
         self.pending.retain(|id, _| {
             !config.silenced
                 && records.get(id).is_some_and(|record| {
-                    !config.muted_workspace_paths.contains(&record.subject.workspace_path)
+                    !config.muted_worktree_paths.contains(&record.subject.worktree_path)
                 })
         });
         let mut effects = Vec::new();
@@ -428,7 +424,7 @@ impl Attention {
                 || record.notified == Some(kind)
                 || looking
                 || config.silenced
-                || config.muted_workspace_paths.contains(&record.subject.workspace_path)
+                || config.muted_worktree_paths.contains(&record.subject.worktree_path)
                 || !wanted
             {
                 continue;
@@ -440,7 +436,7 @@ impl Attention {
                 identifier,
                 title: format!(
                     "{} · {}",
-                    record.subject.workspace_display(),
+                    record.subject.worktree_display(),
                     record.subject.agent_display()
                 ),
                 body: match kind {
@@ -448,7 +444,7 @@ impl Attention {
                     Waiting::Done => "Finished its turn",
                 }
                 .to_owned(),
-                workspace_path: record.subject.workspace_path.clone(),
+                worktree_path: record.subject.worktree_path.clone(),
                 terminal_id: Some(id),
             }));
             self.sound(now, config, &mut effects);
@@ -483,7 +479,7 @@ impl Attention {
         };
         if covered
             || config.silenced
-            || config.muted_workspace_paths.contains(&subject.workspace_path)
+            || config.muted_worktree_paths.contains(&subject.worktree_path)
         {
             return Vec::new();
         }
@@ -491,7 +487,7 @@ impl Attention {
             identifier: self.terminal_notification_identifier(terminal_id, now),
             title: if title.is_empty() { "Terminal notification".into() } else { title.to_owned() },
             body: body.unwrap_or_default().to_owned(),
-            workspace_path: subject.workspace_path.clone(),
+            worktree_path: subject.worktree_path.clone(),
             terminal_id: Some(terminal_id.to_owned()),
         })];
         self.sound(now, config, &mut effects);
@@ -591,8 +587,8 @@ mod tests {
 
     fn subject() -> Subject {
         Subject {
-            workspace_path: "/ws/app".into(),
-            workspace_name: Some("app".into()),
+            worktree_path: "/ws/app".into(),
+            worktree_name: Some("app".into()),
             kind: "claude".into(),
             label: None,
         }
@@ -759,7 +755,7 @@ mod tests {
             fire(&ResolvedNotificationsConfig { silenced: true, ..config() }, NeedsInput).is_none()
         );
         let muted = ResolvedNotificationsConfig {
-            muted_workspace_paths: vec!["/ws/app".into()],
+            muted_worktree_paths: vec!["/ws/app".into()],
             ..config()
         };
         assert!(fire(&muted, DoneUnseen).is_none());
@@ -777,16 +773,16 @@ mod tests {
     }
 
     #[test]
-    fn the_badge_counts_waiting_agents_outside_muted_workspaces() {
+    fn the_badge_counts_waiting_agents_outside_muted_worktrees() {
         let mut attention = working();
-        let other = Subject { workspace_path: "/ws/other".into(), ..subject() };
+        let other = Subject { worktree_path: "/ws/other".into(), ..subject() };
         attention.observe("t1", subject(), Some(NeedsInput), 1, &config());
         let effects = attention.observe("t2", other.clone(), Some(DoneUnseen), 2, &config());
         assert_eq!(effects, [Effect::Badge("2".into())]);
         assert_eq!(attention.observe("t3", other, Some(Working), 3, &config()), []);
 
         let muted = ResolvedNotificationsConfig {
-            muted_workspace_paths: vec!["/ws/other".into()],
+            muted_worktree_paths: vec!["/ws/other".into()],
             ..config()
         };
         assert_eq!(attention.config_changed(&muted), [Effect::Badge("1".into())]);
@@ -866,7 +862,7 @@ mod tests {
                 .is_empty()
         );
         let muted = ResolvedNotificationsConfig {
-            muted_workspace_paths: vec!["/ws/app".into()],
+            muted_worktree_paths: vec!["/ws/app".into()],
             ..config()
         };
         assert!(post("shell", false, &muted).is_empty());
@@ -875,11 +871,11 @@ mod tests {
     #[test]
     fn notification_text() {
         let labelled =
-            Subject { label: Some(" Reviewer ".into()), workspace_name: None, ..subject() };
+            Subject { label: Some(" Reviewer ".into()), worktree_name: None, ..subject() };
         assert_eq!(labelled.agent_display(), "Reviewer");
-        assert_eq!(labelled.workspace_display(), "app");
+        assert_eq!(labelled.worktree_display(), "app");
         assert_eq!(Subject { kind: "shell".into(), ..subject() }.agent_display(), "Agent");
-        assert_eq!(Subject::default().workspace_display(), "Tempest");
+        assert_eq!(Subject::default().worktree_display(), "Tempest");
     }
 
     #[test]

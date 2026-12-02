@@ -41,9 +41,9 @@ fn question(daemons: &[PreviousDaemon]) -> (String, String) {
 }
 
 impl AppView {
-    /// At launch, before any workspace is opened: the earlier Tempest's
+    /// At launch, before any worktree is opened: the earlier Tempest's
     /// daemon still keeps sessions, so ask whether to stop them, and open
-    /// the workspace only once that is answered. Leaving them is safe;
+    /// the worktree only once that is answered. Leaving them is safe;
     /// the question comes back at the next launch while they run.
     pub(super) fn offer_to_stop_previous_sessions(
         &mut self,
@@ -87,7 +87,7 @@ impl AppView {
             }
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Some(path) = then_select {
-                    this.select_workspace(&path, window, cx);
+                    this.select_worktree(&path, window, cx);
                 }
             });
         })
@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn the_question_counts_what_is_running_by_kind() {
         let session =
-            |kind: &str| PreviousSession { id: "t".into(), kind: kind.into(), workspace: None };
+            |kind: &str| PreviousSession { id: "t".into(), kind: kind.into(), worktree: None };
         let one = [PreviousDaemon { info: "a".into(), sessions: vec![session("claude")] }];
         assert_eq!(question(&one).0, "Stop the session the previous Tempest left running?");
         let more = [

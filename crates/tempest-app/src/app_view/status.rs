@@ -1,4 +1,4 @@
-//! The status bar: where the workspace stands, how much of each
+//! The status bar: where the worktree stands, how much of each
 //! subscription is used, and what today has cost. Each figure opens a
 //! card of detail when the pointer rests on it.
 
@@ -394,16 +394,16 @@ fn log_tail(lines: &[String]) -> Vec<String> {
 }
 
 impl AppView {
-    /// The language servers of the current workspace: how many, a dot for
+    /// The language servers of the current worktree: how many, a dot for
     /// the worst of their states, and each by name on hover, with the end
     /// of what it has logged. Nothing when none has been asked for.
     fn render_lsp_pill(&self) -> Option<AnyElement> {
         use tempest_lsp::server::Status;
-        let workspace = self.selected.as_ref()?;
+        let worktree = self.selected.as_ref()?;
         let servers: Vec<_> = self
             .lsp_states
             .values()
-            .filter(|state| &state.workspace_path == workspace)
+            .filter(|state| &state.workspace_path == worktree)
             .cloned()
             .collect();
         if servers.is_empty() {
@@ -916,12 +916,12 @@ mod tests {
             return;
         };
         view.update(cx, |app, _| app.lsp = Some(registry.clone()));
-        let file = format!("{}/notes.txt", scratch.workspace);
+        let file = format!("{}/notes.txt", scratch.worktree);
         view.update_in(cx, |app, window, cx| app.open_file(&file, None, None, window, cx));
         // The stand-in logs a line once it is up.
         super::super::test_support::eventually(cx, "the server has logged", |_| {
             registry.states().iter().any(|state| !registry.log(&state.id).is_empty())
-                && registry.ready_process(&scratch.workspace, "plaintext").is_some()
+                && registry.ready_process(&scratch.worktree, "plaintext").is_some()
         });
         view.update(cx, |app, cx| {
             for state in registry.states() {

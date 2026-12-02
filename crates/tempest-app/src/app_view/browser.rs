@@ -24,7 +24,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
-            // No workspace to put a tab in: the default browser will do.
+            // No worktree to put a tab in: the default browser will do.
             if !url.is_empty() {
                 cx.open_url(url);
             }
@@ -35,12 +35,12 @@ impl AppView {
         self.add_tab(&pane_id, tab, window, cx);
     }
 
-    /// Show the selected workspace's repository on GitHub.
+    /// Show the selected worktree's repository on GitHub.
     pub(super) fn open_repo_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let repo_path = self.selected.as_deref().and_then(|path| {
-            let workspace =
-                self.workspaces.values().flatten().find(|workspace| workspace.path == path)?;
-            Some(PathBuf::from(&workspace.repo_path))
+            let worktree =
+                self.worktrees.values().flatten().find(|worktree| worktree.path == path)?;
+            Some(PathBuf::from(&worktree.repo_path))
         });
         let Some(repo_path) = repo_path else {
             return;
@@ -67,8 +67,8 @@ impl AppView {
     /// Make the page of each browser tab that is in front, and drop the
     /// pages of tabs that are gone.
     pub(super) fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for (workspace, terminal, url) in std::mem::take(&mut self.pages_to_show) {
-            self.show_page(&workspace, &terminal, &url, window, cx);
+        for (worktree, terminal, url) in std::mem::take(&mut self.pages_to_show) {
+            self.show_page(&worktree, &terminal, &url, window, cx);
         }
         let open: HashSet<String> = self
             .trees
@@ -108,9 +108,9 @@ impl AppView {
             let is_browser = tab.kind == PaneTabKind::Browser;
             // A browser keeps bookmarks for the repository it is opened in.
             let repo_path = self.selected.as_ref().and_then(|path| {
-                let workspace =
-                    self.workspaces.values().flatten().find(|workspace| &workspace.path == path)?;
-                Some(workspace.repo_path.clone())
+                let worktree =
+                    self.worktrees.values().flatten().find(|worktree| &worktree.path == path)?;
+                Some(worktree.repo_path.clone())
             });
             if let (true, Some(repo_path)) = (is_browser, repo_path) {
                 let dir = self.paths.bookmarks_dir();
@@ -194,13 +194,13 @@ impl AppView {
     /// the agent's own, so the agent's terminal is never covered.
     fn show_page(
         &mut self,
-        workspace: &str,
+        worktree: &str,
         terminal: &str,
         url: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tree) = self.trees.get(workspace) else {
+        let Some(tree) = self.trees.get(worktree) else {
             return;
         };
         let panes = tree.all_panes();
@@ -235,8 +235,8 @@ impl AppView {
             pane.tabs.push(tab.clone());
             pane
         });
-        self.trees.insert(workspace.to_owned(), tree);
-        self.save_tree(workspace, cx);
+        self.trees.insert(worktree.to_owned(), tree);
+        self.save_tree(worktree, cx);
         if !in_front {
             self.notice = Some("The agent's page is in a new “Page” tab.".to_owned());
         }

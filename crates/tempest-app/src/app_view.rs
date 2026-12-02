@@ -14,6 +14,7 @@ mod chrome;
 mod core_install;
 mod cutover;
 mod dialogs;
+pub(crate) use dialogs::about_key_bindings;
 mod files;
 mod find;
 mod history;
@@ -26,7 +27,7 @@ mod run;
 mod settings;
 mod status;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod updates;
 mod vcs;
 
@@ -118,6 +119,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "add-host",
     "install-herdr-core",
     "check-for-updates",
+    "about",
     "dashboard-view",
     "terminal-view",
     "open-plan",
@@ -354,6 +356,7 @@ pub struct AppView {
     maximized_panes: HashMap<String, String>,
     divider_drag: Option<DividerDrag>,
     dialog: Option<dialogs::DialogState>,
+    about: Option<dialogs::AboutModal>,
     context_menu: Option<dialogs::ContextMenu>,
     /// The menu shown by right-clicking a repository, and where.
     repo_menu: Option<(gpui_kit::Point<Pixels>, SourceRepo)>,
@@ -573,6 +576,7 @@ impl AppView {
             maximized_panes: HashMap::new(),
             divider_drag: None,
             dialog: None,
+            about: None,
             context_menu: None,
             repo_menu: None,
             notice: None,
@@ -1752,6 +1756,44 @@ impl AppView {
     /// Every key press passes through here before anything inside the
     /// window sees it, so Tempest's shortcuts win over a focused terminal.
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(about) = &self.about {
+            // About sits above every other overlay and keeps keyboard focus inside itself.
+            if event.keystroke.key == "tab"
+                && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+            {
+                if !about.focus.contains_focused(window, cx) {
+                    about.close_focus.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                return;
+            }
+            match event.keystroke.key.as_str() {
+                "escape" => self.close_about(window, cx),
+                "enter" | "space" => {
+                    if about.url_focus.is_focused(window) {
+                        cx.open_url(dialogs::ABOUT_URL);
+                    } else {
+                        self.close_about(window, cx);
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.dialog.is_some() {
+            // A dialog sits above settings and takes the keyboard; only its own keys do anything.
+            match event.keystroke.key.as_str() {
+                "escape" => self.close_dialog(window, cx),
+                "enter" => self.submit_dialog(window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.settings_open {
             // A shortcut being recorded takes the next key press whole.
             if let Some(command) = self.recording_key {
@@ -1771,16 +1813,6 @@ impl AppView {
                 cx.notify();
                 cx.stop_propagation();
             }
-            return;
-        }
-        if self.dialog.is_some() {
-            // A dialog takes the keyboard; only its own keys do anything.
-            match event.keystroke.key.as_str() {
-                "escape" => self.close_dialog(window, cx),
-                "enter" => self.submit_dialog(window, cx),
-                _ => return,
-            }
-            cx.stop_propagation();
             return;
         }
         if self.palette.is_some() && self.palette_key(event, window, cx) {
@@ -1928,6 +1960,7 @@ impl AppView {
             "add-host" => self.open_add_host(window, cx),
             "install-herdr-core" => self.ask_core_install(window, cx),
             "check-for-updates" => self.check_for_updates_now(window, cx),
+            "about" => self.open_about(window, cx),
             // Code Review is a tab here, not a mode of the window: the
             // key that toggled the mode brings the tab to the front.
             "dashboard-view" => {
@@ -3786,6 +3819,14 @@ impl Render for AppView {
                     .child(notice)
             }))
             .children(self.render_dialog(cx))
+            .children(self.render_about(window, cx))
+    }
+}
+
+#[cfg(test)]
+impl AppView {
+    pub(crate) fn is_about_open(&self) -> bool {
+        self.about.is_some()
     }
 }
 

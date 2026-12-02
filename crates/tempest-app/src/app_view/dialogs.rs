@@ -6,8 +6,8 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{
-    AnyElement, Context, Entity, IntoElement, MouseButton, Pixels, Point, SharedString, Window,
-    anchored, deferred, div, prelude::*, px,
+    AnyElement, Context, Entity, FocusHandle, IntoElement, KeyBinding, MouseButton, Pixels, Point,
+    SharedString, Window, actions, anchored, deferred, div, img, prelude::*, px,
 };
 use tempest_core::config::{CustomScript, RepoSettings};
 use tempest_core::types::VcsType;
@@ -18,6 +18,44 @@ use super::AppView;
 use crate::theme;
 
 static NEXT_DIALOG_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) const ABOUT_URL: &str = "https://gotempest.net";
+pub(super) const ABOUT_URL_DISPLAY: &str = "gotempest.net";
+
+actions!(about_dialog, [AboutFocusNext, AboutFocusPrev]);
+
+/// The key context of the About modal, so Tab and Shift-Tab cycle strictly
+/// between its own controls instead of escaping to elements behind it.
+pub(crate) const ABOUT_KEY_CONTEXT: &str = "AboutDialog";
+
+pub(crate) fn about_key_bindings() -> Vec<KeyBinding> {
+    let context = Some(ABOUT_KEY_CONTEXT);
+    vec![
+        KeyBinding::new("tab", AboutFocusNext, context),
+        KeyBinding::new("shift-tab", AboutFocusPrev, context),
+    ]
+}
+
+/// State for the About Tempest modal, kept separate from `self.dialog` so
+/// opening it never clobbers an active form or in-flight submission.
+pub(super) struct AboutModal {
+    previous_focus: Option<FocusHandle>,
+    pub(super) focus: FocusHandle,
+    pub(super) url_focus: FocusHandle,
+    pub(super) close_focus: FocusHandle,
+}
+
+fn format_about_version(version: &str, channel: &str) -> String {
+    if channel == "stable" {
+        format!("Version {version}")
+    } else {
+        format!("Version {version} ({channel})")
+    }
+}
+
+pub(super) fn about_version() -> String {
+    format_about_version(env!("CARGO_PKG_VERSION"), tempest_core::config::CHANNEL)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ArchiveBranchState {
@@ -240,6 +278,49 @@ impl AppView {
             self.focus_current_tab(window, cx);
             cx.notify();
         }
+    }
+
+    pub(super) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(about) = &self.about {
+            about.close_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let previous_focus = window.focused(cx);
+        let focus = cx.focus_handle();
+        let url_focus = cx.focus_handle().tab_stop(true).tab_index(1);
+        let close_focus = cx.focus_handle().tab_stop(true).tab_index(2);
+        close_focus.focus(window, cx);
+        self.context_menu = None;
+        self.repo_menu = None;
+        self.file_menu = None;
+        self.about = Some(AboutModal { previous_focus, focus, url_focus, close_focus });
+        cx.notify();
+    }
+
+    pub(super) fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(about) = self.about.take() else {
+            return;
+        };
+        if let Some(previous) = about.previous_focus {
+            previous.focus(window, cx);
+        } else {
+            self.focus_current_tab(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cycle_about_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(about) = &self.about else {
+            return;
+        };
+        let next = if about.url_focus.is_focused(window) {
+            about.close_focus.clone()
+        } else {
+            about.url_focus.clone()
+        };
+        next.focus(window, cx);
+        cx.notify();
     }
 
     pub(super) fn open_new_worktree(
@@ -817,6 +898,123 @@ impl AppView {
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
             .child(label)
             .into_any_element()
+    }
+
+    /// The About Tempest modal, deferred above every other overlay (palette,
+    /// Find, context menus, Settings, and active form dialogs).
+    pub(super) fn render_about(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let about = self.about.as_ref()?;
+        let url_focused = about.url_focus.is_focused(window);
+        let close_focused = about.close_focus.is_focused(window);
+        let card = div()
+            .debug_selector(|| "about-dialog".to_owned())
+            .w(px(340.))
+            .p_5()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme::surface1())
+            .bg(theme::surface0())
+            .shadow_xl()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(img(crate::assets::app_icon()).size(px(64.)).rounded_lg())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Tempest"),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "about-version".to_owned())
+                            .text_size(px(12.))
+                            .text_color(theme::subtext())
+                            .child(about_version()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("about-url")
+                    .debug_selector(|| "about-url".to_owned())
+                    .track_focus(&about.url_focus)
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if url_focused {
+                        theme::blue()
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(theme::link())
+                    .underline()
+                    .hover(|style| style.opacity(0.8))
+                    .on_click(|_, _, cx| cx.open_url(ABOUT_URL))
+                    .child(ABOUT_URL_DISPLAY),
+            )
+            .child(
+                div().pt_1().child(
+                    div()
+                        .id("about-close")
+                        .debug_selector(|| "about-close".to_owned())
+                        .track_focus(&about.close_focus)
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if close_focused {
+                            theme::blue()
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .bg(theme::surface1())
+                        .hover(|style| style.opacity(0.85))
+                        .on_click(cx.listener(|this, _, window, cx| this.close_about(window, cx)))
+                        .child("Close"),
+                ),
+            );
+        let backdrop = div()
+            .id("about-backdrop")
+            .debug_selector(|| "about-backdrop".to_owned())
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(120.))
+            .bg(gpui_kit::black().opacity(0.4))
+            .occlude()
+            .key_context(ABOUT_KEY_CONTEXT)
+            .track_focus(&about.focus)
+            .on_action(cx.listener(|this, _: &AboutFocusNext, window, cx| {
+                this.cycle_about_focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AboutFocusPrev, window, cx| {
+                this.cycle_about_focus(window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_about(window, cx)),
+            )
+            .child(card);
+        Some(deferred(backdrop).with_priority(3).into_any_element())
     }
 
     pub(super) fn render_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2130,7 +2328,7 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{app_on_repo, eventually, git};
+    use super::super::test_support::{app_on_repo, app_on_repo_in_root, eventually, git};
     use super::*;
     use gpui_kit::TestAppContext;
     use tempest_core::types::PaneTabKind;
@@ -2926,5 +3124,212 @@ mod tests {
         open_worktree_menu(&view, &path, cx);
         assert!(cx.debug_bounds("menu-copy-branch").is_none(), "nothing to copy");
         assert!(cx.debug_bounds("menu-hide").is_some(), "the rest of the menu is there");
+    }
+
+    #[test]
+    fn about_version_formats_release_and_dev_channels() {
+        assert_eq!(format_about_version("0.28.0", "stable"), "Version 0.28.0");
+        assert_eq!(format_about_version("0.28.0", "dev"), "Version 0.28.0 (dev)");
+        assert!(about_version().contains(env!("CARGO_PKG_VERSION")));
+        assert_eq!(ABOUT_URL, "https://gotempest.net");
+        assert_eq!(ABOUT_URL_DISPLAY, "gotempest.net");
+    }
+
+    #[gpui_kit::test]
+    fn about_dialog_clicks_url_card_backdrop_and_close_button(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+
+        view.update_in(cx, |app, window, cx| app.run_command("about", window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| assert!(app.about.is_some()));
+
+        if cfg!(debug_assertions) {
+            assert!(cx.debug_bounds("about-dialog").is_some(), "card is drawn");
+            assert!(cx.debug_bounds("about-backdrop").is_some(), "backdrop is drawn");
+
+            // Clicking inside the card does not dismiss About.
+            let card_body = cx.debug_bounds("about-version").expect("version is drawn").center();
+            cx.simulate_click(card_body, gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            view.read_with(cx, |app, _| assert!(app.about.is_some(), "card click keeps it open"));
+
+            // Clicking the website opens https://gotempest.net and keeps About open.
+            let url = cx.debug_bounds("about-url").expect("url is drawn").center();
+            cx.simulate_click(url, gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(cx.opened_url().as_deref(), Some(ABOUT_URL));
+            view.read_with(cx, |app, _| assert!(app.about.is_some()));
+
+            // Clicking Close dismisses About.
+            let close = cx.debug_bounds("about-close").expect("close button is drawn").center();
+            cx.simulate_click(close, gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            view.read_with(cx, |app, _| assert!(app.about.is_none(), "Close button dismisses"));
+
+            // Clicking the backdrop outside the card dismisses About.
+            view.update_in(cx, |app, window, cx| app.run_command("about", window, cx));
+            cx.run_until_parked();
+            let outside = gpui_kit::point(px(10.), px(10.));
+            let card = cx.debug_bounds("about-dialog").expect("card is drawn");
+            assert!(!card.contains(&outside));
+            cx.simulate_click(outside, gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            view.read_with(cx, |app, _| assert!(app.about.is_none(), "backdrop click dismisses"));
+        }
+
+        // Escape and Enter both dismiss About when Close is focused.
+        view.update_in(cx, |app, window, cx| app.run_command("about", window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| assert!(app.about.is_none()));
+
+        view.update_in(cx, |app, window, cx| app.run_command("about", window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| assert!(app.about.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn about_dialog_preserves_active_form_traps_tab_and_restores_focus(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+        let repo_id = view.read_with(cx, |app, _| app.repos[0].id.clone());
+
+        // Start a New Worktree form and type a draft into its focused input.
+        view.update_in(cx, |app, window, cx| app.open_new_worktree(&repo_id, window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("draft-ws");
+        cx.run_until_parked();
+        let form_focus = cx.update(|window, cx| window.focused(cx)).expect("form input focused");
+
+        // Opening About preserves the in-progress dialog and moves focus into About.
+        view.update_in(cx, |app, window, cx| app.run_command("about", window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let app = view.read(cx);
+            let about = app.about.as_ref().expect("About is open");
+            assert!(about.close_focus.is_focused(window), "Close is focused initially");
+            assert!(!form_focus.is_focused(window), "form input lost focus while About is open");
+            assert!(matches!(app.dialog, Some(DialogState { dialog: Dialog::New { .. }, .. })));
+        });
+
+        // Tab moves from Close to the website link; Enter opens the URL without closing About.
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let about = view.read(cx).about.as_ref().expect("About is open");
+            assert!(about.url_focus.is_focused(window), "Tab moved focus to URL link");
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(ABOUT_URL));
+        view.read_with(cx, |app, _| assert!(app.about.is_some(), "Enter on URL keeps About open"));
+
+        // Tab and Shift-Tab stay trapped inside About instead of reaching the form behind it.
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let about = view.read(cx).about.as_ref().expect("About is open");
+            assert!(about.close_focus.is_focused(window), "Tab wrapped back to Close");
+            assert!(!form_focus.is_focused(window), "Tab never escaped to form behind About");
+        });
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let about = view.read(cx).about.as_ref().expect("About is open");
+            assert!(about.url_focus.is_focused(window), "Shift-Tab moved back to URL link");
+            assert!(!form_focus.is_focused(window), "Shift-Tab never escaped behind About");
+        });
+
+        // Dismissing About restores focus to the form input and preserves the draft.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let app = view.read(cx);
+            assert!(app.about.is_none());
+            assert!(form_focus.is_focused(window), "focus returned to the New Worktree input");
+            let Some(DialogState { dialog: Dialog::New { name, .. }, .. }) = &app.dialog else {
+                panic!("New Worktree dialog should still be open");
+            };
+            assert_eq!(name.read(cx).value().as_ref(), "draft-ws");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn about_dialog_overlays_settings_palette_and_find_and_restores_focus(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo_in_root(cx);
+
+        // 1. Settings with a focused field and a pending shortcut recording.
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("open-settings", window, cx);
+            app.recording_key = Some("split-pane");
+            let input = app.argument_inputs.as_ref().unwrap().of("claude").unwrap();
+            input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.run_until_parked();
+        let settings_focus =
+            cx.update(|window, cx| window.focused(cx)).expect("Settings input focused");
+
+        view.update_in(cx, |app, window, cx| app.run_command("about", window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let app = view.read(cx);
+            assert!(app.about.is_none(), "About closed first");
+            assert!(app.settings_open, "Settings stayed open");
+            assert_eq!(app.recording_key, Some("split-pane"), "shortcut recording survived");
+            assert!(settings_focus.is_focused(window), "Settings input regained focus");
+        });
+        view.update(cx, |app, cx| {
+            app.recording_key = None;
+            app.settings_open = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 2. Command Palette (deferred priority 1): About paints and hit-tests above it.
+        view.update_in(cx, |app, window, cx| app.run_command("palette.toggle", window, cx));
+        cx.run_until_parked();
+        let palette_focus =
+            cx.update(|window, cx| window.focused(cx)).expect("Palette input focused");
+        view.update_in(cx, |app, window, cx| app.run_command("about", window, cx));
+        cx.run_until_parked();
+        if cfg!(debug_assertions) {
+            let close = cx.debug_bounds("about-close").expect("About Close is drawn").center();
+            cx.simulate_click(close, gpui_kit::Modifiers::default());
+        } else {
+            cx.simulate_keystrokes("escape");
+        }
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let app = view.read(cx);
+            assert!(app.about.is_none(), "About closed");
+            assert!(app.palette.is_some(), "Palette stayed open underneath");
+            assert!(palette_focus.is_focused(window), "Palette input regained focus");
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        // 3. Find in Files (deferred priority 1): About paints and hit-tests above it.
+        view.update_in(cx, |app, window, cx| app.run_command("find-in-files", window, cx));
+        cx.run_until_parked();
+        let find_focus = cx.update(|window, cx| window.focused(cx)).expect("Find input focused");
+        view.update_in(cx, |app, window, cx| app.run_command("about", window, cx));
+        cx.run_until_parked();
+        if cfg!(debug_assertions) {
+            let close = cx.debug_bounds("about-close").expect("About Close is drawn").center();
+            cx.simulate_click(close, gpui_kit::Modifiers::default());
+        } else {
+            cx.simulate_keystrokes("escape");
+        }
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let app = view.read(cx);
+            assert!(app.about.is_none(), "About closed");
+            assert!(app.find.is_some(), "Find stayed open underneath");
+            assert!(find_focus.is_focused(window), "Find input regained focus");
+        });
     }
 }

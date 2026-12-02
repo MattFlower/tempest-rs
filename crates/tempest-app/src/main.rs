@@ -49,12 +49,21 @@ fn menus() -> Vec<Menu> {
         items: COMMANDS
             .iter()
             .filter(|command| categories.contains(&command.category))
+            .filter(|command| command.id != "about")
             .filter(|command| app_view::AVAILABLE_COMMANDS.contains(&command.id))
             .map(|command| MenuItem::action(command.label, RunCommand(command.id)))
             .collect(),
         disabled: false,
     };
     let mut app = group("Tempest", &[CommandCategory::App, CommandCategory::Palette]);
+    if let Some(about) = tempest_core::commands::get_command("about")
+        .filter(|command| app_view::AVAILABLE_COMMANDS.contains(&command.id))
+    {
+        app.items.splice(
+            0..0,
+            [MenuItem::action(about.label, RunCommand(about.id)), MenuItem::separator()],
+        );
+    }
     app.items.extend([MenuItem::separator(), MenuItem::action("Quit Tempest", Quit)]);
     let rest = [
         group("Tabs", &[CommandCategory::Tabs]),
@@ -73,6 +82,25 @@ fn menus() -> Vec<Menu> {
 /// endless number would panic in `Duration`.
 fn smoke_delay(seconds: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds.trim().parse().ok()?).ok()
+}
+
+/// Wire the system menu's `RunCommand` action into the application window.
+fn register_command_action(
+    window: gpui_kit::AnyWindowHandle,
+    view: gpui_kit::Entity<app_view::AppView>,
+    cx: &mut App,
+) {
+    cx.on_action(move |command: &RunCommand, cx| {
+        let (id, view) = (command.0, view.clone());
+        cx.defer(move |cx| {
+            let ran = window.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| view.run_command(id, window, cx));
+            });
+            if let Err(error) = ran {
+                eprintln!("could not run {id} from the menu: {error}");
+            }
+        });
+    });
 }
 
 fn main() {
@@ -115,6 +143,8 @@ fn main() {
         cx.bind_keys(browser_view::key_bindings());
         // And a terminal's: Tab is the program's, not a move to the next control.
         cx.bind_keys(terminal_view::key_bindings());
+        // And the About modal's: Tab stays inside the dialog.
+        cx.bind_keys(app_view::about_key_bindings());
         cx.set_menus(menus());
 
         let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
@@ -169,17 +199,7 @@ fn main() {
         // Reopened: the banner that said sessions were left running when
         // Tempest last quit has done its job.
         native::withdraw_notification(native::SESSIONS_KEPT_NOTIFICATION, cx);
-        cx.on_action(move |command: &RunCommand, cx| {
-            let (id, view) = (command.0, view.clone());
-            cx.defer(move |cx| {
-                let ran = window.update(cx, |_, window, cx| {
-                    view.update(cx, |view, cx| view.run_command(id, window, cx));
-                });
-                if let Err(error) = ran {
-                    eprintln!("could not run {id} from the menu: {error}");
-                }
-            });
-        });
+        register_command_action(window, view, cx);
         // Smoke tests run the app beside whatever the user is doing, and must
         // not take the keyboard from them: TEMPEST_NO_ACTIVATE=1.
         if std::env::var_os("TEMPEST_NO_ACTIVATE").is_none() {
@@ -228,5 +248,43 @@ mod tests {
         for bad in ["-1", "inf", "NaN", "1e300", "soon", ""] {
             assert_eq!(smoke_delay(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn about_tempest_is_first_in_the_application_menu() {
+        let bar = menus();
+        let app = &bar[0];
+        assert_eq!(app.name.as_ref(), "Tempest");
+        assert!(matches!(
+            &app.items[0],
+            MenuItem::Action { name, action, .. }
+                if name.as_ref() == "About Tempest" && action.partial_eq(&RunCommand("about"))
+        ));
+        assert!(matches!(app.items[1], MenuItem::Separator));
+        let about_count = app
+            .items
+            .iter()
+            .filter(|item| matches!(item, MenuItem::Action { name, .. } if name.as_ref() == "About Tempest"))
+            .count();
+        assert_eq!(about_count, 1, "About Tempest is not duplicated");
+        assert!(matches!(
+            app.items.last(),
+            Some(MenuItem::Action { name, action, .. })
+                if name.as_ref() == "Quit Tempest" && action.partial_eq(&Quit)
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn about_menu_action_opens_about_modal(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::VisualContext;
+
+        let (_scratch, view, cx) = app_view::test_support::app_on_repo_in_root(cx);
+        let window = cx.window_handle();
+        cx.update(|_, cx| register_command_action(window, view.clone(), cx));
+        cx.dispatch_action(RunCommand("about"));
+        cx.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(app.is_about_open(), "RunCommand(\"about\") opens the About modal");
+        });
     }
 }

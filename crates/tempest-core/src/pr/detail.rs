@@ -180,10 +180,116 @@ impl Cache {
     }
 }
 
+/// A branch's pull request, as the Worktree Manager lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchPr {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub state: PrState,
+}
+
+/// How many of a repository's latest pull requests are asked for at once.
+const BRANCH_PR_LIMIT: &str = "500";
+
+/// The pull request of each branch, from one `gh pr list` over the
+/// repository's latest pull requests rather than one call per branch.
+/// A branch with several keeps the one still open, else the newest.
+/// Pull requests from forks are left out: their branch names say nothing
+/// about this repository's branches.
+pub fn branch_prs(tools: &Tools, repo_path: &Path) -> Result<HashMap<String, BranchPr>, String> {
+    let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path)
+        .map_err(|error| format!("No origin remote: {error}"))?;
+    let owner_repo = parse_github_remote(&remote)
+        .ok_or_else(|| "The origin remote is not on GitHub.".to_owned())?;
+    let listed = run(
+        &tools.gh,
+        &[
+            "pr",
+            "list",
+            "--repo",
+            &owner_repo,
+            "--state",
+            "all",
+            "--limit",
+            BRANCH_PR_LIMIT,
+            "--json",
+            "number,url,title,state,isDraft,headRefName,isCrossRepository",
+        ],
+        repo_path,
+    )
+    .map_err(|error| error.0)?;
+    Ok(parse_branch_prs(&listed))
+}
+
+/// Read the answer to the `gh pr list` of [`branch_prs`], newest first.
+pub fn parse_branch_prs(listed: &str) -> HashMap<String, BranchPr> {
+    let mut prs: HashMap<String, BranchPr> = HashMap::new();
+    let Ok(Value::Array(listed)) = serde_json::from_str::<Value>(listed) else {
+        return prs;
+    };
+    for raw in &listed {
+        if raw["isCrossRepository"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(branch) = raw["headRefName"].as_str().filter(|branch| !branch.is_empty()) else {
+            continue;
+        };
+        let detail = transform(raw, CommentCounts::default());
+        let pr = BranchPr {
+            number: detail.number,
+            url: detail.url,
+            title: detail.title,
+            state: detail.state,
+        };
+        let live = |state: PrState| matches!(state, PrState::Open | PrState::Draft);
+        match prs.get(branch) {
+            // The newest came first; only an open one displaces it.
+            Some(kept) if live(kept.state) || !live(pr.state) => {}
+            _ => {
+                prs.insert(branch.to_owned(), pr);
+            }
+        }
+    }
+    prs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn each_branch_keeps_its_open_pull_request_else_its_newest() {
+        let listed = json!([
+            {"number": 9, "url": "u9", "title": "Retry", "state": "CLOSED", "isDraft": false,
+             "headRefName": "feature", "isCrossRepository": false},
+            {"number": 8, "url": "u8", "title": "Fork", "state": "OPEN", "isDraft": false,
+             "headRefName": "main", "isCrossRepository": true},
+            {"number": 7, "url": "u7", "title": "Feature", "state": "OPEN", "isDraft": true,
+             "headRefName": "feature", "isCrossRepository": false},
+            {"number": 6, "url": "u6", "title": "Old", "state": "OPEN", "isDraft": false,
+             "headRefName": "feature", "isCrossRepository": false},
+            {"number": 5, "url": "u5", "title": "Done", "state": "MERGED", "isDraft": false,
+             "headRefName": "done", "isCrossRepository": false},
+            {"number": 4, "url": "u4", "title": "Before", "state": "CLOSED", "isDraft": false,
+             "headRefName": "done", "isCrossRepository": false},
+        ])
+        .to_string();
+        let prs = parse_branch_prs(&listed);
+        assert_eq!(prs.len(), 2, "{prs:?}");
+        let feature = &prs["feature"];
+        assert_eq!((feature.number, feature.state), (7, PrState::Draft));
+        assert_eq!(feature.title, "Feature");
+        assert_eq!((prs["done"].number, prs["done"].state), (5, PrState::Merged));
+        assert!(!prs.contains_key("main"), "a fork's branch is not this repository's");
+    }
+
+    #[test]
+    fn an_unreadable_answer_has_no_pull_requests() {
+        assert!(parse_branch_prs("not json").is_empty());
+        assert!(parse_branch_prs("{}").is_empty());
+    }
 
     #[test]
     fn a_pull_requests_state_reviews_and_checks_are_read() {

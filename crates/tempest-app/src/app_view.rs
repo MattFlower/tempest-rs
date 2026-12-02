@@ -31,6 +31,7 @@ mod status;
 pub(crate) mod test_support;
 mod updates;
 mod vcs;
+mod worktree_manager;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -97,6 +98,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "find-in-files",
     "vcs-view",
     "vcs.refresh",
+    "worktree-manager",
     "open-with-neovim",
     "open-with-monaco",
     "attention.next",
@@ -294,6 +296,8 @@ fn session_root(session: &SessionStateStore) -> PathBuf {
 pub struct AppView {
     focus: FocusHandle,
     manager: Option<Arc<Mutex<WorktreeManager>>>,
+    /// The Worktree Manager, shown in place of the worktree's panes while open.
+    worktree_manager: Option<Entity<crate::worktree_manager_view::WorktreeManagerView>>,
     session: Option<SessionStateStore>,
     scrollback_store: Option<ScrollbackStore>,
     /// Contents saved by the last run, waiting for their tabs to be opened.
@@ -549,6 +553,7 @@ impl AppView {
         Self {
             focus,
             manager: None,
+            worktree_manager: None,
             session: None,
             scrollback_store: None,
             saved_scrollback: HashMap::new(),
@@ -1883,6 +1888,10 @@ impl AppView {
         if self.refused_on_host(command_id, cx) {
             return;
         }
+        // What a command shows in the worktree's place would be hidden
+        // behind the Worktree Manager.
+        let was_managing = !worktree_manager::keeps_worktree_manager(command_id)
+            && self.worktree_manager.take().is_some();
         match command_id {
             "palette.toggle" => self.toggle_palette(window, cx),
             "help.keymap" => self.show_single_tab(PaneTabKind::KeymapHelp, window, cx),
@@ -1924,8 +1933,17 @@ impl AppView {
             }
             "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
+            // Out of the Worktree Manager into a VCS view it was hiding:
+            // that is the view asked for, so it stays.
+            "vcs-view"
+                if was_managing
+                    && self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) =>
+            {
+                cx.notify()
+            }
             "vcs-view" => self.toggle_vcs_view(window, cx),
             "vcs.refresh" => self.refresh_vcs_view(cx),
+            "worktree-manager" => self.toggle_worktree_manager(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
             "open-with-monaco" => self.open_file_palette(Some(EditorType::BuiltIn), window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),
@@ -2303,6 +2321,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A file is opened to be seen.
+        self.worktree_manager = None;
         // Remembered for "Open Recent File".
         if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
             session.record_recent_file(&worktree, path);
@@ -3226,9 +3246,10 @@ impl AppView {
                 )
             })
             .hover(|style| style.bg(theme::surface0()))
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.select_worktree(&path, window, cx)),
-            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.worktree_manager = None;
+                this.select_worktree(&path, window, cx)
+            }))
             .on_mouse_down(MouseButton::Right, {
                 let worktree = worktree.clone();
                 cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
@@ -3716,6 +3737,7 @@ impl Render for AppView {
         self.sync_session_panel(window, cx);
         self.ensure_scripts(cx);
         self.sync_code_review(window, cx);
+        self.sync_worktree_manager(cx);
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }
@@ -3723,6 +3745,11 @@ impl Render for AppView {
         let current = self.current_tree().map(|(path, tree)| (path.to_owned(), tree.clone()));
         let vcs = self.selected.clone().filter(|path| self.vcs_mode.contains(path));
         let main: AnyElement = match current {
+            _ if self.worktree_manager.is_some() => self
+                .worktree_manager
+                .clone()
+                .map(IntoElement::into_any_element)
+                .unwrap_or_else(|| div().into_any_element()),
             Some(_) if vcs.is_some() => self.render_vcs_view(&vcs.unwrap_or_default()),
             Some((path, tree)) => {
                 let maximized =

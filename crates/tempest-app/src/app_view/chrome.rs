@@ -351,12 +351,16 @@ impl AppView {
     pub(super) fn render_activity_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let showing = |mode: SidebarMode| self.sidebar_visible && self.sidebar_mode == mode;
         let has_worktree = self.selected.is_some();
-        let vcs = self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
+        // The Worktree Manager covers whatever else the worktree shows.
+        let managing = self.worktree_manager.is_some();
+        let vcs =
+            !managing && self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
         let run = self.selected.as_ref().is_some_and(|path| self.run_pane_visible(path));
-        let review = self
-            .current_pane()
-            .and_then(|pane| pane.selected_tab())
-            .is_some_and(|tab| tab.kind == PaneTabKind::PrDashboard);
+        let review = !managing
+            && self
+                .current_pane()
+                .and_then(|pane| pane.selected_tab())
+                .is_some_and(|tab| tab.kind == PaneTabKind::PrDashboard);
         // Who is waiting: the badge is red when someone needs an answer.
         let waiting: Vec<Activity> = self
             .attention
@@ -448,6 +452,15 @@ impl AppView {
                 "vcs-view",
                 vcs,
                 has_worktree,
+                theme::blue(),
+                cx,
+            ))
+            .child(activity_button(
+                IconName::HardDrive,
+                "Worktree Manager",
+                "worktree-manager",
+                self.worktree_manager.is_some(),
+                !self.repos.is_empty(),
                 theme::blue(),
                 cx,
             ))

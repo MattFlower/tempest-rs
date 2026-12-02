@@ -24,6 +24,7 @@ mod terminal_view;
 mod theme;
 mod vcs_view;
 mod workspace_edit;
+mod worktree_manager_view;
 
 use std::time::Duration;
 

@@ -76,6 +76,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 }
 
 /// What a page tells of without being asked.
+// Only the macOS page raises these; the stub elsewhere never does.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) enum PageEvent {
     /// A navigation failed before any of its page arrived. The error is
     /// the system's: its domain, code and words. `navigation` is how many
@@ -120,6 +122,7 @@ pub(crate) struct DownloadReply(Option<Answer>);
 type Answer = Box<dyn FnOnce(Option<&Path>)>;
 
 impl DownloadReply {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn new(answer: impl FnOnce(Option<&Path>) + 'static) -> Self {
         Self(Some(Box::new(answer)))
     }
@@ -2439,7 +2442,7 @@ mod native {
     use std::rc::Rc;
 
     use futures::channel::mpsc::UnboundedReceiver;
-    use gpui_kit::{AnyElement, App, Window};
+    use gpui_kit::{AnyElement, App, IntoElement, Window};
 
     use super::{PageEvent, PageState};
 

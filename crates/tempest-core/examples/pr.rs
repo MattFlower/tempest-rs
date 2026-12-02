@@ -8,6 +8,9 @@
 //! cargo run -p tempest-core --example pr -- detail <worktree> <branch>
 //! cargo run -p tempest-core --example pr -- lists .
 //! cargo run -p tempest-core --example pr -- review . <owner>/<repo> <number>
+//! cargo run -p tempest-core --example pr -- threads . <owner>/<repo> <number>
+//! cargo run -p tempest-core --example pr -- line-comment . <owner>/<repo> <number> <path> <line> <LEFT|RIGHT> <body>
+//! cargo run -p tempest-core --example pr -- reply . <owner>/<repo> <number> <comment-id> <body>
 //! ```
 //!
 //! `open` pushes the worktree's branch and opens a draft pull request,
@@ -116,25 +119,30 @@ fn main() {
             let number = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(0);
             let path = args.get(4).cloned().unwrap_or_default();
             let line = args.get(5).and_then(|n| n.parse().ok()).unwrap_or(0);
-            let side = match args.get(6).map(String::as_str) {
-                Some("LEFT" | "left") => tempest_core::pr::review::DiffSide::Left,
-                _ => tempest_core::pr::review::DiffSide::Right,
+            let side = match args.get(6).map(|s| s.to_ascii_uppercase()).as_deref() {
+                Some("LEFT") => Ok(tempest_core::pr::review::DiffSide::Left),
+                Some("RIGHT") => Ok(tempest_core::pr::review::DiffSide::Right),
+                Some(other) => Err(format!("invalid side '{other}': expected LEFT or RIGHT")),
+                None => Err("missing side: expected LEFT or RIGHT".to_owned()),
             };
             let body = args.get(7).cloned().unwrap_or_default();
-            tempest_core::pr::review::fetch_bare_detail(&tools, owner, repo, number)
-                .and_then(|detail| {
-                    let comment = tempest_core::pr::review::NewLineComment {
-                        commit_id: detail.head_ref_oid,
-                        path,
-                        line,
-                        side,
-                        body,
-                    };
-                    tempest_core::pr::review::add_line_comment(
-                        &tools, owner, repo, number, &comment,
-                    )
-                })
-                .map(|()| "done".to_owned())
+            side.and_then(|side| {
+                tempest_core::pr::review::fetch_bare_detail(&tools, owner, repo, number).and_then(
+                    |detail| {
+                        let comment = tempest_core::pr::review::NewLineComment {
+                            commit_id: detail.head_ref_oid,
+                            path,
+                            line,
+                            side,
+                            body,
+                        };
+                        tempest_core::pr::review::add_line_comment(
+                            &tools, owner, repo, number, &comment,
+                        )
+                    },
+                )
+            })
+            .map(|()| "done".to_owned())
         }
         "reply" => {
             let (owner, repo) =

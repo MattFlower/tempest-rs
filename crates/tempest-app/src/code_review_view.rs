@@ -12,15 +12,17 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, Context, Entity, EventEmitter, Hsla, KeyDownEvent, ListAlignment,
-    ListState, PromptLevel, SharedString, WeakEntity, Window, div, list, px,
+    AnyElement, AnyWindowHandle, App, ClickEvent, Context, Entity, EventEmitter, Hsla,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, PromptLevel, SharedString, WeakEntity,
+    Window, div, list, px,
 };
 use tempest_core::attention::elapsed;
 use tempest_core::diff::RowKind;
 use tempest_core::pr::Tools;
 use tempest_core::pr::review::{
-    self, CheckState, Detail, DetailState, DiffSide, FileThreads, ListedPr, Lists, LocalRepo,
-    MergeMethod, Mergeable, NewLineComment, ReviewEvent, ReviewThread, ReviewerState,
+    self, AssignedThreads, CheckState, Detail, DetailState, DiffSide, FileThreadCounts,
+    FileThreads, ListedPr, Lists, LocalRepo, MergeMethod, Mergeable, NewLineComment, ReviewEvent,
+    ReviewThread, ReviewerState,
 };
 use tempest_core::pr::unified_diff::{DiffFile, parse_unified_diff_raw};
 use tempest_core::time::{now_ms, parse_iso8601};
@@ -65,13 +67,37 @@ struct ShownDiff {
     prepared: Vec<Option<PreparedDiff>>,
     /// Horizontal scroll state for the selected file's diff.
     scroll: DiffScroll,
+    /// The head commit SHA this diff snapshot was fetched at.
+    head_oid: String,
+}
+
+/// Cached thread assignment and per-row placement for the active Changes view,
+/// keyed so horizontal scroll repaints never rescan rows or threads.
+#[derive(Clone, PartialEq, Eq)]
+struct ThreadLayoutKey {
+    diff_request: u64,
+    threads_request: u64,
+    selected: usize,
+    side_by_side: bool,
+    prepared_ready: bool,
+    showing_orphaned: bool,
+    file_count: usize,
+    thread_count: usize,
+}
+
+struct CachedThreadLayout {
+    key: ThreadLayoutKey,
+    assigned: Rc<AssignedThreads>,
+    file_counts: Rc<Vec<FileThreadCounts>>,
+    orphaned_counts: FileThreadCounts,
+    placed: Rc<FileThreads>,
 }
 
 /// Which inline comment box is open in the Changes view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum InlineComposer {
-    /// Posting a new review comment on a line of a diff file.
-    NewLine { path: String, side: DiffSide, line: u64 },
+    /// Posting a new review comment on a line of a diff file at `commit_id`.
+    NewLine { path: String, side: DiffSide, line: u64, commit_id: String },
     /// Replying to an existing review thread.
     Reply { thread_id: String, comment_id: u64 },
 }
@@ -93,8 +119,14 @@ pub struct CodeReviewView {
     comment: Entity<TextareaState>,
     inline_comment: Entity<TextareaState>,
     composer: Option<InlineComposer>,
+    /// Incremented whenever the inline composer target opens, switches or closes.
+    composer_gen: u64,
     /// The list item index currently holding the inline composer, for O(1) remeasurement.
     composer_item: Option<usize>,
+    /// Viewing threads whose paths are no longer in the diff.
+    showing_orphaned: bool,
+    /// Cached thread assignment and row placement for the selected file.
+    thread_cache: Option<CachedThreadLayout>,
     /// Resolved threads the user has opened, by their GraphQL id.
     expanded_resolved: Rc<HashSet<String>>,
     reviewer: Entity<InputState>,
@@ -118,6 +150,30 @@ pub struct CodeReviewView {
 }
 
 impl EventEmitter<CodeReviewEvent> for CodeReviewView {}
+
+/// Allow only `http://` and `https://` URLs with a non-empty host and no
+/// control characters, matching tempest2's PR Markdown link policy.
+fn safe_http_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let rest = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    (!host.is_empty() && !host.chars().any(char::is_whitespace)).then_some(trimmed)
+}
+
+fn open_safe_markdown_link(url: &SharedString, _: &ClickEvent, _: &mut Window, cx: &mut App) {
+    if let Some(safe) = safe_http_url(url.as_ref()) {
+        cx.open_url(safe);
+    }
+}
 
 /// How long ago, in few characters: `now`, `5m`, `3h`, `2d`.
 fn short_age(timestamp: &str, now: u64) -> String {
@@ -205,7 +261,10 @@ impl CodeReviewView {
             comment,
             inline_comment,
             composer: None,
+            composer_gen: 0,
             composer_item: None,
+            showing_orphaned: false,
+            thread_cache: None,
             expanded_resolved: Rc::default(),
             reviewer,
             question,
@@ -295,7 +354,10 @@ impl CodeReviewView {
         self.diff = None;
         self.threads = None;
         self.composer = None;
+        self.composer_gen += 1;
         self.composer_item = None;
+        self.showing_orphaned = false;
+        self.thread_cache = None;
         self.expanded_resolved = Rc::default();
         self.diff_list.reset(0);
         self.page = Page::Summary;
@@ -316,7 +378,29 @@ impl CodeReviewView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.request == request {
+                    let head_moved = matches!(
+                        (&detail, &this.diff),
+                        (Ok(detail), Some(Ok(shown)))
+                            if !shown.head_oid.is_empty()
+                                && !detail.head_ref_oid.is_empty()
+                                && shown.head_oid != detail.head_ref_oid
+                    );
                     this.detail = Some(detail);
+                    if head_moved {
+                        // The branch moved since this diff snapshot was fetched:
+                        // drop the stale diff/threads so comments cannot attach to old lines.
+                        this.diff = None;
+                        this.threads = None;
+                        this.composer = None;
+                        this.composer_gen += 1;
+                        this.composer_item = None;
+                        this.thread_cache = None;
+                        this.diff_list.reset(0);
+                        if this.page == Page::Changes {
+                            this.load_diff(cx);
+                            this.load_threads(cx);
+                        }
+                    }
                     cx.notify();
                 }
             });
@@ -342,6 +426,9 @@ impl CodeReviewView {
     /// How many items the variable-height diff list holds for the selected
     /// file: slot 0 for unplaced/outdated threads, then one slot per row or pair.
     fn diff_item_count(&self) -> usize {
+        if self.showing_orphaned {
+            return 0;
+        }
         let Some(Ok(shown)) = &self.diff else {
             return 0;
         };
@@ -377,6 +464,191 @@ impl CodeReviewView {
         }
     }
 
+    /// Ensure the cached thread assignment and selected-file row placement are
+    /// up to date. Runs only when diff, threads, selection or layout changes,
+    /// so horizontal scroll repaints stay O(1).
+    fn ensure_thread_cache(&mut self) {
+        let Some(Ok(shown)) = &self.diff else {
+            self.thread_cache = None;
+            return;
+        };
+        let threads: &[ReviewThread] = match &self.threads {
+            Some(Ok(threads)) => threads.as_slice(),
+            _ => &[],
+        };
+        let selected = shown.selected.min(shown.files.len().saturating_sub(1));
+        let prepared_ready = shown.prepared.get(selected).and_then(Option::as_ref).is_some();
+        let key = ThreadLayoutKey {
+            diff_request: self.diff_request,
+            threads_request: self.threads_request,
+            selected,
+            side_by_side: self.side_by_side,
+            prepared_ready,
+            showing_orphaned: self.showing_orphaned,
+            file_count: shown.files.len(),
+            thread_count: threads.len(),
+        };
+        if self.thread_cache.as_ref().is_some_and(|cache| cache.key == key) {
+            return;
+        }
+        let raw_files: Vec<DiffFile> = shown.files.iter().map(|f| (**f).clone()).collect();
+        let assigned = review::assign_threads_to_files(threads, &raw_files);
+        let file_counts: Vec<FileThreadCounts> = assigned
+            .by_file
+            .iter()
+            .map(|indices| review::count_assigned_threads(threads, indices))
+            .collect();
+        let orphaned_counts = review::count_assigned_threads(threads, &assigned.orphaned);
+        let placed = if self.showing_orphaned {
+            FileThreads { by_row: Default::default(), unplaced: assigned.orphaned.clone() }
+        } else if let Some(indices) = assigned.by_file.get(selected) {
+            let file = &shown.files[selected];
+            if file.binary || file.rows.is_empty() {
+                FileThreads { by_row: Default::default(), unplaced: indices.clone() }
+            } else if self.side_by_side {
+                if let Some(prepared) = shown.prepared.get(selected).and_then(Option::as_ref) {
+                    let pair_lines: Vec<(Option<usize>, Option<usize>)> = prepared
+                        .pairs
+                        .iter()
+                        .map(|(left, right)| {
+                            (
+                                left.as_ref()
+                                    .filter(|r| r.kind != RowKind::Gap)
+                                    .and_then(|r| r.old_line),
+                                right
+                                    .as_ref()
+                                    .filter(|r| r.kind != RowKind::Gap)
+                                    .and_then(|r| r.new_line),
+                            )
+                        })
+                        .collect();
+                    review::place_assigned_threads_split_lines(threads, indices, &pair_lines)
+                } else {
+                    FileThreads::default()
+                }
+            } else {
+                review::place_assigned_threads_unified(threads, indices, &file.rows)
+            }
+        } else {
+            FileThreads::default()
+        };
+        self.thread_cache = Some(CachedThreadLayout {
+            key,
+            assigned: Rc::new(assigned),
+            file_counts: Rc::new(file_counts),
+            orphaned_counts,
+            placed: Rc::new(placed),
+        });
+    }
+
+    /// Resolve which list item index currently holds `self.composer` (after a
+    /// layout toggle or cache rebuild), if any.
+    fn resolve_composer_item(&self) -> Option<usize> {
+        let composer = self.composer.as_ref()?;
+        let shown = self.diff.as_ref()?.as_ref().ok()?;
+        let selected = shown.selected.min(shown.files.len().saturating_sub(1));
+        let file = shown.files.get(selected)?;
+        let prepared = shown.prepared.get(selected).and_then(Option::as_ref)?;
+        match composer {
+            InlineComposer::NewLine { path, side, line, .. } => {
+                if path != &file.path {
+                    return None;
+                }
+                let row_index = if self.side_by_side {
+                    prepared.pairs.iter().position(|(left, right)| match side {
+                        DiffSide::Left => left.as_ref().is_some_and(|r| {
+                            r.kind == RowKind::Removed && r.old_line == Some(*line as usize)
+                        }),
+                        DiffSide::Right => right.as_ref().is_some_and(|r| {
+                            r.kind != RowKind::Gap && r.new_line == Some(*line as usize)
+                        }),
+                    })?
+                } else {
+                    prepared.rows.iter().position(|row| {
+                        review::comment_target_for_line(row.kind, row.old_line, row.new_line)
+                            == Some((*side, *line))
+                    })?
+                };
+                Some(row_index + 1)
+            }
+            InlineComposer::Reply { thread_id, .. } => {
+                let threads = self.threads.as_ref()?.as_ref().ok()?;
+                let thread_index = threads.iter().position(|t| &t.id == thread_id)?;
+                let placed = &self.thread_cache.as_ref()?.placed;
+                if placed.unplaced.contains(&thread_index) {
+                    return Some(0);
+                }
+                placed.by_row.iter().find_map(|(&row_index, indices)| {
+                    indices.contains(&thread_index).then_some(row_index + 1)
+                })
+            }
+        }
+    }
+
+    /// Logical `(side, line)` anchor of a diff list item in the current layout.
+    fn item_line_anchor(&self, item_ix: usize) -> Option<(DiffSide, usize)> {
+        let row_index = item_ix.checked_sub(1)?;
+        let shown = self.diff.as_ref()?.as_ref().ok()?;
+        let selected = shown.selected.min(shown.files.len().saturating_sub(1));
+        let prepared = shown.prepared.get(selected).and_then(Option::as_ref)?;
+        if self.side_by_side {
+            let (left, right) = prepared.pairs.get(row_index)?;
+            right
+                .as_ref()
+                .filter(|r| r.kind != RowKind::Gap)
+                .and_then(|r| r.new_line.map(|n| (DiffSide::Right, n)))
+                .or_else(|| {
+                    left.as_ref()
+                        .filter(|r| r.kind != RowKind::Gap)
+                        .and_then(|r| r.old_line.map(|n| (DiffSide::Left, n)))
+                })
+        } else {
+            let row = prepared.rows.get(row_index)?;
+            review::comment_target_for_line(row.kind, row.old_line, row.new_line)
+                .map(|(side, line)| (side, line as usize))
+        }
+    }
+
+    /// Find the diff list item index for a logical `(side, line)` in the current layout.
+    fn item_for_line_anchor(&self, side: DiffSide, line: usize) -> Option<usize> {
+        let shown = self.diff.as_ref()?.as_ref().ok()?;
+        let selected = shown.selected.min(shown.files.len().saturating_sub(1));
+        let prepared = shown.prepared.get(selected).and_then(Option::as_ref)?;
+        let row_index = if self.side_by_side {
+            prepared.pairs.iter().position(|(left, right)| match side {
+                DiffSide::Left => left
+                    .as_ref()
+                    .is_some_and(|r| r.kind != RowKind::Gap && r.old_line == Some(line)),
+                DiffSide::Right => right
+                    .as_ref()
+                    .is_some_and(|r| r.kind != RowKind::Gap && r.new_line == Some(line)),
+            })?
+        } else {
+            prepared.rows.iter().position(|row| match side {
+                DiffSide::Left => row.kind != RowKind::Added && row.old_line == Some(line),
+                DiffSide::Right => row.kind != RowKind::Removed && row.new_line == Some(line),
+            })?
+        };
+        Some(row_index + 1)
+    }
+
+    fn toggle_diff_layout(&mut self, cx: &mut Context<Self>) {
+        let top = self.diff_list.logical_scroll_top();
+        let anchor = self.item_line_anchor(top.item_ix);
+        self.side_by_side = !self.side_by_side;
+        self.thread_cache = None;
+        self.ensure_thread_cache();
+        self.reset_diff_list();
+        self.composer_item = self.resolve_composer_item();
+        if let Some((side, line)) = anchor
+            && let Some(new_item) = self.item_for_line_anchor(side, line)
+        {
+            self.diff_list
+                .scroll_to(ListOffset { item_ix: new_item, offset_in_item: top.offset_in_item });
+        }
+        cx.notify();
+    }
+
     fn load_diff(&mut self, cx: &mut Context<Self>) {
         // Its own count: reading the details again (which every change to
         // the worktrees does) must not throw away a diff on its way.
@@ -392,19 +664,36 @@ impl CodeReviewView {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
-                    review::fetch_diff(&tools, &owner, &repo, number).map(|diff| {
-                        let files: Vec<Arc<DiffFile>> =
-                            parse_unified_diff_raw(&diff).into_iter().map(Arc::new).collect();
-                        let first = files.first().filter(|file| !file.binary).map(|file| {
-                            prepare_patch_diff(
-                                &file.path,
-                                file.old_path.as_deref(),
-                                &file.rows,
-                                is_light,
-                            )
-                        });
-                        (files, first)
-                    })
+                    // Bind the fetched diff to a verified head commit SHA so
+                    // comments cannot be posted against a revision that moved
+                    // while the diff was in flight.
+                    let mut attempts = 0;
+                    let (head_oid, diff) = loop {
+                        let before = review::fetch_head_oid(&tools, &owner, &repo, number)?;
+                        let diff = review::fetch_diff(&tools, &owner, &repo, number)?;
+                        let after = review::fetch_head_oid(&tools, &owner, &repo, number)?;
+                        if before == after {
+                            break (before, diff);
+                        }
+                        attempts += 1;
+                        if attempts >= 2 {
+                            return Err(
+                                "The pull request changed while loading its diff; try again."
+                                    .to_owned(),
+                            );
+                        }
+                    };
+                    let files: Vec<Arc<DiffFile>> =
+                        parse_unified_diff_raw(&diff).into_iter().map(Arc::new).collect();
+                    let first = files.first().filter(|file| !file.binary).map(|file| {
+                        prepare_patch_diff(
+                            &file.path,
+                            file.old_path.as_deref(),
+                            &file.rows,
+                            is_light,
+                        )
+                    });
+                    Ok::<_, String>((head_oid, files, first))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -413,7 +702,7 @@ impl CodeReviewView {
                 }
                 let current_light = theme::is_light();
                 let mut needs_reprepare = false;
-                this.diff = Some(loaded.map(|(files, first)| {
+                this.diff = Some(loaded.map(|(head_oid, files, first)| {
                     let mut prepared = vec![None; files.len()];
                     if let Some(first) = first {
                         if first.is_light == current_light {
@@ -422,8 +711,16 @@ impl CodeReviewView {
                             needs_reprepare = true;
                         }
                     }
-                    ShownDiff { files, selected: 0, prepared, scroll: DiffScroll::default() }
+                    ShownDiff {
+                        files,
+                        selected: 0,
+                        prepared,
+                        scroll: DiffScroll::default(),
+                        head_oid,
+                    }
                 }));
+                this.showing_orphaned = false;
+                this.thread_cache = None;
                 if needs_reprepare {
                     this.prepare_diff_file(0, cx);
                 }
@@ -442,7 +739,7 @@ impl CodeReviewView {
             let Some(file) = shown.files.get(index) else {
                 return;
             };
-            if shown.selected == index {
+            if !self.showing_orphaned && shown.selected == index {
                 return;
             }
             shown.selected = index;
@@ -455,12 +752,28 @@ impl CodeReviewView {
                     .get(index)
                     .is_none_or(|slot| slot.as_ref().is_none_or(|p| p.is_light != current_light))
         };
+        self.showing_orphaned = false;
         self.composer = None;
+        self.composer_gen += 1;
         self.composer_item = None;
+        self.thread_cache = None;
         self.reset_diff_list();
         if needs_prepare {
             self.prepare_diff_file(index, cx);
         }
+        cx.notify();
+    }
+
+    fn select_orphaned_threads(&mut self, cx: &mut Context<Self>) {
+        if self.showing_orphaned {
+            return;
+        }
+        self.showing_orphaned = true;
+        self.composer = None;
+        self.composer_gen += 1;
+        self.composer_item = None;
+        self.thread_cache = None;
+        self.diff_list.reset(0);
         cx.notify();
     }
 
@@ -497,7 +810,13 @@ impl CodeReviewView {
                     selected_ready = shown.selected == index;
                 }
                 if selected_ready {
-                    this.reset_diff_list();
+                    this.thread_cache = None;
+                    // Preserve scroll position on theme-only recolouring when
+                    // the item count did not change.
+                    let expected = this.diff_item_count();
+                    if this.diff_list.item_count() != expected {
+                        this.diff_list.reset(expected);
+                    }
                     cx.notify();
                 }
             });
@@ -523,6 +842,7 @@ impl CodeReviewView {
                     return;
                 }
                 this.threads = Some(threads.map(Rc::new));
+                this.thread_cache = None;
                 this.remeasure_diff_all();
                 cx.notify();
             });
@@ -530,27 +850,28 @@ impl CodeReviewView {
         .detach();
     }
 
-    fn open_composer(&mut self, target: InlineComposer, item: usize, cx: &mut Context<Self>) {
+    fn open_composer(
+        &mut self,
+        target: InlineComposer,
+        item: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let same = self.composer.as_ref() == Some(&target);
         if same {
             if self.inline_comment.read(cx).value().trim().is_empty() {
                 self.close_composer(cx);
                 return;
             }
-            let input = self.inline_comment.clone();
-            let _ = self.window.update(cx, |_, window, cx| {
-                input.update(cx, |input, cx| input.focus(window, cx));
-            });
+            self.inline_comment.update(cx, |input, cx| input.focus(window, cx));
             return;
         }
         let previous = self.composer_item.replace(item);
         self.composer = Some(target);
-        let input = self.inline_comment.clone();
-        let _ = self.window.update(cx, |_, window, cx| {
-            input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-                input.focus(window, cx);
-            });
+        self.composer_gen += 1;
+        self.inline_comment.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
         });
         if let Some(old) = previous {
             self.remeasure_diff_item(old);
@@ -560,8 +881,10 @@ impl CodeReviewView {
     }
 
     fn close_composer(&mut self, cx: &mut Context<Self>) {
+        let item = self.composer_item.take().or_else(|| self.resolve_composer_item());
         self.composer = None;
-        if let Some(item) = self.composer_item.take() {
+        self.composer_gen += 1;
+        if let Some(item) = item {
             self.remeasure_diff_item(item);
         }
         cx.notify();
@@ -591,14 +914,12 @@ impl CodeReviewView {
             Line(NewLineComment),
             Reply { comment_id: u64, body: String },
         }
+        let submitted_gen = self.composer_gen;
+        let submitted_body = body.clone();
         let (owner, repo, number) = wanted.clone();
         let tools = self.tools.clone();
         let (label, done, post) = match target {
-            InlineComposer::NewLine { path, side, line } => {
-                let commit_id = match &self.detail {
-                    Some(Ok(detail)) => detail.head_ref_oid.clone(),
-                    _ => String::new(),
-                };
+            InlineComposer::NewLine { path, side, line, commit_id } => {
                 if !review::is_commit_oid(&commit_id) {
                     return self.show_toast("Missing the commit to comment on.", true, cx);
                 }
@@ -630,11 +951,15 @@ impl CodeReviewView {
                 match outcome {
                     Ok(()) => {
                         if still_selected {
-                            let input = this.inline_comment.clone();
-                            let _ = this.window.update(cx, |_, window, cx| {
-                                input.update(cx, |input, cx| input.set_value("", window, cx));
-                            });
-                            this.close_composer(cx);
+                            let same_draft = this.composer_gen == submitted_gen
+                                && this.inline_comment.read(cx).value() == submitted_body;
+                            if same_draft {
+                                let input = this.inline_comment.clone();
+                                let _ = this.window.update(cx, |_, window, cx| {
+                                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                                });
+                                this.close_composer(cx);
+                            }
                             this.load_threads(cx);
                         }
                         this.show_toast(done, false, cx);
@@ -712,6 +1037,7 @@ impl CodeReviewView {
                 // A merge or a push changes what the diff is.
                 this.diff = None;
                 this.threads = None;
+                this.thread_cache = None;
                 this.diff_list.reset(0);
                 if this.page == Page::Changes {
                     this.load_diff(cx);
@@ -1090,7 +1416,8 @@ impl CodeReviewView {
                             "review-description",
                             detail.body.trim().to_owned(),
                         )
-                        .selectable(true),
+                        .selectable(true)
+                        .on_link_click(open_safe_markdown_link),
                     )
                 },
             ),
@@ -1174,15 +1501,20 @@ impl CodeReviewView {
         let shown = match &self.diff {
             None => return note("Loading the diff…".into(), theme::overlay()),
             Some(Err(error)) => return note(error.clone(), theme::red()),
-            Some(Ok(shown)) if shown.files.is_empty() => {
-                return note("No changes".into(), theme::overlay());
-            }
             Some(Ok(shown)) => shown,
         };
         let threads: Rc<Vec<ReviewThread>> = match &self.threads {
             Some(Ok(threads)) => threads.clone(),
             _ => Rc::new(Vec::new()),
         };
+        let cache = self.thread_cache.as_ref();
+        let orphaned = cache.map(|c| c.assigned.orphaned.clone()).unwrap_or_default();
+        let orphaned_counts = cache.map(|c| c.orphaned_counts).unwrap_or_default();
+        if shown.files.is_empty() && orphaned.is_empty() {
+            return note("No changes".into(), theme::overlay());
+        }
+        let showing_orphaned =
+            self.showing_orphaned || (shown.files.is_empty() && !orphaned.is_empty());
         let mut files = div()
             .id("review-files")
             .w(px(260.))
@@ -1193,13 +1525,13 @@ impl CodeReviewView {
             .border_color(theme::surface0())
             .py_1();
         for (index, file) in shown.files.iter().enumerate() {
-            let counts = review::count_file_threads(&threads, &file.path, file.old_path.as_deref());
+            let counts = cache.and_then(|c| c.file_counts.get(index).copied()).unwrap_or_default();
             files = files.child(
                 file_row(
                     format!("review-file-{index}"),
                     &file.path,
                     file.status,
-                    index == shown.selected,
+                    !showing_orphaned && index == shown.selected,
                 )
                 .when(counts.total > 0, |row| {
                     let (shown_count, color) = if counts.unresolved > 0 {
@@ -1223,63 +1555,154 @@ impl CodeReviewView {
                 })),
             );
         }
-        let selected = shown.selected.min(shown.files.len() - 1);
-        let file = &shown.files[selected];
-        let file_counts =
-            review::count_file_threads(&threads, &file.path, file.old_path.as_deref());
-        let can_comment = matches!(
-            &self.detail,
-            Some(Ok(detail)) if review::is_commit_oid(&detail.head_ref_oid)
-        );
-        let body: AnyElement = if file.binary {
-            note("Binary file".into(), theme::overlay())
-        } else if file.rows.is_empty() {
-            note("No lines changed".into(), theme::overlay())
-        } else if let Some(prepared) = shown.prepared.get(selected).and_then(Option::as_ref) {
-            let h_scroll = shown.scroll.offset();
-            let placed: Rc<FileThreads> = Rc::new(if self.side_by_side {
-                let pair_lines: Vec<(Option<usize>, Option<usize>)> = prepared
-                    .pairs
-                    .iter()
-                    .map(|(left, right)| {
-                        (
-                            left.as_ref()
-                                .filter(|r| r.kind != RowKind::Gap)
-                                .and_then(|r| r.old_line),
-                            right
-                                .as_ref()
-                                .filter(|r| r.kind != RowKind::Gap)
-                                .and_then(|r| r.new_line),
-                        )
-                    })
-                    .collect();
-                review::place_threads_split_lines(
-                    &threads,
-                    &file.path,
-                    file.old_path.as_deref(),
-                    &pair_lines,
-                )
+        if !orphaned.is_empty() {
+            let (shown_count, color) = if orphaned_counts.unresolved > 0 {
+                (orphaned_counts.unresolved, theme::blue())
             } else {
-                review::place_threads_unified(
-                    &threads,
-                    &file.path,
-                    file.old_path.as_deref(),
-                    &file.rows,
-                )
-            });
+                (orphaned_counts.total, theme::overlay())
+            };
+            files = files.child(
+                div()
+                    .id("review-file-orphaned")
+                    .debug_selector(|| "review-file-orphaned".to_owned())
+                    .mx_1()
+                    .px_2()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .when(showing_orphaned, |row| row.bg(theme::surface1()))
+                    .hover(|style| style.bg(theme::surface0()))
+                    .on_click(cx.listener(|this, _, _, cx| this.select_orphaned_threads(cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(theme::subtext())
+                            .child("Other commented files"),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(theme::surface0())
+                            .text_size(px(10.))
+                            .text_color(color)
+                            .child(shown_count.to_string()),
+                    ),
+            );
+        }
+
+        let placed: Rc<FileThreads> =
+            cache.map(|c| c.placed.clone()).unwrap_or_else(|| Rc::new(FileThreads::default()));
+
+        if showing_orphaned {
             let ctx = DiffRenderContext {
-                file_path: Rc::<str>::from(file.path.as_str()),
+                file_path: Rc::<str>::from(""),
+                commit_id: Rc::<str>::from(shown.head_oid.as_str()),
                 threads: threads.clone(),
-                placed,
+                placed: Rc::new(FileThreads { by_row: Default::default(), unplaced: orphaned }),
                 expanded_resolved: self.expanded_resolved.clone(),
                 composer: self.composer.clone(),
                 inline_comment: self.inline_comment.clone(),
-                can_comment,
+                can_comment: false,
                 busy: self.busy.is_some(),
-                h_scroll,
+                h_scroll: 0.,
                 now: now_ms(),
                 view: cx.weak_entity(),
             };
+            let mut list_box = div()
+                .id("review-orphaned-threads")
+                .size_full()
+                .overflow_y_scroll()
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_2();
+            for &thread_index in &ctx.placed.unplaced {
+                list_box = list_box.child(render_thread_card(thread_index, 0, true, true, &ctx));
+            }
+            return div()
+                .size_full()
+                .flex()
+                .child(files)
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h(px(28.))
+                                .flex_none()
+                                .px_3()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .border_b_1()
+                                .border_color(theme::surface0())
+                                .text_size(px(12.))
+                                .child("Comments on files not in the current diff"),
+                        )
+                        .child(div().flex_1().overflow_hidden().child(list_box)),
+                )
+                .into_any_element();
+        }
+
+        let selected = shown.selected.min(shown.files.len() - 1);
+        let file = &shown.files[selected];
+        let file_counts =
+            cache.and_then(|c| c.file_counts.get(selected).copied()).unwrap_or_default();
+        let detail_matches_diff = match &self.detail {
+            Some(Ok(detail)) if !detail.head_ref_oid.is_empty() => {
+                detail.head_ref_oid == shown.head_oid
+            }
+            _ => true,
+        };
+        let can_comment = review::is_commit_oid(&shown.head_oid) && detail_matches_diff;
+        let ctx = DiffRenderContext {
+            file_path: Rc::<str>::from(file.path.as_str()),
+            commit_id: Rc::<str>::from(shown.head_oid.as_str()),
+            threads: threads.clone(),
+            placed: placed.clone(),
+            expanded_resolved: self.expanded_resolved.clone(),
+            composer: self.composer.clone(),
+            inline_comment: self.inline_comment.clone(),
+            can_comment,
+            busy: self.busy.is_some(),
+            h_scroll: shown.scroll.offset(),
+            now: now_ms(),
+            view: cx.weak_entity(),
+        };
+        let body: AnyElement = if file.binary || file.rows.is_empty() {
+            let empty_note = if file.binary { "Binary file" } else { "No lines changed" };
+            if placed.unplaced.is_empty() {
+                note(empty_note.into(), theme::overlay())
+            } else {
+                div()
+                    .id("review-zero-hunk-threads")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .child(render_unplaced_threads(&ctx))
+                    .child(
+                        div()
+                            .p_4()
+                            .text_size(px(12.))
+                            .text_color(theme::overlay())
+                            .child(empty_note),
+                    )
+                    .into_any_element()
+            }
+        } else if let Some(prepared) = shown.prepared.get(selected).and_then(Option::as_ref) {
             let mut diff_list = if self.side_by_side {
                 let pairs = prepared.pairs.clone();
                 list(self.diff_list.clone(), move |item_index, _, _| {
@@ -1396,10 +1819,7 @@ impl CodeReviewView {
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.side_by_side = !this.side_by_side;
-                                        this.composer_item = None;
-                                        this.reset_diff_list();
-                                        cx.notify();
+                                        this.toggle_diff_layout(cx);
                                     },
                                 )),
                             ),
@@ -1529,6 +1949,9 @@ impl Render for CodeReviewView {
         if self.diff_list.item_count() != expected {
             self.diff_list.reset(expected);
         }
+        if self.page == Page::Changes {
+            self.ensure_thread_cache();
+        }
         div()
             .relative()
             .size_full()
@@ -1563,6 +1986,7 @@ impl Render for CodeReviewView {
 /// review threads, and the inline comment/reply composer.
 struct DiffRenderContext {
     file_path: Rc<str>,
+    commit_id: Rc<str>,
     threads: Rc<Vec<ReviewThread>>,
     placed: Rc<FileThreads>,
     expanded_resolved: Rc<HashSet<String>>,
@@ -1601,9 +2025,9 @@ fn comment_gutter_button(
         .text_color(if active { theme::blue() } else { theme::overlay() })
         .when(active, |btn| btn.bg(theme::surface0()))
         .hover(|style| style.bg(theme::surface0()).text_color(theme::blue()))
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             let target = target.clone();
-            let _ = view.update(cx, |this, cx| this.open_composer(target, item_index, cx));
+            let _ = view.update(cx, |this, cx| this.open_composer(target, item_index, window, cx));
         })
         .child("+")
 }
@@ -1628,7 +2052,7 @@ fn render_unplaced_threads(ctx: &DiffRenderContext) -> AnyElement {
                 .child("Comments outside current diff hunks"),
         );
     for &thread_index in &ctx.placed.unplaced {
-        box_div = box_div.child(render_thread_card(thread_index, 0, true, ctx));
+        box_div = box_div.child(render_thread_card(thread_index, 0, true, false, ctx));
     }
     box_div.into_any_element()
 }
@@ -1641,13 +2065,23 @@ fn render_unified_item(
 ) -> AnyElement {
     let target = review::comment_target_for_line(row.kind, row.old_line, row.new_line);
     let active_composer = target.and_then(|(side, line)| {
-        let wanted = InlineComposer::NewLine { path: ctx.file_path.to_string(), side, line };
+        let wanted = InlineComposer::NewLine {
+            path: ctx.file_path.to_string(),
+            side,
+            line,
+            commit_id: ctx.commit_id.to_string(),
+        };
         (ctx.composer.as_ref() == Some(&wanted)).then_some((side, line))
     });
     let gutter: AnyElement = match target {
         Some((side, line)) if ctx.can_comment => comment_gutter_button(
             format!("review-add-{row_index}-{}", side.as_str()),
-            InlineComposer::NewLine { path: ctx.file_path.to_string(), side, line },
+            InlineComposer::NewLine {
+                path: ctx.file_path.to_string(),
+                side,
+                line,
+                commit_id: ctx.commit_id.to_string(),
+            },
             item_index,
             active_composer.is_some(),
             ctx.view.clone(),
@@ -1670,7 +2104,7 @@ fn render_unified_item(
     let mut column = div().w_full().flex().flex_col().child(line_bar);
     if let Some(indices) = attached {
         for &thread_index in indices {
-            column = column.child(render_thread_card(thread_index, item_index, false, ctx));
+            column = column.child(render_thread_card(thread_index, item_index, false, false, ctx));
         }
     }
     if let Some((side, line)) = active_composer {
@@ -1690,10 +2124,12 @@ fn render_split_item(
     pair: &(Option<PreparedRow>, Option<PreparedRow>),
     ctx: &DiffRenderContext,
 ) -> AnyElement {
+    // Match GitHub's posting rule: LEFT is for removed lines; context and
+    // added lines are commented on RIGHT with the new-side line number.
     let left_line = pair
         .0
         .as_ref()
-        .filter(|row| row.kind != RowKind::Gap)
+        .filter(|row| row.kind == RowKind::Removed)
         .and_then(|row| row.old_line.map(|n| n as u64));
     let right_line = pair
         .1
@@ -1703,7 +2139,12 @@ fn render_split_item(
     let is_gap = pair.0.as_ref().is_some_and(|row| row.kind == RowKind::Gap);
     let matches_composer = |side: DiffSide, line: Option<u64>| {
         let line = line?;
-        let wanted = InlineComposer::NewLine { path: ctx.file_path.to_string(), side, line };
+        let wanted = InlineComposer::NewLine {
+            path: ctx.file_path.to_string(),
+            side,
+            line,
+            commit_id: ctx.commit_id.to_string(),
+        };
         (ctx.composer.as_ref() == Some(&wanted)).then_some((side, line))
     };
     let left_active = matches_composer(DiffSide::Left, left_line);
@@ -1711,7 +2152,12 @@ fn render_split_item(
     let left_gutter: AnyElement = match left_line {
         Some(line) if ctx.can_comment => comment_gutter_button(
             format!("review-add-{row_index}-LEFT"),
-            InlineComposer::NewLine { path: ctx.file_path.to_string(), side: DiffSide::Left, line },
+            InlineComposer::NewLine {
+                path: ctx.file_path.to_string(),
+                side: DiffSide::Left,
+                line,
+                commit_id: ctx.commit_id.to_string(),
+            },
             item_index,
             left_active.is_some(),
             ctx.view.clone(),
@@ -1726,6 +2172,7 @@ fn render_split_item(
                 path: ctx.file_path.to_string(),
                 side: DiffSide::Right,
                 line,
+                commit_id: ctx.commit_id.to_string(),
             },
             item_index,
             right_active.is_some(),
@@ -1756,7 +2203,7 @@ fn render_split_item(
     let mut column = div().w_full().flex().flex_col().child(line_bar);
     if let Some(indices) = attached {
         for &thread_index in indices {
-            column = column.child(render_thread_card(thread_index, item_index, false, ctx));
+            column = column.child(render_thread_card(thread_index, item_index, false, false, ctx));
         }
     }
     if let Some((side, line)) = active_composer {
@@ -1774,6 +2221,7 @@ fn render_thread_card(
     thread_index: usize,
     item_index: usize,
     show_location: bool,
+    show_path: bool,
     ctx: &DiffRenderContext,
 ) -> AnyElement {
     let Some(thread) = ctx.threads.get(thread_index) else {
@@ -1789,8 +2237,9 @@ fn render_thread_card(
             .filter(|a| !a.is_empty())
             .unwrap_or("someone");
         let count = thread.comments.len();
+        let prefix = if show_path { format!("{} · ", thread.path) } else { String::new() };
         let summary = format!(
-            "Resolved · {first_author} · {count} comment{}",
+            "{prefix}Resolved · {first_author} · {count} comment{}",
             if count == 1 { "" } else { "s" }
         );
         let view = ctx.view.clone();
@@ -1840,8 +2289,11 @@ fn render_thread_card(
         .flex_col()
         .overflow_hidden();
 
-    let show_header =
-        show_location || thread.is_resolved || thread.is_outdated || thread.side == DiffSide::Left;
+    let show_header = show_location
+        || show_path
+        || thread.is_resolved
+        || thread.is_outdated
+        || thread.side == DiffSide::Left;
     if show_header {
         let mut header = div()
             .px_3()
@@ -1853,6 +2305,9 @@ fn render_thread_card(
             .border_color(theme::surface0())
             .bg(theme::crust())
             .text_size(px(11.));
+        if show_path {
+            header = header.child(div().text_color(theme::text()).child(thread.path.clone()));
+        }
         if let Some(line) = thread.display_line() {
             let label = match thread.side {
                 DiffSide::Left => format!("Old line {line}"),
@@ -1927,7 +2382,8 @@ fn render_thread_card(
                         )),
                         comment.body.trim().to_owned(),
                     )
-                    .selectable(true),
+                    .selectable(true)
+                    .on_link_click(open_safe_markdown_link),
                 ),
             );
         }
@@ -1954,11 +2410,12 @@ fn render_thread_card(
         card = card.child(
             div().px_3().py_1p5().border_t_1().border_color(theme::surface0()).flex().child(
                 button(btn_id, "Reply").debug_selector(move || selector.clone()).on_click(
-                    move |_, _, cx| {
+                    move |_, window, cx| {
                         let target =
                             InlineComposer::Reply { thread_id: thread_id.clone(), comment_id };
-                        let _ =
-                            view.update(cx, |this, cx| this.open_composer(target, item_index, cx));
+                        let _ = view.update(cx, |this, cx| {
+                            this.open_composer(target, item_index, window, cx)
+                        });
                     },
                 ),
             ),
@@ -2057,6 +2514,7 @@ fn render_inline_composer_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::Focusable;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -2066,6 +2524,23 @@ mod tests {
         assert_eq!(short_age("2026-01-02T01:04:05Z", now), "2h");
         assert_eq!(short_age("2025-12-26T03:04:05Z", now), "7d");
         assert_eq!(short_age("", now), "");
+    }
+
+    #[test]
+    fn safe_http_url_allows_only_http_and_https() {
+        assert_eq!(safe_http_url("https://github.com/o/r"), Some("https://github.com/o/r"));
+        assert_eq!(
+            safe_http_url("  http://example.com/path?a=1  "),
+            Some("http://example.com/path?a=1")
+        );
+        assert_eq!(safe_http_url("HTTPS://Example.COM/ok"), Some("HTTPS://Example.COM/ok"));
+        assert_eq!(safe_http_url("file:///etc/passwd"), None);
+        assert_eq!(safe_http_url("javascript:alert(1)"), None);
+        assert_eq!(safe_http_url("ssh://git@github.com/o/r"), None);
+        assert_eq!(safe_http_url("https://"), None);
+        assert_eq!(safe_http_url("https:///no-host"), None);
+        assert_eq!(safe_http_url("https://example.com/a\nb"), None);
+        assert_eq!(safe_http_url("/relative/path"), None);
     }
 
     #[gpui_kit::test]
@@ -2144,8 +2619,13 @@ mod tests {
                 local: None,
             }));
             view.page = Page::Changes;
-            view.diff =
-                Some(Ok(ShownDiff { files, selected: 0, prepared, scroll: DiffScroll::default() }));
+            view.diff = Some(Ok(ShownDiff {
+                head_oid: "abc".into(),
+                files,
+                selected: 0,
+                prepared,
+                scroll: DiffScroll::default(),
+            }));
             cx.notify();
         });
         cx.run_until_parked();
@@ -2227,6 +2707,14 @@ mod tests {
 
     impl FakeGh {
         fn new(fail_posts: bool) -> Self {
+            Self::with_options(fail_posts, 0)
+        }
+
+        fn with_post_delay_ms(delay_ms: u64) -> Self {
+            Self::with_options(false, delay_ms)
+        }
+
+        fn with_options(fail_posts: bool, delay_ms: u64) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let threads_file = root.join("threads.json");
@@ -2328,11 +2816,16 @@ mod tests {
             )
             .unwrap();
 
+            let delay = if delay_ms > 0 {
+                format!("sleep {:0.3}\n", delay_ms as f64 / 1000.0)
+            } else {
+                String::new()
+            };
             let post_behavior = if fail_posts {
-                "echo 'GitHub refused the comment' >&2; exit 1".to_owned()
+                format!("{delay}echo 'GitHub refused the comment' >&2; exit 1")
             } else {
                 format!(
-                    "printf '%s\\n' \"$2\" > '{}'\ncat >> '{}'\necho '{{}}'",
+                    "{delay}printf '%s\\n' \"$2\" > '{}'\ncat >> '{}'\necho '{{}}'",
                     post_log.display(),
                     post_log.display()
                 )
@@ -2575,5 +3068,264 @@ mod tests {
         assert_eq!(payload["line"], 2);
         assert_eq!(payload["side"], "RIGHT");
         assert_eq!(payload["body"], "Split right comment");
+    }
+
+    #[gpui_kit::test]
+    fn switching_inline_composers_via_click_clears_and_focuses(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let gh = FakeGh::new(false);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+        });
+        view.update(cx, |view, cx| {
+            view.open_changes(("o".into(), "r".into(), 7), cx);
+        });
+        eventually(cx, "detail, diff and threads load", |cx| {
+            view.read_with(cx, |view, _| {
+                matches!(view.detail, Some(Ok(_)))
+                    && matches!(view.diff, Some(Ok(_)))
+                    && matches!(view.threads, Some(Ok(_)))
+            })
+        });
+
+        // Click `+` on row 2 (LEFT), type a draft, then switch to row 3 (RIGHT) via click.
+        let add_left = cx.debug_bounds("review-add-2-LEFT").unwrap().center();
+        cx.simulate_click(add_left, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.inline_comment.read(cx).focus_handle(cx).is_focused(window));
+            view.inline_comment.update(cx, |input, cx| input.set_value("Stale draft", window, cx));
+        });
+
+        let add_right = cx.debug_bounds("review-add-3-RIGHT").unwrap().center();
+        cx.simulate_click(add_right, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("review-composer-3-RIGHT").is_some());
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.inline_comment.read(cx).value(), "");
+        });
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.inline_comment.read(cx).focus_handle(cx).is_focused(window));
+            view.inline_comment
+                .update(cx, |input, cx| input.set_value("Another draft", window, cx));
+        });
+
+        // Clicking Reply on a thread clears the previous line draft and focuses the reply input.
+        let reply_btn = cx.debug_bounds("review-reply-0").unwrap().center();
+        cx.simulate_click(reply_btn, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("review-reply-composer-0").is_some());
+        view.update_in(cx, |view, window, cx| {
+            assert_eq!(view.inline_comment.read(cx).value(), "");
+            assert!(view.inline_comment.read(cx).focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn delayed_post_does_not_clobber_reopened_or_edited_draft(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let gh = FakeGh::with_post_delay_ms(200);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+        });
+        view.update(cx, |view, cx| {
+            view.open_changes(("o".into(), "r".into(), 7), cx);
+        });
+        eventually(cx, "detail, diff and threads load", |cx| {
+            view.read_with(cx, |view, _| {
+                matches!(view.detail, Some(Ok(_)))
+                    && matches!(view.diff, Some(Ok(_)))
+                    && matches!(view.threads, Some(Ok(_)))
+            })
+        });
+
+        // Open row 2 composer and submit while the fake `gh` sleeps.
+        let add_left = cx.debug_bounds("review-add-2-LEFT").unwrap().center();
+        cx.simulate_click(add_left, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.inline_comment
+                .update(cx, |input, cx| input.set_value("First comment", window, cx));
+        });
+        let submit = cx.debug_bounds("review-composer-2-LEFT-submit").unwrap().center();
+        cx.simulate_click(submit, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+
+        // While the first post is still in flight, switch to row 3 and type a new draft.
+        let add_right = cx.debug_bounds("review-add-3-RIGHT").unwrap().center();
+        cx.simulate_click(add_right, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.inline_comment
+                .update(cx, |input, cx| input.set_value("Second draft in progress", window, cx));
+        });
+
+        eventually(cx, "first post completes", |cx| {
+            view.read_with(cx, |view, _| view.busy.is_none() && view.toast.is_some())
+        });
+
+        // The second composer and its typed text must remain untouched.
+        assert!(cx.debug_bounds("review-composer-3-RIGHT").is_some());
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.inline_comment.read(cx).value(), "Second draft in progress");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn binary_and_orphaned_threads_are_visible_and_commentable(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let gh = FakeGh::new(false);
+        std::fs::write(
+            gh.dir.path().join("pr.diff"),
+            "diff --git a/img.png b/img.png\n\
+             Binary files /dev/null and b/img.png differ\n",
+        )
+        .unwrap();
+        let threads_json = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "nodes": [
+                                {
+                                    "id": "PRRT_bin",
+                                    "path": "img.png",
+                                    "line": null,
+                                    "originalLine": null,
+                                    "diffSide": "RIGHT",
+                                    "isResolved": false,
+                                    "isOutdated": false,
+                                    "comments": {
+                                        "nodes": [
+                                            {
+                                                "id": "PRRC_bin",
+                                                "fullDatabaseId": "5000000001",
+                                                "author": {"login": "ann"},
+                                                "body": "Compress this PNG",
+                                                "createdAt": "2026-01-01T00:00:00Z",
+                                                "url": ""
+                                            }
+                                        ]
+                                    }
+                                },
+                                {
+                                    "id": "PRRT_orphan",
+                                    "path": "removed_before_force_push.rs",
+                                    "line": null,
+                                    "originalLine": 12,
+                                    "diffSide": "RIGHT",
+                                    "isResolved": false,
+                                    "isOutdated": true,
+                                    "comments": {
+                                        "nodes": [
+                                            {
+                                                "id": "PRRC_orphan",
+                                                "fullDatabaseId": "5000000002",
+                                                "author": {"login": "bob"},
+                                                "body": "Thread from an earlier push",
+                                                "createdAt": "2026-01-01T00:00:00Z",
+                                                "url": ""
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::write(gh.dir.path().join("threads.json"), threads_json.to_string()).unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+        });
+        view.update(cx, |view, cx| {
+            view.open_changes(("o".into(), "r".into(), 7), cx);
+        });
+        eventually(cx, "binary diff and threads load", |cx| {
+            view.read_with(cx, |view, _| {
+                matches!(view.detail, Some(Ok(_)))
+                    && matches!(view.diff, Some(Ok(_)))
+                    && matches!(view.threads, Some(Ok(_)))
+            })
+        });
+
+        // Binary file displays its thread card despite having zero text hunks.
+        assert!(cx.debug_bounds("review-thread-0").is_some());
+
+        // Orphaned thread is reachable via the "Other commented files" row and supports replies.
+        let orphan_row = cx.debug_bounds("review-file-orphaned").unwrap().center();
+        cx.simulate_click(orphan_row, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("review-thread-1").is_some());
+
+        let reply_btn = cx.debug_bounds("review-reply-1").unwrap().center();
+        cx.simulate_click(reply_btn, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.inline_comment
+                .update(cx, |input, cx| input.set_value("Replied on orphan", window, cx));
+        });
+        let submit = cx.debug_bounds("review-reply-composer-1-submit").unwrap().center();
+        cx.simulate_click(submit, gpui_kit::Modifiers::default());
+        eventually(cx, "orphan reply posts", |cx| {
+            view.read_with(cx, |view, _| view.busy.is_none() && view.composer.is_none())
+        });
+        let log = gh.post_log();
+        assert!(log.starts_with("repos/o/r/pulls/7/comments/5000000002/replies\n"), "{log}");
+    }
+
+    #[gpui_kit::test]
+    fn split_context_row_with_unequal_lines_only_allows_right_comments(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let gh = FakeGh::new(false);
+        std::fs::write(
+            gh.dir.path().join("pr.diff"),
+            "diff --git a/src/a.rs b/src/a.rs\n\
+             --- a/src/a.rs\n\
+             +++ b/src/a.rs\n\
+             @@ -10,2 +20,2 @@\n\
+              context_line\n\
+             +added_line\n",
+        )
+        .unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+        });
+        view.update(cx, |view, cx| {
+            view.side_by_side = true;
+            view.open_changes(("o".into(), "r".into(), 7), cx);
+        });
+        eventually(cx, "split diff loads", |cx| {
+            view.read_with(cx, |view, _| {
+                matches!(view.detail, Some(Ok(_)))
+                    && matches!(view.diff, Some(Ok(_)))
+                    && matches!(view.threads, Some(Ok(_)))
+            })
+        });
+
+        // Row 1 is the context row (old line 10, new line 20). GitHub expects RIGHT + new line.
+        assert!(cx.debug_bounds("review-add-1-LEFT").is_none());
+        let add_right = cx.debug_bounds("review-add-1-RIGHT").unwrap().center();
+        cx.simulate_click(add_right, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.inline_comment
+                .update(cx, |input, cx| input.set_value("Context comment", window, cx));
+        });
+        let submit = cx.debug_bounds("review-composer-1-RIGHT-submit").unwrap().center();
+        cx.simulate_click(submit, gpui_kit::Modifiers::default());
+        eventually(cx, "context comment posts", |cx| {
+            view.read_with(cx, |view, _| view.busy.is_none() && view.composer.is_none())
+        });
+        let log = gh.post_log();
+        let (_, body) = log.split_once('\n').unwrap();
+        let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(payload["line"], 20);
+        assert_eq!(payload["side"], "RIGHT");
     }
 }

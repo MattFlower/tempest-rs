@@ -233,26 +233,54 @@ impl Tool {
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let output = match input {
-            None => command.output(),
+        let (output, write_result) = match input {
+            None => (
+                command.output().map_err(|error| {
+                    VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+                })?,
+                Ok(()),
+            ),
             Some(bytes) => {
                 let mut child = command.spawn().map_err(|error| {
                     VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
                 })?;
                 let mut stdin = child.stdin.take();
-                std::thread::scope(|scope| {
-                    if let Some(mut pipe) = stdin.take() {
+                let (output, write_result) = std::thread::scope(|scope| {
+                    let writer = stdin.take().map(|mut pipe| {
                         scope.spawn(move || {
-                            let _ = pipe.write_all(bytes);
-                        });
-                    }
-                    child.wait_with_output()
-                })
+                            pipe.write_all(bytes)?;
+                            pipe.flush()
+                        })
+                    });
+                    let output = child.wait_with_output();
+                    let write_result = match writer {
+                        Some(handle) => handle.join().unwrap_or_else(|_| {
+                            Err(std::io::Error::other("stdin writer thread panicked"))
+                        }),
+                        None => Ok(()),
+                    };
+                    (output, write_result)
+                });
+                let output = output.map_err(|error| {
+                    VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+                })?;
+                (output, write_result)
             }
+        };
+        let code = output.status.code().unwrap_or(-1);
+        // If the child exited nonzero, let the caller report its stderr diagnostic;
+        // if it exited zero after closing stdin early, surface the write failure.
+        if code == 0
+            && let Err(error) = write_result
+        {
+            return Err(VcsError::new(format!(
+                "{} {}: failed writing stdin: {error}",
+                self.binary,
+                args.join(" ")
+            )));
         }
-        .map_err(|error| VcsError::new(format!("{} {}: {error}", self.binary, args.join(" "))))?;
         Ok(Output {
-            code: output.status.code().unwrap_or(-1),
+            code,
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })

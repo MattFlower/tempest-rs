@@ -192,7 +192,8 @@ impl SessionPanel {
         })
         .detach();
         Self {
-            folded: Default::default(),
+            // Files starts folded so the panel keeps the Changes summary + PR look until opened.
+            folded: std::collections::HashSet::from(["Files"]),
             history,
             service,
             target: None,
@@ -268,6 +269,7 @@ impl SessionPanel {
         let folded = self.folded.contains(title);
         div()
             .id(SharedString::from(format!("panel-section-{title}")))
+            .debug_selector(move || format!("panel-section-{title}"))
             .px_3()
             .pt_3()
             .pb_1()
@@ -1162,15 +1164,19 @@ mod tests {
 
         let row_id: &'static str =
             Box::leak(format!("session-file:Some(Claude):sess-123:{edited_path}").into_boxed_str());
-        let at = cx.debug_bounds(row_id).expect("file row is drawn").center();
+        // Starts folded so the panel keeps its compact Changes + PR look until opened.
+        assert!(cx.debug_bounds(row_id).is_none());
+        let heading =
+            cx.debug_bounds("panel-section-Files").expect("Files heading is drawn").center();
+        cx.simulate_click(heading, Modifiers::default());
+        cx.run_until_parked();
+
+        let at = cx.debug_bounds(row_id).expect("file row is drawn once unfolded").center();
         cx.simulate_click(at, Modifiers::default());
         assert_eq!(*opened.borrow(), [(edited_path, request)]);
 
-        // Folding the Files section hides the rows.
-        panel.update(cx, |panel, cx| {
-            panel.folded.insert("Files");
-            cx.notify();
-        });
+        // Clicking the heading again folds it back and hides the rows.
+        cx.simulate_click(heading, Modifiers::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds(row_id).is_none());
     }

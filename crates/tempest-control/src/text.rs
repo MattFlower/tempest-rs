@@ -57,32 +57,26 @@ pub fn message_with_header(message: &str, sender: &Sender, mcp_hint: bool) -> St
     }
 }
 
-/// Remove escape sequences from text: CSI, OSC, the string sequences
-/// (DCS, SOS, PM, APC) and the short ESC forms. An unfinished sequence at
-/// the end is dropped.
+/// Remove escape sequences from text: 7-bit (`ESC`) and 8-bit C1 forms of
+/// CSI, OSC, the string sequences (DCS, SOS, PM, APC) and the short ESC
+/// forms. An unfinished sequence at the end is dropped.
 fn without_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            out.push(c);
-            continue;
-        }
-        match chars.peek().copied() {
-            // CSI: parameters, intermediates, then a final byte.
-            Some('[') => {
-                chars.next();
+        match c {
+            // 8-bit C1 CSI (U+009B).
+            '\u{009b}' => {
                 for c in chars.by_ref() {
                     if ('@'..='~').contains(&c) {
                         break;
                     }
                 }
             }
-            // OSC, ended by BEL or ST.
-            Some(']') => {
-                chars.next();
+            // 8-bit C1 OSC (U+009D), ended by BEL, C1 ST (U+009C), or ESC \.
+            '\u{009d}' => {
                 while let Some(c) = chars.next() {
-                    if c == '\x07' {
+                    if matches!(c, '\x07' | '\u{009c}') {
                         break;
                     }
                     if c == '\x1b' {
@@ -93,27 +87,69 @@ fn without_escapes(input: &str) -> String {
                     }
                 }
             }
-            // DCS, SOS, PM, APC: ended by ST.
-            Some('P' | 'X' | '^' | '_') => {
-                chars.next();
+            // 8-bit C1 DCS (0x90), SOS (0x98), PM (0x9E), APC (0x9F): ended by ST.
+            '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
                 while let Some(c) = chars.next() {
+                    if c == '\u{009c}' {
+                        break;
+                    }
                     if c == '\x1b' && chars.peek() == Some(&'\\') {
                         chars.next();
                         break;
                     }
                 }
             }
-            // Character-set selection and its kin: one more byte follows.
-            Some('(' | ')' | '#' | '%' | '*' | '+' | '-' | '.' | '/') => {
-                chars.next();
-                chars.next();
-            }
-            // The single-byte forms, with keypad modes, save and restore
-            // cursor, and reset, which full-screen programs send constantly.
-            Some(c) if ('@'..='_').contains(&c) || matches!(c, '=' | '>' | '7' | '8' | 'c') => {
-                chars.next();
-            }
-            _ => {}
+            '\x1b' => match chars.peek().copied() {
+                // CSI: parameters, intermediates, then a final byte.
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC, ended by BEL, C1 ST, or ESC \.
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if matches!(c, '\x07' | '\u{009c}') {
+                            break;
+                        }
+                        if c == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                // DCS, SOS, PM, APC: ended by ST.
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\u{009c}' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Character-set selection and its kin: one more byte follows.
+                Some('(' | ')' | '#' | '%' | '*' | '+' | '-' | '.' | '/') => {
+                    chars.next();
+                    chars.next();
+                }
+                // The single-byte forms, with keypad modes, save and restore
+                // cursor, and reset, which full-screen programs send constantly.
+                Some(c) if ('@'..='_').contains(&c) || matches!(c, '=' | '>' | '7' | '8' | 'c') => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            _ => out.push(c),
         }
     }
     out
@@ -125,7 +161,7 @@ fn without_escapes(input: &str) -> String {
 pub fn strip_ansi(input: &str) -> String {
     let plain: String = without_escapes(input)
         .chars()
-        .filter(|&c| matches!(c, '\n' | '\r' | '\t') || !(c.is_ascii_control()))
+        .filter(|&c| matches!(c, '\n' | '\r' | '\t') || !c.is_control())
         .collect();
     plain
         .replace("\r\n", "\n")
@@ -163,14 +199,15 @@ pub fn tail_lines(text: &str, max_lines: usize) -> Vec<String> {
 }
 
 /// Clean a message before it is typed into an agent's terminal: no escape
-/// sequences (one could end a bracketed paste early and run what follows)
-/// and no control characters but tab and newline.
+/// sequences (7-bit ESC or 8-bit C1, which could end a bracketed paste
+/// early and run what follows) and no control characters but tab and
+/// newline.
 pub fn sanitize_message(text: &str) -> String {
     without_escapes(text)
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .chars()
-        .filter(|&c| matches!(c, '\n' | '\t') || !c.is_ascii_control())
+        .filter(|&c| matches!(c, '\n' | '\t') || !c.is_control())
         .collect()
 }
 
@@ -217,6 +254,12 @@ mod tests {
         // The end-of-paste marker must not survive, or the rest would run as typed.
         assert_eq!(sanitize_message("safe\x1b[201~rm -rf /"), "saferm -rf /");
         assert_eq!(sanitize_message("a\r\nb\rc\td\x03\x7f"), "a\nb\nc\td");
+        // 8-bit C1 sequences and standalone C1 controls are stripped too.
+        assert_eq!(sanitize_message("safe\u{009b}201~rm -rf /"), "saferm -rf /");
+        assert_eq!(
+            sanitize_message("a\u{009d}0;evil\u{009c}b\u{0090}dcs\u{009c}c\u{0085}d"),
+            "abcd"
+        );
     }
 
     #[test]

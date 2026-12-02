@@ -12,10 +12,17 @@ const STYLE: &str = include_str!("../assets/markdown.css");
 /// mermaid.js 12.4.0 (MIT; see `assets/mermaid.LICENSE`).
 const MERMAID: &str = include_str!("../assets/mermaid.min.js");
 
+/// Maximum number of characters carried from a single markdown text
+/// selection (bounded before WebKit IPC and again on parse).
+pub const MAX_SELECTION_CHARS: usize = 32_768;
+
 /// Watches text selection in a rendered markdown document and reports the
 /// selected passage and its nearest 1-based `data-source-line` through
 /// the isolated `tempest.client` content world.
 pub const MARKDOWN_SELECTION_SCRIPT: &str = r#"(() => {
+  if (window.top !== window) {
+    return;
+  }
   const world = window;
   if (world.__tempestMdSelection) {
     world.__tempestMdSelection.stop();
@@ -24,6 +31,7 @@ pub const MARKDOWN_SELECTION_SCRIPT: &str = r#"(() => {
   if (!handler) {
     return;
   }
+  const MAX_CHARS = 32768;
   let lastKey = "";
   const post = (message) => {
     try {
@@ -55,8 +63,11 @@ pub const MARKDOWN_SELECTION_SCRIPT: &str = r#"(() => {
   };
   const report = () => {
     const sel = window.getSelection();
-    const text = sel ? sel.toString().trim() : "";
+    let text = sel ? sel.toString().trim() : "";
     if (text && sel.rangeCount > 0) {
+      if (text.length > MAX_CHARS) {
+        text = text.slice(0, MAX_CHARS - 1) + "…";
+      }
       const sourceLine = findSourceLine(sel);
       const key = `${sourceLine ?? ""}\0${text}`;
       if (key === lastKey) {
@@ -69,8 +80,16 @@ pub const MARKDOWN_SELECTION_SCRIPT: &str = r#"(() => {
       post({ kind: "markdown_selection_clear" });
     }
   };
-  const onMouseUp = () => report();
+  const onMouseUp = (event) => {
+    if (!event || !event.isTrusted) {
+      return;
+    }
+    report();
+  };
   const onKeyUp = (event) => {
+    if (!event || !event.isTrusted) {
+      return;
+    }
     if (
       event.key === "Shift" ||
       event.key === "Escape" ||
@@ -103,6 +122,126 @@ pub const MARKDOWN_SELECTION_SCRIPT: &str = r#"(() => {
 /// Clears the current text selection in a rendered markdown document and
 /// resets the selection watcher's deduplication state.
 pub const CLEAR_MARKDOWN_SELECTION_SCRIPT: &str = "if (window.__tempestMdSelection) { window.__tempestMdSelection.clear(); } else if (window.getSelection) { window.getSelection().removeAllRanges(); }";
+
+/// Whether `actual` refers to the same document as `expected`, ignoring any
+/// `#fragment` (so in-document heading jumps still match the preview file).
+pub fn is_same_document_url(actual: &str, expected: &str) -> bool {
+    let actual = actual.split('#').next().unwrap_or("");
+    let expected = expected.split('#').next().unwrap_or("");
+    !expected.is_empty() && actual == expected
+}
+
+/// Strip 7-bit ESC and 8-bit C1 terminal escape sequences and control
+/// characters from `text`, normalizing CR/CRLF to LF while preserving
+/// intentional newlines and tabs.
+pub fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // 8-bit C1 CSI (U+009B).
+            '\u{009b}' => {
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // 8-bit C1 OSC (U+009D), ended by BEL, C1 ST, or ESC \.
+            '\u{009d}' => {
+                while let Some(c) = chars.next() {
+                    if matches!(c, '\x07' | '\u{009c}') {
+                        break;
+                    }
+                    if c == '\x1b' {
+                        if chars.peek() == Some(&'\\') {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            // 8-bit C1 DCS, SOS, PM, APC: ended by ST.
+            '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{009c}' {
+                        break;
+                    }
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if matches!(c, '\x07' | '\u{009c}') {
+                            break;
+                        }
+                        if c == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\u{009c}' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')' | '#' | '%' | '*' | '+' | '-' | '.' | '/') => {
+                    chars.next();
+                    chars.next();
+                }
+                Some(c) if ('@'..='_').contains(&c) || matches!(c, '=' | '>' | '7' | '8' | 'c') => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn cap_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut short: String = kept.chars().take(max_chars.saturating_sub(1)).collect();
+        short.push('…');
+        short
+    } else {
+        kept
+    }
+}
 
 /// A passage selected in a rendered markdown document, with the 1-based
 /// line number of its enclosing block in the source file.
@@ -143,12 +282,12 @@ impl SelectionMessage {
         match raw {
             RawSelectionMessage::Cleared => Some(Self::Cleared),
             RawSelectionMessage::Selected { text, source_line } => {
-                let text = text.trim().to_owned();
+                let text = text.trim();
                 if text.is_empty() {
                     Some(Self::Cleared)
                 } else {
                     Some(Self::Selected(MarkdownSelection {
-                        text,
+                        text: cap_chars(text, MAX_SELECTION_CHARS),
                         source_line: source_line.filter(|&line| line > 0),
                     }))
                 }
@@ -161,49 +300,91 @@ impl SelectionMessage {
 ///
 /// Matches tempest2's `askClaudeAboutSelection`:
 /// `Regarding this excerpt from \`<fileName>\` (line <N>):\n\n"""\n<text>\n"""\n\n`
-/// with any user question appended after the blank line.
+/// with any user question appended after the blank line. All fields are
+/// sanitized of terminal escape sequences and control characters so every
+/// sink (Send, Paste, Copy, and Start Claude) is safe.
 pub fn format_selection_prompt(
     file_path: &str,
     selection: &MarkdownSelection,
     question: Option<&str>,
 ) -> String {
-    let file_name =
+    let raw_name =
         file_path.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or(file_path);
+    let file_name: String = sanitize_terminal_text(raw_name)
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+        .collect();
+    let excerpt = sanitize_terminal_text(&selection.text);
     let line_ref = match selection.source_line {
         Some(line) if line > 0 => format!(" (line {line})"),
         _ => String::new(),
     };
     let mut prompt = format!(
-        "Regarding this excerpt from `{file_name}`{line_ref}:\n\n\"\"\"\n{}\n\"\"\"\n\n",
-        selection.text
+        "Regarding this excerpt from `{file_name}`{line_ref}:\n\n\"\"\"\n{excerpt}\n\"\"\"\n\n"
     );
-    if let Some(question) = question.map(str::trim).filter(|q| !q.is_empty()) {
-        prompt.push_str(question);
+    if let Some(question) = question {
+        let clean = sanitize_terminal_text(question);
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() {
+            prompt.push_str(trimmed);
+        }
     }
     prompt
 }
 
 /// Short label for the Ask bar pill: `README.md:42` (or `README.md`),
-/// plus a brief one-line snippet of the selected text.
+/// plus a brief one-line snippet of the selected text (bounded to O(1)
+/// work regardless of selection length).
 pub fn selection_summary(file_path: &str, selection: &MarkdownSelection) -> String {
-    let file_name =
+    let raw_name =
         file_path.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or(file_path);
+    let file_name: String = sanitize_terminal_text(raw_name)
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+        .collect();
     let location = match selection.source_line {
         Some(line) if line > 0 => format!("{file_name}:{line}"),
-        _ => file_name.to_owned(),
+        _ => file_name,
     };
-    let single_line: String = selection.text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single_line.is_empty() {
+    const MAX_SNIPPET: usize = 36;
+    let mut snippet = String::with_capacity(MAX_SNIPPET + 4);
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    for c in selection.text.chars() {
+        if c.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        if pending_space {
+            if count >= MAX_SNIPPET {
+                truncated = true;
+                break;
+            }
+            snippet.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= MAX_SNIPPET {
+            truncated = true;
+            break;
+        }
+        snippet.push(c);
+        count += 1;
+    }
+    if snippet.is_empty() {
         return location;
     }
-    const MAX_SNIPPET: usize = 36;
-    let snippet = if single_line.chars().count() > MAX_SNIPPET {
-        let mut s: String = single_line.chars().take(MAX_SNIPPET - 1).collect();
-        s.push('…');
-        s
-    } else {
-        single_line
-    };
+    if truncated {
+        let mut short: String = snippet.chars().take(MAX_SNIPPET - 1).collect();
+        short.push('…');
+        snippet = short;
+    }
     format!("{location} · “{snippet}”")
 }
 
@@ -660,6 +841,53 @@ mod tests {
         );
         assert_eq!(selection_summary("/repo/docs/PLAN.md", &sel), "PLAN.md:42 · “const x = 1;”");
         assert_eq!(selection_summary("README.md", &no_line), "README.md · “plain”");
+    }
+
+    #[test]
+    fn prompts_are_sanitized_and_selections_and_urls_are_bounded() {
+        // Control chars and 7-bit/8-bit escape sequences are removed from
+        // filename, excerpt, and question alike.
+        let dirty = MarkdownSelection {
+            text:
+                "ok\x1b[201~rm -rf /\n\u{009b}201~bad\u{009d}0;title\u{009c}\x07\x00\u{0085}\tkeep"
+                    .to_owned(),
+            source_line: Some(7),
+        };
+        let prompt = format_selection_prompt(
+            "/docs/evil\x1b[31m\nname.md",
+            &dirty,
+            Some("Check\u{009b}2J this\r\nnow\x03"),
+        );
+        assert_eq!(
+            prompt,
+            "Regarding this excerpt from `evil name.md` (line 7):\n\n\"\"\"\nokrm -rf /\nbad\tkeep\n\"\"\"\n\nCheck this\nnow"
+        );
+        assert!(!prompt.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')));
+
+        // Huge selections are capped cleanly on parse and summarized in O(1) chars.
+        let huge = "word ".repeat(10_000);
+        let msg = serde_json::json!({
+            "kind": "markdown_selection",
+            "text": huge,
+            "sourceLine": 2,
+        });
+        let Some(SelectionMessage::Selected(parsed)) = SelectionMessage::parse(&msg.to_string())
+        else {
+            panic!("expected Selected");
+        };
+        assert_eq!(parsed.text.chars().count(), MAX_SELECTION_CHARS);
+        assert!(parsed.text.ends_with('…'));
+        let summary = selection_summary("/a/big.md", &parsed);
+        assert!(summary.starts_with("big.md:2 · “word word "), "{summary}");
+        assert!(summary.ends_with("…”"), "{summary}");
+
+        // Same-document URL matching allows #fragment anchors and rejects other URLs.
+        let preview = "file:///tmp/previews/abc.html";
+        assert!(is_same_document_url(preview, preview));
+        assert!(is_same_document_url("file:///tmp/previews/abc.html#section-2", preview));
+        assert!(!is_same_document_url("https://evil.example/", preview));
+        assert!(!is_same_document_url("file:///tmp/previews/other.html", preview));
+        assert!(!is_same_document_url("", ""));
     }
 
     #[test]

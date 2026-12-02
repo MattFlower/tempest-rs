@@ -237,6 +237,9 @@ impl AppView {
                             cx.notify();
                         }
                         BrowserViewEvent::OpenExternally(url) => cx.open_url(url),
+                        BrowserViewEvent::OpenInTab(url) => {
+                            this.open_in_browser_tab(url, window, cx)
+                        }
                         BrowserViewEvent::PickOpened => this.offer_pick_agents(&tab_id, view, cx),
                         BrowserViewEvent::SendPick(delivery) => {
                             this.deliver_pick(view.clone(), delivery.clone(), window, cx)
@@ -305,7 +308,9 @@ impl AppView {
     }
 
     /// Tell a markdown viewer's Ask bar which agents a selected passage may
-    /// go to.
+    /// go to. Includes live in-process local agent tabs when running without
+    /// herdr-core, and prefers a live Claude tab when no agent is visibly
+    /// beside the viewer and no prior target was chosen.
     fn offer_markdown_ask_agents(
         &mut self,
         tab_id: &str,
@@ -313,7 +318,72 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let last = view.read(cx).last_pick_target().map(str::to_owned);
-        let (agents, default) = self.resolve_pick_agents(tab_id, last.as_deref());
+        let tree = self.trees.values().find(|tree| {
+            tree.all_panes().iter().any(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+        });
+        let mut found =
+            tree.map(|tree| pick_candidates(tree, tab_id, &self.hosted)).unwrap_or_default();
+        // When running without herdr-core (TEMPEST_NO_DAEMON=1), also detect
+        // live local agent tabs so Ask does not spawn a duplicate Claude.
+        if self.host.is_none()
+            && let Some(tree) = tree
+        {
+            let panes = tree.all_panes();
+            let here = panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id));
+            let known: HashSet<String> = found.iter().map(|(a, _)| a.id.clone()).collect();
+            for (index, pane) in panes.iter().enumerate() {
+                let shown = pane.selected_tab().map(|tab| tab.id.as_str());
+                for tab in pane.tabs.iter().filter(|tab| tab.kind.is_agent()) {
+                    let Some(terminal) = tab.terminal_id.as_deref() else {
+                        continue;
+                    };
+                    if known.contains(terminal) {
+                        continue;
+                    }
+                    let alive = self
+                        .terminals
+                        .get(terminal)
+                        .is_some_and(|tv| tv.read(cx).exit_code().is_none());
+                    if !alive {
+                        continue;
+                    }
+                    let beside = match here {
+                        Some(here) if here != index && shown == Some(tab.id.as_str()) => {
+                            Some(here.abs_diff(index))
+                        }
+                        _ => None,
+                    };
+                    let mut label = tab.label.trim().to_owned();
+                    if label.is_empty() {
+                        label = format!("{:?}", tab.kind);
+                    }
+                    found.push((
+                        PickAgent { id: terminal.to_owned(), label, remote: false },
+                        Candidate { id: terminal.to_owned(), beside },
+                    ));
+                }
+            }
+        }
+        let candidates: Vec<Candidate> = found.iter().map(|(_, c)| c.clone()).collect();
+        let beside_or_last = candidates.iter().any(|c| c.beside.is_some())
+            || last.as_deref().is_some_and(|l| candidates.iter().any(|c| c.id == l));
+        let default = if beside_or_last {
+            default_target(&candidates, last.as_deref()).map(str::to_owned)
+        } else {
+            // Prefer a live Claude tab as initial default (matching tempest2)
+            // when no agent is visibly beside the viewer.
+            let first_claude = tree.and_then(|tree| {
+                tree.all_panes()
+                    .into_iter()
+                    .flat_map(|pane| pane.tabs.iter())
+                    .filter(|tab| tab.kind == PaneTabKind::Claude)
+                    .filter_map(|tab| tab.terminal_id.as_deref())
+                    .find(|id| candidates.iter().any(|c| c.id == *id))
+                    .map(str::to_owned)
+            });
+            first_claude.or_else(|| default_target(&candidates, None).map(str::to_owned))
+        };
+        let agents = found.into_iter().map(|(agent, _)| agent).collect();
         view.update(cx, |view, cx| view.set_markdown_ask_agents(agents, default, cx));
     }
 
@@ -341,38 +411,65 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let MarkdownAskDelivery { agent, file, selection, question, submit } = delivery;
+        let MarkdownAskDelivery { request_id, agent, file, selection, question, submit } = delivery;
         let prompt = format_selection_prompt(&file.to_string_lossy(), &selection, Some(&question));
         let Some(agent) = agent else {
-            let pane_id = self
-                .current_tree()
-                .and_then(|(_, tree)| {
-                    tree.all_panes()
-                        .into_iter()
-                        .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
-                        .map(|pane| pane.id.clone())
-                })
-                .or_else(|| self.current_pane().map(|pane| pane.id.clone()));
-            let Some(pane_id) = pane_id else {
-                view.update(cx, |view, cx| {
-                    view.markdown_ask_sent(
-                        None,
-                        Err("No pane is open to start Claude in.".into()),
-                        cx,
-                    )
+            let tab_id = tab_id.to_owned();
+            let claude_path = self.config.claude_path.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let resolved = cx
+                    .background_executor()
+                    .spawn(async move {
+                        PathResolver::default()
+                            .resolve("claude", claude_path.as_deref())
+                            .map_err(|error| error.to_string())
+                    })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if !view.read(cx).is_markdown_ask_in_flight(request_id) {
+                        return;
+                    }
+                    if let Err(why) = resolved {
+                        view.update(cx, |view, cx| {
+                            view.markdown_ask_sent(request_id, None, Err(why), cx)
+                        });
+                        return;
+                    }
+                    let pane_id = this
+                        .current_tree()
+                        .and_then(|(_, tree)| {
+                            tree.all_panes()
+                                .into_iter()
+                                .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+                                .map(|pane| pane.id.clone())
+                        })
+                        .or_else(|| this.current_pane().map(|pane| pane.id.clone()));
+                    let Some(pane_id) = pane_id else {
+                        view.update(cx, |view, cx| {
+                            view.markdown_ask_sent(
+                                request_id,
+                                None,
+                                Err("No pane is open to start Claude in.".into()),
+                                cx,
+                            )
+                        });
+                        return;
+                    };
+                    let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+                    tab.terminal_id = default_worktree_tab(Some(PaneTabKind::Claude)).terminal_id;
+                    tab.resume = true;
+                    if let Some(terminal) = &tab.terminal_id {
+                        this.first_prompts.insert(terminal.clone(), prompt);
+                    }
+                    view.update(cx, |view, cx| {
+                        view.markdown_ask_sent(request_id, None, Ok(()), cx)
+                    });
+                    this.add_tab(&pane_id, tab, window, cx);
+                    this.notice = Some("Started Claude with the passage.".to_owned());
+                    cx.notify();
                 });
-                return;
-            };
-            let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
-            tab.terminal_id = default_worktree_tab(Some(PaneTabKind::Claude)).terminal_id;
-            tab.resume = true;
-            if let Some(terminal) = &tab.terminal_id {
-                self.first_prompts.insert(terminal.clone(), prompt);
-            }
-            view.update(cx, |view, cx| view.markdown_ask_sent(None, Ok(()), cx));
-            self.add_tab(&pane_id, tab, window, cx);
-            self.notice = Some("Started Claude with the passage.".to_owned());
-            cx.notify();
+            })
+            .detach();
             return;
         };
         let post: Option<Arc<dyn AgentPost>> = self.pick_post.clone().or_else(|| {
@@ -393,6 +490,7 @@ impl AppView {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let still_current = view.read(cx).is_markdown_ask_in_flight(request_id);
                 let mut focus_agent = false;
                 let result = match posted {
                     Ok(Some(text)) => {
@@ -414,7 +512,11 @@ impl AppView {
                     }
                     Err(why) => Err(why),
                 };
-                view.update(cx, |view, cx| view.markdown_ask_sent(Some(&id), result, cx));
+                if still_current {
+                    view.update(cx, |view, cx| {
+                        view.markdown_ask_sent(request_id, Some(&id), result, cx)
+                    });
+                }
                 if focus_agent {
                     this.select_agent_tab(&id, window, cx);
                 }
@@ -1181,24 +1283,38 @@ mod tests {
         browser
     }
 
-    fn md_selected(text: &str, source_line: Option<usize>) -> PageEvent {
+    fn md_selected_from(
+        text: &str,
+        source_line: Option<usize>,
+        url: &str,
+        is_main_frame: bool,
+    ) -> PageEvent {
         let json = serde_json::json!({
             "kind": "markdown_selection",
             "text": text,
             "sourceLine": source_line,
         });
-        PageEvent::MarkdownSelection(
-            tempest_core::markdown::SelectionMessage::parse(&json.to_string()).unwrap(),
-        )
+        PageEvent::MarkdownSelection {
+            message: tempest_core::markdown::SelectionMessage::parse(&json.to_string()).unwrap(),
+            url: url.to_owned(),
+            is_main_frame,
+        }
     }
 
-    fn md_cleared() -> PageEvent {
-        PageEvent::MarkdownSelection(
-            tempest_core::markdown::SelectionMessage::parse(
+    fn md_selected(browser: &BrowserView, text: &str, source_line: Option<usize>) -> PageEvent {
+        let url = browser.markdown_preview_url().unwrap_or_default();
+        md_selected_from(text, source_line, &url, true)
+    }
+
+    fn md_cleared(browser: &BrowserView) -> PageEvent {
+        PageEvent::MarkdownSelection {
+            message: tempest_core::markdown::SelectionMessage::parse(
                 r#"{"kind":"markdown_selection_clear"}"#,
             )
             .unwrap(),
-        )
+            url: browser.markdown_preview_url().unwrap_or_default(),
+            is_main_frame: true,
+        }
     }
 
     #[gpui_kit::test]
@@ -1226,7 +1342,8 @@ mod tests {
         let recorder = recorder(&view, cx);
 
         browser.update_in(cx, |browser, window, cx| {
-            browser.page_event(md_selected("fn main() {}", Some(5)), window, cx);
+            let ev = md_selected(browser, "fn main() {}", Some(5));
+            browser.page_event(ev, window, cx);
         });
         // Selecting text opens the Ask bar without stealing focus (so ⌘C works).
         assert!(!browser.update_in(cx, |b, w, cx| b.markdown_question_is_focused(w, cx)));
@@ -1269,7 +1386,8 @@ mod tests {
         // Next selection defaults to the last agent used; typing a question and
         // pressing Shift+Enter pastes without submitting.
         browser.update_in(cx, |browser, window, cx| {
-            browser.page_event(md_selected("Intro paragraph.", Some(3)), window, cx);
+            let ev = md_selected(browser, "Intro paragraph.", Some(3));
+            browser.page_event(ev, window, cx);
             browser.focus_markdown_question(window, cx);
         });
         assert_eq!(
@@ -1288,26 +1406,47 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn markdown_selection_clear_and_refusal_and_non_viewer_behave_safely(cx: &mut TestAppContext) {
+    fn markdown_selection_clear_and_refusal_and_provenance_behave_safely(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let browser = markdown_tab(&scratch, &view, cx, "notes.md", "# Notes\n\nBody.\n");
         agents_behind(&view, cx, &[("agent-a", "t1")]);
         let recorder = recorder(&view, cx);
 
-        // Clearing selection closes the bar when no question was typed.
-        browser.update_in(cx, |b, w, cx| b.page_event(md_selected("Body.", Some(3)), w, cx));
-        assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_some()));
-        browser.update_in(cx, |b, w, cx| b.page_event(md_cleared(), w, cx));
+        // Selections from other origins or subframes are rejected.
+        let preview_url = browser.read_with(cx, |b, _| b.markdown_preview_url()).unwrap();
+        browser.update_in(cx, |b, w, cx| {
+            b.page_event(md_selected_from("Forged", Some(1), "https://evil.example/", true), w, cx);
+            b.page_event(md_selected_from("Subframe", Some(1), &preview_url, false), w, cx);
+        });
         assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
 
-        // Clearing selection keeps the bar open if the user typed a draft question.
+        // Selections from the preview URL with an in-document #fragment are accepted.
+        let with_hash = format!("{preview_url}#notes");
         browser.update_in(cx, |b, w, cx| {
-            b.page_event(md_selected("Body.", Some(3)), w, cx);
+            b.page_event(md_selected_from("Body.", Some(3), &with_hash, true), w, cx);
+        });
+        assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_some()));
+
+        // Clearing selection closes the bar when no question was typed.
+        browser.update_in(cx, |b, w, cx| {
+            let ev = md_cleared(b);
+            b.page_event(ev, w, cx);
+        });
+        assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
+
+        // Clearing selection pins the captured excerpt when the user typed a draft.
+        browser.update_in(cx, |b, w, cx| {
+            let ev = md_selected(b, "Body.", Some(3));
+            b.page_event(ev, w, cx);
             b.focus_markdown_question(w, cx);
         });
         cx.simulate_input("Draft question");
-        browser.update_in(cx, |b, w, cx| b.page_event(md_cleared(), w, cx));
+        browser.update_in(cx, |b, w, cx| {
+            let ev = md_cleared(b);
+            b.page_event(ev, w, cx);
+        });
         assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_some()));
+        assert!(browser.read_with(cx, |b, _| b.markdown_ask_is_pinned()));
 
         // Refusal keeps the bar open with the notice until retried.
         *recorder.refuse.lock() = Some("Claude is waiting at a prompt.".into());
@@ -1321,13 +1460,31 @@ mod tests {
         eventually(cx, "retry succeeds", |_| recorder.posted.lock().len() == 1);
         assert!(recorder.posted.lock()[0].1.ends_with("Draft question"));
 
-        // A copy button writes the formatted excerpt to the clipboard.
-        browser.update_in(cx, |b, w, cx| b.page_event(md_selected("Notes", Some(1)), w, cx));
+        // Copy sanitizes control characters and C1 sequences before writing to clipboard.
+        let path_str = scratch.repo.join("notes.md").to_string_lossy().into_owned();
+        view.update_in(cx, |app, w, cx| app.open_in_viewer(&path_str, w, cx));
+        cx.run_until_parked();
+        browser.update_in(cx, |b, w, cx| {
+            let ev = md_selected(b, "Notes\x1b[201~evil\u{009b}2J", Some(1));
+            b.page_event(ev, w, cx);
+        });
         browser.update(cx, |b, cx| b.trigger_markdown_copy(cx));
         assert_eq!(
             browser.read_with(cx, |b, _| b.markdown_ask_notice()).as_deref(),
             Some("Copied.")
         );
+        let copied = cx.read_from_clipboard().and_then(|item| item.text()).unwrap();
+        assert!(!copied.contains('\x1b') && !copied.contains('\u{009b}'), "{copied:?}");
+        assert!(copied.contains("Notesevil"), "{copied:?}");
+
+        // External link clicks in a markdown viewer open a browser tab instead of replacing it.
+        browser.update_in(cx, |b, w, cx| {
+            b.page_event(PageEvent::OpenLink("https://example.com/docs".into()), w, cx);
+        });
+        let opened_url = view.read_with(cx, |app, _| {
+            app.current_pane().and_then(|p| p.selected_tab()).and_then(|t| t.browser_url.clone())
+        });
+        assert_eq!(opened_url.as_deref(), Some("https://example.com/docs"));
 
         // Reloading the page (Committed) clears any stale selection bar.
         browser.update_in(cx, |b, w, cx| b.page_event(PageEvent::Committed, w, cx));
@@ -1335,11 +1492,45 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn markdown_ask_starts_claude_continue_when_no_agent_is_running(cx: &mut TestAppContext) {
+    fn markdown_ask_starts_claude_continue_and_retains_draft_on_missing_binary(
+        cx: &mut TestAppContext,
+    ) {
         use std::os::unix::fs::PermissionsExt as _;
 
         let (scratch, view, cx) = app_on_repo(cx);
-        // Stand-in executable for `claude` that records its arguments and exits.
+        // When claude cannot be resolved, no tab is opened and the draft stays open.
+        view.update(cx, |app, _| {
+            app.config.claude_path = Some("/nonexistent/tempest-test-claude".into());
+        });
+        let browser = markdown_tab(&scratch, &view, cx, "plan.md", "# Plan\n\nStep one.\n");
+
+        browser.update_in(cx, |b, w, cx| {
+            let ev = md_selected(b, "Step one.\x1b[201~", Some(3));
+            b.page_event(ev, w, cx);
+        });
+        let (_, agents, target) = browser.read_with(cx, |b, _| b.markdown_ask_state()).unwrap();
+        assert!(agents.is_empty());
+        assert_eq!(target, None);
+
+        // Shift+Enter (paste) with no running agent does not start a new tab.
+        browser.update(cx, |b, cx| b.trigger_markdown_ask(false, cx));
+        let notice = browser.read_with(cx, |b, _| b.markdown_ask_notice()).unwrap();
+        assert!(notice.contains("No agent is running"), "{notice}");
+
+        // Enter with missing claude binary reports error in the bar and creates no Claude tab.
+        browser.update(cx, |b, cx| b.trigger_markdown_ask(true, cx));
+        eventually(cx, "missing claude error is shown", |cx| {
+            browser
+                .read_with(cx, |b, _| b.markdown_ask_notice())
+                .is_some_and(|n| n.contains("claude") || n.contains("nonexistent"))
+        });
+        assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_some()));
+        let tab_kind = view.read_with(cx, |app, _| {
+            app.current_pane().and_then(|p| p.selected_tab()).unwrap().kind
+        });
+        assert_eq!(tab_kind, PaneTabKind::MarkdownViewer);
+
+        // Point claude_path at a stand-in script that records its arguments and exits.
         let args_file = scratch.config.join("claude-args.txt");
         let fake_claude = scratch.config.join("fake-claude");
         std::fs::write(
@@ -1351,28 +1542,16 @@ mod tests {
         view.update(cx, |app, _| {
             app.config.claude_path = Some(fake_claude.to_string_lossy().into_owned());
         });
-        let browser = markdown_tab(&scratch, &view, cx, "plan.md", "# Plan\n\nStep one.\n");
 
-        browser.update_in(cx, |b, w, cx| {
-            b.page_event(md_selected("Step one.", Some(3)), w, cx);
-        });
-        let (_, agents, target) = browser.read_with(cx, |b, _| b.markdown_ask_state()).unwrap();
-        assert!(agents.is_empty());
-        assert_eq!(target, None);
-
-        // Shift+Enter (paste) with no running agent does not start a new tab.
-        browser.update(cx, |b, cx| b.trigger_markdown_ask(false, cx));
-        let notice = browser.read_with(cx, |b, _| b.markdown_ask_notice()).unwrap();
-        assert!(notice.contains("No agent is running"), "{notice}");
-
-        // Enter (send) opens a new Claude tab with resume=true (`-c`) and passes the prompt.
+        // Retry succeeds: opens a new Claude tab with resume=true (`-c`) and sanitized prompt.
         browser.update(cx, |b, cx| b.trigger_markdown_ask(true, cx));
-        let (tab_kind, tab_resume) = view.read_with(cx, |app, _| {
-            let tab = app.current_pane().and_then(|p| p.selected_tab()).unwrap();
-            (tab.kind, tab.resume)
+        eventually(cx, "claude tab is created", |cx| {
+            view.read_with(cx, |app, _| {
+                app.current_pane()
+                    .and_then(|p| p.selected_tab())
+                    .is_some_and(|t| t.kind == PaneTabKind::Claude && t.resume)
+            })
         });
-        assert_eq!(tab_kind, PaneTabKind::Claude);
-        assert!(tab_resume, "new Claude tab should use continue mode (claude -c)");
         assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
 
         eventually(cx, "fake claude recorded its arguments", |_| args_file.is_file());
@@ -1392,11 +1571,38 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn stale_markdown_ask_callback_does_not_overwrite_newer_selection(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let browser = markdown_tab(&scratch, &view, cx, "doc.md", "# Doc\n\nOne.\n\nTwo.\n");
+        agents_behind(&view, cx, &[("agent-a", "t1")]);
+
+        browser.update_in(cx, |b, w, cx| {
+            let ev = md_selected(b, "One.", Some(3));
+            b.page_event(ev, w, cx);
+        });
+        // Simulate a newer selection replacing the bar before an old request finishes.
+        browser.update_in(cx, |b, w, cx| {
+            let ev = md_selected(b, "Two.", Some(5));
+            b.page_event(ev, w, cx);
+            // Stale completion and stale error from request 1 must be ignored.
+            b.markdown_ask_sent(1, Some("agent-a"), Ok(()), cx);
+            b.markdown_ask_sent(1, Some("agent-a"), Err("stale failure".into()), cx);
+        });
+        let (sel, _, _) = browser.read_with(cx, |b, _| b.markdown_ask_state()).unwrap();
+        assert_eq!(sel.text, "Two.");
+        assert_eq!(browser.read_with(cx, |b, _| b.markdown_ask_notice()), None);
+    }
+
+    #[gpui_kit::test]
     fn plain_browser_tab_ignores_markdown_selection_events(cx: &mut TestAppContext) {
         let (_scratch, view, cx) = app_on_repo(cx);
         let browser = browser_tab(&view, cx);
         browser.update_in(cx, |b, w, cx| {
-            b.page_event(md_selected("Should be ignored", Some(1)), w, cx);
+            b.page_event(
+                md_selected_from("Should be ignored", Some(1), "https://example.com/", true),
+                w,
+                cx,
+            );
         });
         assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
     }

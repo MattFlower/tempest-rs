@@ -28,6 +28,20 @@ impl Activity {
     pub fn is_waiting(self) -> bool {
         matches!(self, Activity::NeedsInput | Activity::DoneUnseen)
     }
+
+    /// What an agent is doing, from the status word it last reported
+    /// (idle, working, done, blocked or error), the turns it has finished
+    /// and the turn the user last looked at. `None` when it reports
+    /// nothing, as a plain shell does. The app's dots and the companion
+    /// daemon both decide this way.
+    pub fn from_report(state: Option<&str>, turn: u64, seen_turn: u64) -> Option<Activity> {
+        Some(match state? {
+            "blocked" => Activity::NeedsInput,
+            "working" => Activity::Working,
+            _ if turn > seen_turn => Activity::DoneUnseen,
+            _ => Activity::Idle,
+        })
+    }
 }
 
 /// Who a terminal's agent is, for the text of a notification.
@@ -816,6 +830,16 @@ mod tests {
     use super::*;
     use crate::config::NotificationsConfig;
     use Activity::{DoneUnseen, Idle, NeedsInput, Working};
+
+    #[test]
+    fn a_reported_status_and_its_turns_say_what_an_agent_is_doing() {
+        assert_eq!(Activity::from_report(None, 3, 0), None);
+        assert_eq!(Activity::from_report(Some("blocked"), 3, 0), Some(NeedsInput));
+        assert_eq!(Activity::from_report(Some("working"), 3, 0), Some(Working));
+        assert_eq!(Activity::from_report(Some("idle"), 3, 2), Some(DoneUnseen));
+        assert_eq!(Activity::from_report(Some("done"), 3, 3), Some(Idle));
+        assert_eq!(Activity::from_report(Some("error"), 0, 0), Some(Idle));
+    }
 
     #[test]
     fn notifications_name_their_terminal() {

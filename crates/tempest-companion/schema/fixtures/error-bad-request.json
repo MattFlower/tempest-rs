@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "bad_request",
+    "message": "/v1/events is a WebSocket"
+  }
+}

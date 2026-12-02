@@ -1,0 +1,31 @@
+{
+  "type": "snapshot",
+  "seq": 15,
+  "epoch": "5e1f0c9a3b7d",
+  "worktrees": [
+    {
+      "id": "repo-1",
+      "name": "default",
+      "path": "/Users/demo/code/app",
+      "repoId": "repo-1",
+      "repoName": "app",
+      "status": "idle"
+    }
+  ],
+  "agents": [
+    {
+      "id": "0b6f1d2e-8c4a-4f3b-9e7d-5a2c1b0e9f84",
+      "kind": "claude",
+      "label": "Worker",
+      "status": "idle",
+      "needs": null,
+      "statusSince": 1796000000000,
+      "worktreePath": "/Users/demo/code/app",
+      "worktreeId": "repo-1",
+      "worktreeName": "default",
+      "host": null,
+      "parentId": null,
+      "createdAt": 1796000000000
+    }
+  ]
+}

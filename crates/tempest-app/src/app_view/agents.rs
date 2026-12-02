@@ -142,13 +142,7 @@ impl Hosted {
 
     /// The dot to show. Plain shells and programs that report nothing have none.
     pub(super) fn activity(&self) -> Option<Activity> {
-        let state = self.state.as_deref()?;
-        Some(match state {
-            "blocked" => Activity::NeedsInput,
-            "working" => Activity::Working,
-            _ if self.turn > self.seen_turn => Activity::DoneUnseen,
-            _ => Activity::Idle,
-        })
+        Activity::from_report(self.state.as_deref(), self.turn, self.seen_turn)
     }
 }
 

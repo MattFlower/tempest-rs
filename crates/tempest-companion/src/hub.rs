@@ -1,0 +1,276 @@
+//! The daemon's one view of herdr-core, shared by every phone.
+//!
+//! `tempest-hc` blocks, so herdr-core is followed on plain threads: one
+//! holds the event subscription, another looks for new worktrees now and
+//! then. Each change is turned into phone events, numbered, kept in a
+//! short history for resuming, and broadcast. Async code only reads the
+//! hub; it never calls herdr-core.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use tempest_core::config::{PathResolver, Paths};
+use tempest_core::worktree::WorktreeManager;
+use tempest_hc::{HcClient, HcNotice, labels};
+use tokio::sync::broadcast;
+
+use crate::api::{Agent, Event, Worktree};
+use crate::model::{KnownWorktree, Model};
+
+/// How many past events are kept for a phone resuming with `since`.
+const HISTORY: usize = 1024;
+/// How many events may wait for one slow phone before it is sent a fresh
+/// snapshot instead.
+const BACKLOG: usize = 256;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
+struct State {
+    model: Model,
+    /// Whether herdr-core is reachable and the model follows it.
+    connected: bool,
+    seq: u64,
+    agents: BTreeMap<String, Agent>,
+    worktrees: Vec<Worktree>,
+    history: VecDeque<Event>,
+}
+
+/// Where a phone picks up: what it missed, then everything new.
+pub struct Subscription {
+    pub backlog: Vec<Event>,
+    pub live: broadcast::Receiver<Event>,
+}
+
+pub struct Hub {
+    epoch: String,
+    state: Mutex<State>,
+    sender: broadcast::Sender<Event>,
+}
+
+impl Hub {
+    pub fn new() -> Arc<Hub> {
+        let (sender, _) = broadcast::channel(BACKLOG);
+        Arc::new(Hub {
+            epoch: uuid::Uuid::new_v4().simple().to_string()[..12].to_owned(),
+            state: Mutex::new(State {
+                model: Model::default(),
+                connected: false,
+                seq: 0,
+                agents: BTreeMap::new(),
+                worktrees: Vec::new(),
+                history: VecDeque::new(),
+            }),
+            sender,
+        })
+    }
+
+    pub fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.state.lock().connected
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.state.lock().seq
+    }
+
+    pub fn agents(&self) -> Vec<Agent> {
+        self.state.lock().agents.values().cloned().collect()
+    }
+
+    pub fn worktrees(&self) -> Vec<Worktree> {
+        self.state.lock().worktrees.clone()
+    }
+
+    /// Events after `since` in this epoch if they are all still kept;
+    /// otherwise a snapshot. Taken together with the live receiver, so
+    /// nothing falls between them.
+    pub fn subscribe(&self, since: Option<(&str, u64)>) -> Subscription {
+        let state = self.state.lock();
+        let live = self.sender.subscribe();
+        let resumable = since.filter(|(epoch, seq)| {
+            *epoch == self.epoch
+                && *seq <= state.seq
+                && (*seq == state.seq
+                    || state.history.front().is_some_and(|first| first.seq() <= seq + 1))
+        });
+        let backlog = match resumable {
+            Some((_, seq)) => {
+                state.history.iter().filter(|event| event.seq() > seq).cloned().collect()
+            }
+            None => vec![self.snapshot_of(&state)],
+        };
+        Subscription { backlog, live }
+    }
+
+    fn snapshot_of(&self, state: &State) -> Event {
+        Event::Snapshot {
+            seq: state.seq,
+            epoch: self.epoch.clone(),
+            worktrees: state.worktrees.clone(),
+            agents: state.agents.values().cloned().collect(),
+        }
+    }
+
+    fn emit(&self, state: &mut State, event: impl FnOnce(u64) -> Event) {
+        state.seq += 1;
+        let event = event(state.seq);
+        state.history.push_back(event.clone());
+        while state.history.len() > HISTORY {
+            state.history.pop_front();
+        }
+        // No receivers is not an error: no phone is connected.
+        let _ = self.sender.send(event);
+    }
+
+    /// Work the phone's view out again and announce what changed. With
+    /// `fresh`, announce it as one snapshot instead (after a resync).
+    fn publish(&self, state: &mut State, fresh: bool) {
+        let agents = state.model.agents();
+        let worktrees = state.model.worktrees(&agents);
+        if fresh {
+            state.agents = agents;
+            state.worktrees = worktrees;
+            let snapshot_seq = state.seq + 1;
+            let snapshot = Event::Snapshot {
+                seq: snapshot_seq,
+                epoch: self.epoch.clone(),
+                worktrees: state.worktrees.clone(),
+                agents: state.agents.values().cloned().collect(),
+            };
+            self.emit(state, |_| snapshot);
+            return;
+        }
+        let gone: Vec<String> =
+            state.agents.keys().filter(|id| !agents.contains_key(*id)).cloned().collect();
+        for id in gone {
+            self.emit(state, |seq| Event::AgentRemoved { seq, id: id.clone() });
+        }
+        for (id, agent) in &agents {
+            if state.agents.get(id) != Some(agent) {
+                self.emit(state, |seq| Event::Agent { seq, agent: agent.clone() });
+            }
+        }
+        if worktrees != state.worktrees {
+            self.emit(state, |seq| Event::Worktrees { seq, worktrees: worktrees.clone() });
+        }
+        state.agents = agents;
+        state.worktrees = worktrees;
+    }
+
+    fn replace_terminals(&self, terminals: Vec<tempest_hc::HcTerminal>) {
+        let mut state = self.state.lock();
+        state.model.replace(terminals);
+        state.connected = true;
+        self.publish(&mut state, true);
+    }
+
+    fn apply(&self, event: &tempest_hc::HcEvent) {
+        let mut state = self.state.lock();
+        state.model.apply(event, now_ms());
+        self.publish(&mut state, false);
+    }
+
+    fn disconnected(&self) {
+        self.state.lock().connected = false;
+    }
+
+    pub fn set_worktrees(&self, worktrees: Vec<KnownWorktree>) {
+        let mut state = self.state.lock();
+        state.model.set_worktrees(worktrees);
+        self.publish(&mut state, false);
+    }
+}
+
+/// Where herdr-core is: a session's socket.
+#[derive(Clone, Debug)]
+pub struct CoreAddress {
+    pub socket: PathBuf,
+}
+
+/// Follow herdr-core for as long as the process lives, reconnecting when
+/// it goes away. The daemon never starts herdr-core itself: Tempest and
+/// the command line do that.
+pub fn follow_core(hub: Arc<Hub>, core: CoreAddress) {
+    std::thread::Builder::new()
+        .name("companion-hc".into())
+        .spawn(move || {
+            loop {
+                if let Ok(client) = HcClient::connect_socket(&core.socket) {
+                    follow_until_lost(&hub, &client);
+                    hub.disconnected();
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        })
+        .expect("start the herdr-core thread");
+}
+
+fn follow_until_lost(hub: &Hub, client: &HcClient) {
+    let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
+    let (notices, heard) = mpsc::channel();
+    if client.subscribe(&ours, move |notice| drop(notices.send(notice))).is_err() {
+        return;
+    }
+    // Finished terminals too, which the subscription's snapshot leaves out.
+    // Changes since subscribing wait in the channel and apply on top.
+    let Ok(all) = client.list_all(&ours) else {
+        return;
+    };
+    hub.replace_terminals(all);
+    for notice in heard {
+        match notice {
+            HcNotice::Event(event) => hub.apply(&event),
+            HcNotice::Resync => {
+                if !client.is_connected() {
+                    return;
+                }
+                match client.list_all(&ours) {
+                    Ok(all) => hub.replace_terminals(all),
+                    Err(_) => return,
+                }
+            }
+        }
+    }
+}
+
+/// Look for new and removed worktrees every `every`, as the app does.
+/// Finding them asks git and jj, so it runs on its own thread.
+pub fn follow_worktrees(hub: Arc<Hub>, paths: Paths, every: Duration) {
+    std::thread::Builder::new()
+        .name("companion-worktrees".into())
+        .spawn(move || {
+            loop {
+                hub.set_worktrees(known_worktrees(&paths));
+                std::thread::sleep(every);
+            }
+        })
+        .expect("start the worktree thread");
+}
+
+pub fn known_worktrees(paths: &Paths) -> Vec<KnownWorktree> {
+    let manager = WorktreeManager::load(paths.clone(), PathResolver::default(), &|_| false);
+    let repos = manager.repos();
+    manager
+        .all_worktrees()
+        .into_iter()
+        .filter_map(|worktree| {
+            let repo = repos.iter().find(|repo| repo.path == worktree.repo_path)?;
+            Some(KnownWorktree {
+                id: worktree.id,
+                name: worktree.name,
+                path: worktree.path,
+                repo_id: repo.id.clone(),
+                repo_name: repo.name.clone(),
+            })
+        })
+        .collect()
+}

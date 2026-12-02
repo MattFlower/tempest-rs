@@ -2553,15 +2553,31 @@ impl AppView {
             return;
         };
         let worktree_path = worktree_path.to_owned();
-        let existing = tree.all_panes().into_iter().find_map(|pane| {
-            let tab = pane.tabs.iter().find(|tab| {
-                tab.kind == PaneTabKind::Editor
-                    && self.is_builtin_editor(tab)
-                    && tab.editor_file_path.as_deref() == Some(path)
-                    && tab.session_changes.is_some()
-            })?;
-            Some((pane.id.clone(), tab.id.clone()))
-        });
+        // Reuse an existing built-in editor tab for this file (preferring one
+        // already marking session changes) so we never have two independent
+        // editors/save-locks/LSP writers for the same path.
+        let existing = tree
+            .all_panes()
+            .into_iter()
+            .find_map(|pane| {
+                let tab = pane.tabs.iter().find(|tab| {
+                    tab.kind == PaneTabKind::Editor
+                        && self.is_builtin_editor(tab)
+                        && tab.editor_file_path.as_deref() == Some(path)
+                        && tab.session_changes.is_some()
+                })?;
+                Some((pane.id.clone(), tab.id.clone()))
+            })
+            .or_else(|| {
+                tree.all_panes().into_iter().find_map(|pane| {
+                    let tab = pane.tabs.iter().find(|tab| {
+                        tab.kind == PaneTabKind::Editor
+                            && self.is_builtin_editor(tab)
+                            && tab.editor_file_path.as_deref() == Some(path)
+                    })?;
+                    Some((pane.id.clone(), tab.id.clone()))
+                })
+            });
         if let Some((pane_id, tab_id)) = existing {
             if let Some(tree) = self.trees.get(&worktree_path).cloned() {
                 let updated_ref = session_changes.clone();
@@ -2582,7 +2598,7 @@ impl AppView {
                     history: self.history.clone(),
                     service: self.insights_service.clone(),
                 };
-                editor.update(cx, |editor, cx| editor.set_session_baseline(baseline, window, cx));
+                editor.update(cx, |editor, cx| editor.set_session_baseline(baseline, cx));
             }
             return;
         }

@@ -18,8 +18,8 @@ use gpui_kit::{
 use parking_lot::Mutex;
 use tempest_core::config::PathResolver;
 use tempest_core::line_changes::{
-    BaselineSource, ChangeHover, ChangeKind, LineChange, adjacent_change, baseline_label,
-    change_at_line, compute_line_changes, summarize,
+    BaselineSource, ChangeHover, ChangeKind, adjacent_change, baseline_label, change_at_line,
+    compute_line_changes, summarize,
 };
 use tempest_core::vcs::committed_content;
 use tempest_core::vcs::git_changes::FileDiff;
@@ -79,6 +79,8 @@ pub(super) struct GutterHover {
 
 /// The read-only baseline-vs-buffer diff shown over the editor.
 pub(super) struct DiffOverlay {
+    /// Baseline source captured when this diff snapshot was requested.
+    pub source: BaselineSource,
     pub shown: Option<ShownDiff>,
     pub side_by_side: bool,
     pub request: u64,
@@ -151,12 +153,40 @@ fn header_button(
 }
 
 impl EditorView {
-    /// Update the session-baseline reference (for example when a reused tab's
-    /// session id arrives) and reload the baseline if it changed.
+    /// Clear all active change marks and invalidate any in-flight diff job.
+    fn clear_change_marks(&mut self, cx: &mut Context<Self>) {
+        self.changes_request = self.changes_request.wrapping_add(1);
+        self.line_changes.clear();
+        self.changes = (0, 0);
+        self.clear_gutter_hover(cx);
+        self.gutter.clear(cx);
+        self.ruler.clear(cx);
+        if let Some(tint) = &self.line_tint {
+            tint.clear(cx);
+        }
+    }
+
+    /// Hide the gutter hover card and cancel any in-flight syntax-colour task for it.
+    pub(super) fn clear_gutter_hover(&mut self, cx: &mut Context<Self>) {
+        self.hover_request = self.hover_request.wrapping_add(1);
+        if self.gutter_hover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Close the read-only diff overlay and invalidate any in-flight layout job.
+    pub(super) fn close_diff_view(&mut self, cx: &mut Context<Self>) {
+        self.diff_request = self.diff_request.wrapping_add(1);
+        if self.diff_view.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Attach or update the session-baseline reference (for example when reusing
+    /// an open editor tab or when a session id arrives) and reload the baseline.
     pub fn set_session_baseline(
         &mut self,
         session: SessionBaselineContext,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.session_baseline.as_ref().map(|current| &current.request) == Some(&session.request)
@@ -165,229 +195,202 @@ impl EditorView {
         }
         self.session_baseline = Some(session);
         self.baseline = BaselineState::Loading;
-        self.diff_view = None;
-        self.gutter_hover = None;
-        self.refresh_baseline(Some(window), cx);
+        self.close_diff_view(cx);
+        self.clear_change_marks(cx);
+        self.refresh_baseline(cx);
         cx.notify();
     }
 
     /// Read the file's baseline off the main thread (from session insights when
     /// in session-change mode, else from git/jj), then mark what differs.
-    pub(super) fn refresh_baseline(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        self.baseline_request += 1;
+    pub(super) fn refresh_baseline(&mut self, cx: &mut Context<Self>) {
+        self.baseline_request = self.baseline_request.wrapping_add(1);
         let request_id = self.baseline_request;
         let path = self.path.clone();
         let config = self.format.as_ref().map(|format| format.config.clone()).unwrap_or_default();
         let session = self.session_baseline.clone();
-        let apply = move |this: &mut Self,
-                          state: BaselineState,
-                          window: Option<&mut Window>,
-                          cx: &mut Context<Self>| {
-            if this.baseline_request != request_id {
-                return;
-            }
-            this.baseline = state;
-            this.mark_changes(window, cx);
-            cx.notify();
-        };
-        let fetch = async move {
-            match session {
-                Some(session) => {
-                    let file_path = path.to_string_lossy().into_owned();
-                    let found = session.service.lock().file_baseline(
-                        &mut session.history.lock(),
-                        &session.request,
-                        &file_path,
-                        &config,
-                        &PathResolver::default(),
-                    );
-                    match found {
-                        Baseline::SessionStart(content) => {
-                            BaselineState::Ready { content, source: BaselineSource::SessionStart }
+        cx.spawn(async move |this, cx| {
+            let state = cx
+                .background_executor()
+                .spawn(async move {
+                    match session {
+                        Some(session) => {
+                            let file_path = path.to_string_lossy().into_owned();
+                            let found = session.service.lock().file_baseline(
+                                &mut session.history.lock(),
+                                &session.request,
+                                &file_path,
+                                &config,
+                                &PathResolver::default(),
+                            );
+                            match found {
+                                Baseline::SessionStart(content) => BaselineState::Ready {
+                                    content,
+                                    source: BaselineSource::SessionStart,
+                                },
+                                Baseline::Commit(content) => {
+                                    BaselineState::Ready { content, source: BaselineSource::Commit }
+                                }
+                                Baseline::Unknown => BaselineState::Unavailable,
+                            }
                         }
-                        Baseline::Commit(content) => {
-                            BaselineState::Ready { content, source: BaselineSource::Commit }
-                        }
-                        Baseline::Unknown => BaselineState::Unavailable,
+                        None => match committed_content(&path, &config, &PathResolver::default()) {
+                            Some(content) => {
+                                BaselineState::Ready { content, source: BaselineSource::Commit }
+                            }
+                            None => BaselineState::None,
+                        },
                     }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.baseline_request != request_id {
+                    return;
                 }
-                None => match committed_content(&path, &config, &PathResolver::default()) {
-                    Some(content) => {
-                        BaselineState::Ready { content, source: BaselineSource::Commit }
-                    }
-                    None => BaselineState::None,
-                },
-            }
-        };
-        match window {
-            Some(window) => {
-                cx.spawn_in(window, async move |this, cx| {
-                    let state = cx.background_executor().spawn(fetch).await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        apply(this, state, Some(window), cx);
-                    });
-                })
-                .detach();
-            }
-            None => {
-                cx.spawn(async move |this, cx| {
-                    let state = cx.background_executor().spawn(fetch).await;
-                    let _ = this.update(cx, |this, cx| {
-                        apply(this, state, None, cx);
-                    });
-                })
-                .detach();
-            }
-        }
+                this.baseline = state;
+                this.mark_changes(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Recompute changed lines off the main thread and update gutter bars,
     /// overview ruler, optional session line tint, and tab counts.
-    pub(super) fn mark_changes(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    pub(super) fn mark_changes(&mut self, cx: &mut Context<Self>) {
         let (Some(baseline), Content::Ready(state)) =
             (self.baseline.content().map(str::to_owned), &self.content)
         else {
-            self.line_changes.clear();
-            self.changes = (0, 0);
-            self.gutter_hover = None;
-            self.gutter.clear(cx);
-            self.ruler.clear(cx);
-            if let Some(tint) = &self.line_tint {
-                tint.clear(cx);
-            }
+            self.clear_change_marks(cx);
             return;
         };
-        self.changes_request += 1;
+        self.changes_request = self.changes_request.wrapping_add(1);
         let request_id = self.changes_request;
-        let current = state.read(cx).value().to_string();
-        let compared = current.clone();
-        let finish = move |this: &mut Self,
-                           changes: Vec<LineChange>,
-                           window: Option<&mut Window>,
-                           cx: &mut Context<Self>| {
-            if this.changes_request != request_id {
-                return;
-            }
-            let Content::Ready(state) = &this.content else {
-                return;
-            };
-            // The text moved on while the diff ran: a newer one follows.
-            if state.read(cx).value().as_ref() != current {
-                return;
-            }
-            let text = state.read(cx).text().clone();
-            let line_start = |line: usize| {
-                text.position_to_offset(&Position::new(line.saturating_sub(1) as u32, 0))
-            };
-            let marks: Vec<(Range<usize>, Hsla)> = changes
-                .iter()
-                .map(|change| match change.kind {
-                    // An empty range marks the boundary the lines were removed at.
-                    ChangeKind::Deleted => {
-                        let at = line_start(change.start_line);
-                        (at..at, theme::red())
-                    }
-                    kind => {
-                        let start = line_start(change.start_line);
-                        // Up to and including the first character of the last line.
-                        let end = (line_start(change.end_line) + 1).min(text.len()).max(start);
-                        let color =
-                            if kind == ChangeKind::Added { theme::green() } else { theme::blue() };
-                        (start..end, color)
-                    }
+        let revision = self.text_revision;
+        // O(1) rope snapshot (Arc-shared chunks); string materialisation runs off-thread.
+        let rope = state.read(cx).text().clone();
+        cx.spawn(async move |this, cx| {
+            let changes = cx
+                .background_executor()
+                .spawn(async move {
+                    let compared = rope.to_string();
+                    compute_line_changes(&baseline, &compared)
                 })
-                .collect();
-            this.gutter.set(
-                marks
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.changes_request != request_id
+                    || this.text_revision != revision
+                    || this.baseline.content().is_none()
+                {
+                    return;
+                }
+                let Content::Ready(state) = &this.content else {
+                    return;
+                };
+                let state = state.clone();
+                let text = state.read(cx).text().clone();
+                let line_start = |line: usize| {
+                    text.position_to_offset(&Position::new(line.saturating_sub(1) as u32, 0))
+                };
+                let marks: Vec<(Range<usize>, Hsla)> = changes
                     .iter()
-                    .map(|(range, color)| GutterDecoration::new(range.clone()).with_color(*color))
-                    .collect(),
-                cx,
-            );
-            this.ruler.set(
-                marks
-                    .iter()
-                    .map(|(range, color)| {
-                        OverviewRulerDecoration::new(range.clone())
-                            .with_lane(OverviewRulerLane::Left)
-                            .with_color(*color)
-                    })
-                    .collect(),
-                cx,
-            );
-            if this.session_baseline.is_some() {
-                let ranges: Vec<(usize, usize, ChangeKind)> = changes
-                    .iter()
-                    .filter(|change| change.kind != ChangeKind::Deleted)
-                    .map(|change| {
-                        (
-                            change.start_line.saturating_sub(1),
-                            change.end_line.saturating_sub(1),
-                            change.kind,
-                        )
+                    .map(|change| match change.kind {
+                        // An empty range marks the boundary the lines were removed at.
+                        ChangeKind::Deleted => {
+                            let at = line_start(change.start_line);
+                            (at..at, theme::red())
+                        }
+                        kind => {
+                            let start = line_start(change.start_line);
+                            // Up to and including the first character of the last line.
+                            let end = (line_start(change.end_line) + 1).min(text.len()).max(start);
+                            let color = if kind == ChangeKind::Added {
+                                theme::green()
+                            } else {
+                                theme::blue()
+                            };
+                            (start..end, color)
+                        }
                     })
                     .collect();
-                if ranges.is_empty() {
-                    if let Some(tint) = &this.line_tint {
-                        tint.clear(cx);
-                    }
-                } else {
-                    let provider = Rc::new(LineTintProvider { ranges });
-                    match &this.line_tint {
-                        Some(tint) => tint.set_provider(provider, cx),
-                        None => {
-                            let collection = state.update(cx, |state, cx| {
-                                state.create_line_decorations_collection(provider, cx)
-                            });
-                            this.line_tint = Some(collection);
+                this.gutter.set(
+                    marks
+                        .iter()
+                        .map(|(range, color)| {
+                            GutterDecoration::new(range.clone()).with_color(*color)
+                        })
+                        .collect(),
+                    cx,
+                );
+                this.ruler.set(
+                    marks
+                        .iter()
+                        .map(|(range, color)| {
+                            OverviewRulerDecoration::new(range.clone())
+                                .with_lane(OverviewRulerLane::Left)
+                                .with_color(*color)
+                        })
+                        .collect(),
+                    cx,
+                );
+                if this.session_baseline.is_some() {
+                    let ranges: Vec<(usize, usize, ChangeKind)> = changes
+                        .iter()
+                        .filter(|change| change.kind != ChangeKind::Deleted)
+                        .map(|change| {
+                            (
+                                change.start_line.saturating_sub(1),
+                                change.end_line.saturating_sub(1),
+                                change.kind,
+                            )
+                        })
+                        .collect();
+                    if ranges.is_empty() {
+                        if let Some(tint) = &this.line_tint {
+                            tint.clear(cx);
+                        }
+                    } else {
+                        let provider = Rc::new(LineTintProvider { ranges });
+                        match &this.line_tint {
+                            Some(tint) => tint.set_provider(provider, cx),
+                            None => {
+                                let collection = state.update(cx, |state, cx| {
+                                    state.create_line_decorations_collection(provider, cx)
+                                });
+                                this.line_tint = Some(collection);
+                            }
                         }
                     }
+                } else if let Some(tint) = &this.line_tint {
+                    tint.clear(cx);
                 }
-            } else if let Some(tint) = &this.line_tint {
-                tint.clear(cx);
-            }
-            let first_line = changes.first().map(|change| change.start_line as u32);
-            this.changes = summarize(&changes);
-            this.line_changes = changes;
-            // Drop any hover card whose change no longer exists.
-            if let Some(hover) = &this.gutter_hover
-                && change_at_line(&this.line_changes, hover.start_line)
-                    .is_none_or(|c| c.kind != hover.kind || c.end_line != hover.end_line)
-            {
-                this.gutter_hover = None;
-            }
-            // Scroll to the first change once markers arrive (when opened from
-            // the Session panel without an explicit line number).
-            if this.reveal_first
-                && !this.revealed_first
-                && let (Some(line), Some(window)) = (first_line, window)
-            {
-                this.revealed_first = true;
-                this.go_to_line(line, window, cx);
-            }
-            cx.notify();
-        };
-        let compute = async move { compute_line_changes(&baseline, &compared) };
-        match window {
-            Some(window) => {
-                cx.spawn_in(window, async move |this, cx| {
-                    let changes = cx.background_executor().spawn(compute).await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        finish(this, changes, Some(window), cx);
-                    });
-                })
-                .detach();
-            }
-            None => {
-                cx.spawn(async move |this, cx| {
-                    let changes = cx.background_executor().spawn(compute).await;
-                    let _ = this.update(cx, |this, cx| {
-                        finish(this, changes, None, cx);
-                    });
-                })
-                .detach();
-            }
-        }
+                let first_line = changes.first().map(|change| change.start_line as u32);
+                this.changes = summarize(&changes);
+                this.line_changes = changes;
+                // Drop any hover card whose change no longer exists.
+                if let Some(hover) = &this.gutter_hover
+                    && change_at_line(&this.line_changes, hover.start_line)
+                        .is_none_or(|c| c.kind != hover.kind || c.end_line != hover.end_line)
+                {
+                    this.clear_gutter_hover(cx);
+                }
+                // Reveal the first change without stealing keyboard focus if the
+                // user switched panes while the initial diff ran.
+                if this.reveal_first
+                    && !this.revealed_first
+                    && let Some(line) = first_line
+                {
+                    this.revealed_first = true;
+                    let at = state
+                        .read(cx)
+                        .text()
+                        .position_to_offset(&Position::new(line.saturating_sub(1), 0));
+                    state.update(cx, |state, cx| state.set_selected_range(at..at, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Move the cursor to the next (`forward == true`) or previous change,
@@ -406,7 +409,7 @@ impl EditorView {
             return false;
         };
         let target_line = target.start_line as u32;
-        self.diff_view = None;
+        self.close_diff_view(cx);
         self.go_to_line(target_line, window, cx);
         cx.notify();
         true
@@ -420,29 +423,21 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         if self.diff_view.is_some() || self.line_changes.is_empty() {
-            if self.gutter_hover.take().is_some() {
-                cx.notify();
-            }
+            self.clear_gutter_hover(cx);
             return;
         }
         let (Content::Ready(state), Some(source)) = (&self.content, self.baseline.source()) else {
-            if self.gutter_hover.take().is_some() {
-                cx.notify();
-            }
+            self.clear_gutter_hover(cx);
             return;
         };
         let state_ref = state.read(cx);
         let hit = state_ref.hit_test(event.position);
         let Some(InputHit { area: InputHitArea::Gutter { .. }, row: Some(row), .. }) = hit else {
-            if self.gutter_hover.take().is_some() {
-                cx.notify();
-            }
+            self.clear_gutter_hover(cx);
             return;
         };
         let Some(change) = change_at_line(&self.line_changes, row + 1) else {
-            if self.gutter_hover.take().is_some() {
-                cx.notify();
-            }
+            self.clear_gutter_hover(cx);
             return;
         };
         // Already showing the hover for this exact change: leave it steady.
@@ -458,49 +453,73 @@ impl EditorView {
             None => event.position + point(px(14.), px(4.)),
         };
         let hover = ChangeHover::for_change(change, source);
-        let coloured = if !hover.old_lines.is_empty() {
-            let joined = hover.old_lines.join("\n");
-            if joined.len() <= 16_000 {
-                vcs_view::colour_lines(&self.path.to_string_lossy(), &joined)
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
+        let needs_highlight = !hover.old_lines.is_empty();
+        let old_lines = if needs_highlight { hover.old_lines.clone() } else { Vec::new() };
+        self.hover_request = self.hover_request.wrapping_add(1);
+        let request_id = self.hover_request;
         self.gutter_hover = Some(GutterHover {
             start_line: change.start_line,
             end_line: change.end_line,
             kind: change.kind,
             hover,
             anchor,
-            coloured,
+            coloured: Vec::new(),
         });
         cx.notify();
+
+        if needs_highlight {
+            let path = self.path.to_string_lossy().into_owned();
+            cx.spawn(async move |this, cx| {
+                let coloured = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let joined = old_lines.join("\n");
+                        if joined.len() <= 16_000 {
+                            vcs_view::colour_lines(&path, &joined)
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.hover_request == request_id
+                        && let Some(shown) = &mut this.gutter_hover
+                    {
+                        shown.coloured = coloured;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     /// Toggle the read-only baseline-vs-buffer diff view over the editor.
     pub(super) fn toggle_diff_view(&mut self, cx: &mut Context<Self>) {
         if self.diff_view.is_some() {
-            self.diff_view = None;
-            cx.notify();
+            self.close_diff_view(cx);
             return;
         }
-        let (Some(baseline), Content::Ready(state)) =
-            (self.baseline.content().map(str::to_owned), &self.content)
+        let (BaselineState::Ready { content, source }, Content::Ready(state)) =
+            (&self.baseline, &self.content)
         else {
             return;
         };
-        self.gutter_hover = None;
-        let current = state.read(cx).value().to_string();
+        let baseline = content.clone();
+        let source = *source;
+        // O(1) rope snapshot; materialise and lay out the diff off the main thread.
+        let rope = state.read(cx).text().clone();
+        self.clear_gutter_hover(cx);
         let file_path = self.path.to_string_lossy().into_owned();
-        let request = self.changes_request.wrapping_add(1);
-        self.diff_view = Some(DiffOverlay { shown: None, side_by_side: false, request });
+        self.diff_request = self.diff_request.wrapping_add(1);
+        let request = self.diff_request;
+        self.diff_view = Some(DiffOverlay { source, shown: None, side_by_side: false, request });
         cx.notify();
         cx.spawn(async move |this, cx| {
             let parts = cx
                 .background_executor()
                 .spawn(async move {
+                    let current = rope.to_string();
                     vcs_view::lay_out(FileDiff {
                         file_path,
                         original_content: baseline,
@@ -510,7 +529,8 @@ impl EditorView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(overlay) = &mut this.diff_view
+                if this.diff_request == request
+                    && let Some(overlay) = &mut this.diff_view
                     && overlay.request == request
                 {
                     overlay.shown = Some(ShownDiff::from(parts));
@@ -638,8 +658,7 @@ impl EditorView {
     /// Read-only baseline-vs-buffer diff shown when "Diff" is active.
     pub(super) fn render_diff_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let overlay = self.diff_view.as_ref()?;
-        let source = self.baseline.source()?;
-        let heading = format!("{} → current buffer (read-only)", baseline_label(source));
+        let heading = format!("{} → current buffer (read-only)", baseline_label(overlay.source));
         let mode_label = if overlay.side_by_side { "Inline" } else { "Side by side" };
         let body = match &overlay.shown {
             Some(shown) => vcs_view::render_diff(Some(shown), overlay.side_by_side),
@@ -683,8 +702,7 @@ impl EditorView {
                         .child(
                             header_button("editor-diff-back", "Back to editor", false).on_click(
                                 cx.listener(|this, _, _, cx| {
-                                    this.diff_view = None;
-                                    cx.notify();
+                                    this.close_diff_view(cx);
                                 }),
                             ),
                         ),
@@ -787,7 +805,7 @@ impl EditorView {
 
 #[cfg(test)]
 impl EditorView {
-    pub(crate) fn line_changes(&self) -> &[LineChange] {
+    pub(crate) fn line_changes(&self) -> &[tempest_core::line_changes::LineChange] {
         &self.line_changes
     }
 
@@ -1110,5 +1128,65 @@ mod tests {
             assert_eq!(hover.heading, "in the last commit:");
             assert_eq!(hover.old_lines, ["    println!(\"old\");"]);
         });
+    }
+
+    #[gpui_kit::test]
+    fn switching_session_clears_markers_and_reveal_first_does_not_steal_focus(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let before = "a\nb\nc\nd\n";
+        let after = "a\nB\nc\nd\n";
+        let (file, session_a) = make_claude_fixture(&root, &work, "f.rs", before, after);
+
+        // Hold keyboard focus on an unrelated handle while the editor opens and reveals line 2.
+        let other_focus = cx.update(|cx| cx.focus_handle());
+        let (view, cx): (Entity<EditorView>, &mut VisualTestContext) =
+            cx.add_window_view(|window, cx| {
+                other_focus.focus(window, cx);
+                EditorView::open(file, None, None, None, Some(session_a), window, cx)
+            });
+
+        wait_until(cx, "session A markers ready", |cx| {
+            view.read_with(cx, |v, _| {
+                v.baseline_source() == Some(BaselineSource::SessionStart)
+                    && v.line_changes().len() == 1
+            })
+        });
+        view.read_with(cx, |v, cx| {
+            // Cursor moved to the first changed line (1-based line 2 -> 0-based 1)...
+            assert_eq!(v.cursor_line(cx), Some(1));
+        });
+        // ...without stealing keyboard focus from the other pane.
+        assert!(cx.update(|window, _| other_focus.is_focused(window)));
+
+        // Switching to a session with no baseline clears markers and bumps the diff generation.
+        let before_gen = view.read_with(cx, |v, _| v.changes_request);
+        let session_b = SessionBaselineContext {
+            request: Request {
+                workspace_path: work.to_string_lossy().into_owned(),
+                agent_kind: Some(AgentKind::Claude),
+                session_id: Some("missing-session-b".to_owned()),
+            },
+            history: Arc::default(),
+            service: Arc::new(Mutex::new(Service::new(
+                root.join("claude"),
+                root.join("codex"),
+                root.join("brain"),
+            ))),
+        };
+        view.update(cx, |v, cx| v.set_session_baseline(session_b, cx));
+        assert!(view.read_with(cx, |v, _| v.changes_request > before_gen));
+        assert!(view.read_with(cx, |v, _| v.line_changes().is_empty()));
+        assert_eq!(view.read_with(cx, |v, _| v.change_summary()), (0, 0));
+
+        wait_until(cx, "session B baseline unavailable", |cx| {
+            view.read_with(cx, |v, _| v.baseline_unavailable())
+        });
+        assert!(view.read_with(cx, |v, _| v.line_changes().is_empty()));
     }
 }

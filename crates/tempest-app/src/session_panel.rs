@@ -726,13 +726,18 @@ impl SessionPanel {
                         session_id: insights.session_id.clone(),
                     }
                 });
-            for (index, file) in insights.files.iter().enumerate().filter(|_| !folded("Files")) {
+            let session_key =
+                format!("{:?}:{}", request.agent_kind, request.session_id.as_deref().unwrap_or(""));
+            for file in insights.files.iter().filter(|_| !folded("Files")) {
                 let path = file.path.clone();
                 let request = request.clone();
                 let shown = display_path(&file.path, &insights.cwd, &home);
                 let (name, dir) =
                     shown.rsplit_once('/').map_or((shown.as_str(), ""), |(dir, name)| (name, dir));
-                let mut row = Self::row(format!("session-file-{index}"))
+                // Key by session + file path so a 3 s poll reordering the list
+                // between mouse-down and mouse-up cannot route the click to a
+                // different file.
+                let mut row = Self::row(format!("session-file:{session_key}:{}", file.path))
                     .cursor_pointer()
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(SessionPanelEvent::OpenChangedFile {
@@ -1155,7 +1160,9 @@ mod tests {
             .detach();
         });
 
-        let at = cx.debug_bounds("session-file-0").expect("file row is drawn").center();
+        let row_id: &'static str =
+            Box::leak(format!("session-file:Some(Claude):sess-123:{edited_path}").into_boxed_str());
+        let at = cx.debug_bounds(row_id).expect("file row is drawn").center();
         cx.simulate_click(at, Modifiers::default());
         assert_eq!(*opened.borrow(), [(edited_path, request)]);
 
@@ -1165,6 +1172,6 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("session-file-0").is_none());
+        assert!(cx.debug_bounds(row_id).is_none());
     }
 }

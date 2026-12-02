@@ -89,6 +89,12 @@ pub struct EditorView {
     baseline_request: u64,
     /// Counts line-change diffs so a late answer is ignored.
     changes_request: u64,
+    /// Counts baseline-vs-buffer diff overlay layouts so a late answer is ignored.
+    diff_request: u64,
+    /// Counts background syntax-colour jobs for the gutter hover card.
+    hover_request: u64,
+    /// Incremented whenever the editor text changes, for O(1) stale-diff checks.
+    text_revision: u64,
     /// Changed line ranges against the baseline, in current 1-based line numbers.
     line_changes: Vec<LineChange>,
     /// Lines added and removed since the baseline.
@@ -355,6 +361,9 @@ impl EditorView {
             baseline: initial_baseline,
             baseline_request: 0,
             changes_request: 0,
+            diff_request: 0,
+            hover_request: 0,
+            text_revision: 0,
             line_changes: Vec::new(),
             changes: (0, 0),
             gutter: GutterDecorationCollection::default(),
@@ -416,16 +425,15 @@ impl EditorView {
         self._changes = Some(cx.subscribe(&state, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Blur) {
                 this.hide_signature(cx);
-                if this.gutter_hover.take().is_some() {
-                    cx.notify();
-                }
+                this.clear_gutter_hover(cx);
             }
             if !matches!(event, InputEvent::Change) {
                 return;
             }
+            this.text_revision = this.text_revision.wrapping_add(1);
             this.said = None;
             this.revealed_first = true;
-            this.gutter_hover = None;
+            this.clear_gutter_hover(cx);
             this.schedule_sync(cx);
             this.signature_after_change(cx);
             this.schedule_marks(cx);
@@ -479,7 +487,7 @@ impl EditorView {
         self.content = Content::Ready(state);
         language::register(cx.weak_entity(), cx);
         self.show_for_smoke_run(window, cx);
-        self.refresh_baseline(Some(window), cx);
+        self.refresh_baseline(cx);
         cx.notify();
     }
 
@@ -492,7 +500,7 @@ impl EditorView {
             cx.background_executor().timer(MARKS_DELAY).await;
             let _ = this.update(cx, |this, cx| {
                 this.marks_scheduled = false;
-                this.mark_changes(None, cx);
+                this.mark_changes(cx);
             });
         })
         .detach();
@@ -620,10 +628,12 @@ impl EditorView {
                 let (Ok(text), Content::Ready(state)) = (text, &this.content) else {
                     return;
                 };
+                let mut replaced = false;
                 state.update(cx, |state, cx| {
                     if state.value().as_ref() == text {
                         return;
                     }
+                    replaced = true;
                     let cursor = state.cursor_position();
                     let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
                     if let Some(sync) = &this.sync {
@@ -635,11 +645,14 @@ impl EditorView {
                         state.set_cursor_position(cursor, window, cx);
                     }
                 });
+                if replaced {
+                    this.text_revision = this.text_revision.wrapping_add(1);
+                }
                 this.changed_on_disk = false;
                 if std::mem::take(&mut this.dirty) {
                     cx.emit(EditorViewEvent::DirtyChanged);
                 }
-                this.refresh_baseline(None, cx);
+                this.refresh_baseline(cx);
                 cx.notify();
             });
         })
@@ -762,10 +775,12 @@ impl EditorView {
         if let Some(vim) = &mut self.vim {
             vim.interrupt();
         }
+        let mut changed = false;
         state.update(cx, |state, cx| {
             if state.value().as_ref() == text {
                 return;
             }
+            changed = true;
             let cursor = state.cursor_position();
             let focused = gpui_kit::Focusable::focus_handle(state, cx).is_focused(window);
             state.set_value(text.to_owned(), window, cx);
@@ -773,6 +788,9 @@ impl EditorView {
                 state.set_cursor_position(cursor, window, cx);
             }
         });
+        if changed {
+            self.text_revision = self.text_revision.wrapping_add(1);
+        }
     }
 
     /// Write the text back to its file, tidied and formatted first if the
@@ -835,7 +853,7 @@ impl EditorView {
                             this.replace_text(&text, window, cx);
                             this.dirty = false;
                         }
-                        this.refresh_baseline(None, cx);
+                        this.refresh_baseline(cx);
                         cx.emit(EditorViewEvent::DirtyChanged);
                         true
                     }
@@ -932,8 +950,7 @@ impl EditorView {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         if self.diff_view.is_some() && keystroke.key == "escape" {
-            self.diff_view = None;
-            cx.notify();
+            self.close_diff_view(cx);
             cx.stop_propagation();
             return;
         }
@@ -1062,8 +1079,14 @@ impl Render for EditorView {
                 Content::Loading => message("Opening…".to_owned()),
                 Content::Failed(error) => message(error.clone()),
                 Content::Ready(state) => div()
+                    .id("editor-body")
                     .size_full()
                     .on_mouse_move(cx.listener(Self::editor_mouse_move))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !hovered {
+                            this.clear_gutter_hover(cx);
+                        }
+                    }))
                     .child(Editor::new(state).h_full().appearance(false))
                     .into_any_element(),
             },

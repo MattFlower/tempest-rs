@@ -124,6 +124,8 @@ pub const COMMANDS: &[Command] = &[
     command("vcs-view", "Toggle VCS View", View, Some("cmd+5"), false),
     command("vcs.refresh", "Refresh VCS View", View, Some("cmd+r"), false),
     command("terminal-view", "Terminal View", View, None, false),
+    // Not in tempest2: every worktree of a repository, its size and pull request.
+    command("worktree-manager", "Worktree Manager", View, None, false),
     // tempest2 runs scripts from its workspace toolbar and shows the Run
     // pane from its activity bar; here both are commands.
     command("run-script", "Run Script…", View, None, false),

@@ -66,6 +66,12 @@ pub struct SidebarTarget {
 }
 
 impl SidebarTarget {
+    /// The worktree's branch or bookmark, asked of the VCS without the
+    /// manager's lock. `None` for a detached head or when it cannot be read.
+    pub fn branch(&self) -> Option<String> {
+        self.provider.bookmark_name(Path::new(&self.worktree_path)).ok()?
+    }
+
     /// Ask the VCS. `None` if the branch or the diff could not be read, in
     /// which case whatever was shown before should stay.
     pub fn info(&self) -> Option<SidebarInfo> {
@@ -114,6 +120,14 @@ pub struct ScriptResult {
     pub exit_code: i32,
     /// stdout followed by stderr, trimmed.
     pub output: String,
+}
+
+/// Whether the worktree at `outer` holds the one at `inner` in its
+/// directory, as Claude Code's `.claude/worktrees` sit in a checkout.
+/// Removing `outer` would remove `inner` with it.
+pub fn holds(outer: &str, inner: &str) -> bool {
+    let inner = Path::new(inner);
+    inner != Path::new(outer) && inner.starts_with(outer)
 }
 
 /// A stable id for a path: the first 16 hex digits of its SHA-256. The same
@@ -792,6 +806,14 @@ fn encode_uri_component(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::vcs::test_support::*;
+
+    #[test]
+    fn a_worktree_holds_those_in_its_directory_only() {
+        assert!(holds("/r", "/r/.claude/worktrees/x"));
+        assert!(!holds("/r", "/r"));
+        assert!(!holds("/r/feature", "/r/feature-two"), "a sibling with a longer name");
+        assert!(!holds("/r/.claude/worktrees/x", "/r"));
+    }
     use serde_json::json;
 
     #[test]

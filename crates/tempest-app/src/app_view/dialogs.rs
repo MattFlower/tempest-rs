@@ -12,7 +12,7 @@ use gpui_kit::{
 use tempest_core::config::{CustomScript, RepoSettings};
 use tempest_core::types::VcsType;
 use tempest_core::vcs::VcsError;
-use tempest_core::worktree::{SourceRepo, Worktree};
+use tempest_core::worktree::{SourceRepo, Worktree, holds};
 
 use super::AppView;
 use crate::theme;
@@ -87,6 +87,8 @@ pub(super) enum Dialog {
         branch: ArchiveBranchState,
         /// Checked by default; only takes effect when `branch` is `Ready(Some(_))`.
         delete_branch: bool,
+        /// Asked from the Worktree Manager, which calls it deleting.
+        deleting: bool,
     },
     /// A repository's settings, edited in a copy until saved.
     RepoSettings {
@@ -381,6 +383,46 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.ask_to_archive(worktree, false, window, cx);
+    }
+
+    /// Archive under the name the Worktree Manager gives it: the same
+    /// script, branch choice and removal from Tempest.
+    pub(super) fn open_delete_worktree(
+        &mut self,
+        worktree: Worktree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask_to_archive(worktree, true, window, cx);
+    }
+
+    fn ask_to_archive(
+        &mut self,
+        worktree: Worktree,
+        deleting: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Removing a directory removes every worktree inside it, with its
+        // uncommitted work, and leaves its terminals in a folder that is gone.
+        let nested: Vec<String> = self
+            .worktrees
+            .values()
+            .flatten()
+            .filter(|other| holds(&worktree.path, &other.path))
+            .map(|other| other.name.clone())
+            .collect();
+        if !nested.is_empty() {
+            let verb = if deleting { "delete" } else { "archive" };
+            self.notice = Some(format!(
+                "Cannot {verb} {} while it holds other worktrees ({}). Delete those first.",
+                worktree.name,
+                nested.join(", ")
+            ));
+            cx.notify();
+            return;
+        }
         let vcs = self
             .repos
             .iter()
@@ -395,6 +437,7 @@ impl AppView {
                     vcs,
                     branch: ArchiveBranchState::Ready(None),
                     delete_branch: true,
+                    deleting,
                 },
                 window,
                 cx,
@@ -407,6 +450,7 @@ impl AppView {
                 vcs,
                 branch: ArchiveBranchState::Pending,
                 delete_branch: true,
+                deleting,
             },
             window,
             cx,
@@ -821,6 +865,30 @@ impl AppView {
         let Some(manager) = self.manager.clone() else {
             return;
         };
+        // Asked first by the dialogs; checked again here for every other way
+        // in (the pull request watch archives on its own). Removing the
+        // directory would remove the worktrees inside it with their work.
+        let nested: Vec<String> = self
+            .worktrees
+            .values()
+            .flatten()
+            .filter(|other| holds(&worktree.path, &other.path))
+            .map(|other| other.name.clone())
+            .collect();
+        if !nested.is_empty() {
+            let error = format!(
+                "Kept {}: it holds other worktrees ({}).",
+                worktree.name,
+                nested.join(", ")
+            );
+            if dialog_id.is_some() {
+                self.fail_dialog(error, cx);
+            } else {
+                self.notice = Some(error);
+                cx.notify();
+            }
+            return;
+        }
         // Its terminals go first, so nothing is running inside the
         // directory while it is removed.
         self.forget_worktree(&worktree.path);
@@ -853,7 +921,10 @@ impl AppView {
                         let next =
                             this.worktrees.values().flatten().next().map(|ws| ws.path.clone());
                         if let Some(next) = next {
+                            // Deleted from the Worktree Manager: it stays open.
+                            let managing = this.worktree_manager.take();
                             this.select_worktree(&next, window, cx);
+                            this.worktree_manager = managing;
                         }
                     }
                     if let Some(error) = archived.branch_delete_error {
@@ -1083,7 +1154,7 @@ impl AppView {
                     .into_any_element();
                 (format!("Rename {}", worktree.name).into(), body, "Rename")
             }
-            Dialog::Archive { worktree, vcs, branch, delete_branch } => {
+            Dialog::Archive { worktree, vcs, branch, delete_branch, deleting } => {
                 let branch_row = match branch {
                     ArchiveBranchState::Pending => Some(
                         div()
@@ -1129,7 +1200,9 @@ impl AppView {
                     )))
                     .children(branch_row)
                     .into_any_element();
-                (format!("Archive {}?", worktree.name).into(), body, "Archive")
+                let (verb, confirm) =
+                    if *deleting { ("Delete", "Delete") } else { ("Archive", "Archive") };
+                (format!("{verb} {}?", worktree.name).into(), body, confirm)
             }
             Dialog::RepoSettings {
                 repo,
@@ -1718,6 +1791,7 @@ impl AppView {
                 .child(label)
         };
         let (new_in, refresh, remove) = (repo.id.clone(), repo.id.clone(), repo.clone());
+        let managed = repo.clone();
         let list = div()
             .min_w(px(180.))
             .py_1()
@@ -1744,6 +1818,12 @@ impl AppView {
                     this.open_repo_settings(repo.clone(), window, cx);
                 }
             })))
+            .child(item("repo-worktree-manager", "Worktree Manager", false).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.repo_menu = None;
+                    this.open_worktree_manager(managed.clone(), window, cx);
+                },
+            )))
             .child(item("repo-refresh", "Refresh Worktrees", false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.repo_menu = None;

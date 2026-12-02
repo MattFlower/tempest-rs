@@ -31,6 +31,7 @@ mod status;
 pub(crate) mod test_support;
 mod updates;
 mod vcs;
+mod worktree_manager;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -97,6 +98,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "find-in-files",
     "vcs-view",
     "vcs.refresh",
+    "worktree-manager",
     "open-with-neovim",
     "open-with-monaco",
     "attention.next",
@@ -294,6 +296,8 @@ fn session_root(session: &SessionStateStore) -> PathBuf {
 pub struct AppView {
     focus: FocusHandle,
     manager: Option<Arc<Mutex<WorktreeManager>>>,
+    /// The Worktree Manager, shown in place of the worktree's panes while open.
+    worktree_manager: Option<Entity<crate::worktree_manager_view::WorktreeManagerView>>,
     session: Option<SessionStateStore>,
     scrollback_store: Option<ScrollbackStore>,
     /// Contents saved by the last run, waiting for their tabs to be opened.
@@ -549,6 +553,7 @@ impl AppView {
         Self {
             focus,
             manager: None,
+            worktree_manager: None,
             session: None,
             scrollback_store: None,
             saved_scrollback: HashMap::new(),
@@ -1166,6 +1171,8 @@ impl AppView {
     }
 
     fn select_worktree(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Going to a worktree is going to see it, not the Worktree Manager.
+        self.worktree_manager = None;
         self.ensure_worktree_tree(path, cx);
         self.selected = Some(path.to_owned());
         if let Some(session) = &mut self.session {
@@ -1396,6 +1403,8 @@ impl AppView {
             return;
         }
         let visible: HashSet<&str> = match self.current_tree() {
+            // The Worktree Manager covers the panes: none of them is seen.
+            _ if self.worktree_manager.is_some() => HashSet::new(),
             Some((path, tree)) => {
                 let maximized = self.maximized_panes.get(path).and_then(|id| tree.find_pane(id));
                 let panes = maximized.map(|pane| vec![pane]).unwrap_or_else(|| tree.all_panes());
@@ -1642,6 +1651,11 @@ impl AppView {
         if self.palette.is_some() {
             return;
         }
+        // Nothing behind the Worktree Manager may take the keys.
+        if self.worktree_manager.is_some() {
+            self.focus.focus(window, cx);
+            return;
+        }
         let editor = self
             .current_pane()
             .and_then(|pane| pane.selected_tab())
@@ -1678,6 +1692,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A tab is selected to be seen, not left behind the Worktree Manager.
+        self.worktree_manager = None;
         let Some((path, tree)) = self.current_tree() else {
             return;
         };
@@ -1883,6 +1899,28 @@ impl AppView {
         if self.refused_on_host(command_id, cx) {
             return;
         }
+        if self.worktree_manager.is_some() {
+            match command_id {
+                // ⌘W closes what is in front: the manager, not a tab behind it.
+                "close-tab" => return self.close_worktree_manager(window, cx),
+                // ⌘R measures again.
+                "vcs.refresh" => {
+                    if let Some(view) = self.worktree_manager.clone() {
+                        view.update(cx, |view, cx| view.refresh(cx));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // What a command shows in the worktree's place would be hidden
+        // behind the Worktree Manager.
+        let was_managing = !worktree_manager::keeps_worktree_manager(command_id)
+            && self.worktree_manager.take().is_some();
+        if was_managing {
+            self.focus_current_tab(window, cx);
+            cx.notify();
+        }
         match command_id {
             "palette.toggle" => self.toggle_palette(window, cx),
             "help.keymap" => self.show_single_tab(PaneTabKind::KeymapHelp, window, cx),
@@ -1924,8 +1962,17 @@ impl AppView {
             }
             "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
+            // Out of the Worktree Manager into a VCS view it was hiding:
+            // that is the view asked for, so it stays.
+            "vcs-view"
+                if was_managing
+                    && self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path)) =>
+            {
+                cx.notify()
+            }
             "vcs-view" => self.toggle_vcs_view(window, cx),
             "vcs.refresh" => self.refresh_vcs_view(cx),
+            "worktree-manager" => self.toggle_worktree_manager(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
             "open-with-monaco" => self.open_file_palette(Some(EditorType::BuiltIn), window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),
@@ -2303,6 +2350,8 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A file is opened to be seen.
+        self.worktree_manager = None;
         // Remembered for "Open Recent File".
         if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
             session.record_recent_file(&worktree, path);
@@ -3716,6 +3765,7 @@ impl Render for AppView {
         self.sync_session_panel(window, cx);
         self.ensure_scripts(cx);
         self.sync_code_review(window, cx);
+        self.sync_worktree_manager(cx);
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }
@@ -3723,6 +3773,11 @@ impl Render for AppView {
         let current = self.current_tree().map(|(path, tree)| (path.to_owned(), tree.clone()));
         let vcs = self.selected.clone().filter(|path| self.vcs_mode.contains(path));
         let main: AnyElement = match current {
+            _ if self.worktree_manager.is_some() => self
+                .worktree_manager
+                .clone()
+                .map(IntoElement::into_any_element)
+                .unwrap_or_else(|| div().into_any_element()),
             Some(_) if vcs.is_some() => self.render_vcs_view(&vcs.unwrap_or_default()),
             Some((path, tree)) => {
                 let maximized =

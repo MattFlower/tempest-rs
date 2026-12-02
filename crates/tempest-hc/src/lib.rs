@@ -204,6 +204,26 @@ pub struct ExecOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub timed_out: bool,
+    /// True if stdout or stderr exceeded herdr-core's cap (8 MB / 1 MB).
+    pub truncated: bool,
+}
+
+/// A text file read through herdr-core's `file.read`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileReadOutput {
+    pub text: String,
+    /// First and last line returned (1-based; `last < first` for an empty file).
+    pub first: usize,
+    pub last: usize,
+    /// Total lines in the file.
+    pub lines: usize,
+}
+
+impl FileReadOutput {
+    /// Whether the file was too large for one read (herdr-core caps at 8 MB).
+    pub fn is_truncated(&self) -> bool {
+        self.lines > 0 && self.last < self.lines
+    }
 }
 
 impl ExecOutput {
@@ -839,7 +859,6 @@ impl HcClient {
         cwd: Option<&str>,
         timeout: Duration,
     ) -> Result<ExecOutput, HcError> {
-        use base64::Engine;
         let mut request = json!({ "line": line, "timeout": timeout.as_secs_f64() });
         if let Some(machine) = on {
             request["on"] = Value::from(machine);
@@ -847,6 +866,40 @@ impl HcClient {
         if let Some(cwd) = cwd {
             request["cwd"] = Value::from(cwd);
         }
+        self.finish_exec(request, timeout)
+    }
+
+    /// Run a program and its arguments directly (no shell), here or on a
+    /// machine, with optional environment overrides and stdin bytes (up to
+    /// 8 MB raw). A failing program is a result, not an error.
+    pub fn exec_argv(
+        &self,
+        on: Option<&str>,
+        argv: &[&str],
+        cwd: Option<&str>,
+        env: &BTreeMap<String, String>,
+        input: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<ExecOutput, HcError> {
+        use base64::Engine;
+        let mut request = json!({ "argv": argv, "timeout": timeout.as_secs_f64() });
+        if let Some(machine) = on {
+            request["on"] = Value::from(machine);
+        }
+        if let Some(cwd) = cwd {
+            request["cwd"] = Value::from(cwd);
+        }
+        if !env.is_empty() {
+            request["env"] = json!(env);
+        }
+        if let Some(bytes) = input {
+            request["input"] = Value::from(base64::engine::general_purpose::STANDARD.encode(bytes));
+        }
+        self.finish_exec(request, timeout)
+    }
+
+    fn finish_exec(&self, request: Value, timeout: Duration) -> Result<ExecOutput, HcError> {
+        use base64::Engine;
         let result = self.call_within("machine.exec", request, timeout + CALL_TIMEOUT)?;
         let decode = |field: &str| {
             base64::engine::general_purpose::STANDARD
@@ -858,7 +911,74 @@ impl HcClient {
             stdout: decode("stdout"),
             stderr: decode("stderr"),
             timed_out: result["timed_out"].as_bool().unwrap_or(false),
+            truncated: result["truncated"].as_bool().unwrap_or(false),
         })
+    }
+
+    /// Read a text file here or on a machine (up to 8 MB JSON-encoded per call).
+    /// Refused with `not_found`, `not_text`, `io`, or `unavailable`.
+    pub fn file_read(
+        &self,
+        on: Option<&str>,
+        path: &str,
+        cwd: Option<&str>,
+    ) -> Result<FileReadOutput, HcError> {
+        self.file_read_range(on, path, cwd, None, None)
+    }
+
+    /// Read a range of 1-based lines from a text file here or on a machine.
+    pub fn file_read_range(
+        &self,
+        on: Option<&str>,
+        path: &str,
+        cwd: Option<&str>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<FileReadOutput, HcError> {
+        let mut request = json!({ "path": path });
+        if let Some(machine) = on {
+            request["on"] = Value::from(machine);
+        }
+        if let Some(cwd) = cwd {
+            request["cwd"] = Value::from(cwd);
+        }
+        if let Some(offset) = offset {
+            request["offset"] = Value::from(offset);
+        }
+        if let Some(limit) = limit {
+            request["limit"] = Value::from(limit);
+        }
+        let result = self.call("file.read", request)?;
+        Ok(FileReadOutput {
+            text: result["text"].as_str().unwrap_or_default().to_owned(),
+            first: result["first"].as_u64().unwrap_or(0) as usize,
+            last: result["last"].as_u64().unwrap_or(0) as usize,
+            lines: result["lines"].as_u64().unwrap_or(0) as usize,
+        })
+    }
+
+    /// Atomically write a file here or on a machine (up to 8 MB raw).
+    /// Keeps an existing file's mode and follows symlinks.
+    pub fn file_write(
+        &self,
+        on: Option<&str>,
+        path: &str,
+        cwd: Option<&str>,
+        data: &[u8],
+    ) -> Result<usize, HcError> {
+        use base64::Engine;
+        let mut request = json!({
+            "path": path,
+            "data": base64::engine::general_purpose::STANDARD.encode(data),
+        });
+        if let Some(machine) = on {
+            request["on"] = Value::from(machine);
+        }
+        if let Some(cwd) = cwd {
+            request["cwd"] = Value::from(cwd);
+        }
+        let result = self.call("file.write", request)?;
+        Ok(result["bytes"].as_u64().unwrap_or(0) as usize)
     }
 
     /// Stop the core and everything it hosts. For tests and scratch sessions.

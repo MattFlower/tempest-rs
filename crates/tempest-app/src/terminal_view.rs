@@ -157,10 +157,17 @@ pub struct TerminalView {
     search_marks: Vec<(u16, u16, u16)>,
     /// How the bar looks for what is typed in it.
     search_options: tempest_term::SearchOptions,
+    /// The remote machine this terminal runs on, or `None` for a local terminal.
+    machine: Option<String>,
     _events: Task<()>,
 }
 
 impl TerminalView {
+    pub fn with_machine(mut self, machine: Option<String>) -> Self {
+        self.machine = machine;
+        self
+    }
+
     pub fn new(
         terminal: Terminal,
         mut events: UnboundedReceiver<TerminalEvent>,
@@ -237,6 +244,7 @@ impl TerminalView {
             search_missed: false,
             search_marks: Vec::new(),
             search_options: Default::default(),
+            machine: None,
             _events: task,
         }
     }
@@ -857,12 +865,23 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(Self::scroll_wheel))
             // A file dropped here, from the tree or from the Finder, is
-            // typed as its path.
+            // typed as its path, only when it belongs to the same machine.
             .on_drop(cx.listener(|this, file: &DraggedFile, window, cx| {
-                this.terminal.paste(&shell_quoted(&file.0));
-                this.focus.focus(window, cx);
+                let typed = match tempest_core::hosts::parse_host_path(&file.0) {
+                    Some((machine, remote_path)) => {
+                        (this.machine.as_deref() == Some(machine)).then_some(remote_path)
+                    }
+                    None => this.machine.is_none().then_some(file.0.as_str()),
+                };
+                if let Some(path) = typed {
+                    this.terminal.paste(&shell_quoted(path));
+                    this.focus.focus(window, cx);
+                }
             }))
             .on_drop(cx.listener(|this, files: &gpui_kit::ExternalPaths, window, cx| {
+                if this.machine.is_some() {
+                    return;
+                }
                 let typed: String = files
                     .paths()
                     .iter()

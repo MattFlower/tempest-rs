@@ -4,13 +4,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Context, Pixels, Point, SharedString, Window, anchored, deferred, div, px,
 };
 use tempest_core::config::PathResolver;
-use tempest_core::file_tree::{self, DirEntry, TreeWatcher};
+use tempest_core::file_tree::{self, DirEntry, FsError, TreeWatcher};
+use tempest_core::hosts;
 use tempest_core::pr::Tools;
 use tempest_core::types::VcsType;
 use tempest_core::vcs::git_changes::{ChangeType, GitChanges};
@@ -21,27 +23,49 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable as _};
 
 use super::AppView;
+use crate::host_fs::{HostFs, RemoteGit};
 use crate::theme;
+
+/// How often an open file tree on an SSH host refreshes while visible.
+const REMOTE_TREE_REFRESH: Duration = Duration::from_secs(5);
 
 /// One worktree's tree, as far as it has been opened.
 pub(super) struct FileTree {
     /// Directories whose children are shown.
-    expanded: HashSet<String>,
+    pub(super) expanded: HashSet<String>,
     /// The children of each directory listed so far, or why it could not be.
-    children: HashMap<String, Result<Vec<DirEntry>, String>>,
+    pub(super) children: HashMap<String, Result<Vec<DirEntry>, String>>,
     /// Kept so the worktree goes on being watched; dropping it stops that.
     _watcher: Option<TreeWatcher>,
     /// What version control says of each changed file, by full path:
     /// M, A, D, R, or U for one it does not know.
-    badges: HashMap<String, char>,
+    pub(super) badges: HashMap<String, char>,
     /// The badges are being worked out; and whether to do so again after.
     reading_badges: bool,
     badges_stale: bool,
+    /// Latest listing request id per directory, so older out-of-order
+    /// background listings cannot overwrite newer results.
+    dir_requests: HashMap<String, u64>,
+    next_dir_request: u64,
+}
+
+impl FileTree {
+    fn next_request_for(&mut self, dir: &str) -> u64 {
+        self.next_dir_request = self.next_dir_request.wrapping_add(1);
+        let id = self.next_dir_request;
+        self.dir_requests.insert(dir.to_owned(), id);
+        id
+    }
+
+    fn is_current_request(&self, dir: &str, id: u64) -> bool {
+        self.dir_requests.get(dir).copied() == Some(id)
+    }
 }
 
 /// The menu shown by right-clicking a file or folder.
 pub(super) struct FileMenu {
     pub position: Point<Pixels>,
+    pub worktree: String,
     pub entry: DirEntry,
 }
 
@@ -52,8 +76,57 @@ impl AppView {
         let Some(root) = self.selected.clone() else {
             return;
         };
-        // A folder on another machine is not a directory here.
-        if tempest_core::hosts::is_host_path(&root) {
+        if let Some((machine, _)) = hosts::parse_host_path(&root) {
+            let machine = machine.to_owned();
+            if !self.file_trees.contains_key(&root) {
+                let remembered: Vec<String> = self
+                    .remembered_directories
+                    .get(&root)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|dir| hosts::host_relative_path(&root, dir).is_some())
+                    .collect();
+                self.file_trees.insert(
+                    root.clone(),
+                    FileTree {
+                        expanded: remembered.into_iter().collect(),
+                        children: HashMap::new(),
+                        _watcher: None,
+                        badges: HashMap::new(),
+                        reading_badges: false,
+                        badges_stale: false,
+                        dir_requests: HashMap::new(),
+                        next_dir_request: 0,
+                    },
+                );
+                let worktree = root.clone();
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(REMOTE_TREE_REFRESH).await;
+                        let alive = this.update(cx, |this, cx| {
+                            if !this.file_trees.contains_key(&worktree) {
+                                return false;
+                            }
+                            let visible = this.sidebar_visible
+                                && this.sidebar_mode == super::SidebarMode::Files
+                                && this.selected.as_deref() == Some(worktree.as_str());
+                            let connected =
+                                this.machines.iter().any(|m| m.name == machine && m.is_connected());
+                            if visible && connected {
+                                this.refresh_host_tree(&worktree, cx);
+                            }
+                            true
+                        });
+                        if !matches!(alive, Ok(true)) {
+                            return;
+                        }
+                    }
+                })
+                .detach();
+            }
+            self.refresh_host_tree(&root, cx);
+            cx.notify();
             return;
         }
         if !self.file_trees.contains_key(&root) {
@@ -74,6 +147,8 @@ impl AppView {
                     badges: HashMap::new(),
                     reading_badges: false,
                     badges_stale: false,
+                    dir_requests: HashMap::new(),
+                    next_dir_request: 0,
                 },
             );
             let worktree = root.clone();
@@ -110,9 +185,118 @@ impl AppView {
         cx.notify();
     }
 
+    /// Re-list the root and currently expanded directories of a host tree,
+    /// along with its Git badges. Lists directories sequentially inside one
+    /// background task so refreshing a deeply expanded tree never exhausts
+    /// herdr-core's concurrent `exec` slots, and tags each request with a
+    /// sequence number so out-of-order responses cannot overwrite newer state.
+    pub(super) fn refresh_host_tree(&mut self, worktree: &str, cx: &mut Context<Self>) {
+        let Some((machine, remote_root)) = hosts::parse_host_path(worktree) else {
+            return;
+        };
+        let (machine, remote_root) = (machine.to_owned(), remote_root.to_owned());
+        let requests: Vec<(String, String, u64)> = {
+            let Some(tree) = self.file_trees.get_mut(worktree) else {
+                return;
+            };
+            let mut invalid = Vec::new();
+            let mut valid: Vec<String> = Vec::new();
+            for dir in &tree.expanded {
+                if hosts::host_relative_path(worktree, dir).is_some() {
+                    valid.push(dir.clone());
+                } else {
+                    invalid.push(dir.clone());
+                }
+            }
+            for dir in invalid {
+                tree.expanded.remove(&dir);
+                tree.children.remove(&dir);
+            }
+            valid.sort();
+            std::iter::once(worktree.to_owned())
+                .chain(valid)
+                .filter_map(|dir| {
+                    let (_, remote_dir) = hosts::parse_host_path(&dir)?;
+                    let remote_dir = remote_dir.to_owned();
+                    let req_id = tree.next_request_for(&dir);
+                    Some((dir, remote_dir, req_id))
+                })
+                .collect()
+        };
+        let host = self.host.clone();
+        let root = worktree.to_owned();
+        cx.spawn(async move |this, cx| {
+            for (dir, remote_dir, req_id) in requests {
+                let still_current = this
+                    .update(cx, |this, _| {
+                        this.file_trees
+                            .get(&root)
+                            .is_some_and(|tree| tree.is_current_request(&dir, req_id))
+                    })
+                    .unwrap_or(false);
+                if !still_current {
+                    continue;
+                }
+                let host_for_bg = host.clone();
+                let machine = machine.clone();
+                let remote_root = remote_root.clone();
+                let listed: Result<Vec<DirEntry>, FsError> = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let Some(host) = host_for_bg else {
+                            return Err(FsError::Other(
+                                "Files on another machine need herdr-core (hc), which is not running here."
+                                    .to_owned(),
+                            ));
+                        };
+                        HostFs::new(host.client().clone(), machine)
+                            .list_dir(&remote_dir, &remote_root)
+                    })
+                    .await;
+                let failed_without_host = host.is_none();
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        let Some(tree) = this.file_trees.get_mut(&root) else {
+                            return false;
+                        };
+                        if !tree.is_current_request(&dir, req_id) {
+                            return true;
+                        }
+                        let gone =
+                            matches!(listed, Err(FsError::NotFound | FsError::NotADirectory));
+                        if gone && dir != root {
+                            tree.expanded.remove(&dir);
+                            tree.children.remove(&dir);
+                        } else {
+                            tree.children
+                                .insert(dir, listed.map_err(|error| error.to_string()));
+                        }
+                        cx.notify();
+                        !failed_without_host
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.read_file_badges(worktree, cx);
+    }
+
+    /// Re-list one directory and its worktree's badges if the tree is loaded.
+    pub(super) fn refresh_directory(&mut self, worktree: &str, dir: &str, cx: &mut Context<Self>) {
+        if self.file_trees.contains_key(worktree) {
+            self.list_directory(worktree, dir, cx);
+            self.read_file_badges(worktree, cx);
+        }
+    }
+
     /// Ask version control which files have changed, to mark them in the
     /// tree. One question at a time; changes meanwhile ask once more.
-    fn read_file_badges(&mut self, worktree: &str, cx: &mut Context<Self>) {
+    pub(super) fn read_file_badges(&mut self, worktree: &str, cx: &mut Context<Self>) {
+        let host_target = hosts::parse_host_path(worktree)
+            .map(|(machine, there)| (machine.to_owned(), there.to_owned()));
         let vcs = self.worktree_vcs(worktree);
         let Some(tree) = self.file_trees.get_mut(worktree) else {
             return;
@@ -121,11 +305,15 @@ impl AppView {
             tree.badges_stale = true;
             return;
         }
+        if host_target.is_some() && self.host.is_none() {
+            return;
+        }
         tree.reading_badges = true;
+        let host = self.host.clone();
         let tools = Tools::new(&self.config, &PathResolver::default());
         let root = worktree.to_owned();
         cx.spawn(async move |this, cx| {
-            let dir = PathBuf::from(&root);
+            let root_for_bg = root.clone();
             let badges = cx
                 .background_executor()
                 .spawn(async move {
@@ -136,6 +324,24 @@ impl AppView {
                         ChangeType::Renamed | ChangeType::Copied => 'R',
                         ChangeType::Untracked => 'U',
                     };
+                    if let Some((machine, remote_root)) = host_target {
+                        let host = host?;
+                        let remote_git =
+                            RemoteGit::new(host.client().clone(), machine, remote_root);
+                        let changed = GitChanges::on_host(&remote_git).status().ok()?.files;
+                        return Some(
+                            changed
+                                .into_iter()
+                                .map(|file| {
+                                    (
+                                        hosts::join_host_path(&root_for_bg, &file.path),
+                                        letter(file.change_type),
+                                    )
+                                })
+                                .collect::<HashMap<String, char>>(),
+                        );
+                    }
+                    let dir = PathBuf::from(&root_for_bg);
                     let changed: Vec<(String, ChangeType)> = match vcs {
                         VcsType::Git => GitChanges::new(&tools.git, &dir)
                             .status()
@@ -181,16 +387,26 @@ impl AppView {
     }
 
     /// Put a file back as it was last committed, once the user has agreed.
-    fn revert_entry(&mut self, entry: DirEntry, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.selected.clone() else {
-            return;
-        };
-        let Some(relative) = entry.full_path.strip_prefix(&format!("{root}/")).map(str::to_owned)
-        else {
+    fn revert_entry(
+        &mut self,
+        worktree: &str,
+        entry: DirEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = worktree.to_owned();
+        let host_target = hosts::parse_host_path(&root)
+            .map(|(machine, there)| (machine.to_owned(), there.to_owned()));
+        let Some(relative) = (if host_target.is_some() {
+            hosts::host_relative_path(&root, &entry.full_path).map(str::to_owned)
+        } else {
+            entry.full_path.strip_prefix(&format!("{root}/")).map(str::to_owned)
+        }) else {
             return;
         };
         let vcs = self.worktree_vcs(&root);
         let tools = Tools::new(&self.config, &PathResolver::default());
+        let host = self.host.clone();
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
             &format!("Revert “{}”?", entry.name),
@@ -202,10 +418,21 @@ impl AppView {
             if answer.await != Ok(0) {
                 return;
             }
+            let is_host = host_target.is_some();
             let dir = PathBuf::from(&root);
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some((machine, remote_root)) = host_target {
+                        let Some(host) = host else {
+                            return Err("herdr-core is not running".to_owned());
+                        };
+                        let remote_git =
+                            RemoteGit::new(host.client().clone(), machine, remote_root);
+                        return GitChanges::on_host(&remote_git)
+                            .revert(&[relative])
+                            .map_err(|error| error.to_string());
+                    }
                     match vcs {
                         VcsType::Git => GitChanges::new(&tools.git, &dir)
                             .revert(&[relative])
@@ -222,7 +449,11 @@ impl AppView {
                     Ok(()) => format!("Reverted {}", entry.name),
                     Err(error) => format!("Could not revert {}: {error}", entry.name),
                 });
-                this.read_file_badges(&root, cx);
+                if is_host && let Some(parent) = hosts::host_parent_dir(&entry.full_path) {
+                    this.refresh_directory(&root, &parent, cx);
+                } else {
+                    this.read_file_badges(&root, cx);
+                }
                 cx.notify();
             });
         })
@@ -231,24 +462,56 @@ impl AppView {
 
     /// Read a directory's children in the background and show them.
     fn list_directory(&mut self, worktree: &str, dir: &str, cx: &mut Context<Self>) {
+        let host_target = if let Some((machine, remote_root)) = hosts::parse_host_path(worktree) {
+            let valid = hosts::parse_host_path(dir).filter(|(dir_machine, _)| {
+                *dir_machine == machine
+                    && (dir == worktree || hosts::host_relative_path(worktree, dir).is_some())
+            });
+            let Some((_, remote_dir)) = valid else {
+                if let Some(tree) = self.file_trees.get_mut(worktree) {
+                    tree.expanded.remove(dir);
+                    tree.children.remove(dir);
+                }
+                return;
+            };
+            Some((machine.to_owned(), remote_root.to_owned(), remote_dir.to_owned()))
+        } else {
+            None
+        };
+        let request_id = self.file_trees.get_mut(worktree).map(|tree| tree.next_request_for(dir));
+        let host = self.host.clone();
         let (worktree, dir) = (worktree.to_owned(), dir.to_owned());
         cx.spawn(async move |this, cx| {
             let (root, target) = (worktree.clone(), dir.clone());
-            let listed = cx
+            let listed: Result<Vec<DirEntry>, FsError> = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some((machine, remote_root, remote_dir)) = host_target {
+                        let Some(host) = host else {
+                            return Err(FsError::Other(
+                                "Files on another machine need herdr-core (hc), which is not running here."
+                                    .to_owned(),
+                            ));
+                        };
+                        return HostFs::new(host.client().clone(), machine)
+                            .list_dir(&remote_dir, &remote_root);
+                    }
                     file_tree::list_dir(Path::new(&target), Some(Path::new(&root)))
-                        .map_err(|error| error.to_string())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(tree) = this.file_trees.get_mut(&worktree) {
-                    // A directory that has gone is no longer expanded.
-                    if listed.is_err() && dir != worktree {
+                    if request_id.is_some_and(|id| !tree.is_current_request(&dir, id)) {
+                        return;
+                    }
+                    // A directory that has gone is no longer expanded. A
+                    // transient host error keeps the expanded set intact.
+                    let gone = matches!(listed, Err(FsError::NotFound | FsError::NotADirectory));
+                    if gone && dir != worktree {
                         tree.expanded.remove(&dir);
                         tree.children.remove(&dir);
                     } else {
-                        tree.children.insert(dir, listed);
+                        tree.children.insert(dir, listed.map_err(|error| error.to_string()));
                     }
                     cx.notify();
                 }
@@ -257,7 +520,7 @@ impl AppView {
         .detach();
     }
 
-    fn toggle_directory(&mut self, worktree: &str, dir: &str, cx: &mut Context<Self>) {
+    pub(super) fn toggle_directory(&mut self, worktree: &str, dir: &str, cx: &mut Context<Self>) {
         let Some(tree) = self.file_trees.get_mut(worktree) else {
             return;
         };
@@ -294,7 +557,7 @@ impl AppView {
     /// Move a file or folder to the Trash, once the user has agreed.
     /// Ask for the name of a new file or folder: inside the directory
     /// that was clicked, or beside the file that was.
-    fn open_new_entry(
+    pub(super) fn open_new_entry(
         &mut self,
         entry: &DirEntry,
         folder: bool,
@@ -304,6 +567,8 @@ impl AppView {
         self.file_menu = None;
         let dir = if entry.is_directory {
             entry.full_path.clone()
+        } else if let Some(parent) = hosts::host_parent_dir(&entry.full_path) {
+            parent
         } else {
             entry
                 .full_path
@@ -317,12 +582,69 @@ impl AppView {
         self.open_dialog(super::dialogs::Dialog::NewEntry { dir, folder, name }, window, cx);
     }
 
-    fn delete_entry(&mut self, entry: DirEntry, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn delete_entry(
+        &mut self,
+        worktree: &str,
+        entry: DirEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Never the worktree itself, whatever asked.
-        if self.selected.as_deref() == Some(entry.full_path.as_str()) {
+        let root = worktree.to_owned();
+        if root == entry.full_path {
             return;
         }
         let what = if entry.is_directory { "folder and everything in it" } else { "file" };
+        if let Some((machine, remote_path)) = hosts::parse_host_path(&entry.full_path) {
+            let Some((root_machine, remote_root)) = hosts::parse_host_path(&root) else {
+                return;
+            };
+            if root_machine != machine
+                || hosts::host_relative_path(&root, &entry.full_path).is_none()
+            {
+                return;
+            }
+            let (machine, remote_path, remote_root) =
+                (machine.to_owned(), remote_path.to_owned(), remote_root.to_owned());
+            let host = self.host.clone();
+            let answer = window.prompt(
+                gpui_kit::PromptLevel::Warning,
+                &format!("Delete “{}” permanently?", entry.name),
+                Some(&format!("The {what} on {machine} will be removed and cannot be recovered.")),
+                &["Delete", "Cancel"],
+                cx,
+            );
+            cx.spawn(async move |this, cx| {
+                if answer.await != Ok(0) {
+                    return;
+                }
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let Some(host) = host else {
+                            return Err(FsError::Other("herdr-core is not running".to_owned()));
+                        };
+                        HostFs::new(host.client().clone(), machine)
+                            .delete_entry(&remote_path, &remote_root)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| match outcome {
+                    Ok(()) => {
+                        if let Some(parent) = hosts::host_parent_dir(&entry.full_path) {
+                            this.refresh_directory(&root, &parent, cx);
+                        } else {
+                            this.refresh_host_tree(&root, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.notice = Some(format!("Could not delete {}: {error}", entry.name));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
             &format!("Move “{}” to the Trash?", entry.name),
@@ -396,7 +718,7 @@ impl AppView {
                 (false, _) => None,
             };
             let (click_worktree, clicked) = (worktree.to_owned(), entry.clone());
-            let menu_entry = entry.clone();
+            let (menu_worktree, menu_entry) = (worktree.to_owned(), entry.clone());
             rows.push(
                 div()
                     .id(SharedString::from(format!("file-{}", entry.full_path)))
@@ -421,11 +743,14 @@ impl AppView {
                         row.bg(theme::surface1())
                     })
                     .hover(|style| style.bg(theme::surface0()))
-                    // Dragged onto a terminal, the path is typed there.
+                    // Dragged onto a terminal, the path is typed there (after
+                    // TerminalView checks that machine identity matches).
                     .on_drag(
                         crate::terminal_view::DraggedFile(entry.full_path.clone()),
                         |file, _, _, cx| {
-                            let name = file.0.rsplit('/').next().unwrap_or(&file.0).to_owned();
+                            let path = hosts::parse_host_path(&file.0)
+                                .map_or(file.0.as_str(), |(_, there)| there);
+                            let name = path.rsplit('/').next().unwrap_or(path).to_owned();
                             cx.new(|_| crate::terminal_view::DraggedFileLabel(name))
                         },
                     )
@@ -445,6 +770,7 @@ impl AppView {
                         cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
                             this.file_menu = Some(FileMenu {
                                 position: event.position,
+                                worktree: menu_worktree.clone(),
                                 entry: menu_entry.clone(),
                             });
                             // Not also the menu of the tree around it.
@@ -506,7 +832,12 @@ impl AppView {
         else {
             return;
         };
-        let Some(inside) = file.strip_prefix(&format!("{root}/")) else {
+        let is_host = hosts::is_host_path(&root);
+        let Some(inside) = (if is_host {
+            hosts::host_relative_path(&root, &file).map(str::to_owned)
+        } else {
+            file.strip_prefix(&format!("{root}/")).map(str::to_owned)
+        }) else {
             return;
         };
         // Nothing outside the worktree is opened up.
@@ -523,7 +854,7 @@ impl AppView {
             .map(|(_, dirs)| dirs)
             .unwrap_or_default()
         {
-            dir = format!("{dir}/{part}");
+            dir = if is_host { hosts::join_host_path(&dir, part) } else { format!("{dir}/{part}") };
             ancestors.push(dir.clone());
         }
         let mut unlisted = Vec::new();
@@ -664,6 +995,20 @@ impl AppView {
                     .items_center()
                     .text_size(px(11.))
                     .child(div().flex_1().truncate().text_color(theme::overlay()).child(title))
+                    .when(self.selected_host().is_some(), |header| {
+                        header.child(
+                            Button::new("files-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .tooltip("Refresh")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(root) = this.selected.clone() {
+                                        this.refresh_host_tree(&root, cx);
+                                    }
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("files-reveal")
                             .ghost()
@@ -704,6 +1049,7 @@ impl AppView {
                             let name = root.rsplit('/').next().unwrap_or_default().to_owned();
                             this.file_menu = Some(FileMenu {
                                 position: event.position,
+                                worktree: root.clone(),
                                 entry: DirEntry {
                                     name,
                                     full_path: root,
@@ -742,10 +1088,14 @@ impl AppView {
         };
         let (reveal, copy, delete) = (menu.entry.clone(), menu.entry.clone(), menu.entry.clone());
         let revert = menu.entry.clone();
-        let is_worktree = self.selected.as_deref() == Some(menu.entry.full_path.as_str());
+        let (delete_worktree, revert_worktree) = (menu.worktree.clone(), menu.worktree.clone());
+        let is_worktree = menu.worktree == menu.entry.full_path;
+        let is_host = hosts::is_host_path(&menu.entry.full_path);
         // Only a file version control sees a change in can be reverted.
-        let changed =
-            self.file_trees.values().any(|tree| tree.badges.contains_key(&menu.entry.full_path));
+        let changed = self
+            .file_trees
+            .get(&menu.worktree)
+            .is_some_and(|tree| tree.badges.contains_key(&menu.entry.full_path));
         let list = div()
             .min_w(px(180.))
             .py_1()
@@ -768,24 +1118,26 @@ impl AppView {
                 move |this, _, window, cx| this.open_new_entry(&entry, true, window, cx)
             })))
             .child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1()))
-            .child(item("file-reveal", "Reveal in Finder", false).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.file_menu = None;
-                    let path = reveal.full_path.clone();
-                    std::thread::spawn(move || {
-                        let _ = std::process::Command::new("/usr/bin/open")
-                            .args(["-R", &path])
-                            .status();
-                    });
-                    cx.notify();
-                },
-            )))
+            .when(!is_host, |list| {
+                list.child(item("file-reveal", "Reveal in Finder", false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.file_menu = None;
+                        let path = reveal.full_path.clone();
+                        std::thread::spawn(move || {
+                            let _ = std::process::Command::new("/usr/bin/open")
+                                .args(["-R", &path])
+                                .status();
+                        });
+                        cx.notify();
+                    },
+                )))
+            })
             .child(item("file-copy-path", "Copy Path", false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.file_menu = None;
-                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                        copy.full_path.clone(),
-                    ));
+                    let copied = hosts::parse_host_path(&copy.full_path)
+                        .map_or_else(|| copy.full_path.clone(), |(_, there)| there.to_owned());
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copied));
                     cx.notify();
                 },
             )))
@@ -793,19 +1145,22 @@ impl AppView {
                 list.child(item("file-revert", "Revert…", true).on_click(cx.listener(
                     move |this, _, window, cx| {
                         this.file_menu = None;
-                        this.revert_entry(revert.clone(), window, cx);
+                        this.revert_entry(&revert_worktree, revert.clone(), window, cx);
                     },
                 )))
             })
             // The worktree's own directory is not to be thrown away from here.
             .when(!is_worktree, |list| {
                 list.child(div().h(px(1.)).mx_2().my_1().bg(theme::surface1())).child(
-                    item("file-delete", "Move to Trash…", true).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.file_menu = None;
-                            this.delete_entry(delete.clone(), window, cx);
-                        },
-                    )),
+                    item(
+                        "file-delete",
+                        if is_host { "Delete Permanently…" } else { "Move to Trash…" },
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.file_menu = None;
+                        this.delete_entry(&delete_worktree, delete.clone(), window, cx);
+                    })),
                 )
             });
         Some(
@@ -979,7 +1334,7 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
 
         // Revert puts a changed file back, once agreed to.
-        view.update_in(cx, |app, window, cx| app.revert_entry(beside.clone(), window, cx));
+        view.update_in(cx, |app, window, cx| app.revert_entry(&root, beside.clone(), window, cx));
         cx.run_until_parked();
         assert!(cx.has_pending_prompt());
         cx.simulate_prompt_answer("Revert");

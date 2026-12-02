@@ -25,7 +25,7 @@ use tempest_core::vcs::committed_content;
 use tempest_core::vcs::git_changes::FileDiff;
 use tempest_history::insights::service::{Baseline, Request, Service};
 
-use super::{Content, EditorView};
+use super::{Content, EditorView, FileStore};
 use crate::ai_context_view::History;
 use crate::theme;
 use crate::vcs_view::{self, ShownDiff};
@@ -207,6 +207,7 @@ impl EditorView {
         self.baseline_request = self.baseline_request.wrapping_add(1);
         let request_id = self.baseline_request;
         let path = self.path.clone();
+        let store = self.store.clone();
         let config = self.format.as_ref().map(|format| format.config.clone()).unwrap_or_default();
         let session = self.session_baseline.clone();
         cx.spawn(async move |this, cx| {
@@ -234,12 +235,22 @@ impl EditorView {
                                 Baseline::Unknown => BaselineState::Unavailable,
                             }
                         }
-                        None => match committed_content(&path, &config, &PathResolver::default()) {
-                            Some(content) => {
-                                BaselineState::Ready { content, source: BaselineSource::Commit }
+                        None => {
+                            let committed = match &store {
+                                FileStore::Local(path) => {
+                                    committed_content(path, &config, &PathResolver::default())
+                                }
+                                FileStore::Remote { host, remote_path } => {
+                                    host.committed_content(remote_path)
+                                }
+                            };
+                            match committed {
+                                Some(content) => {
+                                    BaselineState::Ready { content, source: BaselineSource::Commit }
+                                }
+                                None => BaselineState::None,
                             }
-                            None => BaselineState::None,
-                        },
+                        }
                     }
                 })
                 .await;

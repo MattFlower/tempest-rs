@@ -1,9 +1,8 @@
 //! Other machines, reached over ssh: herdr-core's `machine`s, the folders
-//! on them that the user works in, and the terminals and agents that run
-//! there. A folder on a host is a worktree whose path is
-//! `ssh://<machine>/<path there>` (`tempest_core::hosts`); what needs the
-//! folder's files here (the file tree, the editor, Git, scripts) is not
-//! offered for it.
+//! on them that the user works in, and the terminals, agents, files and Git
+//! views that run there. A folder on a host is a worktree whose path is
+//! `ssh://<machine>/<path there>` (`tempest_core::hosts`); local-only features
+//! (scripts, pull requests, Find in Files, the Session panel) are refused there.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,24 +51,17 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
     ("Chat History", PaneTabKind::HistoryViewer, false),
 ];
 
-/// The commands that need the worktree's files on this machine.
-const LOCAL_ONLY: [&str; 18] = [
+/// The commands that are still local-only on a host folder.
+const LOCAL_ONLY: [&str; 11] = [
     "session-panel.toggle",
     "open-repo-in-browser",
     "view-pr-in-browser",
     "pr.create",
     "pr.link",
     "pr.review",
-    "palette.files",
-    "palette.recent-files",
     "run-script",
     "run-pane.toggle",
     "find-in-files",
-    "vcs-view",
-    "vcs.refresh",
-    "open-with-neovim",
-    "open-with-monaco",
-    "sidebar.files",
     "open-plan",
     "open-workspace-claude-settings",
 ];
@@ -143,8 +135,8 @@ impl AppView {
 
     /// Keep asking herdr-core which machines it has, and whether it has
     /// a line to each.
-    pub(super) fn watch_machines(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    pub(super) fn watch_machines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 // The connection of the moment: after herdr-core has been
                 // reconnected to, the one from before answers nothing.
@@ -156,11 +148,24 @@ impl AppView {
                         .background_executor()
                         .spawn(async move { host.client().machines() })
                         .await;
-                    let alive = this.update(cx, |this, cx| {
+                    let alive = this.update_in(cx, |this, window, cx| {
                         if let Ok(machines) = machines
                             && machines != this.machines
                         {
+                            let newly_connected: Vec<String> = machines
+                                .iter()
+                                .filter(|now| {
+                                    now.is_connected()
+                                        && !this.machines.iter().any(|prev| {
+                                            prev.name == now.name && prev.is_connected()
+                                        })
+                                })
+                                .map(|m| m.name.clone())
+                                .collect();
                             this.machines = machines;
+                            for machine in newly_connected {
+                                this.on_machine_connected(&machine, window, cx);
+                            }
                             cx.notify();
                         }
                     });
@@ -172,6 +177,33 @@ impl AppView {
             }
         })
         .detach();
+    }
+
+    /// Refresh open remote file trees, Git views, and failed remote editors
+    /// when a machine reconnects.
+    fn on_machine_connected(&mut self, machine: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let host_trees: Vec<String> = self
+            .file_trees
+            .keys()
+            .filter(|path| hosts::parse_host_path(path).is_some_and(|(m, _)| m == machine))
+            .cloned()
+            .collect();
+        for worktree in host_trees {
+            self.refresh_host_tree(&worktree, cx);
+        }
+        let git_views: Vec<_> = self
+            .git_views
+            .iter()
+            .filter(|(path, _)| hosts::parse_host_path(path).is_some_and(|(m, _)| m == machine))
+            .map(|(_, view)| view.clone())
+            .collect();
+        for view in git_views {
+            view.update(cx, |view, cx| view.refresh(cx));
+        }
+        let editors: Vec<_> = self.editors.values().cloned().collect();
+        for editor in editors {
+            editor.update(cx, |editor, cx| editor.retry_if_failed_on(machine, window, cx));
+        }
     }
 
     /// Ask again now: after a host was added, dialled or forgotten.
@@ -245,6 +277,20 @@ impl AppView {
                 let configured = configured.map(Vec::as_slice).unwrap_or_default();
                 (kind, hosts::agent_command(kind, resume, configured, Some(&cwd))?)
             }
+            PaneTabKind::Editor => {
+                let file_path = tab.editor_file_path.as_deref()?;
+                let (file_machine, remote_file) = hosts::parse_host_path(file_path)?;
+                if file_machine != machine {
+                    return None;
+                }
+                let editor = self.config.editor.as_deref().unwrap_or("nvim");
+                let editor =
+                    if matches!(editor, "monaco" | "code" | "zed") { "nvim" } else { editor };
+                (
+                    "editor",
+                    hosts::remote_editor_command(editor, remote_file, tab.editor_line_number)?,
+                )
+            }
             _ => return None,
         };
         let Some(host) = self.host.clone() else {
@@ -280,7 +326,9 @@ impl AppView {
         };
         let (terminal, events): (_, futures::channel::mpsc::UnboundedReceiver<TerminalEvent>) =
             host.open(spec, size);
-        let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
+        let view = cx.new(|cx| {
+            TerminalView::new(terminal, events, cx).with_machine(Some(machine.to_owned()))
+        });
         let terminal_id = id.to_owned();
         cx.subscribe(&view, move |this, _, event: &TerminalViewEvent, cx| {
             this.on_terminal_event(&terminal_id, event, cx)
@@ -849,6 +897,10 @@ impl AppView {
         self.save_host_folders(cx);
         self.trees.remove(path);
         self.focused_panes.remove(path);
+        self.file_trees.remove(path);
+        self.file_lists.remove(path);
+        self.git_views.remove(path);
+        self.vcs_mode.remove(path);
         self.drop_closed_terminals(cx);
         if let Some(session) = &mut self.session {
             session.forget_worktree(path);
@@ -941,6 +993,10 @@ impl AppView {
                         }
                     }
                     this.focused_panes.remove(path);
+                    this.file_trees.remove(path);
+                    this.file_lists.remove(path);
+                    this.git_views.remove(path);
+                    this.vcs_mode.remove(path);
                     if let Some(session) = &mut this.session {
                         session.forget_worktree(path);
                     }
@@ -1192,13 +1248,18 @@ mod tests {
             assert!(app.render_host_toolbar(cx).is_some());
             assert_eq!(app.render_hosts(cx).len(), 3, "a heading, the host, the folder");
 
-            // What needs the files here is refused, and says so.
-            app.run_command("vcs-view", window, cx);
+            // What is still local-only is refused, and says so.
+            app.run_command("find-in-files", window, cx);
             assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("another machine")));
             app.notice = None;
-            app.run_command("palette.files", window, cx);
+            app.run_command("run-script", window, cx);
             assert!(app.notice.is_some());
             assert!(app.palette.is_none());
+            // Without herdr-core, Git says so rather than opening a broken view.
+            app.notice = None;
+            app.run_command("vcs-view", window, cx);
+            assert!(app.notice.as_deref().is_some_and(|notice| notice.contains("herdr-core")));
+            assert!(!app.vcs_mode.contains(&path));
 
             // Without herdr-core there is nothing to run it: said, not
             // started here by mistake.
@@ -1228,12 +1289,12 @@ mod tests {
             app.trees.remove(&path);
             app.select_worktree(&path, window, cx);
             assert_eq!(ids(app), before);
-            // The files sidebar and the search do not follow it there.
+            // The files sidebar follows the selection onto a host folder.
             app.sidebar_mode = super::super::SidebarMode::Files;
             app.select_worktree(&scratch.worktree, window, cx);
             app.select_worktree(&path, window, cx);
-            assert!(app.sidebar_mode == super::super::SidebarMode::Worktrees);
-            assert!(!app.file_trees.contains_key(&path));
+            assert!(app.sidebar_mode == super::super::SidebarMode::Files);
+            assert!(app.file_trees.contains_key(&path));
         });
 
         // Taken out of the sidebar (its tabs were never started, so the
@@ -1298,5 +1359,239 @@ mod tests {
         assert_eq!(state_words(&machine("connected", None)), "Connected");
         assert_eq!(state_words(&machine("unreachable", Some("no route"))), "no route");
         assert_eq!(state_words(&machine("unreachable", None)), "Out of reach");
+    }
+
+    #[gpui_kit::test]
+    fn a_host_folder_supports_file_tree_editor_and_git_view(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::{app_on_repo, eventually, git};
+        use crate::host_fs::test_support::ScratchHost;
+        use tempest_term::hosted::SessionHost;
+
+        let Some(host) = ScratchHost::start("e2e") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+
+        // A real scratch git repository standing in for a folder on the host.
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote_repo = remote_dir.path().canonicalize().unwrap();
+        git(&remote_repo, &["init", "-q", "-b", "main"]);
+        for (key, value) in
+            [("user.name", "Tester"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")]
+        {
+            git(&remote_repo, &["config", key, value]);
+        }
+        std::fs::create_dir_all(remote_repo.join("src")).unwrap();
+        std::fs::write(remote_repo.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(remote_repo.join("notes.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(remote_repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        git(&remote_repo, &["add", "-A"]);
+        git(&remote_repo, &["commit", "-q", "-m", "first"]);
+        std::fs::write(remote_repo.join("debug.log"), "ignored\n").unwrap();
+        let remote_str = remote_repo.to_string_lossy().into_owned();
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let machines = host.client.machines().unwrap();
+        let worktree = view.update_in(cx, |app, window, cx| {
+            app.host = Some(SessionHost::from_client(host.client.clone()));
+            app.machines = machines;
+            let worktree = app.host_folders.add(&host.machine, &remote_str).unwrap();
+            app.select_worktree(&worktree, window, cx);
+            app.run_command("sidebar.files", window, cx);
+            worktree
+        });
+
+        // 1. File tree lists the remote folder and marks gitignored files.
+        eventually(cx, "remote root is listed", |cx| {
+            view.read_with(cx, |app, _| {
+                app.file_trees
+                    .get(&worktree)
+                    .and_then(|tree| tree.children.get(&worktree))
+                    .is_some_and(Result::is_ok)
+            })
+        });
+        view.read_with(cx, |app, _| {
+            let entries = app.file_trees[&worktree].children[&worktree].as_ref().unwrap();
+            let log = entries.iter().find(|e| e.name == "debug.log").unwrap();
+            assert!(log.is_ignored);
+            assert_eq!(log.full_path, format!("{worktree}/debug.log"));
+            assert!(entries.iter().any(|e| e.name == "src" && e.is_directory));
+        });
+
+        // Expanding a subdirectory lists its files over herdr-core.
+        let src_dir = format!("{worktree}/src");
+        view.update(cx, |app, cx| app.toggle_directory(&worktree, &src_dir, cx));
+        eventually(cx, "remote subdirectory is listed", |cx| {
+            view.read_with(cx, |app, _| {
+                app.file_trees[&worktree]
+                    .children
+                    .get(&src_dir)
+                    .and_then(|r| r.as_ref().ok())
+                    .is_some_and(|entries| entries.iter().any(|e| e.name == "lib.rs"))
+            })
+        });
+
+        // 2. Creating a new file creates it on the host and opens it in the editor.
+        let beside = view.read_with(cx, |app, _| {
+            app.file_trees[&worktree].children[&worktree]
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|e| e.name == "notes.txt")
+                .cloned()
+                .unwrap()
+        });
+        view.update_in(cx, |app, window, cx| app.open_new_entry(&beside, false, window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("made.txt");
+        cx.simulate_keystrokes("enter");
+        let made_host = format!("{worktree}/made.txt");
+        eventually(cx, "new remote file is created and opened", |cx| {
+            remote_repo.join("made.txt").exists()
+                && view.read_with(cx, |app, _| {
+                    app.current_pane()
+                        .and_then(|pane| pane.selected_tab())
+                        .is_some_and(|tab| tab.editor_file_path.as_deref() == Some(&made_host))
+                })
+        });
+
+        // 3. Opening, reading, editing, and saving a remote file in EditorView.
+        let notes_host = format!("{worktree}/notes.txt");
+        view.update_in(cx, |app, window, cx| {
+            app.open_file(&notes_host, None, None, window, cx);
+        });
+        eventually(cx, "remote editor loads notes.txt", |cx| {
+            view.read_with(cx, |app, cx| {
+                let Some(tab) = app.current_pane().and_then(|pane| pane.selected_tab()) else {
+                    return false;
+                };
+                app.editors.get(&tab.id).is_some_and(|ed| {
+                    ed.read(cx).text_for_test(cx).as_deref() == Some("one\ntwo\n")
+                })
+            })
+        });
+        let editor = view.read_with(cx, |app, _| {
+            let tab = app.current_pane().unwrap().selected_tab().unwrap();
+            app.editors[&tab.id].clone()
+        });
+        editor.update_in(cx, |ed, window, cx| {
+            ed.set_text_for_test("one\nTWO\n", window, cx);
+            ed.save(window, cx).detach();
+        });
+        eventually(cx, "remote save writes to host", |cx| {
+            std::fs::read_to_string(remote_repo.join("notes.txt")).unwrap() == "one\nTWO\n"
+                && !editor.read_with(cx, |ed, _| ed.is_dirty())
+        });
+        // Saving refreshes Git badges in the host file tree.
+        eventually(cx, "saved remote file gets M badge", |cx| {
+            view.read_with(cx, |app, _| {
+                app.file_trees[&worktree].badges.get(&notes_host).copied() == Some('M')
+            })
+        });
+
+        // Conflict guard: an external change on the host blocks blind overwrite.
+        editor.update_in(cx, |ed, window, cx| {
+            ed.set_text_for_test("local unsaved\n", window, cx);
+        });
+        let tmp = remote_repo.join("notes.txt.ext");
+        std::fs::write(&tmp, "from agent\n").unwrap();
+        std::fs::rename(&tmp, remote_repo.join("notes.txt")).unwrap();
+        editor.update_in(cx, |ed, window, cx| ed.save(window, cx).detach());
+        eventually(cx, "conflict detected before overwriting", |cx| {
+            editor.read_with(cx, |ed, _| ed.has_conflict_for_test())
+        });
+        assert_eq!(std::fs::read_to_string(remote_repo.join("notes.txt")).unwrap(), "from agent\n");
+
+        // 4. Go to File lists files on the host without gitignored ones.
+        view.update_in(cx, |app, window, cx| app.run_command("palette.files", window, cx));
+        eventually(cx, "Go to File lists remote files", |cx| {
+            view.read_with(cx, |app, _| {
+                app.file_lists.get(&worktree).is_some_and(|files| {
+                    files.contains(&"notes.txt".to_owned())
+                        && files.contains(&"src/lib.rs".to_owned())
+                        && !files.contains(&"debug.log".to_owned())
+                })
+            })
+        });
+        view.update_in(cx, |app, window, cx| app.toggle_palette(window, cx));
+
+        // 5. Git view shows remote changes, stages, and commits.
+        view.update_in(cx, |app, window, cx| app.run_command("vcs-view", window, cx));
+        eventually(cx, "remote GitView loads status", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.git_views.get(&worktree).is_some_and(|gv| {
+                    gv.read(cx).has_status_file_for_test("notes.txt", false)
+                        && gv.read(cx).has_status_file_for_test("made.txt", false)
+                })
+            })
+        });
+        let git_view = view.read_with(cx, |app, _| app.git_views[&worktree].clone());
+        git_view.update(cx, |gv, cx| gv.stage_for_test("notes.txt", cx));
+        eventually(cx, "remote GitView stages notes.txt", |cx| {
+            git_view.read_with(cx, |gv, _| gv.has_status_file_for_test("notes.txt", true))
+        });
+        git_view.update_in(cx, |gv, window, cx| {
+            gv.commit_for_test("from host git view", window, cx);
+        });
+        eventually(cx, "remote GitView commits staged change", |cx| {
+            git_view.read_with(cx, |gv, _| {
+                !gv.has_status_file_for_test("notes.txt", true)
+                    && !gv.has_status_file_for_test("notes.txt", false)
+            })
+        });
+        let log = std::process::Command::new("git")
+            .args(["log", "-1", "--pretty=%s"])
+            .current_dir(&remote_repo)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "from host git view");
+
+        // 5b. Permanently deleting a file from the host file tree removes it.
+        let made_entry = view.read_with(cx, |app, _| {
+            app.file_trees[&worktree].children[&worktree]
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|e| e.name == "made.txt")
+                .cloned()
+                .unwrap()
+        });
+        view.update_in(cx, |app, window, cx| app.delete_entry(&worktree, made_entry, window, cx));
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Delete");
+        eventually(cx, "remote file is deleted", |cx| {
+            !remote_repo.join("made.txt").exists()
+                && view.read_with(cx, |app, _| {
+                    app.file_trees[&worktree].children[&worktree]
+                        .as_ref()
+                        .is_ok_and(|entries| !entries.iter().any(|e| e.name == "made.txt"))
+                })
+        });
+
+        // 6. Cutting the line fails gracefully without dropping expanded dirs.
+        host.reachable(false);
+        host.cut();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while host
+            .client
+            .machines()
+            .unwrap()
+            .iter()
+            .any(|m| m.name == host.machine && m.is_connected())
+        {
+            assert!(std::time::Instant::now() < deadline, "host never became unreachable");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        view.update(cx, |app, cx| app.refresh_host_tree(&worktree, cx));
+        eventually(cx, "offline error is shown without collapsing expanded dirs", |cx| {
+            view.read_with(cx, |app, _| {
+                app.file_trees[&worktree]
+                    .children
+                    .get(&worktree)
+                    .is_some_and(|r| r.as_ref().is_err_and(|msg| msg.contains("out of reach")))
+                    && app.file_trees[&worktree].expanded.contains(&src_dir)
+            })
+        });
     }
 }

@@ -94,6 +94,17 @@ fn ignore_rules(worktree: &Path, dir: &Path) -> Gitignore {
     builder.build().unwrap_or_else(|_| Gitignore::empty())
 }
 
+/// Sort directory entries: directories first, then files, each in name order.
+pub fn sort_entries(entries: &mut [DirEntry]) {
+    entries.sort_by(|a, b| {
+        (!a.is_directory, a.name.to_lowercase(), &a.name).cmp(&(
+            !b.is_directory,
+            b.name.to_lowercase(),
+            &b.name,
+        ))
+    });
+}
+
 /// The children of a directory: directories first, then files, each in
 /// name order. With a worktree, ignored entries are marked.
 pub fn list_dir(dir: &Path, worktree: Option<&Path>) -> Result<Vec<DirEntry>, FsError> {
@@ -122,19 +133,13 @@ pub fn list_dir(dir: &Path, worktree: Option<&Path>) -> Result<Vec<DirEntry>, Fs
             is_ignored: by_default || by_rule,
         });
     }
-    entries.sort_by(|a, b| {
-        (!a.is_directory, a.name.to_lowercase(), &a.name).cmp(&(
-            !b.is_directory,
-            b.name.to_lowercase(),
-            &b.name,
-        ))
-    });
+    sort_entries(&mut entries);
     Ok(entries)
 }
 
 // --- Creating and deleting ---
 
-fn validate_name(name: &str) -> Result<(), FsError> {
+pub fn validate_name(name: &str) -> Result<(), FsError> {
     if name.trim().is_empty() {
         return Err(FsError::InvalidName("Name is required"));
     }

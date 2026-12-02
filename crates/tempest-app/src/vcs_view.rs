@@ -8,8 +8,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::input::{Textarea, TextareaState};
@@ -19,13 +20,16 @@ use gpui_kit::{
     Window, div, px, uniform_list,
 };
 use tempest_core::diff::{self, Row, RowKind};
+use tempest_core::hosts;
 use tempest_core::pane::DiffScope;
 use tempest_core::vcs::Tool;
 use tempest_core::vcs::git_changes::{
-    BranchList, ChangeType, CommitEntry, FileDiff, GitChanges, ScopedFile, Status,
+    BranchList, ChangeType, CommitEntry, FileDiff, GitChanges, GitHost, LocalGit, ScopedFile,
+    Status,
 };
 
 use crate::ai_context_view::{self, AiContext, History};
+use crate::host_fs::RemoteGit;
 use crate::theme;
 
 const LEFT_WIDTH: f32 = 300.;
@@ -504,8 +508,9 @@ impl From<DiffParts> for ShownDiff {
 }
 
 pub struct GitView {
-    worktree: PathBuf,
-    tool: Tool,
+    worktree: String,
+    git: Arc<dyn GitHost>,
+    remote_git: Option<Arc<RemoteGit>>,
     scope: DiffScope,
     status: Option<Status>,
     error: Option<String>,
@@ -574,10 +579,42 @@ impl GitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let git: Arc<dyn GitHost> = Arc::new(LocalGit::new(tool, worktree.clone()));
+        Self::with_host(worktree.to_string_lossy().into_owned(), git, None, history, window, cx)
+    }
+
+    /// A Git view for a folder on an SSH host, backed by a [`RemoteGit`].
+    pub fn new_on_host(
+        worktree: String,
+        remote: Arc<RemoteGit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let git: Arc<dyn GitHost> = remote.clone();
+        Self::with_host(worktree, git, Some(remote), None, window, cx)
+    }
+
+    /// Rebind this view's remote Git backend after local herdr-core reconnects.
+    pub fn rebind_host(&mut self, client: tempest_hc::HcClient, cx: &mut Context<Self>) {
+        if let Some(remote) = &self.remote_git {
+            remote.rebind_client(client);
+            self.refresh(cx);
+        }
+    }
+
+    fn with_host(
+        worktree: String,
+        git: Arc<dyn GitHost>,
+        remote_git: Option<Arc<RemoteGit>>,
+        history: Option<History>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let message = cx.new(|cx| TextareaState::new(window, cx).placeholder("Commit message"));
         let mut view = Self {
             worktree,
-            tool,
+            git,
+            remote_git,
             scope: DiffScope::CurrentChange,
             status: None,
             error: None,
@@ -623,6 +660,22 @@ impl GitView {
         view
     }
 
+    fn full_path(&self, rel: &str) -> String {
+        if hosts::is_host_path(&self.worktree) {
+            hosts::join_host_path(&self.worktree, rel)
+        } else {
+            Path::new(&self.worktree).join(rel).to_string_lossy().into_owned()
+        }
+    }
+
+    fn copy_path(&self, rel: &str) -> String {
+        if let Some((_, remote_root)) = hosts::parse_host_path(&self.worktree) {
+            hosts::join_remote_path(remote_root, rel)
+        } else {
+            Path::new(&self.worktree).join(rel).to_string_lossy().into_owned()
+        }
+    }
+
     /// Run git off the main thread and come back with what it said.
     fn run<T: Send + 'static>(
         &self,
@@ -630,11 +683,11 @@ impl GitView {
         work: impl FnOnce(&GitChanges) -> T + Send + 'static,
         done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
-        let (tool, worktree) = (self.tool.clone(), self.worktree.clone());
+        let git = self.git.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { work(&GitChanges::new(&tool, &worktree)) })
+                .spawn(async move { work(&GitChanges::on_host(git.as_ref())) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 done(this, result, cx);
@@ -654,9 +707,32 @@ impl GitView {
         self.ai.set_ratio(ratio);
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_status_file_for_test(&self, path: &str, staged: bool) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|status| status.files.iter().any(|f| f.path == path && f.staged == staged))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_for_test(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.toggle_staged(path.to_owned(), false, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_for_test(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.message.update(cx, |m, cx| m.set_value(text.to_owned(), window, cx));
+        self.commit(false, window, cx);
+    }
+
     /// Whether an agent changed a listed file, for its marker.
     fn agent_changed(&self, path: &str) -> bool {
-        self.ai.is_marked(&self.worktree.join(path).to_string_lossy())
+        self.ai.is_marked(&self.full_path(path))
     }
 
     /// Find out which of the listed files agents changed.
@@ -667,11 +743,8 @@ impl GitView {
             }
             _ => self.scoped.iter().map(|file| &file.path).collect(),
         };
-        let files = paths
-            .into_iter()
-            .map(|path| self.worktree.join(path).to_string_lossy().into_owned())
-            .collect();
-        let worktree = self.worktree.to_string_lossy().into_owned();
+        let files = paths.into_iter().map(|path| self.full_path(path)).collect();
+        let worktree = self.worktree.clone();
         ai_context_view::mark(self, cx, |view| &mut view.ai, files, worktree);
     }
 
@@ -809,10 +882,8 @@ impl GitView {
             _ => self.scoped_selected.clone().map(|path| (path, false)),
         };
         // What agents did to the file is shown under its diff.
-        let file = target
-            .as_ref()
-            .map(|(path, _)| self.worktree.join(path).to_string_lossy().into_owned());
-        let worktree = self.worktree.to_string_lossy().into_owned();
+        let file = target.as_ref().map(|(path, _)| self.full_path(path));
+        let worktree = self.worktree.clone();
         ai_context_view::load(self, cx, |view| &mut view.ai, file, worktree);
         let Some((path, staged)) = target else {
             self.diff = None;
@@ -912,8 +983,8 @@ impl GitView {
             .child(item("git-menu-open", "Open File", false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.file_menu = None;
-                    let full = this.worktree.join(&open);
-                    cx.emit(GitViewEvent::OpenFile(full.to_string_lossy().into_owned()));
+                    let full = this.full_path(&open);
+                    cx.emit(GitViewEvent::OpenFile(full));
                     cx.notify();
                 },
             )))
@@ -928,10 +999,8 @@ impl GitView {
             .child(item("git-menu-copy", "Copy Path", false).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.file_menu = None;
-                    let full = this.worktree.join(&copy);
-                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                        full.to_string_lossy().into_owned(),
-                    ));
+                    let full = this.copy_path(&copy);
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(full));
                     cx.notify();
                 },
             )))
@@ -1184,8 +1253,8 @@ impl GitView {
                     )
                     .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
                         if event.click_count() > 1 {
-                            let full = this.worktree.join(&open);
-                            cx.emit(GitViewEvent::OpenFile(full.to_string_lossy().into_owned()));
+                            let full = this.full_path(&open);
+                            cx.emit(GitViewEvent::OpenFile(full));
                             return;
                         }
                         this.selected = Some((select.clone(), staged));

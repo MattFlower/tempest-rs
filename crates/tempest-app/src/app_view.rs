@@ -842,7 +842,7 @@ impl AppView {
             self.watch_usage(cx);
             self.watch_subscriptions(cx);
             self.offer_onboarding(window, cx);
-            self.watch_machines(cx);
+            self.watch_machines(window, cx);
             self.watch_for_updates(cx);
             // Said where it is seen, not only in a log: without it a quit
             // ends what the user may expect to find running.
@@ -1326,6 +1326,7 @@ impl AppView {
     fn select_worktree(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         // Going to a worktree is going to see it, not the Worktree Manager.
         self.worktree_manager = None;
+        self.file_menu = None;
         self.ensure_worktree_tree(path, cx);
         self.selected = Some(path.to_owned());
         if let Some(session) = &mut self.session {
@@ -1333,14 +1334,11 @@ impl AppView {
         }
         self.schedule_save(cx);
         self.save_layout(cx);
-        // The file tree follows the worktree. A folder on a host has no
-        // files here to show or to search.
+        // The file tree follows the worktree. Find in Files is still local-only.
         if tempest_core::hosts::is_host_path(path) {
-            if self.sidebar_mode == SidebarMode::Files {
-                self.sidebar_mode = SidebarMode::Worktrees;
-            }
             self.find = None;
-        } else if self.sidebar_mode == SidebarMode::Files {
+        }
+        if self.sidebar_mode == SidebarMode::Files {
             self.show_files(cx);
         }
         self.focus_current_tab(window, cx);
@@ -1539,9 +1537,25 @@ impl AppView {
                     continue;
                 };
                 let _ = this.update(cx, |this, cx| {
+                    let client = host.client().clone();
                     this.host = Some(host);
                     this.reconnecting = false;
                     this.refocus = true;
+                    // Rebind open remote editors and Git views to the new client
+                    // while preserving unsaved text.
+                    for editor in this.editors.values() {
+                        editor.read(cx).rebind_host(client.clone());
+                    }
+                    let git_views: Vec<_> = this.git_views.values().cloned().collect();
+                    for view in git_views {
+                        view.update(cx, |view, cx| view.rebind_host(client.clone(), cx));
+                    }
+                    if let Some(root) = this.selected.clone()
+                        && tempest_core::hosts::is_host_path(&root)
+                        && this.file_trees.contains_key(&root)
+                    {
+                        this.refresh_host_tree(&root, cx);
+                    }
                     this.watch_session_host(cx);
                     cx.notify();
                 });
@@ -2446,13 +2460,27 @@ impl AppView {
             scripts: None,
             recent: false,
         };
+        let host_target = tempest_core::hosts::parse_host_path(&root)
+            .map(|(machine, there)| (machine.to_owned(), there.to_owned()));
+        let host = self.host.clone();
         self.palette = None;
         self.open_palette(Some(list), window, cx);
         cx.spawn(async move |this, cx| {
             let dir = PathBuf::from(&root);
             let files = cx
                 .background_executor()
-                .spawn(async move { Arc::new(tempest_core::files::list_files(&dir)) })
+                .spawn(async move {
+                    if let Some((machine, remote_root)) = host_target {
+                        let Some(host) = host else {
+                            return Arc::new(Vec::new());
+                        };
+                        return Arc::new(
+                            crate::host_fs::HostFs::new(host.client().clone(), machine)
+                                .list_files(&remote_root),
+                        );
+                    }
+                    Arc::new(tempest_core::files::list_files(&dir))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.file_lists.insert(root.clone(), files.clone());
@@ -2505,6 +2533,8 @@ impl AppView {
                 let already_open = chosen.zip(root).is_some_and(|(file, (root, recent))| {
                     let path = if recent {
                         file
+                    } else if tempest_core::hosts::is_host_path(&root) {
+                        tempest_core::hosts::join_host_path(&root, &file)
                     } else {
                         format!("{}/{file}", root.trim_end_matches('/'))
                     };
@@ -2559,6 +2589,8 @@ impl AppView {
                 Some(file) => {
                     let path = if list.recent {
                         file
+                    } else if tempest_core::hosts::is_host_path(&list.root) {
+                        tempest_core::hosts::join_host_path(&list.root, &file)
                     } else {
                         format!("{}/{file}", list.root.trim_end_matches('/'))
                     };
@@ -2648,18 +2680,24 @@ impl AppView {
             session.record_recent_file(&worktree, path);
             self.schedule_save(cx);
         }
-        // Markdown and images open in their viewers, unless an editor or a
-        // line was asked for.
-        if editor.is_none()
+        let on_host = tempest_core::hosts::is_host_path(path);
+        // Markdown and images open in their viewers on local worktrees, unless
+        // an editor or a line was asked for. On a host, open in the editor.
+        if !on_host
+            && editor.is_none()
             && line.is_none()
             && (tempest_core::files::is_markdown_file(path)
                 || tempest_core::files::is_image_file(path))
         {
             return self.open_in_viewer(path, window, cx);
         }
+        let configured_editor = self.config.editor.as_deref().unwrap_or("nvim");
         let builtin = match editor {
             Some(kind) => kind == EditorType::BuiltIn,
-            None => self.builtin_editor_is_default(),
+            None => {
+                self.builtin_editor_is_default()
+                    || (on_host && matches!(configured_editor, "code" | "zed"))
+            }
         };
         let Some((_, tree)) = self.current_tree() else {
             return;
@@ -3130,39 +3168,70 @@ impl AppView {
             } else {
                 (None, saved_view_state)
             };
-            let lsp = self.lsp_context();
             let format = self.format_settings();
-            let session_baseline = tab.session_changes.as_ref().and_then(|sc| {
-                use tempest_history::insights::service::{AgentKind, Request};
-                let agent_kind = match sc.agent_kind {
-                    PaneTabKind::Claude => AgentKind::Claude,
-                    PaneTabKind::Codex => AgentKind::Codex,
-                    PaneTabKind::Pi => AgentKind::Pi,
-                    PaneTabKind::Antigravity => AgentKind::Antigravity,
-                    _ => return None,
-                };
-                Some(crate::editor_view::SessionBaselineContext {
-                    request: Request {
-                        workspace_path: sc.worktree_path.clone(),
-                        agent_kind: Some(agent_kind),
-                        session_id: sc.session_id.clone(),
-                    },
-                    history: self.history.clone(),
-                    service: self.insights_service.clone(),
+            let editor = if let Some((machine, remote_path)) =
+                tempest_core::hosts::parse_host_path(&path)
+            {
+                let (machine, remote_path) = (machine.to_owned(), remote_path.to_owned());
+                match self.host.clone() {
+                    Some(host) => {
+                        let host_fs = crate::host_fs::HostFs::new(host.client().clone(), machine);
+                        cx.new(|cx| {
+                            EditorView::new_remote(
+                                path.clone(),
+                                host_fs,
+                                remote_path,
+                                line,
+                                view_state,
+                                format,
+                                window,
+                                cx,
+                            )
+                        })
+                    }
+                    None => cx.new(|cx| {
+                        EditorView::failed(
+                            PathBuf::from(&path),
+                            "A file on another machine needs herdr-core (hc), which is not running here."
+                                .to_owned(),
+                            cx,
+                        )
+                    }),
+                }
+            } else {
+                let lsp = self.lsp_context();
+                let session_baseline = tab.session_changes.as_ref().and_then(|sc| {
+                    use tempest_history::insights::service::{AgentKind, Request};
+                    let agent_kind = match sc.agent_kind {
+                        PaneTabKind::Claude => AgentKind::Claude,
+                        PaneTabKind::Codex => AgentKind::Codex,
+                        PaneTabKind::Pi => AgentKind::Pi,
+                        PaneTabKind::Antigravity => AgentKind::Antigravity,
+                        _ => return None,
+                    };
+                    Some(crate::editor_view::SessionBaselineContext {
+                        request: Request {
+                            workspace_path: sc.worktree_path.clone(),
+                            agent_kind: Some(agent_kind),
+                            session_id: sc.session_id.clone(),
+                        },
+                        history: self.history.clone(),
+                        service: self.insights_service.clone(),
+                    })
+                });
+                cx.new(|cx| {
+                    EditorView::open(
+                        PathBuf::from(path),
+                        line,
+                        view_state,
+                        lsp,
+                        format,
+                        session_baseline,
+                        window,
+                        cx,
+                    )
                 })
-            });
-            let editor = cx.new(|cx| {
-                EditorView::open(
-                    PathBuf::from(path),
-                    line,
-                    view_state,
-                    lsp,
-                    format,
-                    session_baseline,
-                    window,
-                    cx,
-                )
-            });
+            };
             let tab_id = tab.id.clone();
             cx.subscribe_in(
                 &editor,
@@ -3171,6 +3240,13 @@ impl AppView {
                     match event {
                         // The tab's label shows whether there are unsaved changes.
                         EditorViewEvent::DirtyChanged => cx.notify(),
+                        EditorViewEvent::Saved => {
+                            if let Some(root) = this.selected.clone()
+                                && tempest_core::hosts::is_host_path(&root)
+                            {
+                                this.read_file_badges(&root, cx);
+                            }
+                        }
                         EditorViewEvent::ViewStateChanged => {
                             this.record_editor_tab_view_state(&tab_id, cx);
                             this.schedule_layout_write(cx);

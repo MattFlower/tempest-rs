@@ -4,9 +4,9 @@
 //! Every function runs `git` and blocks.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::{Tool, VcsError};
+use super::{Output, Tool, VcsError};
 use crate::files::infer_language;
 use crate::pane::DiffScope;
 
@@ -144,12 +144,97 @@ pub fn parse_status(output: &str) -> Status {
     status
 }
 
+/// Read `git status --porcelain=v2 --branch -z` (NUL-delimited, never quoted).
+pub fn parse_status_z(output: &str) -> Status {
+    let mut status = Status::default();
+    let entry =
+        |path: &str, old_path: Option<&str>, change_type: ChangeType, staged: bool| FileEntry {
+            path: path.to_owned(),
+            old_path: old_path.map(str::to_owned),
+            change_type,
+            staged,
+        };
+    let mut records = output.split('\0');
+    // Drop the trailing empty slice (or unterminated partial record).
+    let _ = records.next_back();
+    while let Some(record) = records.next() {
+        if record.is_empty() {
+            continue;
+        }
+        if let Some(head) = record.strip_prefix("# branch.head ") {
+            status.branch = head.to_owned();
+        } else if let Some(counts) = record.strip_prefix("# branch.ab ") {
+            let mut counts = counts.split(' ');
+            let number = |text: Option<&str>| {
+                text.and_then(|text| text.get(1..))
+                    .and_then(|digits| digits.parse().ok())
+                    .unwrap_or(0)
+            };
+            status.ahead = number(counts.next());
+            status.behind = number(counts.next());
+        } else if record.starts_with("# ") {
+            continue;
+        } else if record.starts_with("1 ") || record.starts_with("2 ") {
+            let renamed = record.starts_with("2 ");
+            // With `-z`, rename/copy entries put `origPath` in the next NUL record.
+            let old_path = if renamed { records.next() } else { None };
+            let mut flags = record.split(' ').nth(1).unwrap_or("..").chars();
+            let (index, worktree) = (flags.next().unwrap_or('.'), flags.next().unwrap_or('.'));
+            let path = after_fields(record, if renamed { 9 } else { 8 });
+            for (flag, staged) in [(index, true), (worktree, false)] {
+                if flag != '.' && flag != '?' {
+                    let kind = if renamed { ChangeType::Renamed } else { change_type(flag) };
+                    status.files.push(entry(path, old_path, kind, staged));
+                }
+            }
+        } else if record.starts_with("u ") {
+            status.files.push(entry(after_fields(record, 10), None, ChangeType::Modified, false));
+        } else if let Some(path) = record.strip_prefix("? ") {
+            status.files.push(entry(path, None, ChangeType::Untracked, false));
+        }
+    }
+    status
+}
+
 /// A file changed between two commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopedFile {
     pub path: String,
     pub old_path: Option<String>,
     pub change_type: ChangeType,
+}
+
+/// Read `--name-status -z` output (NUL-delimited, never quoted).
+pub fn parse_name_status_z(output: &str) -> Vec<ScopedFile> {
+    let mut files = Vec::new();
+    let mut parts = output.split('\0');
+    let _ = parts.next_back();
+    while let Some(code) = parts.next() {
+        if code.is_empty() {
+            continue;
+        }
+        let Some(first) = parts.next() else {
+            break;
+        };
+        let flag = code.chars().next().unwrap_or('M');
+        if matches!(flag, 'R' | 'C') {
+            let Some(second) = parts.next() else {
+                break;
+            };
+            files.push(ScopedFile {
+                path: second.to_owned(),
+                old_path: Some(first.to_owned()),
+                change_type: change_type(flag),
+            });
+        } else {
+            files.push(ScopedFile {
+                path: first.to_owned(),
+                old_path: None,
+                change_type: change_type(flag),
+            });
+        }
+    }
+    files
 }
 
 /// Read `--name-status` output: `M\tpath`, `R100\told\tnew`.
@@ -182,15 +267,63 @@ pub fn parse_name_status(output: &str) -> Vec<ScopedFile> {
 /// merge, a rebase. `Err` carries what git said went wrong.
 pub type OpResult = Result<String, String>;
 
-/// Git for one working copy.
+/// Where git runs and where working-copy files are read or removed.
+/// Implemented for a local worktree ([`LocalGit`]) and for a folder on an
+/// SSH host reached through herdr-core.
+pub trait GitHost: Send + Sync {
+    fn run_git(&self, args: &[&str]) -> Result<Output, VcsError>;
+    fn read_file(&self, relative: &str) -> Option<String>;
+    fn remove_file(&self, relative: &str) -> Result<(), VcsError>;
+}
+
+/// A local working copy backed by a `git` binary and the local filesystem.
+#[derive(Clone, Debug)]
+pub struct LocalGit {
+    tool: Tool,
+    worktree: PathBuf,
+}
+
+impl LocalGit {
+    pub fn new(tool: Tool, worktree: PathBuf) -> Self {
+        Self { tool, worktree }
+    }
+}
+
+impl GitHost for LocalGit {
+    fn run_git(&self, args: &[&str]) -> Result<Output, VcsError> {
+        self.tool.output(args, &self.worktree)
+    }
+
+    fn read_file(&self, relative: &str) -> Option<String> {
+        std::fs::read_to_string(self.worktree.join(relative)).ok()
+    }
+
+    fn remove_file(&self, relative: &str) -> Result<(), VcsError> {
+        match std::fs::remove_file(self.worktree.join(relative)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(VcsError::new(format!("Could not remove {relative}: {error}"))),
+        }
+    }
+}
+
+enum Backend<'a> {
+    Local { tool: &'a Tool, worktree: &'a Path },
+    Host(&'a dyn GitHost),
+}
+
+/// Git for one working copy, local or on another machine.
 pub struct GitChanges<'a> {
-    tool: &'a Tool,
-    worktree: &'a Path,
+    backend: Backend<'a>,
 }
 
 impl<'a> GitChanges<'a> {
     pub fn new(tool: &'a Tool, worktree: &'a Path) -> Self {
-        Self { tool, worktree }
+        Self { backend: Backend::Local { tool, worktree } }
+    }
+
+    pub fn on_host(host: &'a dyn GitHost) -> Self {
+        Self { backend: Backend::Host(host) }
     }
 
     fn output(&self, args: &[&str]) -> Result<super::Output, VcsError> {
@@ -199,7 +332,34 @@ impl<'a> GitChanges<'a> {
         let mut full =
             vec!["--literal-pathspecs", "-c", "color.ui=never", "-c", "core.quotePath=false"];
         full.extend_from_slice(args);
-        self.tool.output(&full, self.worktree)
+        match self.backend {
+            Backend::Local { tool, worktree } => tool.output(&full, worktree),
+            Backend::Host(host) => host.run_git(&full),
+        }
+    }
+
+    fn read_working_file(&self, relative: &str) -> String {
+        match self.backend {
+            Backend::Local { worktree, .. } => {
+                std::fs::read_to_string(worktree.join(relative)).unwrap_or_default()
+            }
+            Backend::Host(host) => host.read_file(relative).unwrap_or_default(),
+        }
+    }
+
+    fn remove_working_file(&self, relative: &str) -> Result<(), VcsError> {
+        match self.backend {
+            Backend::Local { worktree, .. } => {
+                match std::fs::remove_file(worktree.join(relative)) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => {
+                        Err(VcsError::new(format!("Could not remove {relative}: {error}")))
+                    }
+                }
+            }
+            Backend::Host(host) => host.remove_file(relative),
+        }
     }
 
     fn run(&self, args: &[&str]) -> Result<String, VcsError> {
@@ -231,8 +391,8 @@ impl<'a> GitChanges<'a> {
     }
 
     pub fn status(&self) -> Result<Status, VcsError> {
-        self.run(&["status", "--porcelain=v2", "--branch", "--untracked-files=all"])
-            .map(|out| parse_status(&out))
+        self.run(&["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"])
+            .map(|out| parse_status_z(&out))
     }
 
     fn with_paths(&self, args: &[&str], paths: &[String]) -> Result<(), VcsError> {
@@ -295,16 +455,17 @@ impl<'a> GitChanges<'a> {
         let list = |set: BTreeSet<String>| set.into_iter().collect::<Vec<_>>();
         self.with_paths(&["restore", "--staged"], &list(staged))?;
         // A file added and never committed has nothing to go back to.
-        // Asked before anything is deleted: if git cannot be asked, a
-        // committed file must not be taken for a new one.
+        // Asked with `ls-tree` (exit 0 with empty stdout means absent from
+        // HEAD; any nonzero exit is a real Git error and aborts before
+        // deleting anything).
         let (mut committed, mut added) = (Vec::new(), Vec::new());
         for path in list(tracked) {
-            let known = self.output(&["cat-file", "-e", &format!("HEAD:{path}")])?.code == 0;
-            if known { committed.push(path) } else { added.push(path) }
+            let listed = self.run(&["ls-tree", "-z", "HEAD", "--", &path])?;
+            if listed.is_empty() { added.push(path) } else { committed.push(path) }
         }
         self.with_paths(&["checkout", "HEAD"], &committed)?;
         for path in untracked.iter().chain(&added) {
-            let _ = std::fs::remove_file(self.worktree.join(path));
+            self.remove_working_file(path)?;
         }
         Ok(())
     }
@@ -363,7 +524,7 @@ impl<'a> GitChanges<'a> {
                 (self.show(&format!("HEAD:{file_path}")), self.show(&format!(":{file_path}")));
             return self.diff_of(file_path, original, modified);
         }
-        let modified = std::fs::read_to_string(self.worktree.join(file_path)).unwrap_or_default();
+        let modified = self.read_working_file(file_path);
         let original = self
             .run(&["show", &format!(":{file_path}")])
             .or_else(|_| self.run(&["show", &format!("HEAD:{file_path}")]))
@@ -417,19 +578,25 @@ impl<'a> GitChanges<'a> {
     ) -> Result<(Vec<ScopedFile>, String), VcsError> {
         match (scope, commit) {
             (DiffScope::SingleCommit, Some(commit)) => {
-                let files =
-                    self.run(&["diff-tree", "--no-commit-id", "-r", "--name-status", commit])?;
+                let files = self.run(&[
+                    "diff-tree",
+                    "--no-commit-id",
+                    "-r",
+                    "--name-status",
+                    "-z",
+                    commit,
+                ])?;
                 let summary = self.run(&["log", "--format=%h — %s", "-n", "1", commit])?;
-                Ok((parse_name_status(&files), summary.trim().to_owned()))
+                Ok((parse_name_status_z(&files), summary.trim().to_owned()))
             }
             (DiffScope::SinceTrunk, _) => {
                 let base = self.base_branch();
                 let range = format!("{}..HEAD", self.merge_base(base)?);
-                let files = self.run(&["diff", "--name-status", &range])?;
+                let files = self.run(&["diff", "--name-status", "-z", &range])?;
                 let count: u32 =
                     self.run(&["rev-list", "--count", &range])?.trim().parse().unwrap_or(0);
                 let plural = if count == 1 { "" } else { "s" };
-                Ok((parse_name_status(&files), format!("{count} commit{plural} since {base}")))
+                Ok((parse_name_status_z(&files), format!("{count} commit{plural} since {base}")))
             }
             _ => Ok((Vec::new(), String::new())),
         }
@@ -592,27 +759,30 @@ mod tests {
     #[test]
     fn only_the_files_named_are_touched_whatever_they_are_called() {
         let repo = Repo::new();
-        for name in ["draft[1].txt", "draft1.txt", "café.txt", "a b.txt", "*.txt"] {
+        for name in ["draft[1].txt", "draft1.txt", "café.txt", "a b.txt", "a\tb.txt", "*.txt"] {
             repo.write(name, "committed\n");
         }
         repo.commit_all("first");
-        for name in ["draft[1].txt", "draft1.txt", "café.txt", "a b.txt", "*.txt"] {
+        for name in ["draft[1].txt", "draft1.txt", "café.txt", "a b.txt", "a\tb.txt", "*.txt"] {
             repo.write(name, "changed\n");
         }
         let changes = repo.changes();
-        // Names come back as they are, not escaped.
+        // Names come back as they are, never quoted even with tabs.
         let listed: Vec<String> =
             changes.status().unwrap().files.into_iter().map(|f| f.path).collect();
         assert!(
-            listed.contains(&"café.txt".to_owned()) && listed.contains(&"draft[1].txt".to_owned()),
+            listed.contains(&"café.txt".to_owned())
+                && listed.contains(&"draft[1].txt".to_owned())
+                && listed.contains(&"a\tb.txt".to_owned()),
             "{listed:?}"
         );
 
-        // Brackets and stars are part of a name, not a pattern.
-        changes.revert(&paths(&["draft[1].txt"])).unwrap();
+        // Brackets, stars, and tabs are part of a name, not a pattern or escape.
+        changes.revert(&paths(&["draft[1].txt", "a\tb.txt"])).unwrap();
         changes.revert(&paths(&["*.txt"])).unwrap();
         let read = |name: &str| std::fs::read_to_string(repo.dir.path().join(name)).unwrap();
         assert_eq!(read("draft[1].txt"), "committed\n");
+        assert_eq!(read("a\tb.txt"), "committed\n");
         assert_eq!(read("*.txt"), "committed\n");
         for untouched in ["draft1.txt", "café.txt", "a b.txt"] {
             assert_eq!(read(untouched), "changed\n", "{untouched} was reverted too");

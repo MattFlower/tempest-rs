@@ -1,14 +1,17 @@
 //! The VCS view: a worktree's changes, shown in place of its panes.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Window, div};
 use tempest_core::config::PathResolver;
+use tempest_core::hosts;
 use tempest_core::types::VcsType;
 use tempest_core::vcs::Tool;
 
 use super::AppView;
+use crate::host_fs::RemoteGit;
 use crate::jj_view::{JjView, JjViewEvent};
 use crate::vcs_view::{GitView, GitViewEvent};
 
@@ -28,6 +31,9 @@ impl AppView {
             return;
         };
         if self.vcs_mode.remove(&path) {
+            if self.file_trees.contains_key(&path) {
+                self.read_file_badges(&path, cx);
+            }
             self.focus_current_tab(window, cx);
             cx.notify();
             return;
@@ -49,6 +55,53 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((machine, remote_path)) = hosts::parse_host_path(path) {
+            let Some(host) = self.host.clone() else {
+                self.notice = Some(
+                    "Git on another machine needs herdr-core (hc), which is not running here."
+                        .to_owned(),
+                );
+                cx.notify();
+                return;
+            };
+            self.vcs_mode.insert(path.to_owned());
+            match self.git_views.get(path) {
+                Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
+                None => {
+                    let width = self.git_list_width;
+                    let remote_git = Arc::new(RemoteGit::new(
+                        host.client().clone(),
+                        machine.to_owned(),
+                        remote_path.to_owned(),
+                    ));
+                    let worktree = path.to_owned();
+                    let view = cx.new(|cx| {
+                        let mut view = GitView::new_on_host(worktree, remote_git, window, cx);
+                        if let Some(width) = width {
+                            view.set_list_width(width);
+                        }
+                        view
+                    });
+                    cx.subscribe_in(&view, window, |this, _, event: &GitViewEvent, window, cx| {
+                        match event {
+                            GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
+                            GitViewEvent::ListWidth(width) => {
+                                this.git_list_width = Some(*width);
+                                this.save_layout(cx);
+                            }
+                            GitViewEvent::AiPanelRatio(ratio) => {
+                                this.ai_panel_ratio = Some(*ratio);
+                                this.save_layout(cx);
+                            }
+                        }
+                    })
+                    .detach();
+                    self.git_views.insert(path.to_owned(), view);
+                }
+            }
+            cx.notify();
+            return;
+        }
         self.vcs_mode.insert(path.to_owned());
         let worktree = PathBuf::from(path);
         let resolver = PathResolver::default();

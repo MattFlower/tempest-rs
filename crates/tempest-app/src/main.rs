@@ -15,6 +15,7 @@ mod browser_view;
 mod code_review_view;
 mod editor_view;
 mod history_view;
+mod host_fs;
 mod jj_view;
 mod lsp;
 mod native;

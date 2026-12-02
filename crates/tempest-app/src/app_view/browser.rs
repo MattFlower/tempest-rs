@@ -3,7 +3,7 @@
 //! agent.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::prelude::*;
@@ -11,6 +11,7 @@ use gpui_kit::{Context, Entity, Window};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::SendMessageParams;
 use tempest_core::browser::pick::{Candidate, default_target};
+use tempest_core::browser::verify_download_in_root;
 use tempest_core::config::{PathResolver, Paths};
 use tempest_core::markdown::format_selection_prompt;
 use tempest_core::pane::{EditorType, PaneNode, PaneTab, default_worktree_tab};
@@ -22,6 +23,33 @@ use super::{AppView, agents};
 use crate::browser_view::{
     BrowserView, BrowserViewEvent, MarkdownAskDelivery, PickAgent, PickDelivery, pick_text,
 };
+
+/// How a downloaded file is opened or revealed in Finder. Called off the main thread.
+pub(crate) trait DownloadOpener: Send + Sync {
+    fn open(&self, root: &Path, name: &str, reveal: bool) -> Result<(), String>;
+}
+
+/// Opens or reveals a verified regular file strictly inside its downloads folder
+/// through macOS `/usr/bin/open`.
+struct SystemDownloadOpener;
+
+impl DownloadOpener for SystemDownloadOpener {
+    fn open(&self, root: &Path, name: &str, reveal: bool) -> Result<(), String> {
+        let verified = verify_download_in_root(root, name, &tempest_core::config::home_dir())?;
+        let mut command = std::process::Command::new("/usr/bin/open");
+        if reveal {
+            command.arg("-R");
+        }
+        command.arg(&verified);
+        let status = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|error| format!("Could not open “{name}”: {error}"))?;
+        if status.success() { Ok(()) } else { Err(format!("Could not open “{name}”.")) }
+    }
+}
 
 /// How a pick reaches an agent's terminal. Called off the main thread.
 pub(crate) trait AgentPost: Send + Sync {
@@ -132,6 +160,62 @@ impl AppView {
         self.add_tab(&pane_id, tab, window, cx);
     }
 
+    /// Open an address in a new browser tab beside `tab_id` (in its pane,
+    /// falling back to the pane in front).
+    fn open_url_in_pane_of(
+        &mut self,
+        tab_id: &str,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane_id = self
+            .current_tree()
+            .and_then(|(_, tree)| {
+                tree.all_panes()
+                    .into_iter()
+                    .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+                    .map(|pane| pane.id.clone())
+            })
+            .or_else(|| self.current_pane().map(|pane| pane.id.clone()));
+        let Some(pane_id) = pane_id else {
+            if !url.is_empty() {
+                cx.open_url(url);
+            }
+            return;
+        };
+        let mut tab = PaneTab::new(PaneTabKind::Browser, "Browser");
+        tab.browser_url = Some(url.to_owned());
+        self.add_tab(&pane_id, tab, window, cx);
+    }
+
+    /// Open a downloaded file (or reveal it in Finder) off the main thread,
+    /// validating that `name` stays a regular file strictly inside `root`.
+    fn open_downloaded_file(
+        &mut self,
+        root: PathBuf,
+        name: String,
+        reveal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opener: Arc<dyn DownloadOpener> =
+            self.download_opener.clone().unwrap_or_else(|| Arc::new(SystemDownloadOpener));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { opener.open(&root, &name, reveal) })
+                .await;
+            if let Err(why) = result {
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some(why);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Show the selected worktree's repository on GitHub.
     pub(super) fn open_repo_in_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let repo_path = self.selected.as_deref().and_then(|path| {
@@ -175,6 +259,15 @@ impl AppView {
             .filter(|tab| is_page_tab(tab.kind))
             .map(|tab| tab.id.clone())
             .collect();
+        let closed: Vec<Entity<BrowserView>> = self
+            .browsers
+            .iter()
+            .filter(|(tab_id, _)| !open.contains(*tab_id))
+            .map(|(_, view)| view.clone())
+            .collect();
+        for view in closed {
+            view.update(cx, |view, cx| view.cancel_active_downloads(cx));
+        }
         self.browsers.retain(|tab_id, _| open.contains(tab_id));
         let in_front: Vec<PaneTab> = match self.current_tree() {
             Some((_, tree)) => tree
@@ -213,6 +306,9 @@ impl AppView {
                 let dir = self.paths.bookmarks_dir();
                 view.update(cx, |view, cx| view.set_bookmark_store(dir, repo_path, cx));
             }
+            // Every page view (browser tabs and viewers alike) shares the session downloads list.
+            let downloads = self.browser_downloads.clone();
+            view.update(cx, |view, cx| view.set_downloads(downloads, cx));
             if is_browser {
                 let dir = self.paths.browser_captures_dir();
                 view.update(cx, |view, _| view.set_captures_dir(dir));
@@ -240,6 +336,11 @@ impl AppView {
                         BrowserViewEvent::OpenInTab(url) => {
                             this.open_in_browser_tab(url, window, cx)
                         }
+                        BrowserViewEvent::OpenInNewTab(url) => {
+                            this.open_url_in_pane_of(&tab_id, url, window, cx)
+                        }
+                        BrowserViewEvent::OpenDownloadedFile { root, name, reveal } => this
+                            .open_downloaded_file(root.clone(), name.clone(), *reveal, window, cx),
                         BrowserViewEvent::PickOpened => this.offer_pick_agents(&tab_id, view, cx),
                         BrowserViewEvent::SendPick(delivery) => {
                             this.deliver_pick(view.clone(), delivery.clone(), window, cx)
@@ -1605,5 +1706,294 @@ mod tests {
             );
         });
         assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn escape_in_the_page_closes_the_find_bar(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        eventually(cx, "the address field has the keyboard", |cx| address_focused(&browser, cx));
+
+        // Open find bar, then move focus back to the address field so the bar
+        // itself does not have focus.
+        cx.simulate_keystrokes("cmd-f");
+        assert!(browser.read_with(cx, |browser, _| browser.find_is_open()));
+        cx.simulate_keystrokes("cmd-l");
+        assert!(address_focused(&browser, cx));
+        // Escape from the page closes the find bar.
+        browser
+            .update_in(cx, |browser, window, cx| browser.page_event(PageEvent::Escape, window, cx));
+        assert!(!browser.read_with(cx, |browser, _| browser.find_is_open()));
+
+        // Escape in the page when the find bar is already closed is a no-op.
+        browser
+            .update_in(cx, |browser, window, cx| browser.page_event(PageEvent::Escape, window, cx));
+        assert!(!browser.read_with(cx, |browser, _| browser.find_is_open()));
+
+        // Escape when the pane chrome has focus also closes the find bar.
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes("cmd-l");
+        cx.simulate_keystrokes("escape");
+        assert!(!browser.read_with(cx, |browser, _| browser.find_is_open()));
+    }
+
+    #[derive(Default)]
+    struct OpenerRecorder {
+        opened: parking_lot::Mutex<Vec<(PathBuf, String, bool)>>,
+        fail_with: parking_lot::Mutex<Option<String>>,
+    }
+
+    impl super::DownloadOpener for OpenerRecorder {
+        fn open(&self, root: &Path, name: &str, reveal: bool) -> Result<(), String> {
+            if let Some(error) = self.fail_with.lock().clone() {
+                return Err(error);
+            }
+            self.opened.lock().push((root.to_owned(), name.to_owned(), reveal));
+            Ok(())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn downloads_list_records_files_across_tabs_and_opens_or_reveals_them(cx: &mut TestAppContext) {
+        use tempest_core::browser::{ContextMenuAction, DownloadStatus};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let first = browser_tab(&view, cx);
+        let downloads = scratch.config.join("downloads-list");
+        std::fs::create_dir_all(&downloads).unwrap();
+        first.update(cx, |browser, _| browser.set_downloads_dir(downloads.clone()));
+
+        let opener = Arc::new(OpenerRecorder::default());
+        view.update(cx, |app, _| {
+            app.download_opener = Some(opener.clone() as Arc<dyn super::DownloadOpener>);
+        });
+
+        let saved: Rc<RefCell<Option<PathBuf>>> = Rc::default();
+        let heard = saved.clone();
+        let reply = DownloadReply::new(move |path: Option<&Path>| {
+            *heard.borrow_mut() = path.map(Path::to_owned);
+        });
+        first.update_in(cx, |browser, window, cx| {
+            browser.page_event(
+                PageEvent::DownloadAsked { id: 10, suggested: "archive.tar.gz".into(), reply },
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "download destination chosen", |_| saved.borrow().is_some());
+        let path = saved.borrow().clone().unwrap();
+        assert_eq!(path, downloads.join("archive.tar.gz"));
+
+        // While in progress, it appears in the list as InProgress.
+        let entries = first.read_with(cx, |browser, cx| browser.download_entries(cx));
+        assert_eq!(entries.len(), 1);
+        let entry_id = entries[0].id;
+        assert_eq!(entries[0].name, "archive.tar.gz");
+        assert_eq!(entries[0].path().as_deref(), Some(path.as_path()));
+        assert_eq!(entries[0].status, DownloadStatus::InProgress);
+
+        // Clicking Open before it finishes does nothing.
+        first.update(cx, |browser, cx| browser.open_download_for_test(entry_id, false, cx));
+        cx.run_until_parked();
+        assert!(opener.opened.lock().is_empty());
+
+        // Once finished, it updates to Finished and is visible from a second browser tab too.
+        first.update_in(cx, |browser, window, cx| {
+            browser.page_event(PageEvent::DownloadFinished(10), window, cx);
+        });
+        view.update_in(cx, |app, window, cx| app.run_command("new-browser", window, cx));
+        eventually(cx, "second browser tab exists", |cx| {
+            view.read_with(cx, |app, _| app.browsers.len() == 2)
+        });
+        let second = view.read_with(cx, |app, _| {
+            let tab = app.current_pane().unwrap().selected_tab().unwrap();
+            app.browsers[&tab.id].clone()
+        });
+        let entries = second.read_with(cx, |browser, cx| browser.download_entries(cx));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, DownloadStatus::Finished);
+
+        // Open and Reveal re-read the entry by ID and pass (root, name) to the opener.
+        second.update(cx, |browser, cx| browser.open_download_for_test(entry_id, false, cx));
+        eventually(cx, "open ran", |_| opener.opened.lock().len() == 1);
+        second.update(cx, |browser, cx| browser.open_download_for_test(entry_id, true, cx));
+        eventually(cx, "reveal ran", |_| opener.opened.lock().len() == 2);
+        assert_eq!(
+            *opener.opened.lock(),
+            [
+                (downloads.clone(), "archive.tar.gz".into(), false),
+                (downloads.clone(), "archive.tar.gz".into(), true),
+            ]
+        );
+
+        // A missing file reports an error notice.
+        *opener.fail_with.lock() = Some("“archive.tar.gz” is no longer there.".into());
+        second.update(cx, |browser, cx| {
+            browser.open_download_for_test(entry_id, false, cx);
+        });
+        eventually(cx, "error notice shown", |cx| {
+            view.read_with(cx, |app, _| {
+                app.notice.as_deref() == Some("“archive.tar.gz” is no longer there.")
+            })
+        });
+
+        // Context menu "Downloads" opens the Downloads panel, and Escape closes it.
+        second.update_in(cx, |browser, window, cx| {
+            browser.page_event(
+                PageEvent::ContextAction(ContextMenuAction::ShowDownloads),
+                window,
+                cx,
+            );
+        });
+        assert!(second.read_with(cx, |browser, _| browser.downloads_is_open()));
+        eventually(cx, "address focused", |cx| address_focused(&second, cx));
+        cx.simulate_keystrokes("escape");
+        assert!(!second.read_with(cx, |browser, _| browser.downloads_is_open()));
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_tab_settles_its_in_progress_download(cx: &mut TestAppContext) {
+        use tempest_core::browser::DownloadStatus;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        let downloads = scratch.config.join("downloads-close");
+        std::fs::create_dir_all(&downloads).unwrap();
+        browser.update(cx, |browser, _| browser.set_downloads_dir(downloads.clone()));
+
+        let saved: Rc<RefCell<Option<PathBuf>>> = Rc::default();
+        let heard = saved.clone();
+        let reply = DownloadReply::new(move |path: Option<&Path>| {
+            *heard.borrow_mut() = path.map(Path::to_owned);
+        });
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(
+                PageEvent::DownloadAsked { id: 99, suggested: "big.iso".into(), reply },
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "download started", |_| saved.borrow().is_some());
+
+        // Close the browser tab while the download is still in progress.
+        view.update_in(cx, |app, window, cx| app.run_command("close-tab", window, cx));
+        eventually(cx, "download settled as failed", |cx| {
+            view.read_with(cx, |app, cx| {
+                let history = app.browser_downloads.read(cx);
+                !history.has_in_progress()
+                    && history
+                        .entries()
+                        .first()
+                        .is_some_and(|e| e.status == DownloadStatus::Failed("Tab closed.".into()))
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn context_menu_actions_open_tabs_copy_url_and_toggle_tools(cx: &mut TestAppContext) {
+        use tempest_core::browser::ContextMenuAction;
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        browser.update_in(cx, |browser, window, cx| {
+            browser.navigate("http://127.0.0.1:1/page", window, cx);
+        });
+
+        // Copy Page Address writes the captured menu URL to the clipboard.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(
+                PageEvent::ContextAction(ContextMenuAction::CopyPageUrl(
+                    "http://127.0.0.1:1/page".into(),
+                )),
+                window,
+                cx,
+            );
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("http://127.0.0.1:1/page".to_owned())
+        );
+
+        // Find in Page opens the find bar.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(PageEvent::ContextAction(ContextMenuAction::FindInPage), window, cx);
+        });
+        assert!(browser.read_with(cx, |browser, _| browser.find_is_open()));
+
+        // Pick Element starts picking.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(
+                PageEvent::ContextAction(ContextMenuAction::PickElement),
+                window,
+                cx,
+            );
+        });
+        assert!(browser.read_with(cx, |browser, _| browser.is_picking()));
+
+        // Open Link in Default Browser opens externally.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(
+                PageEvent::ContextAction(ContextMenuAction::OpenLinkInDefaultBrowser(
+                    "https://example.com/ext".into(),
+                )),
+                window,
+                cx,
+            );
+        });
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/ext"));
+
+        // Open Link in New Tab adds a new browser tab in the same pane with that URL.
+        let before_tabs = view.read_with(cx, |app, _| app.current_pane().unwrap().tabs.len());
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(
+                PageEvent::ContextAction(ContextMenuAction::OpenLinkInNewTab(
+                    "https://example.com/newtab".into(),
+                )),
+                window,
+                cx,
+            );
+        });
+        let after_tab = view.read_with(cx, |app, _| {
+            let pane = app.current_pane().unwrap();
+            assert_eq!(pane.tabs.len(), before_tabs + 1);
+            pane.selected_tab().unwrap().clone()
+        });
+        assert_eq!(after_tab.kind, PaneTabKind::Browser);
+        assert_eq!(after_tab.browser_url.as_deref(), Some("https://example.com/newtab"));
+    }
+
+    #[gpui_kit::test]
+    fn markdown_viewer_context_menu_edits_and_finds(cx: &mut TestAppContext) {
+        use tempest_core::browser::ContextMenuAction;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let doc = scratch.repo.join("README.md");
+        std::fs::write(&doc, "# Hello\n").unwrap();
+        let doc_str = doc.to_string_lossy().into_owned();
+        view.update_in(cx, |app, window, cx| app.open_in_viewer(&doc_str, window, cx));
+        eventually(cx, "markdown viewer opens", |cx| {
+            view.read_with(cx, |app, _| app.browsers.len() == 1)
+        });
+        let viewer = view.read_with(cx, |app, _| app.browsers.values().next().unwrap().clone());
+
+        viewer.update_in(cx, |browser, window, cx| {
+            browser.page_event(PageEvent::ContextAction(ContextMenuAction::FindInPage), window, cx);
+        });
+        assert!(viewer.read_with(cx, |browser, _| browser.find_is_open()));
+        viewer.update_in(cx, |browser, window, cx| {
+            browser.page_event(PageEvent::Escape, window, cx);
+        });
+        assert!(!viewer.read_with(cx, |browser, _| browser.find_is_open()));
+
+        viewer.update_in(cx, |browser, window, cx| {
+            browser.page_event(PageEvent::ContextAction(ContextMenuAction::EditFile), window, cx);
+        });
+        eventually(cx, "editor tab opened for markdown file", |cx| {
+            view.read_with(cx, |app, _| {
+                app.current_pane()
+                    .and_then(|pane| pane.selected_tab())
+                    .is_some_and(|tab| tab.kind == PaneTabKind::Editor)
+            })
+        });
     }
 }

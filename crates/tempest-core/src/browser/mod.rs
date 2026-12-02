@@ -9,6 +9,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use serde::Deserialize;
+
 use crate::url_utils::{host_of, is_navigable};
 
 /// Why a page could not be gone to.
@@ -301,22 +303,31 @@ impl DownloadPlaces {
     }
 
     /// Choose where a download is saved in `dir` and hold the place: a
-    /// name no file there has (`exists` is asked while the places are
-    /// locked, so two downloads choosing at once cannot both be told a
-    /// name is free) and no other download holds, whatever its case.
-    /// Reads the disk through `exists`: not for the main thread.
+    /// name no file there has and no other download holds, whatever its case.
+    /// Reads the disk through `exists` outside the lock so releasing a place
+    /// on the main thread can never stall behind filesystem I/O, then claims
+    /// the chosen name atomically under the lock (retrying if another caller
+    /// claimed it in the meantime).
     pub fn hold(
         &self,
         dir: &Path,
         suggested: &str,
         exists: impl Fn(&Path) -> bool,
     ) -> DownloadPlace {
-        let mut held = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let path = unique_download_path(dir, suggested, |path| {
-            held.contains(&folded(path)) || exists(path)
-        });
-        held.insert(folded(&path));
-        DownloadPlace { path, held: self.held.clone() }
+        loop {
+            let snapshot: HashSet<String> = {
+                let held = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                held.clone()
+            };
+            let path = unique_download_path(dir, suggested, |path| {
+                snapshot.contains(&folded(path)) || exists(path)
+            });
+            let key = folded(&path);
+            let mut held = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if held.insert(key) {
+                return DownloadPlace { path, held: self.held.clone() };
+            }
+        }
     }
 }
 
@@ -346,6 +357,475 @@ pub fn path_for_display(path: &Path, home: &Path) -> String {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
     }
+}
+
+/// How many finished or failed downloads the list keeps in memory.
+pub const MAX_DOWNLOAD_HISTORY: usize = 50;
+
+/// Maximum byte length accepted for a JSON message from the pane's content world.
+pub const MAX_BRIDGE_MESSAGE_BYTES: usize = 256 * 1024;
+const MAX_CONTEXT_URL_BYTES: usize = 4096;
+
+/// Whether `name` is a single normal file name (no directory separators,
+/// traversal, or NUL bytes).
+pub fn is_single_file_name(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
+/// Verify that `name` refers to an existing regular file strictly inside `root`
+/// (with neither `root` nor the file itself being a symbolic link), and return
+/// its canonical path. Runs filesystem I/O — call off the main thread.
+pub fn verify_download_in_root(root: &Path, name: &str, home: &Path) -> Result<PathBuf, String> {
+    if !is_single_file_name(name) {
+        return Err(format!("Refusing to open “{name}”: invalid download file name."));
+    }
+    let folder = path_for_display(root, home);
+    let root_meta = std::fs::symlink_metadata(root)
+        .map_err(|_| format!("Downloads folder {folder} is no longer available."))?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(format!(
+            "Refusing to open “{name}”: downloads folder {folder} is not a real directory."
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|_| format!("Downloads folder {folder} is no longer available."))?;
+    let candidate = canonical_root.join(name);
+    let file_meta = match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("“{name}” is no longer at {folder}."));
+        }
+        Err(error) => return Err(format!("Could not inspect “{name}”: {error}")),
+    };
+    if file_meta.file_type().is_symlink() {
+        return Err(format!("Refusing to open “{name}”: it is a symbolic link."));
+    }
+    if !file_meta.file_type().is_file() {
+        return Err(format!("Refusing to open “{name}”: it is not a regular file."));
+    }
+    let canonical_file = std::fs::canonicalize(&candidate)
+        .map_err(|_| format!("“{name}” is no longer at {folder}."))?;
+    if canonical_file.parent() != Some(canonical_root.as_path()) {
+        return Err(format!("Refusing to open “{name}”: path is outside {folder}."));
+    }
+    Ok(canonical_file)
+}
+
+/// What happened to a browser download.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadStatus {
+    /// Being saved now.
+    InProgress,
+    /// Saved to disk.
+    Finished,
+    /// Could not be saved, with the reason.
+    Failed(String),
+}
+
+/// One browser download shown in the Downloads list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadEntry {
+    pub id: u64,
+    /// A single validated file name (never a path with separators or traversal).
+    pub name: String,
+    /// The trusted downloads folder where the file is being saved or was saved
+    /// (`None` if the downloads folder could not be created).
+    pub root: Option<PathBuf>,
+    pub status: DownloadStatus,
+}
+
+impl DownloadEntry {
+    /// The file's expected path within its trusted downloads folder, if any.
+    pub fn path(&self) -> Option<PathBuf> {
+        let root = self.root.as_deref()?;
+        is_single_file_name(&self.name).then(|| root.join(&self.name))
+    }
+
+    /// The folder the file is in, written from `home` as `~/…`, if a folder was chosen.
+    pub fn folder_for_display(&self, home: &Path) -> Option<String> {
+        let root = self.root.as_deref()?;
+        Some(path_for_display(root, home))
+    }
+}
+
+/// The session's browser downloads, newest first.
+#[derive(Clone, Debug, Default)]
+pub struct DownloadHistory {
+    next_id: u64,
+    entries: Vec<DownloadEntry>,
+}
+
+impl DownloadHistory {
+    /// Record a download that has started inside `root` and return its id.
+    /// Returns `None` if `path` is not a direct child of `root` with a single
+    /// normal file name.
+    pub fn start(&mut self, root: PathBuf, path: &Path) -> Option<u64> {
+        if path.parent() != Some(root.as_path()) {
+            return None;
+        }
+        let name = path.file_name()?.to_str()?;
+        if !is_single_file_name(name) {
+            return None;
+        }
+        Some(self.push(name.to_owned(), Some(root), DownloadStatus::InProgress))
+    }
+
+    /// Record a download that failed before a destination could be chosen.
+    pub fn record_failed(&mut self, suggested: &str, detail: String) -> u64 {
+        let name = download_file_name(suggested);
+        self.push(name, None, DownloadStatus::Failed(detail))
+    }
+
+    fn push(&mut self, name: String, root: Option<PathBuf>, status: DownloadStatus) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.entries.insert(0, DownloadEntry { id, name, root, status });
+        self.trim();
+        id
+    }
+
+    pub fn get(&self, id: u64) -> Option<&DownloadEntry> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    pub fn finish(&mut self, id: u64) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.status = DownloadStatus::Finished;
+        }
+        self.trim();
+    }
+
+    pub fn fail(&mut self, id: u64, detail: String) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.status = DownloadStatus::Failed(detail);
+        }
+        self.trim();
+    }
+
+    /// Remove one entry from the list; in-progress entries are kept.
+    pub fn remove(&mut self, id: u64) {
+        self.entries.retain(|entry| entry.id != id || entry.status == DownloadStatus::InProgress);
+    }
+
+    /// Remove every finished or failed entry, leaving downloads still under way.
+    pub fn clear_completed(&mut self) {
+        self.entries.retain(|entry| entry.status == DownloadStatus::InProgress);
+    }
+
+    pub fn entries(&self) -> &[DownloadEntry] {
+        &self.entries
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn has_in_progress(&self) -> bool {
+        self.entries.iter().any(|entry| entry.status == DownloadStatus::InProgress)
+    }
+
+    pub fn has_completed(&self) -> bool {
+        self.entries.iter().any(|entry| entry.status != DownloadStatus::InProgress)
+    }
+
+    /// Keep at most `MAX_DOWNLOAD_HISTORY` completed or failed entries,
+    /// never dropping one that is still in progress.
+    fn trim(&mut self) {
+        let mut completed = 0;
+        self.entries.retain(|entry| {
+            if entry.status == DownloadStatus::InProgress {
+                return true;
+            }
+            completed += 1;
+            completed <= MAX_DOWNLOAD_HISTORY
+        });
+    }
+}
+
+/// Script injected at document start in the pane's isolated content world
+/// (`pick::CONTENT_WORLD`) so trusted plain Escape closes the find bar and
+/// trusted right-clicks report the link or image under the pointer before
+/// WebKit opens its menu. Synthetic events from page JavaScript are ignored.
+pub const PAGE_BRIDGE_SCRIPT: &str = r#"(() => {
+  if (window.__tempestPageInstalled) {
+    return;
+  }
+  window.__tempestPageInstalled = true;
+  const MAX_URL = 4096;
+  const post = (message) => {
+    try {
+      const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tempestPicker;
+      if (handler) {
+        handler.postMessage(JSON.stringify(message));
+      }
+    } catch (_) {}
+  };
+  const hrefOf = (anchor) => {
+    if (!anchor) {
+      return "";
+    }
+    if (typeof anchor.href === "string") {
+      return anchor.href.slice(0, MAX_URL);
+    }
+    const raw = (anchor.href && typeof anchor.href.baseVal === "string")
+      ? anchor.href.baseVal
+      : (anchor.getAttribute("href") || anchor.getAttribute("xlink:href") || "");
+    if (!raw) {
+      return "";
+    }
+    try {
+      return new URL(raw, document.baseURI).href.slice(0, MAX_URL);
+    } catch (_) {
+      return "";
+    }
+  };
+  window.addEventListener("keydown", (event) => {
+    if (!event.isTrusted || event.key !== "Escape" || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) {
+      return;
+    }
+    if (window.__tempestPick) {
+      return;
+    }
+    post({ kind: "escape" });
+  }, false);
+  window.addEventListener("contextmenu", (event) => {
+    if (!event.isTrusted || window.__tempestPick) {
+      return;
+    }
+    const raw = event.target;
+    const target = raw instanceof Element ? raw : (raw && raw.parentElement) || null;
+    const link = target ? target.closest("a[href], a[*|href]") : null;
+    const img = target ? target.closest("img[src]") : null;
+    const imageUrl = img ? String(img.currentSrc || img.src || "").slice(0, MAX_URL) : "";
+    post({
+      kind: "context",
+      linkUrl: hrefOf(link),
+      imageUrl,
+    });
+  }, true);
+})();"#;
+
+/// What a right-click in the page landed on, reported from the pane's own
+/// content world right before WebKit builds its context menu. `frame_url` is
+/// populated natively from `WKFrameInfo.request.URL` rather than trusted from JS.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextHit {
+    #[serde(default)]
+    pub link_url: String,
+    #[serde(default)]
+    pub image_url: String,
+    #[serde(skip)]
+    pub frame_url: String,
+}
+
+/// Messages posted from the pane's isolated content world (`pick::CONTENT_WORLD`)
+/// to its script message handler (`pick::MESSAGE_HANDLER`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PageScriptMessage {
+    Pick(pick::PickMessage),
+    /// Trusted plain Escape in the page, not handled by the page itself or the picker.
+    Escape,
+    /// What a trusted right-click landed on, sent before WebKit opens its context menu.
+    Context(ContextHit),
+}
+
+impl PageScriptMessage {
+    /// Parse a JSON message from the pane's content world; anything unknown,
+    /// malformed, or oversized is ignored.
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.len() > MAX_BRIDGE_MESSAGE_BYTES {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        match value.get("kind")?.as_str()? {
+            "escape" => Some(Self::Escape),
+            "context" => {
+                let hit: ContextHit = serde_json::from_value(value).ok()?;
+                if hit.link_url.len() > MAX_CONTEXT_URL_BYTES
+                    || hit.image_url.len() > MAX_CONTEXT_URL_BYTES
+                {
+                    return None;
+                }
+                Some(Self::Context(hit))
+            }
+            _ => pick::PickMessage::parse(text).map(Self::Pick),
+        }
+    }
+}
+
+/// What kind of content a browser pane is showing, for deciding which
+/// context menu items belong there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneKind {
+    #[default]
+    Browser,
+    MarkdownViewer,
+    ImageViewer,
+}
+
+/// An action added by Tempest to the browser pane's context menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    OpenLinkInNewTab(String),
+    OpenLinkInDefaultBrowser(String),
+    FindInPage,
+    PickElement,
+    CopyPageUrl(String),
+    OpenInDefaultBrowser(String),
+    ShowDownloads,
+    EditFile,
+}
+
+/// One item Tempest inserts into WebKit's native context menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextMenuItem {
+    pub title: &'static str,
+    pub action: ContextMenuAction,
+}
+
+/// Inputs to [`plan_context_menu`].
+pub struct ContextMenuInput<'a> {
+    pub kind: PaneKind,
+    pub page_url: &'a str,
+    /// WebKit `NSMenuItem.identifier` values already in the menu.
+    pub webkit_identifiers: &'a [&'a str],
+    pub hit: &'a ContextHit,
+}
+
+/// How Tempest adjusts WebKit's default context menu before it opens.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextMenuPlan {
+    /// WebKit item identifiers to remove (such as "Open Link in New Window"
+    /// when Tempest replaces it with tab actions, or browser navigation items
+    /// inside file viewers).
+    pub remove_identifiers: Vec<&'static str>,
+    /// Items to insert where `WKMenuItemIdentifierOpenLinkInNewWindow` sat.
+    pub link_items: Vec<ContextMenuItem>,
+    /// Items to insert where `WKMenuItemIdentifierOpenImageInNewWindow` sat.
+    pub image_items: Vec<ContextMenuItem>,
+    /// Items to append at the end of the menu, after a separator.
+    pub tail_items: Vec<ContextMenuItem>,
+}
+
+/// WebKit's built-in context menu item identifiers that we inspect or replace.
+pub const WK_OPEN_LINK: &str = "WKMenuItemIdentifierOpenLink";
+pub const WK_OPEN_LINK_NEW_WINDOW: &str = "WKMenuItemIdentifierOpenLinkInNewWindow";
+pub const WK_COPY_LINK: &str = "WKMenuItemIdentifierCopyLink";
+pub const WK_OPEN_IMAGE_NEW_WINDOW: &str = "WKMenuItemIdentifierOpenImageInNewWindow";
+pub const WK_COPY_IMAGE: &str = "WKMenuItemIdentifierCopyImage";
+pub const WK_OPEN_FRAME_NEW_WINDOW: &str = "WKMenuItemIdentifierOpenFrameInNewWindow";
+pub const WK_OPEN_MEDIA_NEW_WINDOW: &str = "WKMenuItemIdentifierOpenMediaInNewWindow";
+pub const WK_RELOAD: &str = "WKMenuItemIdentifierReload";
+pub const WK_GO_BACK: &str = "WKMenuItemIdentifierGoBack";
+pub const WK_GO_FORWARD: &str = "WKMenuItemIdentifierGoForward";
+
+fn is_http(url: &str) -> bool {
+    matches!(scheme_of(url).as_deref(), Some("http" | "https"))
+}
+
+/// Decide how to tailor WebKit's default context menu for a browser pane or
+/// viewer: replace WebKit's "New Window" items when Tempest has a verified
+/// replacement, strip browser navigation items from file viewers, and append
+/// Tempest's pane actions.
+pub fn plan_context_menu(input: &ContextMenuInput<'_>) -> ContextMenuPlan {
+    let mut plan = ContextMenuPlan::default();
+    if input.kind != PaneKind::Browser {
+        plan.remove_identifiers.extend([
+            WK_RELOAD,
+            WK_GO_BACK,
+            WK_GO_FORWARD,
+            WK_OPEN_LINK_NEW_WINDOW,
+            WK_OPEN_IMAGE_NEW_WINDOW,
+            WK_OPEN_FRAME_NEW_WINDOW,
+            WK_OPEN_MEDIA_NEW_WINDOW,
+        ]);
+    }
+
+    let has = |id: &str| input.webkit_identifiers.contains(&id);
+    // Use only the authoritative frame URL from WebKit's WKFrameInfo — never
+    // fall back to the top-level page URL, or a subframe could inherit `file://`.
+    let from = input.hit.frame_url.as_str();
+
+    if (has(WK_OPEN_LINK) || has(WK_OPEN_LINK_NEW_WINDOW) || has(WK_COPY_LINK))
+        && !input.hit.link_url.is_empty()
+    {
+        if opens_in_pane(&input.hit.link_url, from) {
+            plan.link_items.push(ContextMenuItem {
+                title: "Open Link in New Tab",
+                action: ContextMenuAction::OpenLinkInNewTab(input.hit.link_url.clone()),
+            });
+        }
+        if is_http(&input.hit.link_url) {
+            plan.link_items.push(ContextMenuItem {
+                title: "Open Link in Default Browser",
+                action: ContextMenuAction::OpenLinkInDefaultBrowser(input.hit.link_url.clone()),
+            });
+        }
+    }
+    if !plan.link_items.is_empty() && !plan.remove_identifiers.contains(&WK_OPEN_LINK_NEW_WINDOW) {
+        plan.remove_identifiers.push(WK_OPEN_LINK_NEW_WINDOW);
+    }
+
+    if input.kind == PaneKind::Browser
+        && (has(WK_OPEN_IMAGE_NEW_WINDOW) || has(WK_COPY_IMAGE))
+        && !input.hit.image_url.is_empty()
+        && opens_in_pane(&input.hit.image_url, from)
+    {
+        plan.image_items.push(ContextMenuItem {
+            title: "Open Image in New Tab",
+            action: ContextMenuAction::OpenLinkInNewTab(input.hit.image_url.clone()),
+        });
+    }
+    if !plan.image_items.is_empty() && !plan.remove_identifiers.contains(&WK_OPEN_IMAGE_NEW_WINDOW)
+    {
+        plan.remove_identifiers.push(WK_OPEN_IMAGE_NEW_WINDOW);
+    }
+
+    match input.kind {
+        PaneKind::Browser => {
+            plan.tail_items.push(ContextMenuItem {
+                title: "Find in Page\u{2026}",
+                action: ContextMenuAction::FindInPage,
+            });
+            if !input.page_url.is_empty() {
+                plan.tail_items.push(ContextMenuItem {
+                    title: "Pick Element\u{2026}",
+                    action: ContextMenuAction::PickElement,
+                });
+                plan.tail_items.push(ContextMenuItem {
+                    title: "Copy Page Address",
+                    action: ContextMenuAction::CopyPageUrl(input.page_url.to_owned()),
+                });
+            }
+            if is_navigable(input.page_url) {
+                plan.tail_items.push(ContextMenuItem {
+                    title: "Open in Default Browser",
+                    action: ContextMenuAction::OpenInDefaultBrowser(input.page_url.to_owned()),
+                });
+            }
+            plan.tail_items.push(ContextMenuItem {
+                title: "Downloads",
+                action: ContextMenuAction::ShowDownloads,
+            });
+        }
+        PaneKind::MarkdownViewer => {
+            plan.tail_items.push(ContextMenuItem {
+                title: "Find in Document\u{2026}",
+                action: ContextMenuAction::FindInPage,
+            });
+            plan.tail_items
+                .push(ContextMenuItem { title: "Edit File", action: ContextMenuAction::EditFile });
+        }
+        PaneKind::ImageViewer => {}
+    }
+
+    plan
 }
 
 #[cfg(test)]
@@ -555,5 +1035,276 @@ mod tests {
             "~/Downloads/a.txt"
         );
         assert_eq!(path_for_display(Path::new("/tmp/a.txt"), home), "/tmp/a.txt");
+    }
+
+    #[test]
+    fn download_history_tracks_order_status_and_clearing() {
+        let mut history = DownloadHistory::default();
+        assert!(history.is_empty());
+        assert!(!history.has_in_progress());
+        assert!(!history.has_completed());
+
+        let root = PathBuf::from("/Users/a/Downloads");
+        // Paths outside `root` or with traversal are refused.
+        assert_eq!(history.start(root.clone(), Path::new("/etc/passwd")), None);
+        assert_eq!(history.start(root.clone(), Path::new("/Users/a/Downloads/sub/a.txt")), None);
+
+        let first = history.start(root.clone(), &root.join("one.pdf")).unwrap();
+        let second = history.start(root.clone(), &root.join("two.zip")).unwrap();
+        assert!(history.has_in_progress());
+        assert!(!history.has_completed());
+        // Newest first.
+        assert_eq!(
+            history.entries().iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+            ["two.zip", "one.pdf"]
+        );
+        assert_eq!(
+            history.entries()[0].folder_for_display(Path::new("/Users/a")).as_deref(),
+            Some("~/Downloads")
+        );
+        assert_eq!(history.get(first).and_then(DownloadEntry::path), Some(root.join("one.pdf")));
+
+        history.finish(first);
+        assert!(history.has_in_progress());
+        assert!(history.has_completed());
+        assert_eq!(history.entries()[1].status, DownloadStatus::Finished);
+
+        // Removing an in-progress download leaves it alone; removing a finished one removes it.
+        history.remove(second);
+        assert_eq!(history.entries().len(), 2);
+        history.remove(first);
+        assert_eq!(history.entries().len(), 1);
+        assert_eq!(history.entries()[0].id, second);
+
+        // Failing before a path was chosen still records the cleaned file name.
+        let failed = history.record_failed("../../bad.txt", "disk full".into());
+        assert_eq!(history.entries()[0].id, failed);
+        assert_eq!(history.entries()[0].name, "bad.txt");
+        assert_eq!(history.entries()[0].root, None);
+        assert_eq!(history.entries()[0].path(), None);
+        assert_eq!(history.entries()[0].status, DownloadStatus::Failed("disk full".into()));
+
+        // Clearing removes finished and failed entries, keeping downloads still under way.
+        history.clear_completed();
+        assert_eq!(history.entries().len(), 1);
+        assert_eq!(history.entries()[0].id, second);
+        history.fail(second, "network lost".into());
+        assert!(!history.has_in_progress());
+        assert_eq!(history.entries()[0].status, DownloadStatus::Failed("network lost".into()));
+    }
+
+    #[test]
+    fn download_history_caps_completed_entries_without_dropping_in_progress() {
+        let mut history = DownloadHistory::default();
+        let root = PathBuf::from("/tmp");
+        let active = history.start(root.clone(), &root.join("slow.iso")).unwrap();
+        for index in 0..(MAX_DOWNLOAD_HISTORY + 10) {
+            let id = history.start(root.clone(), &root.join(format!("file-{index}.txt"))).unwrap();
+            history.finish(id);
+        }
+        assert_eq!(history.entries().len(), MAX_DOWNLOAD_HISTORY + 1);
+        assert!(history.entries().iter().any(|entry| entry.id == active));
+    }
+
+    #[test]
+    fn verify_download_in_root_blocks_symlinks_traversal_and_outside_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = dir.path().join("downloads");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let saved = downloads.join("report.pdf");
+        let secret = outside.join("secret.txt");
+        std::fs::write(&saved, "ok").unwrap();
+        std::fs::write(&secret, "secret").unwrap();
+        let home = dir.path();
+
+        // A regular file inside downloads is accepted.
+        let verified = verify_download_in_root(&downloads, "report.pdf", home).unwrap();
+        assert_eq!(verified, std::fs::canonicalize(&saved).unwrap());
+
+        // Missing file reports a clear error.
+        let missing = verify_download_in_root(&downloads, "gone.pdf", home).unwrap_err();
+        assert!(missing.contains("is no longer at"), "{missing}");
+
+        // Path traversal / separators / subdirectories are refused.
+        for bad in ["../outside/secret.txt", "/etc/passwd", "sub/a.txt", "..", ".", ""] {
+            assert!(verify_download_in_root(&downloads, bad, home).is_err(), "should refuse {bad}");
+        }
+        std::fs::create_dir_all(downloads.join("subdir")).unwrap();
+        assert!(verify_download_in_root(&downloads, "subdir", home).is_err());
+
+        // Symlinked file inside downloads pointing outside is refused.
+        #[cfg(unix)]
+        {
+            let link = downloads.join("escape.txt");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            let err = verify_download_in_root(&downloads, "escape.txt", home).unwrap_err();
+            assert!(err.contains("symbolic link"), "{err}");
+
+            // A downloads root that is itself a symlink is refused.
+            let linked_root = dir.path().join("downloads-link");
+            std::os::unix::fs::symlink(&downloads, &linked_root).unwrap();
+            let err = verify_download_in_root(&linked_root, "report.pdf", home).unwrap_err();
+            assert!(err.contains("not a real directory"), "{err}");
+        }
+    }
+
+    #[test]
+    fn page_script_messages_parse_escape_context_and_picks() {
+        assert_eq!(
+            PageScriptMessage::parse(r#"{"kind":"escape"}"#),
+            Some(PageScriptMessage::Escape)
+        );
+        // `frameUrl` from JS is ignored (must come from native WKFrameInfo).
+        assert_eq!(
+            PageScriptMessage::parse(
+                r#"{"kind":"context","linkUrl":"https://example.com/a","imageUrl":"","frameUrl":"file:///etc/passwd"}"#
+            ),
+            Some(PageScriptMessage::Context(ContextHit {
+                link_url: "https://example.com/a".into(),
+                image_url: String::new(),
+                frame_url: String::new(),
+            }))
+        );
+        assert_eq!(
+            PageScriptMessage::parse(r#"{"kind":"cancel"}"#),
+            Some(PageScriptMessage::Pick(pick::PickMessage::Cancel))
+        );
+        assert_eq!(PageScriptMessage::parse(r#"{"kind":"unknown"}"#), None);
+        assert_eq!(PageScriptMessage::parse("not json"), None);
+        // Oversized payloads and URLs are dropped.
+        let huge = "a".repeat(MAX_BRIDGE_MESSAGE_BYTES + 1);
+        assert_eq!(PageScriptMessage::parse(&huge), None);
+        let long_url = format!(
+            r#"{{"kind":"context","linkUrl":"https://example.com/{}"}}"#,
+            "x".repeat(MAX_CONTEXT_URL_BYTES)
+        );
+        assert_eq!(PageScriptMessage::parse(&long_url), None);
+    }
+
+    #[test]
+    fn context_menu_plan_tailors_browser_links_images_and_viewers() {
+        // Blank browser page: keeps Reload, appends pane actions with captured page URL.
+        let plan = plan_context_menu(&ContextMenuInput {
+            kind: PaneKind::Browser,
+            page_url: "https://example.com/docs",
+            webkit_identifiers: &[WK_RELOAD],
+            hit: &ContextHit::default(),
+        });
+        assert!(!plan.remove_identifiers.contains(&WK_OPEN_LINK_NEW_WINDOW));
+        assert!(!plan.remove_identifiers.contains(&WK_RELOAD));
+        assert!(plan.link_items.is_empty());
+        assert_eq!(
+            plan.tail_items.iter().map(|item| item.action.clone()).collect::<Vec<_>>(),
+            [
+                ContextMenuAction::FindInPage,
+                ContextMenuAction::PickElement,
+                ContextMenuAction::CopyPageUrl("https://example.com/docs".into()),
+                ContextMenuAction::OpenInDefaultBrowser("https://example.com/docs".into()),
+                ContextMenuAction::ShowDownloads,
+            ]
+        );
+
+        // Link on an http page: replaces Open Link in New Window with tab + default browser.
+        let plan = plan_context_menu(&ContextMenuInput {
+            kind: PaneKind::Browser,
+            page_url: "https://example.com/",
+            webkit_identifiers: &[WK_OPEN_LINK, WK_OPEN_LINK_NEW_WINDOW, WK_COPY_LINK],
+            hit: &ContextHit {
+                link_url: "https://rust-lang.org/".into(),
+                image_url: String::new(),
+                frame_url: "https://example.com/".into(),
+            },
+        });
+        assert!(plan.remove_identifiers.contains(&WK_OPEN_LINK_NEW_WINDOW));
+        assert_eq!(
+            plan.link_items.iter().map(|item| item.action.clone()).collect::<Vec<_>>(),
+            [
+                ContextMenuAction::OpenLinkInNewTab("https://rust-lang.org/".into()),
+                ContextMenuAction::OpenLinkInDefaultBrowser("https://rust-lang.org/".into()),
+            ]
+        );
+
+        // Without a verified hit, WebKit's native Open Link in New Window is preserved.
+        let plan = plan_context_menu(&ContextMenuInput {
+            kind: PaneKind::Browser,
+            page_url: "https://example.com/",
+            webkit_identifiers: &[WK_OPEN_LINK, WK_OPEN_LINK_NEW_WINDOW],
+            hit: &ContextHit::default(),
+        });
+        assert!(plan.link_items.is_empty());
+        assert!(!plan.remove_identifiers.contains(&WK_OPEN_LINK_NEW_WINDOW));
+
+        // A web page linking to file:// or javascript: gets neither action, and an empty
+        // frame_url cannot inherit a file:// top-level page_url.
+        for (page, frame, bad) in [
+            ("https://example.com/", "https://example.com/", "file:///etc/passwd"),
+            ("https://example.com/", "https://example.com/", "javascript:alert(1)"),
+            ("file:///tmp/page.html", "", "file:///etc/passwd"),
+        ] {
+            let plan = plan_context_menu(&ContextMenuInput {
+                kind: PaneKind::Browser,
+                page_url: page,
+                webkit_identifiers: &[WK_OPEN_LINK, WK_OPEN_LINK_NEW_WINDOW],
+                hit: &ContextHit {
+                    link_url: bad.into(),
+                    image_url: String::new(),
+                    frame_url: frame.into(),
+                },
+            });
+            assert!(plan.link_items.is_empty(), "should refuse {bad} from {frame:?}");
+        }
+
+        // Image on a browser page: replaces Open Image in New Window with Open Image in New Tab.
+        let plan = plan_context_menu(&ContextMenuInput {
+            kind: PaneKind::Browser,
+            page_url: "https://example.com/",
+            webkit_identifiers: &[WK_OPEN_IMAGE_NEW_WINDOW, WK_COPY_IMAGE],
+            hit: &ContextHit {
+                link_url: String::new(),
+                image_url: "https://example.com/pic.png".into(),
+                frame_url: "https://example.com/".into(),
+            },
+        });
+        assert!(plan.remove_identifiers.contains(&WK_OPEN_IMAGE_NEW_WINDOW));
+        assert_eq!(
+            plan.image_items.iter().map(|item| item.action.clone()).collect::<Vec<_>>(),
+            [ContextMenuAction::OpenLinkInNewTab("https://example.com/pic.png".into())]
+        );
+
+        // Markdown viewer: strips browser nav items, keeps link actions, offers Find and Edit.
+        let plan = plan_context_menu(&ContextMenuInput {
+            kind: PaneKind::MarkdownViewer,
+            page_url: "file:///tmp/preview.html",
+            webkit_identifiers: &[WK_RELOAD, WK_OPEN_LINK, WK_OPEN_LINK_NEW_WINDOW],
+            hit: &ContextHit {
+                link_url: "https://example.com/".into(),
+                image_url: String::new(),
+                frame_url: "file:///tmp/preview.html".into(),
+            },
+        });
+        assert!(plan.remove_identifiers.contains(&WK_RELOAD));
+        assert!(plan.remove_identifiers.contains(&WK_GO_BACK));
+        assert_eq!(plan.link_items.len(), 2);
+        assert_eq!(
+            plan.tail_items.iter().map(|item| item.action.clone()).collect::<Vec<_>>(),
+            [ContextMenuAction::FindInPage, ContextMenuAction::EditFile]
+        );
+
+        // Image viewer: strips browser nav items and adds no browser tail actions.
+        let plan = plan_context_menu(&ContextMenuInput {
+            kind: PaneKind::ImageViewer,
+            page_url: "file:///tmp/image.html",
+            webkit_identifiers: &[WK_RELOAD, WK_COPY_IMAGE],
+            hit: &ContextHit {
+                link_url: String::new(),
+                image_url: "file:///tmp/pic.png".into(),
+                frame_url: "file:///tmp/image.html".into(),
+            },
+        });
+        assert!(plan.remove_identifiers.contains(&WK_RELOAD));
+        assert!(plan.image_items.is_empty());
+        assert!(plan.tail_items.is_empty());
     }
 }

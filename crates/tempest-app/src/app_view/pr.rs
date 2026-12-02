@@ -818,4 +818,53 @@ mod tests {
         });
         assert!(!ran.exists());
     }
+
+    #[gpui_kit::test]
+    fn code_review_ask_agent_starts_stand_in_tab_with_prompt(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_core::types::PaneTabKind;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let captured = scratch.config.join("standin-claude-args.txt");
+        let standin = scratch.config.join("standin-claude.sh");
+        std::fs::write(
+            &standin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", captured.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        view.update_in(cx, |app, window, cx| {
+            // Keep the test off the network.
+            app.config.gh_path = Some("/usr/bin/false".to_owned());
+            app.config.claude_path = Some(standin.to_string_lossy().into_owned());
+            app.set_code_review_open(true, window, cx);
+            app.sync_code_review(window, cx);
+        });
+        let review = view.read_with(cx, |app, _| app.code_review.clone().expect("review view"));
+        let worktree = scratch.worktree.clone();
+        review.update(cx, |_, cx| {
+            cx.emit(crate::code_review_view::CodeReviewEvent::AskAgent {
+                worktree: worktree.clone(),
+                kind: PaneTabKind::Claude,
+                label: "PR #1".to_owned(),
+                prompt: "Review pull request #1 carefully.".to_owned(),
+            });
+        });
+
+        eventually(cx, "Code Review closed and opened PR #1 agent tab", |cx| {
+            view.read_with(cx, |app, _| {
+                !app.code_review_open
+                    && app.current_pane().is_some_and(|pane| {
+                        pane.tabs
+                            .iter()
+                            .any(|tab| tab.kind == PaneTabKind::Claude && tab.label == "PR #1")
+                    })
+            })
+        });
+        eventually(cx, "stand-in claude received the review prompt", |_| {
+            std::fs::read_to_string(&captured)
+                .is_ok_and(|text| text.contains("Review pull request #1 carefully."))
+        });
+    }
 }

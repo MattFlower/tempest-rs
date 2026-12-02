@@ -556,6 +556,10 @@ pub struct AppView {
     /// for each name.
     env_asked: u64,
     env_latest: HashMap<String, u64>,
+    /// Per-instance Keychain service override (tests only; `None` reads
+    /// [`tempest_core::secrets::env_var_service`]).
+    #[cfg(test)]
+    keychain_service: Option<String>,
     /// The command whose shortcut the next key press sets.
     recording_key: Option<&'static str>,
     /// Whether this is the app proper rather than one under test.
@@ -770,6 +774,8 @@ impl AppView {
             argument_inputs: None,
             env_asked: 0,
             env_latest: HashMap::new(),
+            #[cfg(test)]
+            keychain_service: None,
             recording_key: None,
             live,
             subscriptions: None,
@@ -1726,6 +1732,11 @@ impl AppView {
         );
         // And the same terminals.
         launch.env.insert("TEMPEST_HC_SESSION".to_owned(), tempest_hc::session_name());
+        // And any scratch Keychain service override, so nested `tempest` CLI
+        // calls never fall back to the live Keychain service.
+        if let Some(service) = tempest_core::secrets::keychain_service_override() {
+            launch.env.insert(tempest_core::secrets::KEYCHAIN_SERVICE_ENV.to_owned(), service);
+        }
         let cwd = tab.shell_cwd.clone().unwrap_or_else(|| worktree_path.to_owned());
         let size = TermSize::new(120, 40);
         let (terminal, events) = match &self.host {
@@ -2240,10 +2251,24 @@ impl AppView {
             "open-settings" => {
                 self.settings_open = !self.settings_open;
                 if self.settings_open && self.env_inputs.is_none() {
-                    self.settings_state =
-                        Some(cx.new(|cx| {
-                            gpui_kit::component::setting::SettingsState::new(window, cx)
-                        }));
+                    let page_ix = std::env::var("TEMPEST_SETTINGS_PAGE")
+                        .ok()
+                        .and_then(|wanted| settings::page_index_for(&wanted))
+                        .unwrap_or(0);
+                    self.settings_state = Some(cx.new(|cx| {
+                        let mut state =
+                            gpui_kit::component::setting::SettingsState::new(window, cx);
+                        if page_ix > 0 {
+                            state.set_selected_index(
+                                gpui_kit::component::setting::SelectIndex {
+                                    page_ix,
+                                    group_ix: None,
+                                },
+                                cx,
+                            );
+                        }
+                        state
+                    }));
                     self.argument_inputs =
                         Some(settings::ArgumentInputs::new(&self.config.clone(), window, cx));
                     self.env_inputs = Some(settings::EnvInputs::new(window, cx));
@@ -3034,15 +3059,21 @@ impl AppView {
                         }
                         cx.notify();
                     }
-                    LspNotice::Diagnostics { uri, diagnostics } => {
-                        let editor = this
+                    LspNotice::Diagnostics { server_id, uri, version, diagnostics } => {
+                        let matching: Vec<_> = this
                             .editors
                             .values()
-                            .find(|editor| editor.read(cx).uri() == Some(uri.as_str()))
-                            .cloned();
-                        if let Some(editor) = editor {
-                            editor
-                                .update(cx, |editor, cx| editor.set_diagnostics(&diagnostics, cx));
+                            .filter(|editor| {
+                                let view = editor.read(cx);
+                                view.uri() == Some(uri.as_str())
+                                    && view.server_id() == Some(server_id.as_str())
+                            })
+                            .cloned()
+                            .collect();
+                        for editor in matching {
+                            editor.update(cx, |editor, cx| {
+                                editor.set_diagnostics(version, &diagnostics, cx)
+                            });
                         }
                     }
                 });

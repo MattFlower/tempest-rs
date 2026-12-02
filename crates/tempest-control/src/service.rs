@@ -16,8 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempest_core::agents::{
-    AGENT_ENV_SERVICE, AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust,
-    terminal_context_env,
+    AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust, terminal_context_env,
 };
 use tempest_core::config::{PathResolver, Paths};
 use tempest_core::secrets::MacKeychain;
@@ -549,7 +548,8 @@ impl Control {
     ) -> Result<AgentCommand, ControlError> {
         let config = self.manager().config().clone();
         let resolver = PathResolver::default();
-        let keychain = MacKeychain::new(AGENT_ENV_SERVICE);
+        let keychain = MacKeychain::from_env()
+            .map_err(|error| ControlError::new(500, "KEYCHAIN_CONFIG", error.to_string()))?;
         let probe = |codex: &Path, hooks: &str, cwd: &str| {
             probe_codex_hook_trust(codex, hooks, cwd, resolver.search_path())
         };

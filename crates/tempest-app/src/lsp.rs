@@ -49,7 +49,7 @@ pub fn range_in_characters(text: &str, range: lsp_types::Range) -> lsp_types::Ra
 /// What the language servers report, on its way to the main thread.
 pub enum LspNotice {
     State(ServerState),
-    Diagnostics { uri: String, diagnostics: Value },
+    Diagnostics { server_id: String, uri: String, version: Option<i64>, diagnostics: Value },
 }
 
 /// Passes the registry's reports, which arrive on its threads, into a
@@ -61,8 +61,15 @@ impl RegistryEvents for Notices {
         let _ = self.0.unbounded_send(LspNotice::State(state));
     }
 
-    fn diagnostics(&self, uri: String, diagnostics: Value) {
-        let _ = self.0.unbounded_send(LspNotice::Diagnostics { uri, diagnostics });
+    fn diagnostics(
+        &self,
+        server_id: String,
+        uri: String,
+        version: Option<i64>,
+        diagnostics: Value,
+    ) {
+        let _ =
+            self.0.unbounded_send(LspNotice::Diagnostics { server_id, uri, version, diagnostics });
     }
 }
 
@@ -79,15 +86,34 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Says why something asked of the server was not done.
 pub type Refused = Box<dyn Fn(String, &mut App)>;
 
+/// Snapshot captured when `textDocument/codeAction` was requested, so a chosen
+/// action only applies to the same document text, version, and server.
+#[derive(Clone, Default)]
+struct ActionSnapshot {
+    text: String,
+    version: i64,
+    server_id: Option<String>,
+    generation: Option<u64>,
+    can_resolve: bool,
+}
+
 /// One open file's link to its language server.
 pub struct DocumentSync {
     registry: Registry,
     workspace_path: String,
     pub uri: String,
     language_id: String,
+    /// Stable server id for routing diagnostics (even while stopping).
+    stable_server_id: Option<String>,
     version: Cell<i64>,
-    /// The text the code actions last offered were about.
-    actions_for: std::cell::RefCell<String>,
+    /// The snapshot the code actions last offered were about.
+    last_actions: std::cell::RefCell<ActionSnapshot>,
+    /// The latest raw diagnostics published for this document, forwarded to
+    /// `textDocument/codeAction` so diagnostic quick fixes are offered.
+    diagnostics: std::cell::RefCell<Vec<Value>>,
+    /// Set once LSP is detached for this editor; blocks any further provider
+    /// requests or in-flight code-action applications.
+    detached: Rc<Cell<bool>>,
     /// Told why a code action chosen was not made.
     refused: Rc<std::cell::RefCell<Option<Refused>>>,
     /// The editor's text has changed since the server was last told.
@@ -133,16 +159,48 @@ impl DocumentSync {
         if !registry.did_open(workspace_path, &uri, language_id, 1, text) {
             return None;
         }
+        let stable_server_id = registry.server_id(workspace_path, language_id);
         Some(Rc::new(DocumentSync {
             registry,
             workspace_path: workspace_path.to_owned(),
             uri,
             language_id: language_id.to_owned(),
+            stable_server_id,
             version: Cell::new(1),
             stale: Cell::new(false),
-            actions_for: Default::default(),
+            last_actions: Default::default(),
+            diagnostics: Default::default(),
+            detached: Rc::new(Cell::new(false)),
             refused: Default::default(),
         }))
+    }
+
+    /// Detach this document from LSP: invalidate cached diagnostics and refuse
+    /// any pending or subsequent provider requests.
+    pub fn detach(&self) {
+        self.detached.set(true);
+        self.diagnostics.borrow_mut().clear();
+        *self.refused.borrow_mut() = None;
+    }
+
+    /// Whether LSP has been detached for this editor.
+    pub fn is_detached(&self) -> bool {
+        self.detached.get()
+    }
+
+    /// Remember the latest diagnostics the server published for this document.
+    /// Returns `false` if this document was detached or if a versioned
+    /// publication is for an older document version.
+    pub fn set_diagnostics(&self, version: Option<i64>, diagnostics: &Value) -> bool {
+        if self.is_detached() {
+            return false;
+        }
+        if version.is_some_and(|v| v != self.version.get()) {
+            return false;
+        }
+        let list = diagnostics.as_array().cloned().unwrap_or_default();
+        *self.diagnostics.borrow_mut() = list;
+        true
     }
 
     /// Who is told why a code action chosen was not made.
@@ -151,8 +209,11 @@ impl DocumentSync {
     }
 
     /// The text changed; the server is told at the next [`Self::flush`].
+    /// Clears cached diagnostics so a code action requested before the next
+    /// publication does not forward obsolete ranges.
     pub fn mark_changed(&self) {
         self.stale.set(true);
+        self.diagnostics.borrow_mut().clear();
     }
 
     /// Send the text to the server if it has changed since the last time.
@@ -183,7 +244,7 @@ impl DocumentSync {
 
     /// The text was replaced wholesale (reloaded from disk).
     pub fn replaced(&self, text: &str) {
-        self.stale.set(true);
+        self.mark_changed();
         self.flush(text);
     }
 
@@ -231,6 +292,16 @@ impl DocumentSync {
     /// What the file's server said it can do; `None` until it is ready.
     pub fn capabilities(&self) -> Option<Value> {
         self.registry.ready_process(&self.workspace_path, &self.language_id)?.capabilities()
+    }
+
+    /// The stable server id for this document, even if the server just stopped.
+    pub fn stable_server_id(&self) -> Option<&str> {
+        self.stable_server_id.as_deref()
+    }
+
+    /// The current process generation of this document's server.
+    pub fn server_generation(&self) -> Option<u64> {
+        self.registry.generation(&self.workspace_path, &self.language_id)
     }
 
     /// Which server the file is told to: two files with the same one are
@@ -371,10 +442,77 @@ fn only_this_document(edit: &lsp_types::WorkspaceEdit, uri: &str) -> bool {
     changes && documents
 }
 
-/// The code actions among a server's answer. A bare command (a name and
-/// arguments, for the server to run) is left out: only an action that
-/// says what to change, or can be asked to, is offered.
-pub fn code_actions_in(answer: Value) -> Vec<lsp_types::CodeAction> {
+/// Whether a server's `codeActionProvider` advertises `resolveProvider: true`.
+pub fn can_resolve_code_actions(capabilities: Option<&Value>) -> bool {
+    capabilities
+        .and_then(|caps| caps.get("codeActionProvider"))
+        .and_then(|provider| provider.get("resolveProvider"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether any versioned `TextDocumentEdit` for `uri` targets a document
+/// version different from `expected`.
+fn document_version_matches(edit: &lsp_types::WorkspaceEdit, uri: &str, expected: i64) -> bool {
+    let documents: Vec<&lsp_types::TextDocumentEdit> = match &edit.document_changes {
+        Some(lsp_types::DocumentChanges::Edits(edits)) => edits.iter().collect(),
+        Some(lsp_types::DocumentChanges::Operations(operations)) => operations
+            .iter()
+            .filter_map(|operation| match operation {
+                lsp_types::DocumentChangeOperation::Edit(edit) => Some(edit),
+                lsp_types::DocumentChangeOperation::Op(_) => None,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    documents
+        .into_iter()
+        .filter(|d| d.text_document.uri.as_str() == uri)
+        .all(|d| d.text_document.version.is_none_or(|version| i64::from(version) == expected))
+}
+
+/// The published diagnostics whose half-open LSP range overlaps `[start, end)`,
+/// with explicit point semantics for collapsed cursors and zero-width
+/// diagnostics, for `textDocument/codeAction`'s `context.diagnostics`.
+pub fn diagnostics_in_range(
+    diagnostics: &[Value],
+    start: lsp_types::Position,
+    end: lsp_types::Position,
+) -> Vec<Value> {
+    let pos = |value: &Value| -> Option<(u64, u64)> {
+        Some((value.get("line")?.as_u64()?, value.get("character")?.as_u64()?))
+    };
+    let req_start = (u64::from(start.line), u64::from(start.character));
+    let req_end = (u64::from(end.line), u64::from(end.character));
+    diagnostics
+        .iter()
+        .filter(|diag| {
+            let Some(range) = diag.get("range") else {
+                return false;
+            };
+            let (Some(d_start), Some(d_end)) = (pos(&range["start"]), pos(&range["end"])) else {
+                return false;
+            };
+            if req_start == req_end {
+                if d_start == d_end {
+                    d_start == req_start
+                } else {
+                    d_start <= req_start && req_start < d_end
+                }
+            } else if d_start == d_end {
+                req_start <= d_start && d_start < req_end
+            } else {
+                d_start < req_end && req_start < d_end
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// The code actions among a server's answer. Bare commands and command-bearing
+/// actions are left out (Tempest applies local document edits only); lazy
+/// actions without an edit are offered only when `can_resolve` is true.
+pub fn code_actions_in(answer: Value, can_resolve: bool) -> Vec<lsp_types::CodeAction> {
     let Value::Array(items) = answer else {
         return Vec::new();
     };
@@ -382,8 +520,8 @@ pub fn code_actions_in(answer: Value) -> Vec<lsp_types::CodeAction> {
         .into_iter()
         .filter(|item| !item["command"].is_string())
         .filter_map(|item| serde_json::from_value::<lsp_types::CodeAction>(item).ok())
-        .filter(|action| action.disabled.is_none())
-        .filter(|action| action.edit.is_some() || action.data.is_some())
+        .filter(|action| action.disabled.is_none() && action.command.is_none())
+        .filter(|action| action.edit.is_some() || can_resolve)
         .collect()
 }
 
@@ -399,29 +537,42 @@ impl CodeActionProvider for Provider {
         _window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<lsp_types::CodeAction>>> {
+        if self.0.is_detached() {
+            return Task::ready(Ok(Vec::new()));
+        }
         let text = state.read(cx).text().to_string();
         // The answer must be about the text as it is now.
         if self.0.stale.get() {
             self.0.flush(&text);
         }
+        let version = self.0.version.get();
+        let server_id = self.0.server_id();
+        let generation = self.0.server_generation();
+        let can_resolve = can_resolve_code_actions(self.0.capabilities().as_ref());
+        let start = position_at(&text, range.start);
+        let end = position_at(&text, range.end);
+        let diagnostics = diagnostics_in_range(&self.0.diagnostics.borrow(), start, end);
         let params = json!({
             "textDocument": { "uri": self.0.uri },
             "range": {
-                "start": position_at(&text, range.start),
-                "end": position_at(&text, range.end),
+                "start": start,
+                "end": end,
             },
-            "context": { "diagnostics": [], "triggerKind": 1 },
+            "context": { "diagnostics": diagnostics, "triggerKind": 1 },
         });
         let answer = self.0.ask("textDocument/codeAction", params, cx);
-        // Remembered: the actions are about this text and no later one.
-        *self.0.actions_for.borrow_mut() = text;
+        // Remembered: the actions are about this text, version, and server.
+        *self.0.last_actions.borrow_mut() =
+            ActionSnapshot { text, version, server_id, generation, can_resolve };
         let own = self.0.uri.clone();
         cx.background_executor().spawn(async move {
             // One that would change another file as well is not offered:
             // half of a change is worse than none.
-            let mut actions = code_actions_in(answer.await?);
+            let mut actions = code_actions_in(answer.await?, can_resolve);
             actions.retain(|action| {
-                action.edit.as_ref().is_none_or(|edit| only_this_document(edit, &own))
+                action.edit.as_ref().is_none_or(|edit| {
+                    only_this_document(edit, &own) && document_version_matches(edit, &own, version)
+                })
             });
             Ok(actions)
         })
@@ -435,25 +586,83 @@ impl CodeActionProvider for Provider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<()>> {
-        // An action may come without its edit, to be asked for when chosen.
-        let resolved = (action.edit.is_none() && action.data.is_some()).then(|| {
-            let whole = serde_json::to_value(&action).unwrap_or(Value::Null);
-            self.0.ask("codeAction/resolve", whole, cx)
-        });
+        let detached = self.0.detached.clone();
+        let snapshot = self.0.last_actions.borrow().clone();
+        let current_server = self.0.server_id();
+        let current_generation = self.0.server_generation();
         let own = self.0.uri.clone();
-        let asked_about = self.0.actions_for.borrow().clone();
         let refused_to = self.0.refused.clone();
+        let needs_resolve = action.edit.is_none();
+        let same_server =
+            current_server == snapshot.server_id && current_generation == snapshot.generation;
+        let resolved = (!detached.get() && same_server && needs_resolve && snapshot.can_resolve)
+            .then(|| {
+                let whole = serde_json::to_value(&action).unwrap_or(Value::Null);
+                self.0.ask("codeAction/resolve", whole, cx)
+            });
         window.spawn(cx, async move |cx| {
-            let action = match resolved {
-                Some(answer) => serde_json::from_value(answer.await?).unwrap_or(action),
-                None => action,
-            };
-            let made = make_action_edit(action.edit, &own, asked_about, &state, cx).await;
-            if let Err(why) = made {
+            let report = |why: String, cx: &mut gpui_kit::AsyncWindowContext| -> Result<()> {
                 if let Some(refused) = refused_to.borrow().as_ref() {
-                    cx.update(|_, cx| refused(why.clone(), cx))?;
+                    let _ = cx.update(|_, cx| refused(why.clone(), cx));
                 }
-                return Err(anyhow!(why));
+                Err(anyhow!(why))
+            };
+            if detached.get() {
+                return report("Not changed: language servers were turned off.".to_owned(), cx);
+            }
+            if !same_server {
+                return report("Not changed: the language server restarted.".to_owned(), cx);
+            }
+            let action = if needs_resolve {
+                let Some(answer) = resolved else {
+                    return report(
+                        "Not changed: the language server cannot resolve this code action."
+                            .to_owned(),
+                        cx,
+                    );
+                };
+                match answer.await {
+                    Ok(value) => match serde_json::from_value::<lsp_types::CodeAction>(value) {
+                        Ok(resolved) => resolved,
+                        Err(_) => {
+                            return report(
+                                "Not changed: the language server returned an invalid code action."
+                                    .to_owned(),
+                                cx,
+                            );
+                        }
+                    },
+                    Err(error) => {
+                        return report(
+                            format!("Not changed: could not resolve code action ({error})."),
+                            cx,
+                        );
+                    }
+                }
+            } else {
+                action
+            };
+            if let Some(disabled) = action.disabled {
+                return report(format!("Not changed: {}", disabled.reason), cx);
+            }
+            if action.command.is_some() {
+                return report(
+                    "Not changed: this code action requires running a server command.".to_owned(),
+                    cx,
+                );
+            }
+            let Some(edit) = action.edit else {
+                return report("Not changed: the code action returned no edits.".to_owned(), cx);
+            };
+            if !document_version_matches(&edit, &own, snapshot.version) {
+                return report(
+                    "Not changed: the edit was for another version of this file.".to_owned(),
+                    cx,
+                );
+            }
+            let made = make_action_edit(edit, &own, snapshot.text, &detached, &state, cx).await;
+            if let Err(why) = made {
+                return report(why, cx);
             }
             Ok(())
         })
@@ -463,17 +672,15 @@ impl CodeActionProvider for Provider {
 /// Make a code action's edit to the document, or say why it was not made.
 /// The new text is worked out off the main thread, from the text the
 /// actions were asked about; it replaces the editor's only if that is
-/// still the text there.
+/// still the text there and LSP is still attached.
 async fn make_action_edit(
-    edit: Option<lsp_types::WorkspaceEdit>,
+    edit: lsp_types::WorkspaceEdit,
     own: &str,
     asked_about: String,
+    detached: &Rc<Cell<bool>>,
     state: &gpui_kit::Entity<EditorState>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<(), String> {
-    let Some(edit) = edit else {
-        return Ok(());
-    };
     // All of it is in this document, or none of it is done: half of a
     // change is worse than none.
     if !only_this_document(&edit, own) {
@@ -487,6 +694,9 @@ async fn make_action_edit(
         )
         .await;
     let (before, changed) = changed?;
+    if detached.get() {
+        return Err("Not changed: language servers were turned off.".to_owned());
+    }
     let updated = state.update_in(cx, |state, window, cx| {
         // The places it names are in the text it was asked about: typed in
         // since, the text is another, and is left alone.
@@ -807,7 +1017,7 @@ pub(crate) mod testing {
 
     impl RegistryEvents for Unheard {
         fn state(&self, _: ServerState) {}
-        fn diagnostics(&self, _: String, _: Value) {}
+        fn diagnostics(&self, _: String, _: String, _: Option<i64>, _: Value) {}
     }
 
     /// `None` when `python3`, which the stand-in is written in, is not
@@ -881,16 +1091,60 @@ mod tests {
 
     #[test]
     fn only_actions_that_say_what_to_change_are_offered() {
-        let actions = code_actions_in(json!([
+        let raw = json!([
             { "title": "Run the thing", "command": "thing.run", "arguments": [] },
             { "title": "Import it", "kind": "quickfix", "edit": { "changes": {} } },
+            { "title": "Edit and run", "edit": { "changes": {} }, "command": { "title": "c", "command": "x" } },
             { "title": "Later", "data": { "id": 1 } },
             { "title": "Cannot", "edit": { "changes": {} }, "disabled": { "reason": "no" } },
-            { "title": "Nothing to it" },
-        ]));
-        let titles: Vec<&str> = actions.iter().map(|action| action.title.as_str()).collect();
-        assert_eq!(titles, ["Import it", "Later"]);
-        assert!(code_actions_in(Value::Null).is_empty());
+            { "title": "Lazy without data" },
+        ]);
+        // Without resolveProvider, only eager edit-only actions are offered.
+        let eager: Vec<String> =
+            code_actions_in(raw.clone(), false).into_iter().map(|a| a.title).collect();
+        assert_eq!(eager, ["Import it"]);
+        // With resolveProvider, lazy actions (with or without `data`) are offered too.
+        let lazy: Vec<String> = code_actions_in(raw, true).into_iter().map(|a| a.title).collect();
+        assert_eq!(lazy, ["Import it", "Later", "Lazy without data"]);
+        assert!(code_actions_in(Value::Null, true).is_empty());
+        assert!(can_resolve_code_actions(Some(
+            &json!({ "codeActionProvider": { "resolveProvider": true } })
+        )));
+        assert!(!can_resolve_code_actions(Some(&json!({ "codeActionProvider": true }))));
+    }
+
+    #[test]
+    fn code_action_context_uses_half_open_lsp_range_overlap() {
+        let diag = |line: u64, start: u64, end: u64, msg: &str| {
+            json!({
+                "range": {
+                    "start": { "line": line, "character": start },
+                    "end": { "line": line, "character": end },
+                },
+                "message": msg,
+            })
+        };
+        let all = vec![
+            diag(1, 4, 10, "before"),
+            diag(2, 4, 16, "on cursor"),
+            diag(2, 16, 16, "zero-width at 16"),
+            diag(3, 0, 5, "after"),
+        ];
+        let at = lsp_types::Position::new;
+        // Collapsed cursor strictly inside [4, 16).
+        let inside = diagnostics_in_range(&all, at(2, 8), at(2, 8));
+        assert_eq!(inside.len(), 1);
+        assert_eq!(inside[0]["message"], "on cursor");
+        // Collapsed cursor at exclusive end 16 does NOT match [4, 16), matches zero-width [16, 16).
+        let at_end = diagnostics_in_range(&all, at(2, 16), at(2, 16));
+        assert_eq!(at_end.len(), 1);
+        assert_eq!(at_end[0]["message"], "zero-width at 16");
+        // Non-empty selection ending at diagnostic start 4 does NOT overlap [4, 16).
+        assert!(diagnostics_in_range(&all, at(2, 0), at(2, 4)).is_empty());
+        // Non-empty selection [0, 5) overlaps [4, 16).
+        let sel = diagnostics_in_range(&all, at(2, 0), at(2, 5));
+        assert_eq!(sel.len(), 1);
+        assert_eq!(sel[0]["message"], "on cursor");
     }
 
     #[test]

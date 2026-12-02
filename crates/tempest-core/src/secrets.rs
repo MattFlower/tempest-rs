@@ -13,6 +13,46 @@ use std::process::Command;
 /// is historical (Pi was first) and shared with tempest2.
 pub const ENV_VAR_SERVICE: &str = "tempest-pi-env";
 
+/// Environment variable overriding [`ENV_VAR_SERVICE`] for tests and smoke runs.
+pub const KEYCHAIN_SERVICE_ENV: &str = "TEMPEST_KEYCHAIN_SERVICE";
+
+/// Resolve the Keychain service name from an optional environment value.
+/// Unset returns [`ENV_VAR_SERVICE`]; a present but empty, non-UTF-8, or
+/// control-character value is rejected rather than silently falling back to
+/// the live service.
+pub fn env_var_service_from(raw: Option<std::ffi::OsString>) -> Result<String, SecretError> {
+    let Some(raw) = raw else {
+        return Ok(ENV_VAR_SERVICE.to_owned());
+    };
+    let bad = |detail: &str| SecretError::Keychain {
+        action: "configure",
+        name: KEYCHAIN_SERVICE_ENV.to_owned(),
+        detail: detail.to_owned(),
+    };
+    let service = raw.into_string().map_err(|_| bad("not valid UTF-8"))?;
+    if service.is_empty() {
+        return Err(bad("must not be empty"));
+    }
+    if service.chars().any(char::is_control) {
+        return Err(bad("holds a control character"));
+    }
+    Ok(service)
+}
+
+/// The Keychain service to use for agent environment variables.
+/// `TEMPEST_KEYCHAIN_SERVICE` overrides it for tests and smoke runs so they
+/// never touch real Keychain items; a present malformed value returns an error
+/// instead of falling back to the live service.
+pub fn env_var_service() -> Result<String, SecretError> {
+    env_var_service_from(std::env::var_os(KEYCHAIN_SERVICE_ENV))
+}
+
+/// Explicit valid `TEMPEST_KEYCHAIN_SERVICE` override, if present, so spawned
+/// terminals and CLI subprocesses inherit the same scratch service.
+pub fn keychain_service_override() -> Option<String> {
+    std::env::var_os(KEYCHAIN_SERVICE_ENV).and_then(|raw| env_var_service_from(Some(raw)).ok())
+}
+
 /// `security`'s exit status for "item not found".
 const NOT_FOUND: i32 = 44;
 
@@ -50,6 +90,11 @@ pub struct MacKeychain {
 impl MacKeychain {
     pub fn new(service: impl Into<String>) -> Self {
         Self { service: service.into() }
+    }
+
+    /// Construct a Keychain store using [`env_var_service`].
+    pub fn from_env() -> Result<Self, SecretError> {
+        env_var_service().map(Self::new)
     }
 
     fn run(
@@ -164,6 +209,24 @@ mod tests {
         }
         for name in ["", "1ABC", "HAS-DASH", "HAS SPACE", "A=B", "ünïcode", "A.B"] {
             assert!(!is_valid_env_var_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn env_var_service_validation() {
+        use std::ffi::OsString;
+
+        assert_eq!(env_var_service_from(None), Ok(ENV_VAR_SERVICE.to_owned()));
+        assert_eq!(
+            env_var_service_from(Some(OsString::from("tempest3-smoke"))),
+            Ok("tempest3-smoke".to_owned())
+        );
+        assert!(env_var_service_from(Some(OsString::from(""))).is_err());
+        assert!(env_var_service_from(Some(OsString::from("bad\nservice"))).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert!(env_var_service_from(Some(OsString::from_vec(vec![0xff]))).is_err());
         }
     }
 

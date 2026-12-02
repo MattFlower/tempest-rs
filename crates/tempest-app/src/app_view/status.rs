@@ -43,7 +43,9 @@ fn probe_with_deadline(
         // What the user keeps in the Keychain for an agent goes to its
         // probe, as it goes to the agent itself.
         let secrets = |names: &Option<Vec<String>>| -> BTreeMap<String, String> {
-            let keychain = MacKeychain::new(tempest_core::agents::AGENT_ENV_SERVICE);
+            let Ok(keychain) = MacKeychain::from_env() else {
+                return BTreeMap::new();
+            };
             names
                 .iter()
                 .flatten()

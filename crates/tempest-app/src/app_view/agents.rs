@@ -10,9 +10,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, Hsla, SharedString, Window, div, px};
 use std::path::Path;
 
-use tempest_core::agents::{
-    AGENT_ENV_SERVICE, AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust,
-};
+use tempest_core::agents::{AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust};
 use tempest_core::attention::{
     Activity, DeliveredBanner, Effect, Subject, describe_busy, elapsed, is_shell_name,
 };
@@ -1128,7 +1126,8 @@ fn build_command(
     params: &LaunchParams,
 ) -> Result<AgentCommand, String> {
     let resolver = PathResolver::default();
-    let keychain = MacKeychain::new(AGENT_ENV_SERVICE);
+    let keychain = MacKeychain::from_env()
+        .map_err(|error| format!("Invalid Keychain configuration: {error}"))?;
     let probe = |codex: &Path, hooks: &str, cwd: &str| {
         probe_codex_hook_trust(codex, hooks, cwd, resolver.search_path())
     };

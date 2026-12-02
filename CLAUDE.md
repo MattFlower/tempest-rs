@@ -49,7 +49,10 @@ cargo fmt --all && cargo clippy --workspace --all-targets
 # TEMPEST_SMOKE_NOTIFY=seconds posts a notification about a terminal tab that long after startup (from a bundle, clicking it brings that tab forward)
 # TEMPEST_TERMINAL_FIND=text opens the search bar of the terminal in front and looks for it
 # TEMPEST_RUN_COMMANDS=run-script with TEMPEST_RUN_SCRIPT=name runs that script in the Run pane
-# TEMPEST_EDITOR_SHOW=references|rename|symbols|signature with TEMPEST_OPEN_FILE=path:line does that in the editor once its language server is ready ("@7" puts the cursor at that column first, "+4" waits four more seconds)
+# TEMPEST_EDITOR_SHOW=references|rename|symbols|signature|code-actions|code-action-apply with TEMPEST_OPEN_FILE=path:line does that in the editor once its language server is ready ("@7" puts the cursor at that column first, "+4" waits four more seconds)
+# TEMPEST_SETTINGS_PAGE=general|editor|notifications|agents|environment|ssh-hosts|keyboard|programs|diagnostics (or 0-based index) selects that page when open-settings runs
+# TEMPEST_KEYCHAIN_SERVICE=name overrides the Keychain service for agent environment variables (use a scratch service name in tests/smoke runs and delete the item afterwards)
+# TEMPEST_MARKDOWN_SELECT=selector selects that element's text in a rendered markdown viewer once loaded, opening the Ask bar through the real selection watcher
 # TEMPEST_BROWSER_SCRIPT=script runs it in the open browser pages after 3 s; TEMPEST_BROWSER_KEYS="cmd-= cmd-f" presses those keys in the page in front
 # TEMPEST_DOWNLOADS_DIR=dir saves browser downloads there instead of ~/Downloads (always set it in a smoke run)
 # TEMPEST_UPDATE_FEED=address (file:// works) is where a released build looks for its latest release; `cargo run -p tempest-core --example update_check -- DIR` checks, downloads and verifies the latest into DIR

@@ -32,7 +32,7 @@ use crate::secrets::SecretStore;
 
 /// The Keychain service holding the agents' environment variables, shared
 /// with Tempest 2.
-pub const AGENT_ENV_SERVICE: &str = "tempest-pi-env";
+pub use crate::secrets::ENV_VAR_SERVICE as AGENT_ENV_SERVICE;
 
 /// A command ready to run in a terminal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

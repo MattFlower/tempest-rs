@@ -608,33 +608,130 @@ pub struct LocalRepo {
     pub worktrees: Vec<(String, String, Option<String>)>,
 }
 
+/// Parse newline-delimited JSON strings from `jj`'s `json(b.name())` template,
+/// preserving exact bookmark names including spaces, quotes, and escapes.
+fn parse_jj_bookmark_lines(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<String>(line).ok())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// A worktree's exact current branch (git) or local bookmark names (jj), when
+/// `sidebar_info` has not supplied a matching branch yet (or holds a display
+/// string for jj).
+fn worktree_branches(tools: &Tools, path: &Path, vcs: VcsType) -> Vec<String> {
+    match vcs {
+        VcsType::Git => {
+            let Ok(output) = tools.git.output(&["symbolic-ref", "-q", "HEAD"], path) else {
+                return Vec::new();
+            };
+            if output.code != 0 {
+                return Vec::new();
+            }
+            let head = output.stdout.trim_end_matches(['\r', '\n']);
+            head.strip_prefix("refs/heads/")
+                .filter(|name| !name.is_empty())
+                .map(|name| vec![name.to_owned()])
+                .unwrap_or_default()
+        }
+        VcsType::Jj => {
+            let template = "local_bookmarks.map(|b| json(b.name())).join(\"\\n\")";
+            for rev in ["@", "@-"] {
+                let Ok(output) = tools.jj.output(
+                    &[
+                        "log",
+                        "-r",
+                        rev,
+                        "--no-graph",
+                        "--color=never",
+                        "-T",
+                        template,
+                        "--ignore-working-copy",
+                    ],
+                    path,
+                ) else {
+                    return Vec::new();
+                };
+                if output.code != 0 {
+                    return Vec::new();
+                }
+                let names = parse_jj_bookmark_lines(&output.stdout);
+                if !names.is_empty() {
+                    return names;
+                }
+            }
+            Vec::new()
+        }
+    }
+}
+
 /// Where a pull request's repository is on this machine, and which
 /// worktree has it checked out: one made for reviewing it
 /// (`pr-<number>-…`, or on `tempest/pr-<number>`), or one on its branch.
+/// Searches every clone whose remotes match the pull request's repository so
+/// an earlier clone without a checkout does not hide a later one that has it.
 pub fn find_local(tools: &Tools, repos: &[LocalRepo], detail: &Detail) -> Option<Local> {
     let target = format!("{}/{}", detail.owner, detail.repo).to_lowercase();
-    let repo =
-        repos.iter().find(|repo| repo_slugs(tools, Path::new(&repo.path)).contains(&target))?;
+    let matching: Vec<&LocalRepo> = repos
+        .iter()
+        .filter(|repo| repo_slugs(tools, Path::new(&repo.path)).contains(&target))
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
     let review_branch = format!("tempest/pr-{}", detail.number);
     let prefix = format!("pr-{}-", detail.number);
     let own_branch = (!detail.is_cross_repository && !detail.head_ref_name.is_empty())
         .then_some(detail.head_ref_name.as_str());
-    let found =
-        repo.worktrees.iter().find(|(name, _, _)| name.starts_with(&prefix)).or_else(|| {
-            repo.worktrees.iter().find(|(_, _, branch)| {
-                branch
-                    .as_deref()
-                    .is_some_and(|branch| branch == review_branch || Some(branch) == own_branch)
+    let matches_branch = |branch: &str| branch == review_branch || Some(branch) == own_branch;
+
+    let mut fallback_repo: Option<&LocalRepo> = None;
+    for repo in matching {
+        let found = repo
+            .worktrees
+            .iter()
+            .find(|(name, _, _)| name.starts_with(&prefix))
+            .or_else(|| {
+                repo.worktrees
+                    .iter()
+                    .find(|(_, _, branch)| branch.as_deref().is_some_and(matches_branch))
             })
-        });
-    let up_to_date = found.filter(|_| !detail.head_ref_oid.is_empty()).and_then(|(_, path, _)| {
-        worktree_contains_commit(tools, Path::new(path), repo.vcs, &detail.head_ref_oid)
-    });
+            .or_else(|| {
+                // Code Review can open before `sidebar_info` has populated each
+                // worktree's branch, or `sidebar_info` can hold a jj display
+                // string (markers / multiple bookmarks). Query exact names.
+                repo.worktrees.iter().find(|(_, path, _)| {
+                    worktree_branches(tools, Path::new(path), repo.vcs)
+                        .iter()
+                        .any(|branch| matches_branch(branch))
+                })
+            });
+        if let Some((_, path, _)) = found {
+            let up_to_date = (!detail.head_ref_oid.is_empty())
+                .then(|| {
+                    worktree_contains_commit(tools, Path::new(path), repo.vcs, &detail.head_ref_oid)
+                })
+                .flatten();
+            return Some(Local {
+                repo_id: repo.id.clone(),
+                repo_name: repo.name.clone(),
+                worktree_path: Some(path.clone()),
+                up_to_date,
+            });
+        }
+        if fallback_repo.is_none() {
+            fallback_repo = Some(repo);
+        }
+    }
+    let repo = fallback_repo?;
     Some(Local {
         repo_id: repo.id.clone(),
         repo_name: repo.name.clone(),
-        worktree_path: found.map(|(_, path, _)| path.clone()),
-        up_to_date,
+        worktree_path: None,
+        up_to_date: None,
     })
 }
 
@@ -2563,5 +2660,175 @@ mod tests {
             &crate::config::PathResolver::default(),
         );
         reply_to_comment(&tools_big, "o", "r", 7, 101, &big_body).unwrap();
+    }
+
+    #[test]
+    fn find_local_reads_git_branch_when_sidebar_branch_is_not_loaded_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+        std::fs::write(repo_path.join("a.txt"), "hi\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        git(&["checkout", "-b", "feat/review"]);
+        let head = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        let tools = Tools::new(
+            &crate::config::AppConfig::default(),
+            &crate::config::PathResolver::default(),
+        );
+        let path_str = repo_path.to_string_lossy().into_owned();
+        let repos = vec![LocalRepo {
+            id: "r1".into(),
+            name: "demo".into(),
+            path: path_str.clone(),
+            vcs: VcsType::Git,
+            worktrees: vec![("default".into(), path_str.clone(), None)],
+        }];
+        let mut detail = parse_detail(
+            &serde_json::json!({
+                "number": 5,
+                "url": "https://github.com/acme/demo/pull/5",
+                "title": "Demo",
+                "body": "",
+                "state": "OPEN",
+                "isDraft": false,
+                "author": { "login": "alice" },
+                "headRefName": "feat/review",
+                "headRefOid": head,
+                "baseRefName": "main",
+                "isCrossRepository": false
+            })
+            .to_string(),
+            "acme",
+            "demo",
+        )
+        .unwrap();
+        let local = find_local(&tools, &repos, &detail).unwrap();
+        assert_eq!(local.worktree_path.as_deref(), Some(path_str.as_str()));
+        assert_eq!(local.up_to_date, Some(true));
+
+        // A PR on a different branch still reports no local checkout.
+        detail.head_ref_name = "other/branch".into();
+        let other = find_local(&tools, &repos, &detail).unwrap();
+        assert_eq!(other.worktree_path, None);
+
+        // Detached HEAD returns no branch match.
+        git(&["checkout", "--detach", "HEAD"]);
+        detail.head_ref_name = "feat/review".into();
+        let detached = find_local(&tools, &repos, &detail).unwrap();
+        assert_eq!(detached.worktree_path, None);
+    }
+
+    #[test]
+    fn parse_jj_bookmark_lines_decodes_multiple_and_quoted_names() {
+        let raw = "\"main\"\n\"feat/with space\"\n\"quoted\\\"name\"\n\n";
+        assert_eq!(parse_jj_bookmark_lines(raw), vec!["main", "feat/with space", "quoted\"name"]);
+    }
+
+    #[test]
+    fn find_local_checks_later_matching_clone_when_first_has_no_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_repo = |name: &str, branch: &str| -> (String, String) {
+            let repo_path = dir.path().join(name);
+            std::fs::create_dir_all(&repo_path).unwrap();
+            let git = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_path)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?}");
+            };
+            git(&["init", "-b", "main"]);
+            git(&["config", "user.name", "Test"]);
+            git(&["config", "user.email", "test@example.com"]);
+            git(&["remote", "add", "origin", "https://github.com/acme/demo.git"]);
+            std::fs::write(repo_path.join("a.txt"), "hi\n").unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-m", "init"]);
+            if branch != "main" {
+                git(&["checkout", "-b", branch]);
+            }
+            let head = String::from_utf8(
+                std::process::Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(&repo_path)
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_owned();
+            (repo_path.to_string_lossy().into_owned(), head)
+        };
+        let (first_path, _) = make_repo("clone-a", "main");
+        let (second_path, second_head) = make_repo("clone-b", "feat/pr");
+        let tools = Tools::new(
+            &crate::config::AppConfig::default(),
+            &crate::config::PathResolver::default(),
+        );
+        let repos = vec![
+            LocalRepo {
+                id: "r1".into(),
+                name: "clone-a".into(),
+                path: first_path.clone(),
+                vcs: VcsType::Git,
+                worktrees: vec![("default".into(), first_path, Some("main".into()))],
+            },
+            LocalRepo {
+                id: "r2".into(),
+                name: "clone-b".into(),
+                path: second_path.clone(),
+                vcs: VcsType::Git,
+                worktrees: vec![("default".into(), second_path.clone(), None)],
+            },
+        ];
+        let detail = parse_detail(
+            &serde_json::json!({
+                "number": 9,
+                "url": "https://github.com/acme/demo/pull/9",
+                "title": "Demo",
+                "body": "",
+                "state": "OPEN",
+                "isDraft": false,
+                "author": { "login": "alice" },
+                "headRefName": "feat/pr",
+                "headRefOid": second_head,
+                "baseRefName": "main",
+                "isCrossRepository": false
+            })
+            .to_string(),
+            "acme",
+            "demo",
+        )
+        .unwrap();
+        let local = find_local(&tools, &repos, &detail).unwrap();
+        assert_eq!(local.repo_id, "r2");
+        assert_eq!(local.worktree_path.as_deref(), Some(second_path.as_str()));
+        assert_eq!(local.up_to_date, Some(true));
     }
 }

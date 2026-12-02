@@ -434,6 +434,7 @@ impl AppView {
             .child(div().size(px(6.)).rounded_full().bg(server_status(worst).1))
             .child(format!("LSP {}", servers.len()));
         let registry = self.lsp.clone();
+        let memory = self.lsp_memory.clone();
         Some(
             HoverCard::new("status-lsp-card")
                 .anchor(Anchor::BottomRight)
@@ -451,6 +452,12 @@ impl AppView {
                             .text_size(px(12.))
                             .child(div().size(px(6.)).flex_none().rounded_full().bg(colour))
                             .child(div().flex_1().child(server.server_name.clone()))
+                            .children(memory.get(&server.id).map(|bytes| {
+                                marked(div(), "status-lsp-memory")
+                                    .font_family("Menlo")
+                                    .text_color(theme::overlay())
+                                    .child(tempest_lsp::memory::format_rss(*bytes))
+                            }))
                             .child(div().text_color(theme::subtext()).child(word));
                         if server.restart_count > 0 {
                             row = row.child(chip(format!("restarted {}×", server.restart_count)));
@@ -918,7 +925,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_language_servers_card_shows_what_a_server_logged(cx: &mut TestAppContext) {
+    fn the_language_servers_card_shows_what_a_server_logged_and_holds(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let Some(registry) = crate::lsp::testing::fake_registry(&scratch.config) else {
             eprintln!("skipped: python3 is not installed");
@@ -936,7 +943,13 @@ mod tests {
             for state in registry.states() {
                 app.lsp_states.insert(state.id.clone(), state);
             }
+            app.sample_lsp_memory(cx);
             cx.notify();
+        });
+        // The first sample comes one interval later.
+        cx.executor().advance_clock(tempest_lsp::memory::SAMPLE_INTERVAL);
+        super::super::test_support::eventually(cx, "the server's memory is sampled", |cx| {
+            view.read_with(cx, |app, _| app.lsp_memory.values().any(Option::is_some))
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -950,6 +963,7 @@ mod tests {
         });
         let log = cx.debug_bounds("status-lsp-log").expect("the log is in the card");
         assert!(log.size.height > px(0.) && log.bottom() <= pill.top());
+        cx.debug_bounds("status-lsp-memory").expect("the server's memory is in the card");
         registry.stop_all_and_wait();
     }
 }

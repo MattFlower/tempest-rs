@@ -425,6 +425,9 @@ pub struct AppView {
     lsp: Option<tempest_lsp::registry::Registry>,
     /// Each server's state as last reported, by server id.
     lsp_states: BTreeMap<String, tempest_lsp::registry::ServerState>,
+    /// Each running server's resident memory as last sampled, by server id
+    /// (`None` when its process had gone).
+    lsp_memory: HashMap<String, Option<u64>>,
     /// The built-in editors of open editor tabs, by tab id.
     editors: HashMap<String, Entity<EditorView>>,
     /// Saved cursor, selection and scroll state per file path, kept in `layout.json`.
@@ -687,6 +690,7 @@ impl AppView {
             refocus: false,
             lsp: None,
             lsp_states: BTreeMap::new(),
+            lsp_memory: HashMap::new(),
             editors: HashMap::new(),
             editor_view_states: BTreeMap::new(),
             editor_view_order: Vec::new(),
@@ -2759,6 +2763,7 @@ impl AppView {
             tempest_lsp::recipes::recipe_for_language(tempest_core::files::infer_language(path))?;
         let id = format!("{worktree_path}::{}", recipe.name);
         let state = self.lsp_states.get(&id)?;
+        let memory = self.lsp_memory.get(&id).copied();
         let (word, color) = match state.status {
             Status::Installing => ("installing…", theme::blue()),
             Status::Starting => ("starting…", theme::blue()),
@@ -2789,6 +2794,16 @@ impl AppView {
                 .bg(theme::crust())
                 .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
                 .child(format!("{} {word}", state.server_name))
+                .children(memory.map(|bytes| {
+                    div()
+                        .id("lsp-memory")
+                        .font_family("Menlo")
+                        .child(tempest_lsp::memory::format_rss(bytes))
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new("Resident memory")
+                                .build(window, cx)
+                        })
+                }))
                 .child(
                     div()
                         .flex_1()
@@ -2860,6 +2875,53 @@ impl AppView {
                             editor
                                 .update(cx, |editor, cx| editor.set_diagnostics(&diagnostics, cx));
                         }
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        self.sample_lsp_memory(cx);
+    }
+
+    /// Every couple of seconds while a server runs, ask `ps` how much
+    /// memory each holds (off this thread), and redraw only when a figure
+    /// as shown has changed.
+    fn sample_lsp_memory(&mut self, cx: &mut Context<Self>) {
+        let (Some(registry), perf_trace) = (self.lsp.clone(), self.perf_trace.clone()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            use tempest_lsp::memory;
+            loop {
+                cx.background_executor().timer(memory::SAMPLE_INTERVAL).await;
+                let (registry, perf_trace) = (registry.clone(), perf_trace.clone());
+                let samples = cx
+                    .background_executor()
+                    .spawn(async move {
+                        perf_trace
+                            .measure_sync("lsp.memorySample", None, || memory::sample(&registry))
+                    })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    let sampled: HashMap<String, Option<u64>> = samples
+                        .into_iter()
+                        .map(|sample| (sample.server_id, sample.rss_bytes))
+                        .collect();
+                    let shown = |map: &HashMap<String, Option<u64>>| {
+                        let mut shown: Vec<(String, String)> = map
+                            .iter()
+                            .map(|(id, bytes)| (id.clone(), memory::format_rss(*bytes)))
+                            .collect();
+                        shown.sort();
+                        shown
+                    };
+                    let changed = shown(&sampled) != shown(&this.lsp_memory);
+                    this.lsp_memory = sampled;
+                    if changed {
+                        cx.notify();
                     }
                 });
                 if alive.is_err() {

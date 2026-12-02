@@ -8,6 +8,7 @@ pub mod edits;
 pub mod features;
 pub mod install;
 pub mod jsonrpc;
+pub mod memory;
 pub mod recipes;
 pub mod registry;
 pub mod server;

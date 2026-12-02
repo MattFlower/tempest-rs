@@ -396,3 +396,39 @@ fn running_server_formatting_capability_is_reported_per_language() {
     );
     registry.stop_all_and_wait();
 }
+
+#[test]
+fn a_server_that_stops_reading_fails_without_holding_up_the_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = Recorder::default();
+    let Some(registry) = registry(dir.path(), events.clone()) else {
+        return;
+    };
+    let uri = "file:///ws/app/stuck.fake";
+    assert!(registry.did_open(WS, uri, "fake", 1, "first"));
+    wait_for("ready", || registry.state(WS, "fake").filter(|state| state.status == Status::Ready));
+    // Not answered: the server sleeps without reading.
+    let _ = registry.request(WS, "fake", "test/stopReading", Value::Null, Duration::from_millis(1));
+    // Edits pile up until its queue is full, under the registry's lock:
+    // the failure is said without taking that lock again.
+    let big = "x".repeat(16 * 1024);
+    for version in 2..2_000 {
+        registry.did_change(WS, uri, "fake", version, &big);
+        if registry.state(WS, "fake").is_some_and(|state| state.status == Status::Error) {
+            break;
+        }
+    }
+    let failed = wait_for("the error", || {
+        registry.state(WS, "fake").filter(|state| state.status == Status::Error)
+    });
+    assert_eq!(
+        failed.last_error.as_deref(),
+        Some("fake-ls stopped reading its messages and was ended")
+    );
+    // Restarted, it is told of the document as it is now.
+    registry.restart("/ws/app::fake-ls");
+    wait_for("ready again", || {
+        registry.state(WS, "fake").filter(|state| state.status == Status::Ready)
+    });
+    registry.stop_all();
+}

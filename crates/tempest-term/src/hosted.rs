@@ -122,6 +122,23 @@ pub fn waiting_line(machine: &tempest_hc::Machine) -> String {
     }
 }
 
+/// A lock for starting the terminal with this id. Two views of one tab
+/// opened at once each look for its terminal before either has started
+/// it: one at a time, the second finds the one the first started.
+fn start_lock(terminal_id: &str) -> Arc<Mutex<()>> {
+    static STARTING: std::sync::OnceLock<Mutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    let mut starting = STARTING.get_or_init(Default::default).lock();
+    if let Some(lock) = starting.get(terminal_id).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    // Locks no start holds any longer are let go of here.
+    starting.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    starting.insert(terminal_id.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
 /// The app's handle on the core that hosts its terminals.
 #[derive(Clone)]
 pub struct SessionHost {
@@ -212,14 +229,22 @@ impl SessionHost {
         backend: &HcBackend,
         feeder: &Feeder,
     ) -> Result<(), HcError> {
-        let existing = match &spec.machine {
-            None => self.find(&spec.terminal_id)?,
+        // Held from the look for the terminal until it has been started,
+        // and not while waiting for a machine: a view waiting behind
+        // another waits only for one look and one start.
+        let lock = start_lock(&spec.terminal_id);
+        let (existing, starting) = match &spec.machine {
+            None => {
+                let starting = lock.lock();
+                (self.find(&spec.terminal_id)?, starting)
+            }
             Some(machine) => loop {
                 // Until the machine answers, nothing is known about what
                 // runs there: starting the program now could start it twice.
                 if !self.await_machine(machine, backend, feeder)? {
                     return Ok(());
                 }
+                let starting = lock.lock();
                 // And the answer that says the terminal is not there must
                 // itself show the machine connected: one that dropped, or
                 // was slow, between the two questions is left out of it.
@@ -228,8 +253,9 @@ impl SessionHost {
                 let (mut found, machines) = self.client.list_with_machines(&labels)?;
                 if machines.iter().any(|known| known.name == *machine && known.is_connected()) {
                     found.sort_by_key(|terminal| !terminal.is_live());
-                    break found.into_iter().next();
+                    break (found.into_iter().next(), starting);
                 }
+                drop(starting);
             },
         };
         let terminal = match existing {
@@ -263,6 +289,7 @@ impl SessionHost {
                 })?
             }
         };
+        drop(starting);
         if !terminal.is_live() {
             // It ended while nobody was looking. Show what it left on screen.
             let last = self.client.read(&terminal.address, ATTACH_HISTORY)?;
@@ -303,6 +330,10 @@ impl SessionHost {
     ) -> Result<bool, HcError> {
         let mut said: Option<String> = None;
         loop {
+            // A view gone already asks nothing more.
+            if backend.0.lock().released {
+                return Ok(false);
+            }
             let machines = self.client.machines()?;
             let Some(found) = machines.into_iter().find(|known| known.name == machine) else {
                 return Err(HcError::Refused {
@@ -325,9 +356,6 @@ impl SessionHost {
                 said = Some(saying);
             }
             std::thread::sleep(std::time::Duration::from_millis(1000));
-            if backend.0.lock().released {
-                return Ok(false);
-            }
         }
     }
 
@@ -596,6 +624,24 @@ mod tests {
     }
 
     const ID: &str = "11111111-2222-3333-4444-555555555555";
+
+    #[test]
+    fn two_views_opened_at_once_start_one_terminal() {
+        let Some(scratch) = Scratch::start("twice") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let host = &scratch.host;
+        let views: Vec<_> = (0..4)
+            .map(|_| host.open(spec(ID, "echo one-program; sleep 30"), TermSize::new(80, 24)))
+            .collect();
+        for (view, _events) in &views {
+            wait_for(view, "one-program");
+        }
+        let started = host.client().list_all(&BTreeMap::new()).unwrap();
+        assert_eq!(started.len(), 1, "{started:?}");
+        host.close(ID).unwrap();
+    }
 
     #[test]
     fn a_terminal_survives_its_view_and_comes_back_with_its_screen() {

@@ -154,6 +154,39 @@ fn a_crash_fails_what_was_waiting_and_is_reported() {
 }
 
 #[test]
+fn a_server_that_stops_reading_is_ended_and_marked_failed() {
+    let Some(config) = config(&[]) else {
+        eprintln!("skipped: python3 is not installed");
+        return;
+    };
+    let seen = Recorder::default();
+    let server = ServerProcess::start(config, Box::new(seen.clone())).unwrap();
+    let waiting = server.request("test/slow", Value::Null).unwrap();
+    server.notify("test/stopReading", Value::Null);
+    // More than the pipe and the queue hold between them.
+    let big = "x".repeat(16 * 1024);
+    for _ in 0..2_000 {
+        server.notify("textDocument/didChange", json!({ "text": big }));
+        if server.status() == Status::Error {
+            break;
+        }
+    }
+    let error = seen.wait_for("the error status", |seen| {
+        seen.statuses.iter().find(|(status, _)| *status == Status::Error).cloned()
+    });
+    assert_eq!(error.1.as_deref(), Some("fake-server stopped reading its messages and was ended"));
+    // Ended: what waited is let go, and nothing more is sent to it.
+    assert!(matches!(waiting.wait(SOON), Err(RequestError::NotRunning(_))));
+    assert!(matches!(server.request("test/echo", Value::Null), Err(RequestError::NotRunning(_))));
+    seen.wait_for("the process to be reaped", |_| server.pid().is_none().then_some(()));
+    // The reason stays: the exit that follows is not taken for another.
+    assert_eq!(server.status(), Status::Error);
+    let errors =
+        seen.0.lock().unwrap().statuses.iter().filter(|(s, _)| *s == Status::Error).count();
+    assert_eq!(errors, 1);
+}
+
+#[test]
 fn a_server_that_cannot_start_says_why() {
     let seen = Recorder::default();
     let missing = SpawnConfig {

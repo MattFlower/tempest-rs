@@ -238,6 +238,9 @@ while True:
         send({"jsonrpc": "2.0", "id": ident, "result": cancelled})
     elif method == "test/crash":
         sys.exit(3)
+    elif method == "test/stopReading":
+        import time
+        time.sleep(600)
     elif method == "shutdown":
         send({"jsonrpc": "2.0", "id": ident, "result": None})
     elif method == "exit":

@@ -4186,6 +4186,10 @@ impl AppView {
             tab_bar = tab_bar.child(
                 div()
                     .id(SharedString::from(format!("tab-{}", tab.id)))
+                    .debug_selector({
+                        let id = tab.id.clone();
+                        move || format!("tab-{id}")
+                    })
                     .group("tab")
                     .h_full()
                     .px_3()
@@ -4385,9 +4389,14 @@ impl AppView {
                     .pt_1()
                     .child(content)
                     // A tab dropped on a side of the pane makes a pane of
-                    // its own there.
-                    .child(self.split_drop_zone(&pane.id, true, cx))
-                    .child(self.split_drop_zone(&pane.id, false, cx)),
+                    // its own there. The zones are only there during a
+                    // drag: GPUI counts any hitbox over a native view as
+                    // covering it, so at other times they would keep
+                    // clicks from a browser page's left and right quarters.
+                    .when(cx.has_active_drag(), |area| {
+                        area.child(self.split_drop_zone(&pane.id, true, cx))
+                            .child(self.split_drop_zone(&pane.id, false, cx))
+                    }),
             )
     }
 
@@ -4468,6 +4477,9 @@ impl AppView {
     ) -> gpui_kit::Div {
         let target = pane_id.to_owned();
         div()
+            .debug_selector(move || {
+                format!("split-drop-zone-{}", if before { "left" } else { "right" })
+            })
             .absolute()
             .top_0()
             .bottom_0()
@@ -4809,6 +4821,32 @@ mod tests {
         cx.simulate_mouse_up(place, MouseButton::Right, gpui_kit::Modifiers::default());
         cx.run_until_parked();
         terminal.read_with(cx, |terminal, _| assert!(terminal.menu_is_open()));
+    }
+
+    #[gpui_kit::test]
+    fn a_pane_has_no_drop_zones_until_a_tab_is_dragged(cx: &mut TestAppContext) {
+        // Any hitbox over a browser page keeps clicks from it, so the
+        // zones a dragged tab is dropped on are not drawn at other times.
+        let (_scratch, view, cx) = app_on_repo(cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("split-drop-zone-left").is_none());
+        assert!(cx.debug_bounds("split-drop-zone-right").is_none());
+
+        // They come with a drag of a tab, and go when it is let go.
+        let tab_id = view
+            .read_with(cx, |app, _| app.current_pane().unwrap().selected_tab().unwrap().id.clone());
+        let selector: &'static str = format!("tab-{tab_id}").leak();
+        let tab = cx.debug_bounds(selector).expect("the tab is drawn").center();
+        let size = cx.update(|window, _| window.viewport_size());
+        let middle = gpui_kit::point(size.width * 0.5, size.height * 0.5);
+        cx.simulate_mouse_down(tab, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.simulate_mouse_move(middle, Some(MouseButton::Left), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("split-drop-zone-left").is_some());
+        assert!(cx.debug_bounds("split-drop-zone-right").is_some());
+        cx.simulate_mouse_up(middle, MouseButton::Left, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("split-drop-zone-left").is_none());
     }
 
     #[gpui_kit::test]

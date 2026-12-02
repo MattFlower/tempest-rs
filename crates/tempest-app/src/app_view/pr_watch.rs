@@ -42,8 +42,12 @@ pub(super) struct PrWork {
     merge_failures: HashMap<String, (String, u32)>,
     /// Why an archive was last put off, so that it is said once.
     archive_put_off: HashMap<String, String>,
+    /// What auto-fix last said it could not do, so that it is said once.
+    fix_trouble: HashMap<String, String>,
     /// `gh` could not read these at the last ask.
     unreadable: HashSet<String>,
+    /// `pr-watch.json` has been read: until then nothing is written.
+    loaded: bool,
     saving: bool,
     save_again: bool,
 }
@@ -61,9 +65,30 @@ impl AppView {
             let mut store =
                 cx.background_executor().spawn(async move { WatchStore::load(path) }).await;
             let loaded = this.update(cx, |this, cx| {
-                // Whatever was set while it was being read wins.
-                store.prs.extend(std::mem::take(&mut this.pr_watch.prs));
+                // What was chosen while it was being read wins; what was
+                // read is kept besides (what was told, who to tell).
+                for (url, chosen) in std::mem::take(&mut this.pr_watch.prs) {
+                    let watch = store.entry(&url);
+                    watch.auto_fix = chosen.auto_fix;
+                    watch.merge_when_ready = chosen.merge_when_ready;
+                    watch.auto_archive = chosen.auto_archive;
+                    watch.dismissed = chosen.dismissed;
+                    watch.finished = chosen.finished;
+                    for (to, from) in [
+                        (&mut watch.agent_id, chosen.agent_id),
+                        (&mut watch.worktree_path, chosen.worktree_path),
+                        (&mut watch.fix_since, chosen.fix_since),
+                    ] {
+                        if from.is_some() {
+                            *to = from;
+                        }
+                    }
+                }
                 this.pr_watch = store;
+                this.pr_work.loaded = true;
+                if std::mem::take(&mut this.pr_work.save_again) {
+                    this.save_pr_watch(cx);
+                }
                 cx.notify();
             });
             if loaded.is_err() {
@@ -198,7 +223,7 @@ impl AppView {
         let viewer = self.pr_viewer.clone();
         let watch = self.pr_watch.entry(url);
         let before = watch.clone();
-        let actions = watch::decide(watch, detail, feedback, viewer.as_deref());
+        let actions = watch::decide(watch, detail, feedback, viewer.as_deref(), now_ms());
         let watch = watch.clone();
         if watch != before {
             self.save_pr_watch(cx);
@@ -225,7 +250,8 @@ impl AppView {
 
     /// Write `pr-watch.json` on a background thread, one write at a time.
     pub(super) fn save_pr_watch(&mut self, cx: &mut Context<Self>) {
-        if self.pr_work.saving {
+        // Not over the file before it has been read.
+        if self.pr_work.saving || !self.pr_work.loaded {
             self.pr_work.save_again = true;
             return;
         }
@@ -257,10 +283,21 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let url = url.to_owned();
-        let (Some(agent), Some(host)) = (watch.agent_id.clone(), self.host.as_ref()) else {
+        let trouble = match (&watch.agent_id, &self.host) {
+            (_, None) => {
+                Some("Auto-fix cannot reach agents: Tempest is running without herdr-core.")
+            }
+            (None, _) => Some(
+                "Auto-fix has news, but no agent tab was in front when it was turned on: turn it off and on with the agent's tab in front.",
+            ),
+            _ => None,
+        };
+        if let Some(trouble) = trouble {
             self.pr_work.telling.remove(&url);
-            self.notice =
-                Some("Auto-fix has news for an agent, but no agent tab is running.".to_owned());
+            self.fix_trouble(&url, trouble.to_owned());
+            return;
+        }
+        let (Some(agent), Some(host)) = (watch.agent_id.clone(), self.host.as_ref()) else {
             return;
         };
         let (client, paths) = (host.client().clone(), self.paths.clone());
@@ -297,15 +334,27 @@ impl AppView {
                     }
                     this.save_pr_watch(cx);
                 }
-                if let Some(error) = error {
-                    this.notice = Some(format!(
-                        "Auto-fix could not tell the agent (it will try again): {error}"
-                    ));
+                match error {
+                    Some(error) => this.fix_trouble(
+                        &url,
+                        format!("Auto-fix could not tell the agent (it will try again): {error}"),
+                    ),
+                    None => {
+                        this.pr_work.fix_trouble.remove(&url);
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Say what auto-fix could not do, once until it changes.
+    fn fix_trouble(&mut self, url: &str, said: String) {
+        if self.pr_work.fix_trouble.get(url) != Some(&said) {
+            self.pr_work.fix_trouble.insert(url.to_owned(), said.clone());
+            self.notice = Some(said);
+        }
     }
 
     fn merge_when_ready(
@@ -397,20 +446,10 @@ impl AppView {
             self.pr_work.archiving.remove(&url);
             return self.finish_pr(&url, cx);
         };
-        let never = |this: &mut Self, why: &str, cx: &mut Context<Self>| {
-            this.pr_work.archiving.remove(&url);
-            this.notice =
-                Some(format!("#{number} is done; {} was not archived: {why}.", worktree.name));
-            this.finish_pr(&url, cx);
-        };
-        // Only the worktree whose branch the pull request is.
         let path = worktree.path.clone();
-        let branch = self.sidebar_info.get(&path).and_then(|info| info.bookmark_name.clone());
-        if branch.as_deref() != Some(detail.head_ref_name.as_str()) {
-            return never(self, "it is no longer on the pull request's branch", cx);
-        }
         if worktree.path == worktree.repo_path {
-            return never(self, "it is the repository's own folder", cx);
+            let why = "it is the repository's own folder";
+            return self.never_archive(&url, number, &worktree.name, why, cx);
         }
         // Any one agent at work is enough to wait.
         let busy = self.hosted.values().filter(|hosted| hosted.worktree == path).any(|hosted| {
@@ -428,22 +467,34 @@ impl AppView {
         let tools = self.pr_tools();
         let vcs = self.worktree_vcs(&path);
         let head_oid = detail.head_ref_oid.clone();
+        let head_branch = detail.head_ref_name.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (blocker, branch) = {
+            let (blocker, current, deletable) = {
                 let folder = PathBuf::from(&path);
                 cx.background_executor()
                     .spawn(async move {
                         let blocker = watch::archive_blocker(&tools, &folder, vcs, &head_oid);
-                        let branch =
-                            delete_branch.then(|| manager.lock().deletable_branch(&path)).flatten();
-                        (blocker, branch)
+                        let manager = manager.lock();
+                        let current = manager.worktree_vcs_info(&path).map(|(_, branch)| branch);
+                        (blocker, current, manager.deletable_branch(&path))
                     })
                     .await
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                // Only the worktree whose branch the pull request is.
+                let Some(current) = current else {
+                    let why = "its branch could not be read";
+                    return this.put_off_archive(&url, number, &worktree.name, why, cx);
+                };
+                if current != head_branch {
+                    let why = "it is no longer on the pull request's branch";
+                    return this.never_archive(&url, number, &worktree.name, why, cx);
+                }
                 if let Some(why) = blocker {
                     return this.put_off_archive(&url, number, &worktree.name, why, cx);
                 }
+                // The pull request's branch, and no other.
+                let branch = deletable.filter(|branch| delete_branch && *branch == head_branch);
                 this.pr_work.archiving.remove(&url);
                 this.finish_pr(&url, cx);
                 this.notice = Some(format!("#{number} is done: archiving {}.", worktree.name));
@@ -451,6 +502,20 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    /// Not archived, for a reason that will not pass: the watch ends.
+    fn never_archive(
+        &mut self,
+        url: &str,
+        number: u64,
+        name: &str,
+        why: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.pr_work.archiving.remove(url);
+        self.notice = Some(format!("#{number} is done; {name} was not archived: {why}."));
+        self.finish_pr(url, cx);
     }
 
     /// Not archived yet, for a reason that may pass: said once.

@@ -19,6 +19,10 @@ use super::review::{self, CheckState, Detail, DetailState, MergeMethod, Mergeabl
 use crate::config::{Paths, read_json, to_pretty_json, write_atomic};
 use crate::types::VcsType;
 
+/// How long a head must go without any checks before it is taken to have
+/// none, and merged.
+pub const QUIET_FOR_MS: u64 = 3 * 60 * 1000;
+
 /// How much of a comment goes into a message to the agent.
 const BODY_LIMIT: usize = 1200;
 
@@ -58,6 +62,9 @@ pub struct Watch {
     /// poll still sees it that way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quiet_head: Option<String>,
+    /// When [`Watch::quiet_head`] was first seen so (ms since the epoch).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet_since: Option<u64>,
     /// Merged or closed, and dealt with.
     pub finished: bool,
 }
@@ -236,7 +243,8 @@ pub fn parse_feedback(response: &str) -> Option<Feedback> {
     for node in nodes(&pr["reviews"]) {
         let kind = match node["state"].as_str() {
             Some("CHANGES_REQUESTED") => RemarkKind::ChangesRequested,
-            Some("PENDING") => continue,
+            // An approval asks for nothing, and a dismissed review no longer counts.
+            Some("PENDING" | "APPROVED" | "DISMISSED") => continue,
             _ => RemarkKind::Review,
         };
         remarks.push(remark(&node, kind, "submittedAt"));
@@ -320,14 +328,17 @@ fn clip(body: &str) -> String {
     format!("{clipped}…")
 }
 
-/// Decide what to do about a pull request now, given what GitHub says
-/// about it and who `gh` is signed in as. Records what it decides in
-/// `watch`, so that the same news is not acted on twice.
+/// Decide what to do about a pull request now (`now_ms`, since the
+/// epoch), given what GitHub says about it and who `gh` is signed in as.
+/// Records what it decides in `watch`, so that the same news is not acted
+/// on twice. Feedback is left alone while who is signed in is not known:
+/// the agent's own words could not be told from a reviewer's.
 pub fn decide(
     watch: &mut Watch,
     detail: &Detail,
     feedback: Option<&Feedback>,
     viewer: Option<&str>,
+    now_ms: u64,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
     if watch.finished {
@@ -375,7 +386,7 @@ pub fn decide(
                 actions.push(Action::Tell { message, delivery });
             }
         }
-        if let Some(feedback) = feedback {
+        if let (Some(feedback), Some(viewer)) = (feedback, viewer) {
             let (items, handled) = new_feedback(watch, feedback, viewer);
             if !items.is_empty() {
                 let mut message = format!(
@@ -407,10 +418,18 @@ pub fn decide(
         && review::is_commit_oid(head)
         && watch.merge_tried.as_deref() != Some(head)
     {
-        // No checks yet may only mean CI has not seen the commit.
-        if detail.checks.is_empty() && watch.quiet_head.as_deref() != Some(head) {
+        // No checks yet may only mean CI has not seen the commit: it has
+        // to stay that way a while.
+        let quiet_enough = if !detail.checks.is_empty() {
+            true
+        } else if watch.quiet_head.as_deref() != Some(head) || watch.quiet_since.is_none() {
             watch.quiet_head = Some(head.to_owned());
+            watch.quiet_since = Some(now_ms);
+            false
         } else {
+            watch.quiet_since.is_some_and(|since| now_ms.saturating_sub(since) >= QUIET_FOR_MS)
+        };
+        if quiet_enough {
             watch.merge_tried = Some(head.to_owned());
             actions.push(Action::Merge { head_oid: head.to_owned() });
         }
@@ -423,9 +442,9 @@ pub fn decide(
 fn new_feedback(
     watch: &mut Watch,
     feedback: &Feedback,
-    viewer: Option<&str>,
+    viewer: &str,
 ) -> (Vec<String>, Vec<String>) {
-    let mine = |author: &str| viewer.is_some_and(|viewer| viewer.eq_ignore_ascii_case(author));
+    let mine = |author: &str| viewer.eq_ignore_ascii_case(author);
     let mut items = Vec::new();
     let mut told = Vec::new();
     for thread in &feedback.threads {
@@ -435,12 +454,11 @@ fn new_feedback(
         if thread.resolved || thread.outdated || watch.handled.contains(&last.id) {
             continue;
         }
-        // A reply from the signed-in account is the agent's own answer
-        // (or the person's), and needs no telling. A thread that account
-        // began, as a note to the agent, does. Anyone outside the
-        // repository is not passed on: they could steer the agent.
-        let answered = thread.comments.len() > 1 && mine(&last.author);
-        if answered || !(last.trusted || mine(&last.author)) {
+        // What the signed-in account wrote is the agent's own (or the
+        // person's, which cannot be told apart), and needs no telling.
+        // Anyone outside the repository is not passed on: they could
+        // steer the agent.
+        if mine(&last.author) || !last.trusted {
             watch.handled.insert(last.id.clone());
             continue;
         }
@@ -531,29 +549,58 @@ pub fn archive_blocker(
                 return Some(DIRTY);
             }
             let args = ["merge-base", "--is-ancestor", "HEAD", head_oid];
-            match tools.git.output(&args, worktree) {
+            let mut answer = tools.git.output(&args, worktree);
+            if answer.as_ref().is_ok_and(|output| output.code > 1) {
+                // The head may have been made on GitHub (a suggestion
+                // applied there): fetch it, and ask once more.
+                let fetched = tools.git.output(&["fetch", "--quiet", "origin", head_oid], worktree);
+                if fetched.is_ok_and(|output| output.code == 0) {
+                    answer = tools.git.output(&args, worktree);
+                }
+            }
+            match answer {
                 Ok(output) if output.code == 0 => None,
                 Ok(output) if output.code == 1 => Some(AHEAD),
                 _ => Some(UNSURE),
             }
         }
         VcsType::Jj => {
-            // The working-copy commit holds what git would call uncommitted.
+            // Whether a revision is the head or one of its ancestors.
+            let in_head = |rev: &str| {
+                let revset = format!("{rev} & ::present({head_oid})");
+                let args = [
+                    "log",
+                    "-r",
+                    &revset,
+                    "--no-graph",
+                    "-T",
+                    "commit_id",
+                    "--ignore-working-copy",
+                ];
+                let output = tools.jj.output(&args, worktree).ok()?;
+                (output.code == 0).then(|| !output.stdout.trim().is_empty())
+            };
+            // The working-copy commit holds what git would call uncommitted;
+            // this also brings it up to date with the files.
             let diff = tools.jj.output(&["diff", "-r", "@", "--summary"], worktree);
-            match diff {
-                Ok(output) if output.code == 0 && !output.stdout.trim().is_empty() => {
-                    return Some(DIRTY);
-                }
-                Ok(output) if output.code == 0 => {}
+            let changed = match diff {
+                Ok(output) if output.code == 0 => !output.stdout.trim().is_empty(),
                 _ => return Some(UNSURE),
+            };
+            // A pull request opened from a working copy with work in it is
+            // that very commit.
+            match in_head("@") {
+                Some(true) => return None,
+                Some(false) => {}
+                None => return Some(UNSURE),
             }
-            let revset = format!("@- & ::present({head_oid})");
-            let args =
-                ["log", "-r", &revset, "--no-graph", "-T", "commit_id", "--ignore-working-copy"];
-            match tools.jj.output(&args, worktree) {
-                Ok(output) if output.code == 0 && output.stdout.trim().is_empty() => Some(AHEAD),
-                Ok(output) if output.code == 0 => None,
-                _ => Some(UNSURE),
+            if changed {
+                return Some(DIRTY);
+            }
+            match in_head("@-") {
+                Some(true) => None,
+                Some(false) => Some(AHEAD),
+                None => Some(UNSURE),
             }
         }
     }
@@ -612,20 +659,30 @@ mod tests {
             .collect()
     }
 
-    /// Decide, and deliver every message.
-    fn poll(
+    /// Decide at `at` ms, and deliver every message.
+    fn poll_at(
         watch: &mut Watch,
         detail: &Detail,
         feedback: Option<&Feedback>,
         viewer: Option<&str>,
+        at: u64,
     ) -> Vec<Action> {
-        let actions = decide(watch, detail, feedback, viewer);
+        let actions = decide(watch, detail, feedback, viewer, at);
         for action in &actions {
             if let Action::Tell { delivery, .. } = action {
                 watch.delivered(delivery);
             }
         }
         actions
+    }
+
+    fn poll(
+        watch: &mut Watch,
+        detail: &Detail,
+        feedback: Option<&Feedback>,
+        viewer: Option<&str>,
+    ) -> Vec<Action> {
+        poll_at(watch, detail, feedback, viewer, 0)
     }
 
     #[test]
@@ -688,7 +745,8 @@ mod tests {
                 thread(vec![comment("t1", "ann")]),
                 // Answered by the signed-in account: nothing to tell.
                 thread(vec![comment("t2", "ann"), comment("t2b", "me")]),
-                // A note the person left for the agent.
+                // Begun by the signed-in account: the agent's, or the
+                // person's, which cannot be told apart.
                 thread(vec![comment("t3", "me")]),
                 Thread { resolved: true, ..thread(vec![comment("t4", "ann")]) },
             ],
@@ -710,13 +768,16 @@ mod tests {
         assert_eq!(message.len(), 1);
         let message = message[0];
         assert!(message.contains("- src/a.rs:42, ann: body t1"), "{message}");
-        assert!(message.contains("- src/a.rs:42, me: body t3"), "{message}");
         assert!(message.contains("- bob (review, changes requested): remark r1"), "{message}");
-        for absent in ["t2b", "t4", "r2", "r3", "r4"] {
+        for absent in ["t2b", "t3", "t4", "r2", "r3", "r4"] {
             assert!(!message.contains(absent), "{absent} in {message}");
         }
         // Heard once.
         assert!(poll(&mut watch, &pr, Some(&feedback), Some("me")).is_empty());
+        // Not known who is signed in: nothing is said, nothing is marked.
+        let mut unsure = Watch { auto_fix: true, ..Watch::default() };
+        assert!(poll(&mut unsure, &pr, Some(&feedback), None).is_empty());
+        assert!(unsure.handled.is_empty());
 
         // Someone answers the agent's reply: that is news.
         feedback.threads[1].comments.push(comment("t2c", "ann"));
@@ -739,10 +800,10 @@ mod tests {
         let mut watch = Watch { auto_fix: true, ..Watch::default() };
         let failed = detail(DetailState::Open, &[("build", CheckState::Failure)]);
         // Not delivered: told again at the next poll.
-        assert_eq!(told(&decide(&mut watch, &failed, None, None)).len(), 1);
-        assert_eq!(told(&decide(&mut watch, &failed, None, None)).len(), 1);
+        assert_eq!(told(&decide(&mut watch, &failed, None, None, 0)).len(), 1);
+        assert_eq!(told(&decide(&mut watch, &failed, None, None, 0)).len(), 1);
         assert_eq!(told(&poll(&mut watch, &failed, None, None)).len(), 1);
-        assert!(decide(&mut watch, &failed, None, None).is_empty());
+        assert!(decide(&mut watch, &failed, None, None, 0).is_empty());
     }
 
     #[test]
@@ -765,13 +826,14 @@ mod tests {
         );
         assert!(poll(&mut watch, &ready, None, None).is_empty());
 
-        // No checks at all: CI may not have seen the commit yet, so only
-        // a second look that agrees merges.
+        // No checks at all: CI may not have seen the commit yet, so it
+        // is merged only once it has stayed that way a while.
         let mut quiet = detail(DetailState::Open, &[]);
         quiet.head_ref_oid = "1234567abcdef".into();
-        assert!(poll(&mut watch, &quiet, None, None).is_empty());
+        assert!(poll_at(&mut watch, &quiet, None, None, 1_000).is_empty());
+        assert!(poll_at(&mut watch, &quiet, None, None, 21_000).is_empty());
         assert_eq!(
-            poll(&mut watch, &quiet, None, None),
+            poll_at(&mut watch, &quiet, None, None, 1_000 + QUIET_FOR_MS),
             [Action::Merge { head_oid: "1234567abcdef".into() }]
         );
     }
@@ -812,6 +874,7 @@ mod tests {
             "reviews": {"nodes": [
                 {"id": "v1", "author": {"login": "bob"}, "authorAssociation": "NONE", "body": "no", "state": "CHANGES_REQUESTED", "submittedAt": "2026"},
                 {"id": "v2", "author": {"login": "bob"}, "body": "", "state": "PENDING", "submittedAt": null},
+                {"id": "v3", "author": {"login": "bob"}, "authorAssociation": "OWNER", "body": "LGTM", "state": "APPROVED", "submittedAt": "2026"},
             ]},
         }}}});
         let feedback = parse_feedback(&response.to_string()).unwrap();
@@ -874,6 +937,52 @@ mod tests {
         assert_eq!(blocker(&pushed), Some("it has commits that are not in the pull request"));
         assert_eq!(blocker(&later), None);
         assert!(blocker("HEAD").is_some());
+    }
+
+    #[test]
+    fn a_jj_working_copy_that_is_the_pull_request_can_be_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        let jj = |args: &[&str]| {
+            let Ok(done) = std::process::Command::new("jj")
+                .args(args)
+                .args(["--config", "user.name=Tester", "--config", "user.email=t@example.com"])
+                .current_dir(work)
+                .output()
+            else {
+                return None;
+            };
+            assert!(
+                done.status.success(),
+                "jj {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+            Some(String::from_utf8_lossy(&done.stdout).trim().to_owned())
+        };
+        // Skipped where jj is not installed.
+        if jj(&["git", "init", "--colocate"]).is_none() {
+            return;
+        }
+        let commit_of =
+            |rev: &str| jj(&["log", "-r", rev, "--no-graph", "-T", "commit_id"]).unwrap();
+        std::fs::write(work.join("a"), "a").unwrap();
+        jj(&["describe", "-m", "work"]);
+        // The pull request was opened from `@` itself, with work in it.
+        let head = commit_of("@");
+        let tools = Tools::new(
+            &crate::config::AppConfig::default(),
+            &crate::config::PathResolver::default(),
+        );
+        let blocker = |head: &str| archive_blocker(&tools, work, VcsType::Jj, head);
+        assert_eq!(blocker(&head), None);
+        // More work on top of it is not in the pull request.
+        std::fs::write(work.join("a"), "changed").unwrap();
+        assert_eq!(blocker(&head), Some("it has uncommitted changes"));
+        // Started afresh from it: nothing lost.
+        jj(&["new"]);
+        let later = commit_of("@-");
+        assert_eq!(blocker(&later), None);
+        assert_eq!(blocker(&head), Some("it has commits that are not in the pull request"));
     }
 
     #[test]

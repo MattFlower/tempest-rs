@@ -17,6 +17,7 @@ use serde_json::Value;
 use super::Tools;
 use super::review::{self, CheckState, Detail, DetailState, MergeMethod, Mergeable};
 use crate::config::{Paths, read_json, to_pretty_json, write_atomic};
+use crate::types::VcsType;
 
 /// How much of a comment goes into a message to the agent.
 const BODY_LIMIT: usize = 1200;
@@ -52,6 +53,11 @@ pub struct Watch {
     /// The head commit a merge was last tried at.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_tried: Option<String>,
+    /// A head seen ready with no checks on it at all. CI may not have
+    /// reported on a new commit yet, so it is merged only if the next
+    /// poll still sees it that way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet_head: Option<String>,
     /// Merged or closed, and dealt with.
     pub finished: bool,
 }
@@ -60,6 +66,20 @@ impl Watch {
     /// Whether anything needs GitHub to be asked about this one.
     pub fn is_active(&self) -> bool {
         !self.finished && (self.auto_fix || self.merge_when_ready || self.auto_archive)
+    }
+
+    /// Record that a [`Action::Tell`] reached the agent.
+    pub fn delivered(&mut self, delivery: &Delivery) {
+        self.handled.extend(delivery.handled.iter().cloned());
+        if let Some(failures) = &delivery.failures {
+            self.reported_failures = Some(failures.clone());
+        }
+    }
+
+    /// Nothing more is to be done about it.
+    pub fn finish(&mut self) {
+        self.finished = true;
+        self.handled.clear();
     }
 }
 
@@ -73,6 +93,11 @@ pub struct WatchStore {
 impl WatchStore {
     pub fn file(paths: &Paths) -> PathBuf {
         paths.root().join("pr-watch.json")
+    }
+
+    /// An empty store that saves to `path`.
+    pub fn empty(path: PathBuf) -> WatchStore {
+        WatchStore { path, prs: BTreeMap::new() }
     }
 
     /// The store at `path`; empty when the file is missing or unreadable.
@@ -101,6 +126,9 @@ impl WatchStore {
 pub struct ThreadComment {
     pub id: String,
     pub author: String,
+    /// A member or collaborator of the repository, or an app installed
+    /// on it: someone whose word may be passed to the agent.
+    pub trusted: bool,
     pub body: String,
 }
 
@@ -130,6 +158,8 @@ pub struct Remark {
     pub id: String,
     pub author: String,
     pub author_is_bot: bool,
+    /// As for [`ThreadComment::trusted`].
+    pub trusted: bool,
     pub body: String,
     /// ISO 8601.
     pub created_at: String,
@@ -145,11 +175,12 @@ pub struct Feedback {
 
 /// The GraphQL query for a pull request's threads, comments and reviews.
 fn feedback_query(owner: &str, repo: &str, number: u64) -> String {
-    let author = "author { login __typename }";
+    let author = "author { login __typename } authorAssociation";
+    // The newest of each, so that the latest word is never past the end.
     format!(
         "query {{ repository(owner: {}, name: {}) {{ pullRequest(number: {number}) {{ \
-         reviewThreads(first: 100) {{ nodes {{ isResolved isOutdated path line \
-         comments(first: 50) {{ nodes {{ id {author} body }} }} }} }} \
+         reviewThreads(last: 100) {{ nodes {{ isResolved isOutdated path line \
+         comments(last: 50) {{ nodes {{ id {author} body }} }} }} }} \
          comments(last: 50) {{ nodes {{ id {author} body createdAt }} }} \
          reviews(last: 50) {{ nodes {{ id {author} body state submittedAt }} }} }} }} }}",
         Value::String(owner.to_owned()),
@@ -163,6 +194,14 @@ pub fn parse_feedback(response: &str) -> Option<Feedback> {
     let pr = data["data"]["repository"]["pullRequest"].as_object()?;
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     let nodes = |value: &Value| value["nodes"].as_array().cloned().unwrap_or_default();
+    let is_bot = |node: &Value| node["author"]["__typename"].as_str() == Some("Bot");
+    let trusted = |node: &Value| {
+        is_bot(node)
+            || matches!(
+                node["authorAssociation"].as_str(),
+                Some("OWNER" | "MEMBER" | "COLLABORATOR")
+            )
+    };
     let threads = nodes(&pr["reviewThreads"])
         .iter()
         .map(|thread| Thread {
@@ -175,6 +214,7 @@ pub fn parse_feedback(response: &str) -> Option<Feedback> {
                 .map(|comment| ThreadComment {
                     id: text(&comment["id"]),
                     author: text(&comment["author"]["login"]),
+                    trusted: trusted(comment),
                     body: text(&comment["body"]),
                 })
                 .collect(),
@@ -183,7 +223,8 @@ pub fn parse_feedback(response: &str) -> Option<Feedback> {
     let remark = |node: &Value, kind: RemarkKind, at: &str| Remark {
         id: text(&node["id"]),
         author: text(&node["author"]["login"]),
-        author_is_bot: node["author"]["__typename"].as_str() == Some("Bot"),
+        author_is_bot: is_bot(node),
+        trusted: trusted(node),
         body: text(&node["body"]),
         created_at: text(&node[at]),
         kind,
@@ -247,12 +288,23 @@ pub fn merge_method(tools: &Tools, owner: &str, repo: &str) -> MergeMethod {
 /// What a poll calls for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Type this into the agent's terminal.
-    Tell(String),
+    /// Type this into the agent's terminal; once it is there, pass the
+    /// delivery to [`Watch::delivered`]. Until then the news stays news.
+    Tell { message: String, delivery: Delivery },
     /// Merge, if the head is still this commit.
     Merge { head_oid: String },
-    /// Archive the workspace; delete its branch only after a merge.
+    /// Archive the workspace; delete its branch only after a merge. Once
+    /// that is done, or can never be, call [`Watch::finish`].
     Archive { delete_branch: bool },
+}
+
+/// What a message to the agent tells, to be remembered once it is told.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Delivery {
+    /// Comment and review ids.
+    pub handled: Vec<String>,
+    /// The failures key, for [`Watch::reported_failures`].
+    pub failures: Option<String>,
 }
 
 fn short(oid: &str) -> &str {
@@ -284,7 +336,8 @@ pub fn decide(
     if matches!(detail.state, DetailState::Merged | DetailState::Closed) {
         if watch.auto_archive {
             actions.push(Action::Archive { delete_branch: detail.state == DetailState::Merged });
-            watch.finished = true;
+        } else {
+            watch.finish();
         }
         return actions;
     }
@@ -318,12 +371,12 @@ pub fn decide(
                 message.push_str(&format!(
                     "Find out why (`gh pr checks {number} --repo {slug}`, `gh run view <run-id> --repo {slug} --log-failed`), fix it, and push."
                 ));
-                actions.push(Action::Tell(message));
-                watch.reported_failures = Some(key);
+                let delivery = Delivery { handled: Vec::new(), failures: Some(key) };
+                actions.push(Action::Tell { message, delivery });
             }
         }
         if let Some(feedback) = feedback {
-            let items = new_feedback(watch, feedback, viewer);
+            let (items, handled) = new_feedback(watch, feedback, viewer);
             if !items.is_empty() {
                 let mut message = format!(
                     "[Tempest auto-fix] New review feedback on pull request #{number} ({}):\n",
@@ -335,11 +388,13 @@ pub fn decide(
                 message.push_str(
                     "\n\nMake the changes that should be made and push. Reply on a thread (`gh api`) where a change is not the answer.",
                 );
-                actions.push(Action::Tell(message));
+                let delivery = Delivery { handled, failures: None };
+                actions.push(Action::Tell { message, delivery });
             }
         }
     }
 
+    let head = detail.head_ref_oid.as_str();
     if watch.merge_when_ready
         && detail.state == DetailState::Open
         && !pending
@@ -349,20 +404,30 @@ pub fn decide(
             detail.review_decision.as_deref(),
             Some("CHANGES_REQUESTED" | "REVIEW_REQUIRED")
         )
-        && review::is_commit_oid(&detail.head_ref_oid)
-        && watch.merge_tried.as_deref() != Some(detail.head_ref_oid.as_str())
+        && review::is_commit_oid(head)
+        && watch.merge_tried.as_deref() != Some(head)
     {
-        watch.merge_tried = Some(detail.head_ref_oid.clone());
-        actions.push(Action::Merge { head_oid: detail.head_ref_oid.clone() });
+        // No checks yet may only mean CI has not seen the commit.
+        if detail.checks.is_empty() && watch.quiet_head.as_deref() != Some(head) {
+            watch.quiet_head = Some(head.to_owned());
+        } else {
+            watch.merge_tried = Some(head.to_owned());
+            actions.push(Action::Merge { head_oid: head.to_owned() });
+        }
     }
     actions
 }
 
-/// The feedback not yet handled, each as a line for the agent, marking
-/// it handled.
-fn new_feedback(watch: &mut Watch, feedback: &Feedback, viewer: Option<&str>) -> Vec<String> {
+/// The feedback not yet handled, each as a line for the agent, and the
+/// ids those lines tell. What is passed over is marked handled at once.
+fn new_feedback(
+    watch: &mut Watch,
+    feedback: &Feedback,
+    viewer: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
     let mine = |author: &str| viewer.is_some_and(|viewer| viewer.eq_ignore_ascii_case(author));
     let mut items = Vec::new();
+    let mut told = Vec::new();
     for thread in &feedback.threads {
         let Some(last) = thread.comments.last() else {
             continue;
@@ -372,12 +437,14 @@ fn new_feedback(watch: &mut Watch, feedback: &Feedback, viewer: Option<&str>) ->
         }
         // A reply from the signed-in account is the agent's own answer
         // (or the person's), and needs no telling. A thread that account
-        // began, as a note to the agent, does.
-        if thread.comments.len() > 1 && mine(&last.author) {
+        // began, as a note to the agent, does. Anyone outside the
+        // repository is not passed on: they could steer the agent.
+        let answered = thread.comments.len() > 1 && mine(&last.author);
+        if answered || !(last.trusted || mine(&last.author)) {
             watch.handled.insert(last.id.clone());
             continue;
         }
-        watch.handled.insert(last.id.clone());
+        told.push(last.id.clone());
         let place = match (&thread.path, thread.line) {
             (Some(path), Some(line)) => format!("{path}:{line}"),
             (Some(path), None) => path.clone(),
@@ -401,11 +468,13 @@ fn new_feedback(watch: &mut Watch, feedback: &Feedback, viewer: Option<&str>) ->
         let skip = remark.body.trim().is_empty()
             || mine(&remark.author)
             || before
-            || (remark.author_is_bot && remark.kind == RemarkKind::Comment);
-        watch.handled.insert(remark.id.clone());
+            || (remark.author_is_bot && remark.kind == RemarkKind::Comment)
+            || !remark.trusted;
         if skip {
+            watch.handled.insert(remark.id.clone());
             continue;
         }
+        told.push(remark.id.clone());
         let what = match remark.kind {
             RemarkKind::Comment => "comment",
             RemarkKind::Review => "review",
@@ -413,7 +482,7 @@ fn new_feedback(watch: &mut Watch, feedback: &Feedback, viewer: Option<&str>) ->
         };
         items.push(format!("{} ({what}): {}", remark.author, clip(&remark.body)));
     }
-    items
+    (items, told)
 }
 
 /// Everything a poll needs from GitHub about one pull request.
@@ -424,7 +493,7 @@ pub fn fetch(
     number: u64,
     with_feedback: bool,
 ) -> Result<(Detail, Option<Feedback>), String> {
-    let detail = review::fetch_detail(tools, &[], owner, repo, number)?;
+    let detail = review::fetch_bare_detail(tools, owner, repo, number)?;
     let feedback =
         if with_feedback && matches!(detail.state, DetailState::Open | DetailState::Draft) {
             // The checks are still worth acting on without the comments.
@@ -435,12 +504,59 @@ pub fn fetch(
     Ok((detail, feedback))
 }
 
-/// Whether a workspace has work that archiving it would lose.
-pub fn has_uncommitted_work(tools: &Tools, workspace: &Path) -> bool {
-    tools
-        .git
-        .output(&["status", "--porcelain"], workspace)
-        .map_or(true, |output| output.code != 0 || !output.stdout.trim().is_empty())
+/// Why archiving a workspace would lose work, if it would: changes not
+/// committed, or commits that are not in the pull request's head (which
+/// deleting the branch would drop). `None` when it is safe.
+pub fn archive_blocker(
+    tools: &Tools,
+    workspace: &Path,
+    vcs: VcsType,
+    head_oid: &str,
+) -> Option<&'static str> {
+    const UNSURE: &str = "it could not be told whether it has unsaved work";
+    const DIRTY: &str = "it has uncommitted changes";
+    const AHEAD: &str = "it has commits that are not in the pull request";
+    if !review::is_commit_oid(head_oid) {
+        return Some(UNSURE);
+    }
+    match vcs {
+        VcsType::Git => {
+            let Ok(status) = tools.git.output(&["status", "--porcelain"], workspace) else {
+                return Some(UNSURE);
+            };
+            if status.code != 0 {
+                return Some(UNSURE);
+            }
+            if !status.stdout.trim().is_empty() {
+                return Some(DIRTY);
+            }
+            let args = ["merge-base", "--is-ancestor", "HEAD", head_oid];
+            match tools.git.output(&args, workspace) {
+                Ok(output) if output.code == 0 => None,
+                Ok(output) if output.code == 1 => Some(AHEAD),
+                _ => Some(UNSURE),
+            }
+        }
+        VcsType::Jj => {
+            // The working-copy commit holds what git would call uncommitted.
+            let diff = tools.jj.output(&["diff", "-r", "@", "--summary"], workspace);
+            match diff {
+                Ok(output) if output.code == 0 && !output.stdout.trim().is_empty() => {
+                    return Some(DIRTY);
+                }
+                Ok(output) if output.code == 0 => {}
+                _ => return Some(UNSURE),
+            }
+            let revset = format!("@- & ::present({head_oid})");
+            let args =
+                ["log", "-r", &revset, "--no-graph", "-T", "commit_id", "--ignore-working-copy"];
+            match tools.jj.output(&args, workspace) {
+                Ok(output) if output.code == 0 && output.stdout.trim().is_empty() => Some(AHEAD),
+                Ok(output) if output.code == 0 => None,
+                _ => Some(UNSURE),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -490,10 +606,26 @@ mod tests {
         actions
             .iter()
             .filter_map(|action| match action {
-                Action::Tell(text) => Some(text.as_str()),
+                Action::Tell { message, .. } => Some(message.as_str()),
                 _ => None,
             })
             .collect()
+    }
+
+    /// Decide, and deliver every message.
+    fn poll(
+        watch: &mut Watch,
+        detail: &Detail,
+        feedback: Option<&Feedback>,
+        viewer: Option<&str>,
+    ) -> Vec<Action> {
+        let actions = decide(watch, detail, feedback, viewer);
+        for action in &actions {
+            if let Action::Tell { delivery, .. } = action {
+                watch.delivered(delivery);
+            }
+        }
+        actions
     }
 
     #[test]
@@ -503,28 +635,28 @@ mod tests {
             DetailState::Open,
             &[("build", CheckState::Failure), ("lint", CheckState::Pending)],
         );
-        assert!(decide(&mut watch, &running, None, Some("me")).is_empty());
+        assert!(poll(&mut watch, &running, None, Some("me")).is_empty());
 
         let failed = detail(
             DetailState::Open,
             &[("build", CheckState::Failure), ("lint", CheckState::Success)],
         );
-        let actions = decide(&mut watch, &failed, None, Some("me"));
+        let actions = poll(&mut watch, &failed, None, Some("me"));
         let message = told(&actions);
         assert_eq!(message.len(), 1);
         assert!(message[0].contains("1 check failed on pull request #12"));
         assert!(message[0].contains("- build (https://ci/build)"));
         assert!(message[0].contains("at abcdef1"));
-        assert!(decide(&mut watch, &failed, None, Some("me")).is_empty());
+        assert!(poll(&mut watch, &failed, None, Some("me")).is_empty());
 
         // A new commit that fails again is news.
         let mut again = failed.clone();
         again.head_ref_oid = "1234567abcdef".into();
-        assert_eq!(told(&decide(&mut watch, &again, None, Some("me"))).len(), 1);
+        assert_eq!(told(&poll(&mut watch, &again, None, Some("me"))).len(), 1);
 
         // Without auto-fix nothing is said.
         let mut off = Watch::default();
-        assert!(decide(&mut off, &failed, None, Some("me")).is_empty());
+        assert!(poll(&mut off, &failed, None, Some("me")).is_empty());
     }
 
     #[test]
@@ -532,6 +664,7 @@ mod tests {
         let comment = |id: &str, author: &str| ThreadComment {
             id: id.into(),
             author: author.into(),
+            trusted: true,
             body: format!("body {id}"),
         };
         let thread = |comments: Vec<ThreadComment>| Thread {
@@ -545,6 +678,7 @@ mod tests {
             id: id.into(),
             author: author.into(),
             author_is_bot: bot,
+            trusted: true,
             body: format!("remark {id}"),
             created_at: at.into(),
             kind,
@@ -571,7 +705,7 @@ mod tests {
             ..Watch::default()
         };
         let pr = detail(DetailState::Open, &[("build", CheckState::Success)]);
-        let actions = decide(&mut watch, &pr, Some(&feedback), Some("me"));
+        let actions = poll(&mut watch, &pr, Some(&feedback), Some("me"));
         let message = told(&actions);
         assert_eq!(message.len(), 1);
         let message = message[0];
@@ -582,33 +716,64 @@ mod tests {
             assert!(!message.contains(absent), "{absent} in {message}");
         }
         // Heard once.
-        assert!(decide(&mut watch, &pr, Some(&feedback), Some("me")).is_empty());
+        assert!(poll(&mut watch, &pr, Some(&feedback), Some("me")).is_empty());
 
         // Someone answers the agent's reply: that is news.
         feedback.threads[1].comments.push(comment("t2c", "ann"));
-        let message = told(&decide(&mut watch, &pr, Some(&feedback), Some("me")))[0].to_owned();
+        let message = told(&poll(&mut watch, &pr, Some(&feedback), Some("me")))[0].to_owned();
         assert!(message.contains("ann (reply in a thread of 3): body t2c"), "{message}");
+
+        // Someone from outside the repository is not passed on.
+        let mut stranger = comment("t5", "eve");
+        stranger.trusted = false;
+        feedback.threads.push(thread(vec![stranger]));
+        let mut outside = remark("r5", "eve", "2026-01-03T00:00:00Z", RemarkKind::Review, false);
+        outside.trusted = false;
+        feedback.remarks.push(outside);
+        assert!(poll(&mut watch, &pr, Some(&feedback), Some("me")).is_empty());
+        assert!(watch.handled.contains("t5") && watch.handled.contains("r5"));
+    }
+
+    #[test]
+    fn news_that_did_not_reach_the_agent_is_still_news() {
+        let mut watch = Watch { auto_fix: true, ..Watch::default() };
+        let failed = detail(DetailState::Open, &[("build", CheckState::Failure)]);
+        // Not delivered: told again at the next poll.
+        assert_eq!(told(&decide(&mut watch, &failed, None, None)).len(), 1);
+        assert_eq!(told(&decide(&mut watch, &failed, None, None)).len(), 1);
+        assert_eq!(told(&poll(&mut watch, &failed, None, None)).len(), 1);
+        assert!(decide(&mut watch, &failed, None, None).is_empty());
     }
 
     #[test]
     fn a_ready_pull_request_is_merged_once_at_its_head() {
         let mut watch = Watch { merge_when_ready: true, ..Watch::default() };
         let pending = detail(DetailState::Open, &[("build", CheckState::Pending)]);
-        assert!(decide(&mut watch, &pending, None, None).is_empty());
+        assert!(poll(&mut watch, &pending, None, None).is_empty());
         let mut blocked = detail(DetailState::Open, &[("build", CheckState::Success)]);
         blocked.review_decision = Some("CHANGES_REQUESTED".into());
-        assert!(decide(&mut watch, &blocked, None, None).is_empty());
+        assert!(poll(&mut watch, &blocked, None, None).is_empty());
         let mut conflicting = detail(DetailState::Open, &[]);
         conflicting.mergeable = Mergeable::Conflicting;
-        assert!(decide(&mut watch, &conflicting, None, None).is_empty());
-        assert!(decide(&mut watch, &detail(DetailState::Draft, &[]), None, None).is_empty());
+        assert!(poll(&mut watch, &conflicting, None, None).is_empty());
+        assert!(poll(&mut watch, &detail(DetailState::Draft, &[]), None, None).is_empty());
 
         let ready = detail(DetailState::Open, &[("build", CheckState::Success)]);
         assert_eq!(
-            decide(&mut watch, &ready, None, None),
+            poll(&mut watch, &ready, None, None),
             [Action::Merge { head_oid: "abcdef1234567".into() }]
         );
-        assert!(decide(&mut watch, &ready, None, None).is_empty());
+        assert!(poll(&mut watch, &ready, None, None).is_empty());
+
+        // No checks at all: CI may not have seen the commit yet, so only
+        // a second look that agrees merges.
+        let mut quiet = detail(DetailState::Open, &[]);
+        quiet.head_ref_oid = "1234567abcdef".into();
+        assert!(poll(&mut watch, &quiet, None, None).is_empty());
+        assert_eq!(
+            poll(&mut watch, &quiet, None, None),
+            [Action::Merge { head_oid: "1234567abcdef".into() }]
+        );
     }
 
     #[test]
@@ -616,20 +781,24 @@ mod tests {
         let mut watch = Watch { auto_archive: true, auto_fix: true, ..Watch::default() };
         let merged = detail(DetailState::Merged, &[("build", CheckState::Failure)]);
         assert_eq!(
-            decide(&mut watch, &merged, None, None),
+            poll(&mut watch, &merged, None, None),
             [Action::Archive { delete_branch: true }]
         );
-        assert!(watch.finished && !watch.is_active());
-        assert!(decide(&mut watch, &merged, None, None).is_empty());
+        // Asked again until the archive is done, or cannot be.
+        assert!(watch.is_active());
+        watch.finish();
+        assert!(!watch.is_active());
+        assert!(poll(&mut watch, &merged, None, None).is_empty());
 
         let mut watch = Watch { auto_archive: true, ..Watch::default() };
         assert_eq!(
-            decide(&mut watch, &detail(DetailState::Closed, &[]), None, None),
+            poll(&mut watch, &detail(DetailState::Closed, &[]), None, None),
             [Action::Archive { delete_branch: false }]
         );
-        // Not asked to: nothing happens.
-        let mut watch = Watch::default();
-        assert!(decide(&mut watch, &detail(DetailState::Merged, &[]), None, None).is_empty());
+        // Not asked to: nothing happens, and it is no longer polled.
+        let mut watch = Watch { merge_when_ready: true, ..Watch::default() };
+        assert!(poll(&mut watch, &detail(DetailState::Merged, &[]), None, None).is_empty());
+        assert!(!watch.is_active());
     }
 
     #[test]
@@ -637,11 +806,11 @@ mod tests {
         let response = json!({"data": {"repository": {"pullRequest": {
             "reviewThreads": {"nodes": [{
                 "isResolved": false, "isOutdated": true, "path": "a.rs", "line": 3,
-                "comments": {"nodes": [{"id": "c1", "author": {"login": "ann", "__typename": "User"}, "body": "hm"}]},
+                "comments": {"nodes": [{"id": "c1", "author": {"login": "ann", "__typename": "User"}, "authorAssociation": "MEMBER", "body": "hm"}]},
             }]},
             "comments": {"nodes": [{"id": "i1", "author": {"login": "ci", "__typename": "Bot"}, "body": "x", "createdAt": "2026"}]},
             "reviews": {"nodes": [
-                {"id": "v1", "author": {"login": "bob"}, "body": "no", "state": "CHANGES_REQUESTED", "submittedAt": "2026"},
+                {"id": "v1", "author": {"login": "bob"}, "authorAssociation": "NONE", "body": "no", "state": "CHANGES_REQUESTED", "submittedAt": "2026"},
                 {"id": "v2", "author": {"login": "bob"}, "body": "", "state": "PENDING", "submittedAt": null},
             ]},
         }}}});
@@ -649,6 +818,9 @@ mod tests {
         assert_eq!(feedback.threads.len(), 1);
         assert!(feedback.threads[0].outdated && !feedback.threads[0].resolved);
         assert_eq!(feedback.threads[0].comments[0].author, "ann");
+        assert!(feedback.threads[0].comments[0].trusted);
+        // A bot installed on the repository is trusted; a passer-by is not.
+        assert!(feedback.remarks[0].trusted && !feedback.remarks[1].trusted);
         assert_eq!(feedback.remarks.len(), 2);
         assert!(feedback.remarks[0].author_is_bot);
         assert_eq!(feedback.remarks[1].kind, RemarkKind::ChangesRequested);
@@ -663,6 +835,45 @@ mod tests {
         );
         assert_eq!(parse_merge_method(r#"{"squashMergeAllowed":true}"#), Some(MergeMethod::Squash));
         assert_eq!(parse_merge_method("{}"), None);
+    }
+
+    #[test]
+    fn archiving_is_refused_while_it_would_lose_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        let git = |args: &[&str]| {
+            let done =
+                std::process::Command::new("git").args(args).current_dir(work).output().unwrap();
+            assert!(done.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&done.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        for (key, value) in
+            [("user.name", "Tester"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")]
+        {
+            git(&["config", key, value]);
+        }
+        let commit = |file: &str| {
+            std::fs::write(work.join(file), file).unwrap();
+            git(&["add", file]);
+            git(&["commit", "-q", "-m", file]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let pushed = commit("a");
+        let tools = Tools::new(
+            &crate::config::AppConfig::default(),
+            &crate::config::PathResolver::default(),
+        );
+        let blocker = |head: &str| archive_blocker(&tools, work, VcsType::Git, head);
+        assert_eq!(blocker(&pushed), None);
+        std::fs::write(work.join("a"), "changed").unwrap();
+        assert_eq!(blocker(&pushed), Some("it has uncommitted changes"));
+        git(&["checkout", "-q", "--", "a"]);
+        // A commit made after the pull request's head.
+        let later = commit("b");
+        assert_eq!(blocker(&pushed), Some("it has commits that are not in the pull request"));
+        assert_eq!(blocker(&later), None);
+        assert!(blocker("HEAD").is_some());
     }
 
     #[test]

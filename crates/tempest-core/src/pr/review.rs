@@ -164,6 +164,17 @@ pub fn parse_review_target(text: &str) -> Option<(Option<String>, u64)> {
     parse_pr_reference(text).map(|(owner, repo, number)| (Some(format!("{owner}/{repo}")), number))
 }
 
+/// The one address a pull request is known by, however it was written:
+/// GitHub's names are not case sensitive.
+pub fn canonical_pr_url(text: &str) -> Option<String> {
+    let (owner, repo, number) = parse_pr_reference(text)?;
+    Some(format!(
+        "https://github.com/{}/{}/pull/{number}",
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    ))
+}
+
 /// A pull request named by its address or as `owner/repo#12`.
 pub fn parse_pr_reference(text: &str) -> Option<(String, String, u64)> {
     let text = text.trim();
@@ -598,6 +609,20 @@ pub fn fetch_detail(
     repo: &str,
     number: u64,
 ) -> Result<Detail, String> {
+    let mut detail = fetch_bare_detail(tools, owner, repo, number)?;
+    detail.viewer_login = viewer_login(tools);
+    detail.local = find_local(tools, repos, &detail);
+    Ok(detail)
+}
+
+/// What GitHub says about one pull request, in one `gh` call: without
+/// who is signed in or where it is checked out.
+pub fn fetch_bare_detail(
+    tools: &Tools,
+    owner: &str,
+    repo: &str,
+    number: u64,
+) -> Result<Detail, String> {
     if let Some(invalid) = invalid_ref(owner, repo, number) {
         return Err(invalid.to_owned());
     }
@@ -607,11 +632,8 @@ pub fn fetch_detail(
     if output.code != 0 {
         return Err(gh_error(&output, &format!("Could not load {slug}#{number}")));
     }
-    let mut detail = parse_detail(&output.stdout, owner, repo)
-        .ok_or_else(|| "Could not parse pull request data from gh.".to_owned())?;
-    detail.viewer_login = viewer_login(tools);
-    detail.local = find_local(tools, repos, &detail);
-    Ok(detail)
+    parse_detail(&output.stdout, owner, repo)
+        .ok_or_else(|| "Could not parse pull request data from gh.".to_owned())
 }
 
 /// A pull request's whole diff, as `git diff` writes one.

@@ -475,6 +475,8 @@ pub struct AppView {
     pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
     /// What each pull request is watched for (`pr-watch.json`).
     pr_watch: tempest_core::pr::watch::WatchStore,
+    /// What is under way for watched pull requests.
+    pr_work: pr_watch::PrWork,
     /// What GitHub last said about each pull request, by address, and when it was asked.
     pr_statuses: HashMap<String, (Instant, Option<tempest_core::pr::review::Detail>)>,
     /// The pull requests the Session panel lists for each workspace.
@@ -647,6 +649,7 @@ impl AppView {
             session_panel_tabs: HashMap::new(),
             pr_details: HashMap::new(),
             pr_watch: Default::default(),
+            pr_work: Default::default(),
             pr_statuses: HashMap::new(),
             panel_prs: HashMap::new(),
             pr_viewer: None,
@@ -1857,7 +1860,7 @@ impl AppView {
                 self.show_single_tab(PaneTabKind::PrDashboard, window, cx)
             }
             "view-pr-in-browser" => self.view_pr_in_browser(window, cx),
-            "pr.create" => self.open_or_update_pr(false, window, cx),
+            "pr.create" => self.open_pr_dialog(false, window, cx),
             "pr.link" => self.open_link_pr(window, cx),
             "pr.review" => self.open_review_pr(window, cx),
             "session-panel.toggle" => {

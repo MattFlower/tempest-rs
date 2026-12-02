@@ -129,7 +129,7 @@ impl AppView {
                 .session
                 .as_ref()
                 .and_then(|session| session.pr_state(&path))
-                .map(|pr| pr.pr_url.clone()),
+                .map(|pr| super::pr_watch::pr_key(&pr.pr_url)),
             branch: self.sidebar_info.get(&path).and_then(|info| info.bookmark_name.clone()),
             diff: self.sidebar_info.get(&path).and_then(|info| info.diff_stats),
             statuses: self

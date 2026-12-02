@@ -91,7 +91,24 @@ pub struct SessionPanel {
 }
 
 /// How many pull requests are listed before "Show more".
-const PRS_SHOWN: usize = 4;
+pub(crate) const PRS_SHOWN: usize = 4;
+
+/// A pull request's address as statuses and watches are kept under it.
+fn canonical(url: &str) -> String {
+    tempest_core::pr::review::canonical_pr_url(url).unwrap_or_else(|| url.to_owned())
+}
+
+/// The pull requests a session opened, newest first, each once.
+fn session_prs(insights: &Insights) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    for pr in insights.pull_requests.iter().rev() {
+        let url = canonical(&pr.url);
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
+}
 
 impl EventEmitter<SessionPanelEvent> for SessionPanel {}
 
@@ -213,11 +230,8 @@ impl SessionPanel {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.request == request && this.insights.as_ref() != Some(&insights) {
-                    let urls: Vec<String> =
-                        insights.pull_requests.iter().rev().map(|pr| pr.url.clone()).collect();
-                    let listed = this.insights.as_ref().map(|old| {
-                        old.pull_requests.iter().rev().map(|pr| pr.url.clone()).collect::<Vec<_>>()
-                    });
+                    let urls = session_prs(&insights);
+                    let listed = this.insights.as_ref().map(session_prs);
                     this.insights = Some(insights);
                     if listed.as_ref() != Some(&urls) {
                         cx.emit(SessionPanelEvent::Listed { workspace_path, urls });
@@ -363,10 +377,11 @@ impl SessionPanel {
     /// session opened, newest first; none that were dismissed.
     fn listed_prs(&self, insights: &Insights) -> Vec<String> {
         let target = self.target.as_ref();
-        let mut urls: Vec<String> = target.and_then(|t| t.pr_url.clone()).into_iter().collect();
-        for pr in insights.pull_requests.iter().rev() {
-            if !urls.contains(&pr.url) {
-                urls.push(pr.url.clone());
+        let own = target.and_then(|t| t.pr_url.as_deref()).map(canonical);
+        let mut urls: Vec<String> = Vec::new();
+        for url in own.into_iter().chain(session_prs(insights)) {
+            if !urls.contains(&url) {
+                urls.push(url);
             }
         }
         let dismissed = |url: &String| {
@@ -586,7 +601,8 @@ impl SessionPanel {
                 let toggle = |label: &str, option: WatchOption, on: bool| {
                     item(label, SessionPanelEvent::SetWatch { url: url.clone(), option, on: !on })
                         .checked(on)
-                        .disabled(!is_open)
+                        // A done one can still be turned off.
+                        .disabled(!is_open && !on)
                 };
                 let copy = {
                     let url = url.clone();

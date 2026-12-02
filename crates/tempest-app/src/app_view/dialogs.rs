@@ -726,7 +726,6 @@ impl AppView {
         self.schedule_save(cx);
     }
 
-    /// Drop everything held for a workspace, ending its terminals.
     /// Archive a workspace: stop its terminals, remove it, and delete
     /// `expected_branch` if given. A dialog that asked for it (by id) is
     /// closed, or shows what went wrong.
@@ -798,6 +797,7 @@ impl AppView {
         cx.notify();
     }
 
+    /// Drop everything held for a workspace, ending its terminals.
     fn forget_workspace(&mut self, path: &str) {
         self.trees.remove(path);
         self.forget_run_pane(path);

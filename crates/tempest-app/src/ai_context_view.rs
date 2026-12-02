@@ -26,7 +26,7 @@ use tempest_history::pi_store::PiStore;
 
 use crate::history_view::{ago, readable};
 use crate::theme;
-use crate::vcs_view::{button, unified_row};
+use crate::vcs_view::{button, plain_unified_row};
 
 /// Every agent's past sessions. Reading them blocks, so the lock is only
 /// ever taken on a background executor.
@@ -129,6 +129,7 @@ fn rows_of(detail: &ChangeDetail) -> Vec<Row> {
                     old_line: None,
                     new_line: None,
                     text: format!("{} more lines", total - MAX_WRITE_LINES),
+                    marks: Vec::new(),
                 });
             }
             rows
@@ -569,7 +570,7 @@ fn item_row<V: 'static>(
                 div()
                     .bg(theme::base())
                     .font_family("Menlo")
-                    .children(rows.iter().map(|row| unified_row(row, None)))
+                    .children(rows.iter().map(plain_unified_row))
             };
             div()
                 .pb_1p5()

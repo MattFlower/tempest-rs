@@ -93,6 +93,8 @@ pub struct JjView {
     left_width: f32,
     width_drag: Option<gpui_kit::Pixels>,
     ai: AiContext,
+    /// The theme in which `diff` was prepared; a mismatch triggers a refresh.
+    theme_light: bool,
 }
 
 impl EventEmitter<JjViewEvent> for JjView {}
@@ -154,6 +156,7 @@ impl JjView {
             left_width: LEFT_WIDTH,
             width_drag: None,
             ai: AiContext::new(history),
+            theme_light: theme::is_light(),
         };
         // Development aids, for screenshots: TEMPEST_VCS_SCOPE=recent starts
         // on recent revisions, TEMPEST_VCS_SELECT=path chooses a changed file.
@@ -1202,6 +1205,13 @@ impl JjView {
 
 impl Render for JjView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_light = theme::is_light();
+        if self.theme_light != is_light {
+            self.theme_light = is_light;
+            if self.diff.is_some() {
+                self.load_diff(cx);
+            }
+        }
         let left = div()
             .w(px(self.left_width))
             .flex_none()

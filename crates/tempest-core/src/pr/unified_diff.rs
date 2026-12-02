@@ -136,8 +136,20 @@ fn hunk_start(line: &str) -> Option<(usize, usize)> {
     Some((first(old)?, first(new)?))
 }
 
-/// Split a diff into its files.
+/// Split a diff into its files and populate word-level marks within a shared
+/// work budget.
 pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
+    let mut files = parse_unified_diff_raw(diff);
+    let mut budget = 200_000;
+    for file in &mut files {
+        crate::diff::mark_words_with_budget(&mut file.rows, &mut budget);
+    }
+    files
+}
+
+/// Split a diff into its files without computing word-level marks yet, so
+/// callers that display one file at a time can mark it on demand.
+pub fn parse_unified_diff_raw(diff: &str) -> Vec<DiffFile> {
     let mut files: Vec<DiffFile> = Vec::new();
     let (mut old_no, mut new_no, mut in_hunk) = (0, 0, false);
     let mut lines: Vec<&str> = diff.split('\n').collect();
@@ -149,6 +161,7 @@ pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
         old_line,
         new_line,
         text: text.to_owned(),
+        marks: Vec::new(),
     };
     for line in lines {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -362,5 +375,44 @@ Binary files a/image.png and b/image.png differ
         assert_eq!(files[1].rows.last().unwrap().text, "--- not a marker");
         assert!(parse_unified_diff("").is_empty());
         assert!(parse_unified_diff("no diff here\n").is_empty());
+    }
+
+    #[test]
+    fn parsed_patch_rows_carry_word_marks() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ fn demo() {
+-    let value = old_call(42);
++    let value = new_call(42);
+ }
+";
+        let files = parse_unified_diff(diff);
+        let removed = files[0].rows.iter().find(|r| r.kind == RowKind::Removed).unwrap();
+        let added = files[0].rows.iter().find(|r| r.kind == RowKind::Added).unwrap();
+        fn slices(r: &Row) -> Vec<&str> {
+            r.marks.iter().map(|m| &r.text[m.clone()]).collect()
+        }
+        assert_eq!(slices(removed), ["old_call"]);
+        assert_eq!(slices(added), ["new_call"]);
+
+        // An unterminated last line has `\ No newline at end of file` between
+        // the removal and insertion; it must not break replacement pairing.
+        let no_eof = "\
+diff --git a/src/end.rs b/src/end.rs
+--- a/src/end.rs
++++ b/src/end.rs
+@@ -1 +1 @@
+-let result = old_val;
+\\ No newline at end of file
++let result = new_val;
+";
+        let files = parse_unified_diff(no_eof);
+        let removed = files[0].rows.iter().find(|r| r.kind == RowKind::Removed).unwrap();
+        let added = files[0].rows.iter().find(|r| r.kind == RowKind::Added).unwrap();
+        assert_eq!(slices(removed), ["old_val"]);
+        assert_eq!(slices(added), ["new_val"]);
     }
 }

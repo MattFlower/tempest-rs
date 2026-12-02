@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, DispatchPhase, ListAlignment, ListOffset, ListState,
@@ -82,9 +83,9 @@ enum Item {
     Message {
         is_user: bool,
         when: String,
-        text: String,
-        /// What is shown until the message is opened, if it is long.
-        folded: Option<String>,
+        text: SharedString,
+        /// Whether the message is long enough to fold until it is asked for.
+        long: bool,
     },
     /// A change to the file, by its place in the timeline.
     Change {
@@ -149,18 +150,9 @@ fn shown_message(text: &str) -> String {
     shown
 }
 
-/// The start of a long message, or `None` if it is short enough to be
-/// shown whole.
-fn folded(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().take(FOLDED_LINES + 1).collect();
-    if lines.len() <= FOLDED_LINES && text.chars().count() <= FOLDED_CHARS {
-        return None;
-    }
-    let start = lines[..lines.len().min(FOLDED_LINES)].join("\n");
-    let mut start: String = start.chars().take(FOLDED_CHARS).collect();
-    start.truncate(start.trim_end().len());
-    start.push('…');
-    Some(start)
+/// Whether a message is long enough to fold until it is asked for.
+fn is_long(text: &str) -> bool {
+    text.lines().nth(FOLDED_LINES).is_some() || text.chars().count() > FOLDED_CHARS
 }
 
 /// Lay the sessions out as one conversation: every message that says
@@ -186,11 +178,12 @@ fn conversation(context: &FileContext, timeline: &Timeline, now: u64) -> Convers
         for (index, message) in session.messages.iter().enumerate() {
             let text = shown_message(&message.text);
             if !text.is_empty() {
+                let long = is_long(&text);
                 laid.items.push(Item::Message {
                     is_user: message.kind == "user",
                     when: ago(message.timestamp.as_deref(), now),
-                    folded: folded(&text),
-                    text,
+                    text: SharedString::from(text),
+                    long,
                 });
             }
             while let Some(event) = events.next_if(|event| event.message_index <= index) {
@@ -467,11 +460,14 @@ fn item_row<V: 'static>(
             .child(div().flex_none().child("SESSION"))
             .child(div().flex_1().truncate().child(summary.clone()))
             .into_any_element(),
-        Item::Message { is_user, when, text, folded } => {
-            let shown = match folded {
-                Some(start) if !opened => start.clone(),
-                _ => text.clone(),
-            };
+        Item::Message { is_user, when, text, long } => {
+            let clamped = *long && !opened;
+            let body = TextView::markdown(
+                SharedString::from(format!("ai-message-{}-{index}", view.entity_id())),
+                text.clone(),
+            )
+            .selectable(true)
+            .when(clamped, |md| md.max_lines(FOLDED_LINES));
             let view = view.clone();
             div()
                 .pb_1p5()
@@ -503,8 +499,8 @@ fn item_row<V: 'static>(
                                 .border_color(theme::teal().opacity(0.3))
                                 .bg(theme::teal().opacity(0.1))
                         })
-                        .child(shown)
-                        .when(folded.is_some(), |bubble| {
+                        .child(body)
+                        .when(*long, |bubble| {
                             bubble.child(
                                 div()
                                     .id(SharedString::from(format!("ai-more-{index}")))
@@ -839,16 +835,11 @@ pub(crate) mod tests {
 
     #[test]
     fn long_messages_are_folded() {
-        assert_eq!(folded("short"), None);
-        assert_eq!(folded("one\ntwo\nthree\nfour"), None);
-        assert_eq!(
-            folded("one\ntwo\nthree\nfour\nfive").as_deref(),
-            Some("one\ntwo\nthree\nfour…")
-        );
-        let long = "é".repeat(FOLDED_CHARS + 1);
-        let start = folded(&long).unwrap();
-        assert_eq!(start.chars().count(), FOLDED_CHARS + 1);
-        assert_eq!(folded(&"é".repeat(FOLDED_CHARS)), None);
+        assert!(!is_long("short"));
+        assert!(!is_long("one\ntwo\nthree\nfour"));
+        assert!(is_long("one\ntwo\nthree\nfour\nfive"));
+        assert!(is_long(&"é".repeat(FOLDED_CHARS + 1)));
+        assert!(!is_long(&"é".repeat(FOLDED_CHARS)));
     }
 
     #[test]
@@ -943,5 +934,50 @@ pub(crate) mod tests {
             panic!("a change");
         };
         assert_eq!(rows.len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn messages_render_as_markdown_and_long_ones_fold(cx: &mut gpui_kit::TestAppContext) {
+        struct PanelHost {
+            ai: AiContext,
+        }
+        impl Render for PanelHost {
+            fn render(
+                &mut self,
+                _: &mut gpui_kit::Window,
+                cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().w(px(600.)).h(px(400.)).children(render(&self.ai, cx, |host| &mut host.ai))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("ws");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let history = history_with_a_session(dir.path(), &worktree, "a.txt", "b.txt");
+        let file = worktree.join("a.txt").to_string_lossy().into_owned();
+        let wt = worktree.to_string_lossy().into_owned();
+
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let mut host = PanelHost { ai: AiContext::new(Some(history)) };
+            load(&mut host, cx, |host| &mut host.ai, Some(file), wt);
+            host
+        });
+        cx.run_until_parked();
+
+        // The first message in history_with_a_session is long (> FOLDED_CHARS);
+        // toggling it opens and closes it cleanly.
+        host.read_with(cx, |host, _| {
+            let loaded = host.ai.loaded.as_ref().expect("context loaded");
+            assert!(matches!(loaded.items[0], Item::Message { long: true, .. }));
+            assert!(!host.ai.opened.contains(&0));
+        });
+        host.update(cx, |host, cx| {
+            host.ai.toggle_message(0);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(host.read_with(cx, |host, _| host.ai.opened.contains(&0)));
     }
 }

@@ -1,7 +1,7 @@
 # The companion daemon: an exception to "no server, no socket"
 
-Status: **proposed 2026-12-02, awaiting a decision.** Nothing in PLAN.md
-or AI_DOCS changes until it is approved.
+Status: **approved 2026-12-02.** Recorded in PLAN.md (decision 6 and
+Phase 4) and in AI_DOCS/terminals-and-agents.md.
 
 The phone app (`~/code/tempest-mobile`, its PLAN.md) proposes a companion
 daemon, `tempest-companion`, that listens on the network for paired
@@ -307,14 +307,12 @@ that schema, reviewed against this document.
   gains a feature class it does not list above, and at the first release
   that ships it.
 
-### An open question this document cannot settle
+### Typing into terminals (decided 2026-12-02)
 
-Typing into a terminal is in scope (mobile plan, session 8: "type into a
-shell"). Typing into a shell tab *is* running commands, so "never offers
-a shell" is only true if shells are watch-only. Two ways to settle it:
-
-- **Narrow (recommended).** Input goes only to agent terminals. Shell
-  terminals can be watched but not typed into, unless the user turns on
-  "Allow typing into shells" in Settings → Phone.
-- **As planned.** Any terminal accepts input, and Settings says plainly
-  that a paired phone can run commands in any open shell tab.
+Typing into a terminal is in scope (mobile plan, session 8). Typing into
+a shell tab *is* running commands, so "never offers a shell" holds only
+if shells are watch-only. Decided: **input goes only to agent
+terminals.** Shell terminals can be watched but not typed into, unless
+the user turns on "Allow typing into shells" in Settings → Phone. The
+daemon refuses input to a shell with `kind: "shell_input_off"` while
+that setting is off.

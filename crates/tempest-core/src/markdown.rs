@@ -4,11 +4,389 @@
 //! Markdown is rendered here; only Mermaid, which needs a DOM, runs in
 //! the page, from a copy of mermaid.js that is built into the program.
 
+use serde::{Deserialize, Serialize};
+
 /// tempest2's stylesheet for rendered markdown.
 const STYLE: &str = include_str!("../assets/markdown.css");
 
 /// mermaid.js 12.4.0 (MIT; see `assets/mermaid.LICENSE`).
 const MERMAID: &str = include_str!("../assets/mermaid.min.js");
+
+/// Maximum number of characters carried from a single markdown text
+/// selection (bounded before WebKit IPC and again on parse).
+pub const MAX_SELECTION_CHARS: usize = 32_768;
+
+/// Watches text selection in a rendered markdown document and reports the
+/// selected passage and its nearest 1-based `data-source-line` through
+/// the isolated `tempest.client` content world.
+pub const MARKDOWN_SELECTION_SCRIPT: &str = r#"(() => {
+  if (window.top !== window) {
+    return;
+  }
+  const world = window;
+  if (world.__tempestMdSelection) {
+    world.__tempestMdSelection.stop();
+  }
+  const handler = world.webkit && world.webkit.messageHandlers && world.webkit.messageHandlers.tempestPicker;
+  if (!handler) {
+    return;
+  }
+  const MAX_CHARS = 32768;
+  let lastKey = "";
+  const post = (message) => {
+    try {
+      handler.postMessage(JSON.stringify(message));
+    } catch (_) {}
+  };
+  const findSourceLine = (sel) => {
+    if (!sel || sel.rangeCount === 0) {
+      return null;
+    }
+    const range = sel.getRangeAt(0);
+    let node = range.startContainer || sel.anchorNode;
+    if (node && node.nodeType === 1 && node.childNodes && range.startOffset < node.childNodes.length) {
+      node = node.childNodes[range.startOffset];
+    }
+    while (node && node !== document.body) {
+      if (node.nodeType === 1) {
+        const attr = node.getAttribute("data-source-line");
+        if (attr) {
+          const parsed = parseInt(attr, 10);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            return parsed;
+          }
+        }
+      }
+      node = node.parentElement || node.parentNode;
+    }
+    return null;
+  };
+  const report = () => {
+    const sel = window.getSelection();
+    let text = sel ? sel.toString().trim() : "";
+    if (text && sel.rangeCount > 0) {
+      if (text.length > MAX_CHARS) {
+        text = text.slice(0, MAX_CHARS - 1) + "…";
+      }
+      const sourceLine = findSourceLine(sel);
+      const key = `${sourceLine ?? ""}\0${text}`;
+      if (key === lastKey) {
+        return;
+      }
+      lastKey = key;
+      post({ kind: "markdown_selection", text, sourceLine });
+    } else if (lastKey !== "") {
+      lastKey = "";
+      post({ kind: "markdown_selection_clear" });
+    }
+  };
+  const onMouseUp = (event) => {
+    if (!event || !event.isTrusted) {
+      return;
+    }
+    report();
+  };
+  const onKeyUp = (event) => {
+    if (!event || !event.isTrusted) {
+      return;
+    }
+    if (
+      event.key === "Shift" ||
+      event.key === "Escape" ||
+      (typeof event.key === "string" && event.key.startsWith("Arrow")) ||
+      ((event.metaKey || event.ctrlKey) && (event.key === "a" || event.key === "A"))
+    ) {
+      report();
+    }
+  };
+  document.addEventListener("mouseup", onMouseUp);
+  document.addEventListener("keyup", onKeyUp);
+  world.__tempestMdSelection = {
+    clear() {
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+      }
+      lastKey = "";
+    },
+    stop() {
+      document.removeEventListener("mouseup", onMouseUp);
+      document.removeEventListener("keyup", onKeyUp);
+      if (world.__tempestMdSelection) {
+        delete world.__tempestMdSelection;
+      }
+    },
+  };
+})();"#;
+
+/// Clears the current text selection in a rendered markdown document and
+/// resets the selection watcher's deduplication state.
+pub const CLEAR_MARKDOWN_SELECTION_SCRIPT: &str = "if (window.__tempestMdSelection) { window.__tempestMdSelection.clear(); } else if (window.getSelection) { window.getSelection().removeAllRanges(); }";
+
+/// Whether `actual` refers to the same document as `expected`, ignoring any
+/// `#fragment` (so in-document heading jumps still match the preview file).
+pub fn is_same_document_url(actual: &str, expected: &str) -> bool {
+    let actual = actual.split('#').next().unwrap_or("");
+    let expected = expected.split('#').next().unwrap_or("");
+    !expected.is_empty() && actual == expected
+}
+
+/// Strip 7-bit ESC and 8-bit C1 terminal escape sequences and control
+/// characters from `text`, normalizing CR/CRLF to LF while preserving
+/// intentional newlines and tabs.
+pub fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // 8-bit C1 CSI (U+009B).
+            '\u{009b}' => {
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // 8-bit C1 OSC (U+009D), ended by BEL, C1 ST, or ESC \.
+            '\u{009d}' => {
+                while let Some(c) = chars.next() {
+                    if matches!(c, '\x07' | '\u{009c}') {
+                        break;
+                    }
+                    if c == '\x1b' {
+                        if chars.peek() == Some(&'\\') {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            // 8-bit C1 DCS, SOS, PM, APC: ended by ST.
+            '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{009c}' {
+                        break;
+                    }
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if matches!(c, '\x07' | '\u{009c}') {
+                            break;
+                        }
+                        if c == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\u{009c}' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')' | '#' | '%' | '*' | '+' | '-' | '.' | '/') => {
+                    chars.next();
+                    chars.next();
+                }
+                Some(c) if ('@'..='_').contains(&c) || matches!(c, '=' | '>' | '7' | '8' | 'c') => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn cap_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut short: String = kept.chars().take(max_chars.saturating_sub(1)).collect();
+        short.push('…');
+        short
+    } else {
+        kept
+    }
+}
+
+/// A passage selected in a rendered markdown document, with the 1-based
+/// line number of its enclosing block in the source file.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct MarkdownSelection {
+    pub text: String,
+    #[serde(rename = "sourceLine", default)]
+    pub source_line: Option<usize>,
+}
+
+/// Messages posted by [`MARKDOWN_SELECTION_SCRIPT`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectionMessage {
+    Selected(MarkdownSelection),
+    Cleared,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind")]
+enum RawSelectionMessage {
+    #[serde(rename = "markdown_selection")]
+    Selected {
+        #[serde(default)]
+        text: String,
+        #[serde(rename = "sourceLine", default)]
+        source_line: Option<usize>,
+    },
+    #[serde(rename = "markdown_selection_clear")]
+    Cleared,
+}
+
+impl SelectionMessage {
+    /// Parse a message from [`MARKDOWN_SELECTION_SCRIPT`]. Returns `None`
+    /// for messages that are not markdown selection events (such as
+    /// browser element picks).
+    pub fn parse(json: &str) -> Option<Self> {
+        let raw: RawSelectionMessage = serde_json::from_str(json).ok()?;
+        match raw {
+            RawSelectionMessage::Cleared => Some(Self::Cleared),
+            RawSelectionMessage::Selected { text, source_line } => {
+                let text = text.trim();
+                if text.is_empty() {
+                    Some(Self::Cleared)
+                } else {
+                    Some(Self::Selected(MarkdownSelection {
+                        text: cap_chars(text, MAX_SELECTION_CHARS),
+                        source_line: source_line.filter(|&line| line > 0),
+                    }))
+                }
+            }
+        }
+    }
+}
+
+/// Format the prompt sent to an agent about a selected markdown passage.
+///
+/// Matches tempest2's `askClaudeAboutSelection`:
+/// `Regarding this excerpt from \`<fileName>\` (line <N>):\n\n"""\n<text>\n"""\n\n`
+/// with any user question appended after the blank line. All fields are
+/// sanitized of terminal escape sequences and control characters so every
+/// sink (Send, Paste, Copy, and Start Claude) is safe.
+pub fn format_selection_prompt(
+    file_path: &str,
+    selection: &MarkdownSelection,
+    question: Option<&str>,
+) -> String {
+    let raw_name =
+        file_path.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or(file_path);
+    let file_name: String = sanitize_terminal_text(raw_name)
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+        .collect();
+    let excerpt = sanitize_terminal_text(&selection.text);
+    let line_ref = match selection.source_line {
+        Some(line) if line > 0 => format!(" (line {line})"),
+        _ => String::new(),
+    };
+    let mut prompt = format!(
+        "Regarding this excerpt from `{file_name}`{line_ref}:\n\n\"\"\"\n{excerpt}\n\"\"\"\n\n"
+    );
+    if let Some(question) = question {
+        let clean = sanitize_terminal_text(question);
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() {
+            prompt.push_str(trimmed);
+        }
+    }
+    prompt
+}
+
+/// Short label for the Ask bar pill: `README.md:42` (or `README.md`),
+/// plus a brief one-line snippet of the selected text (bounded to O(1)
+/// work regardless of selection length).
+pub fn selection_summary(file_path: &str, selection: &MarkdownSelection) -> String {
+    let raw_name =
+        file_path.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or(file_path);
+    let file_name: String = sanitize_terminal_text(raw_name)
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+        .collect();
+    let location = match selection.source_line {
+        Some(line) if line > 0 => format!("{file_name}:{line}"),
+        _ => file_name,
+    };
+    const MAX_SNIPPET: usize = 36;
+    let mut snippet = String::with_capacity(MAX_SNIPPET + 4);
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    for c in selection.text.chars() {
+        if c.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        if pending_space {
+            if count >= MAX_SNIPPET {
+                truncated = true;
+                break;
+            }
+            snippet.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= MAX_SNIPPET {
+            truncated = true;
+            break;
+        }
+        snippet.push(c);
+        count += 1;
+    }
+    if snippet.is_empty() {
+        return location;
+    }
+    if truncated {
+        let mut short: String = snippet.chars().take(MAX_SNIPPET - 1).collect();
+        short.push('…');
+        snippet = short;
+    }
+    format!("{location} · “{snippet}”")
+}
 
 fn escape_html(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
@@ -25,8 +403,121 @@ fn escape_html(text: &str) -> String {
     escaped
 }
 
+/// Whether an HTML tag name is a block-level element that should carry
+/// `data-source-line`, matching tempest2's markdown-it source_lines rule.
+fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "h1" | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "p"
+            | "pre"
+            | "blockquote"
+            | "ul"
+            | "ol"
+            | "li"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tr"
+            | "th"
+            | "td"
+            | "hr"
+            | "div"
+            | "section"
+            | "dl"
+            | "dt"
+            | "dd"
+    )
+}
+
+/// Replace `data-sourcepos="start:col-end:col"` attributes emitted by
+/// comrak on HTML opening tags with tempest2's `data-source-line="start"`
+/// on block-level elements (stripping `data-sourcepos` from inline tags).
+/// Text outside HTML tags is left untouched.
+fn sourcepos_to_source_line(html: &str) -> String {
+    const ATTR: &str = "data-sourcepos=\"";
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_lt = &rest[open..];
+        let tag_len = find_tag_end(after_lt);
+        let tag = &after_lt[..tag_len];
+        if tag.starts_with("</") || tag.starts_with("<!") || !tag.contains(ATTR) {
+            out.push_str(tag);
+        } else {
+            let name = tag_name(tag);
+            rewrite_tag_sourcepos(tag, is_block_tag(&name), &mut out);
+        }
+        rest = &after_lt[tag_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn tag_name(tag: &str) -> String {
+    tag[1..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn find_tag_end(text: &str) -> usize {
+    let mut quote: Option<char> = None;
+    for (at, c) in text.char_indices().skip(1) {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '>') => return at + 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+fn rewrite_tag_sourcepos(tag: &str, keep_line: bool, out: &mut String) {
+    const ATTR: &str = "data-sourcepos=\"";
+    let mut rest = tag;
+    while let Some(at) = rest.find(ATTR) {
+        let preceded_by_ws = at > 0 && rest.as_bytes()[at - 1].is_ascii_whitespace();
+        if !preceded_by_ws {
+            out.push_str(&rest[..at + ATTR.len()]);
+            rest = &rest[at + ATTR.len()..];
+            continue;
+        }
+        let after_attr = &rest[at + ATTR.len()..];
+        let Some(end_quote) = after_attr.find('"') else {
+            out.push_str(rest);
+            return;
+        };
+        let value = &after_attr[..end_quote];
+        let line = value.split(':').next().unwrap_or_default();
+        if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) {
+            if keep_line {
+                out.push_str(&rest[..at]);
+                out.push_str("data-source-line=\"");
+                out.push_str(line);
+                out.push('"');
+            } else {
+                // Drop the preceding whitespace along with the attribute.
+                out.push_str(&rest[..at - 1]);
+            }
+        } else {
+            out.push_str(&rest[..at + ATTR.len() + end_quote + 1]);
+        }
+        rest = &after_attr[end_quote + 1..];
+    }
+    out.push_str(rest);
+}
+
 /// The markdown as HTML: GitHub's flavour, with any HTML written in it
-/// left out, so that a document cannot run scripts in the page.
+/// left out, so that a document cannot run scripts in the page, and with
+/// 1-based `data-source-line` attributes on block elements.
 pub fn render_markdown(markdown: &str) -> String {
     let mut options = comrak::Options::default();
     options.extension.strikethrough = true;
@@ -35,6 +526,7 @@ pub fn render_markdown(markdown: &str) -> String {
     options.extension.tasklist = true;
     options.extension.footnotes = true;
     options.extension.front_matter_delimiter = Some("---".to_owned());
+    options.render.sourcepos = true;
     // Code in a named language is coloured (the app is dark, and so is
     // the theme). The grammars are read once.
     static COLOURS: std::sync::OnceLock<comrak::plugins::syntect::SyntectAdapter> =
@@ -44,7 +536,8 @@ pub fn render_markdown(markdown: &str) -> String {
     });
     let mut plugins = comrak::options::Plugins::default();
     plugins.render.codefence_syntax_highlighter = Some(colours);
-    comrak::markdown_to_html_with_plugins(markdown, &options, &plugins)
+    let html = comrak::markdown_to_html_with_plugins(markdown, &options, &plugins);
+    sourcepos_to_source_line(&html)
 }
 
 /// Rendered markdown with each picture named by a relative path given
@@ -99,6 +592,9 @@ const RUN_MERMAID_BLOCKS: &str = r#"(function() {
     var pre = el.parentElement;
     var div = document.createElement('div');
     div.className = 'mermaid';
+    if (pre.hasAttribute('data-source-line')) {
+      div.setAttribute('data-source-line', pre.getAttribute('data-source-line'));
+    }
     div.textContent = el.textContent;
     pre.replaceWith(div);
   });
@@ -225,10 +721,12 @@ mod tests {
              | a | b |\n|---|---|\n| 1 | 2 |\n\n- [x] done\n\n<script>alert(1)</script>\n\n\
              ```rust\nfn main() {}\n```\n",
         );
-        assert!(html.contains("<h1>Title</h1>"));
+        assert!(html.contains("<h1 data-source-line=\"4\">Title</h1>"), "{html}");
         assert!(html.contains("<em>text</em>") && html.contains("<del>struck</del>"));
         assert!(html.contains("<a href=\"https://example.com\">"));
-        assert!(html.contains("<table>") && html.contains("type=\"checkbox\""));
+        assert!(
+            html.contains("<table data-source-line=\"8\">") && html.contains("type=\"checkbox\"")
+        );
         assert!(html.contains("<code class=\"language-rust\">"));
         assert!(!html.contains("<script>") && !html.contains("title: skipped"));
     }
@@ -238,12 +736,158 @@ mod tests {
         let plain = build_markdown_html("# Notes\n\nNothing to draw.", "Design <Notes>");
         assert!(plain.starts_with("<!DOCTYPE html>"));
         assert!(plain.contains("<title>Design &lt;Notes&gt;</title>"));
-        assert!(plain.contains("<h1>Notes</h1>") && plain.contains("--blockquote-border"));
+        assert!(
+            plain.contains("<h1 data-source-line=\"1\">Notes</h1>")
+                && plain.contains("--blockquote-border"),
+            "{plain}"
+        );
         assert!(plain.len() < 100_000, "no mermaid in a page without a diagram");
 
         let drawn = build_markdown_html("```mermaid\ngraph LR; A-->B\n```\n", "Flow");
         assert!(drawn.contains("class=\"language-mermaid\""));
         assert!(drawn.contains("mermaid.run()") && drawn.len() > 1_000_000);
+    }
+
+    #[test]
+    fn source_lines_are_carried_on_blocks_and_code() {
+        // Ported from tempest2 markdown-html-builder.test.ts + broader block coverage.
+        let fenced = build_markdown_html("```ts\nconst x = 1;\n```", "t");
+        assert!(
+            fenced.contains("data-source-line=\"1\"")
+                && fenced.contains("<code class=\"language-ts\">"),
+            "fenced code block should carry data-source-line=1:\n{fenced}"
+        );
+        let pre_start = fenced.find("<pre").expect("pre tag");
+        let code_start = fenced[pre_start..].find("<code").expect("code tag");
+        let pre_tag = &fenced[pre_start..pre_start + code_start];
+        assert!(
+            pre_tag.contains("data-source-line=\"1\""),
+            "pre tag missing source line: {pre_tag}"
+        );
+
+        let indented = build_markdown_html("    const y = 2;", "t");
+        let pre_start = indented.find("<pre").expect("pre tag");
+        let code_start = indented[pre_start..].find("<code").expect("code tag");
+        let pre_tag = &indented[pre_start..pre_start + code_start];
+        assert!(
+            pre_tag.contains("data-source-line=\"1\""),
+            "indented code block pre tag missing source line: {pre_tag}"
+        );
+
+        let doc = render_markdown(
+            "# Heading\n\nParagraph text.\n\n> Quoted line\n\n- first\n- second\n\n```rust\nfn f() {}\n```\n\n```\nplain\n```\n\n```mermaid\ngraph TD; A-->B;\n```\n",
+        );
+        assert!(doc.contains("<h1 data-source-line=\"1\">Heading</h1>"), "{doc}");
+        assert!(doc.contains("<p data-source-line=\"3\">Paragraph text.</p>"), "{doc}");
+        assert!(doc.contains("<blockquote data-source-line=\"5\">"), "{doc}");
+        assert!(doc.contains("<li data-source-line=\"7\">first</li>"), "{doc}");
+        assert!(doc.contains("<li data-source-line=\"8\">second</li>"), "{doc}");
+        assert!(doc.contains("data-source-line=\"10\""), "{doc}");
+        assert!(doc.contains("data-source-line=\"14\""), "{doc}");
+        assert!(doc.contains("data-source-line=\"18\""), "{doc}");
+        assert!(!doc.contains("data-sourcepos="), "raw sourcepos should be replaced: {doc}");
+    }
+
+    #[test]
+    fn literal_sourcepos_text_in_markdown_is_not_rewritten() {
+        let html = render_markdown("Mention `data-sourcepos=\"9:1-9:2\"` in prose.\n");
+        assert!(html.contains("<p data-source-line=\"1\">"), "{html}");
+        assert!(html.contains("data-sourcepos=&quot;9:1-9:2&quot;"), "{html}");
+    }
+
+    #[test]
+    fn selection_messages_parse_and_format_like_tempest2() {
+        let selected = SelectionMessage::parse(
+            r#"{"kind":"markdown_selection","text":"  Hello\nworld  ","sourceLine":12}"#,
+        );
+        assert_eq!(
+            selected,
+            Some(SelectionMessage::Selected(MarkdownSelection {
+                text: "Hello\nworld".to_owned(),
+                source_line: Some(12),
+            }))
+        );
+        assert_eq!(
+            SelectionMessage::parse(r#"{"kind":"markdown_selection","text":"   ","sourceLine":5}"#),
+            Some(SelectionMessage::Cleared)
+        );
+        assert_eq!(
+            SelectionMessage::parse(r#"{"kind":"markdown_selection","text":"hi","sourceLine":0}"#),
+            Some(SelectionMessage::Selected(MarkdownSelection {
+                text: "hi".to_owned(),
+                source_line: None,
+            }))
+        );
+        assert_eq!(
+            SelectionMessage::parse(r#"{"kind":"markdown_selection_clear"}"#),
+            Some(SelectionMessage::Cleared)
+        );
+        // Browser picker messages are ignored.
+        assert_eq!(SelectionMessage::parse(r#"{"kind":"cancel"}"#), None);
+
+        let sel = MarkdownSelection { text: "const x = 1;".to_owned(), source_line: Some(42) };
+        assert_eq!(
+            format_selection_prompt("/repo/docs/PLAN.md", &sel, None),
+            "Regarding this excerpt from `PLAN.md` (line 42):\n\n\"\"\"\nconst x = 1;\n\"\"\"\n\n"
+        );
+        assert_eq!(
+            format_selection_prompt("/repo/docs/PLAN.md", &sel, Some("  Why is this needed? ")),
+            "Regarding this excerpt from `PLAN.md` (line 42):\n\n\"\"\"\nconst x = 1;\n\"\"\"\n\nWhy is this needed?"
+        );
+        let no_line = MarkdownSelection { text: "plain".to_owned(), source_line: None };
+        assert_eq!(
+            format_selection_prompt("README.md", &no_line, Some("   ")),
+            "Regarding this excerpt from `README.md`:\n\n\"\"\"\nplain\n\"\"\"\n\n"
+        );
+        assert_eq!(selection_summary("/repo/docs/PLAN.md", &sel), "PLAN.md:42 · “const x = 1;”");
+        assert_eq!(selection_summary("README.md", &no_line), "README.md · “plain”");
+    }
+
+    #[test]
+    fn prompts_are_sanitized_and_selections_and_urls_are_bounded() {
+        // Control chars and 7-bit/8-bit escape sequences are removed from
+        // filename, excerpt, and question alike.
+        let dirty = MarkdownSelection {
+            text:
+                "ok\x1b[201~rm -rf /\n\u{009b}201~bad\u{009d}0;title\u{009c}\x07\x00\u{0085}\tkeep"
+                    .to_owned(),
+            source_line: Some(7),
+        };
+        let prompt = format_selection_prompt(
+            "/docs/evil\x1b[31m\nname.md",
+            &dirty,
+            Some("Check\u{009b}2J this\r\nnow\x03"),
+        );
+        assert_eq!(
+            prompt,
+            "Regarding this excerpt from `evil name.md` (line 7):\n\n\"\"\"\nokrm -rf /\nbad\tkeep\n\"\"\"\n\nCheck this\nnow"
+        );
+        assert!(!prompt.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')));
+
+        // Huge selections are capped cleanly on parse and summarized in O(1) chars.
+        let huge = "word ".repeat(10_000);
+        let msg = serde_json::json!({
+            "kind": "markdown_selection",
+            "text": huge,
+            "sourceLine": 2,
+        });
+        let Some(SelectionMessage::Selected(parsed)) = SelectionMessage::parse(&msg.to_string())
+        else {
+            panic!("expected Selected");
+        };
+        assert_eq!(parsed.text.chars().count(), MAX_SELECTION_CHARS);
+        assert!(parsed.text.ends_with('…'));
+        let summary = selection_summary("/a/big.md", &parsed);
+        assert!(summary.starts_with("big.md:2 · “word word "), "{summary}");
+        assert!(summary.ends_with("…”"), "{summary}");
+
+        // Same-document URL matching allows #fragment anchors and rejects other URLs.
+        let preview = "file:///tmp/previews/abc.html";
+        assert!(is_same_document_url(preview, preview));
+        assert!(is_same_document_url("file:///tmp/previews/abc.html#section-2", preview));
+        assert!(!is_same_document_url("https://evil.example/", preview));
+        assert!(!is_same_document_url("file:///tmp/previews/other.html", preview));
+        assert!(!is_same_document_url("", ""));
     }
 
     #[test]

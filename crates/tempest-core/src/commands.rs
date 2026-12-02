@@ -96,7 +96,9 @@ pub const COMMANDS: &[Command] = &[
     command("new-shell", "New Shell Tab", Tabs, Some("cmd+enter"), true),
     command("new-browser", "Browser", Tabs, Some("cmd+shift+b"), true),
     command("history", "Chat History", Tabs, Some("cmd+shift+h"), true),
-    command("pr-dashboard", "Code Review Tab", Tabs, None, true),
+    // tempest2's Code Review tab. Code Review is not a tab here: the app
+    // takes this id to show the view, and leaves it out of the palette.
+    command("pr-dashboard", "Show Code Review", View, None, false),
     command("close-tab", "Close Tab", Tabs, Some("cmd+w"), false),
     command("split-pane", "Split Pane", Panes, Some("cmd+d"), false),
     command("focus-next", "Focus Next Pane", Panes, Some("cmd+]"), false),

@@ -349,14 +349,15 @@ impl AppView {
     /// The strip of icons down the left edge that chooses what the
     /// sidebar and the main area show.
     pub(super) fn render_activity_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let showing = |mode: SidebarMode| self.sidebar_visible && self.sidebar_mode == mode;
+        // Code Review covers the sidebar and the Git view: while it shows,
+        // theirs are not lit.
+        let review = self.code_review_open;
+        let showing =
+            |mode: SidebarMode| !review && self.sidebar_visible && self.sidebar_mode == mode;
         let has_worktree = self.selected.is_some();
-        let vcs = self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
-        let run = self.selected.as_ref().is_some_and(|path| self.run_pane_visible(path));
-        let review = self
-            .current_pane()
-            .and_then(|pane| pane.selected_tab())
-            .is_some_and(|tab| tab.kind == PaneTabKind::PrDashboard);
+        let vcs =
+            !review && self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
+        let run = !review && self.selected.as_ref().is_some_and(|path| self.run_pane_visible(path));
         // Who is waiting: the badge is red when someone needs an answer.
         let waiting: Vec<Activity> = self
             .attention
@@ -420,6 +421,15 @@ impl AppView {
                 theme::blue(),
                 cx,
             ))
+            .child(activity_button(
+                IconName::GitBranch,
+                "Version Control  ⌘5",
+                "vcs-view",
+                vcs,
+                has_worktree,
+                theme::blue(),
+                cx,
+            ))
             .child(
                 activity_button(
                     IconName::Bell,
@@ -436,18 +446,9 @@ impl AppView {
             .child(activity_button(
                 IconName::GitPullRequest,
                 "Code Review  ⌘4",
-                "pr-dashboard",
+                "dashboard-view",
                 review,
-                has_worktree,
-                theme::blue(),
-                cx,
-            ))
-            .child(activity_button(
-                IconName::GitBranch,
-                "Version Control  ⌘5",
-                "vcs-view",
-                vcs,
-                has_worktree,
+                true,
                 theme::blue(),
                 cx,
             ))

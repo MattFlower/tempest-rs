@@ -1686,7 +1686,7 @@ mod tests {
             )
             .with_searcher(tempest_history::ripgrep::Ripgrep::unavailable()),
         ));
-        let history: History = std::sync::Arc::new(parking_lot::Mutex::new(aggregator));
+        let history = History::from(aggregator);
 
         let (host, cx) = cx.add_window_view(|window, cx| {
             let child = cx.new(|cx| HistoryView::new(history, Some("/ws/app".into()), window, cx));

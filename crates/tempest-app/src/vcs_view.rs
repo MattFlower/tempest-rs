@@ -1596,16 +1596,28 @@ pub(crate) fn render_diff_rows(
     .size_full();
     // Horizontal scroll belongs to the diff viewer; keep the list strictly vertical.
     list.style().restrict_scroll_to_axis = Some(true);
+    wrap_diff_h_scroll(list.into_any_element(), scroll, max_cols, side_by_side, 0.)
+}
 
+/// Wrap a diff list with horizontal wheel scrolling and a bottom scrollbar
+/// when lines overflow the viewport. `extra_gutter` is any width taken beside
+/// the diff rows (such as Code Review's line-comment buttons).
+pub(crate) fn wrap_diff_h_scroll(
+    body: AnyElement,
+    scroll: DiffScroll,
+    max_cols: usize,
+    side_by_side: bool,
+    extra_gutter: f32,
+) -> AnyElement {
     let measure_scroll = scroll.clone();
     let overlay = gpui_kit::canvas(
         |bounds, window, _| window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal),
         move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, hitbox, window, cx| {
             let total = f32::from(bounds.size.width);
             let viewport = if side_by_side {
-                ((total - 1.) / 2. - SPLIT_GUTTER).max(0.)
+                ((total - 1. - extra_gutter) / 2. - SPLIT_GUTTER).max(0.)
             } else {
-                (total - UNIFIED_GUTTER).max(0.)
+                (total - extra_gutter - UNIFIED_GUTTER).max(0.)
             };
             let current_view = window.current_view();
             if measure_scroll.update_metrics(viewport, max_cols, window) {
@@ -1643,7 +1655,7 @@ pub(crate) fn render_diff_rows(
     .absolute()
     .inset_0();
 
-    let viewport = div().relative().flex_1().min_h_0().overflow_hidden().child(list).child(overlay);
+    let viewport = div().relative().flex_1().min_h_0().overflow_hidden().child(body).child(overlay);
     #[cfg(test)]
     let viewport = viewport.debug_selector(|| "diff-body".to_owned());
 

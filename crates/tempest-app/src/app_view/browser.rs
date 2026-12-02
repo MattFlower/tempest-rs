@@ -12,13 +12,16 @@ use tempest_control::service::{Caller, Control};
 use tempest_control::types::SendMessageParams;
 use tempest_core::browser::pick::{Candidate, default_target};
 use tempest_core::config::{PathResolver, Paths};
-use tempest_core::pane::{EditorType, PaneNode, PaneTab};
+use tempest_core::markdown::format_selection_prompt;
+use tempest_core::pane::{EditorType, PaneNode, PaneTab, default_worktree_tab};
 use tempest_core::pr;
 use tempest_core::types::PaneTabKind;
 use tempest_term::hosted::SessionHost;
 
 use super::{AppView, agents};
-use crate::browser_view::{BrowserView, BrowserViewEvent, PickAgent, PickDelivery, pick_text};
+use crate::browser_view::{
+    BrowserView, BrowserViewEvent, MarkdownAskDelivery, PickAgent, PickDelivery, pick_text,
+};
 
 /// How a pick reaches an agent's terminal. Called off the main thread.
 pub(crate) trait AgentPost: Send + Sync {
@@ -238,6 +241,16 @@ impl AppView {
                         BrowserViewEvent::SendPick(delivery) => {
                             this.deliver_pick(view.clone(), delivery.clone(), window, cx)
                         }
+                        BrowserViewEvent::MarkdownAskOpened => {
+                            this.offer_markdown_ask_agents(&tab_id, view, cx)
+                        }
+                        BrowserViewEvent::AskAboutMarkdown(delivery) => this.deliver_markdown_ask(
+                            &tab_id,
+                            view.clone(),
+                            delivery.clone(),
+                            window,
+                            cx,
+                        ),
                         BrowserViewEvent::EditFile(file) => {
                             let kind = if this.builtin_editor_is_default() {
                                 EditorType::BuiltIn
@@ -261,6 +274,24 @@ impl AppView {
         }
     }
 
+    /// Find the live agents in the worktree holding `tab_id`, plus the
+    /// default target (nearest visible beside it, else `last`, else first).
+    fn resolve_pick_agents(
+        &self,
+        tab_id: &str,
+        last: Option<&str>,
+    ) -> (Vec<PickAgent>, Option<String>) {
+        let tree = self.trees.values().find(|tree| {
+            tree.all_panes().iter().any(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+        });
+        let found =
+            tree.map(|tree| pick_candidates(tree, tab_id, &self.hosted)).unwrap_or_default();
+        let candidates: Vec<Candidate> = found.iter().map(|(_, c)| c.clone()).collect();
+        let default = default_target(&candidates, last).map(str::to_owned);
+        let agents = found.into_iter().map(|(agent, _)| agent).collect();
+        (agents, default)
+    }
+
     /// Tell a browser's Send bar which agents its pick may go to.
     fn offer_pick_agents(
         &mut self,
@@ -268,16 +299,129 @@ impl AppView {
         view: &Entity<BrowserView>,
         cx: &mut Context<Self>,
     ) {
-        let tree = self.trees.values().find(|tree| {
-            tree.all_panes().iter().any(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
-        });
-        let found =
-            tree.map(|tree| pick_candidates(tree, tab_id, &self.hosted)).unwrap_or_default();
-        let candidates: Vec<Candidate> = found.iter().map(|(_, c)| c.clone()).collect();
         let last = view.read(cx).last_pick_target().map(str::to_owned);
-        let default = default_target(&candidates, last.as_deref()).map(str::to_owned);
-        let agents = found.into_iter().map(|(agent, _)| agent).collect();
+        let (agents, default) = self.resolve_pick_agents(tab_id, last.as_deref());
         view.update(cx, |view, cx| view.set_pick_agents(agents, default, cx));
+    }
+
+    /// Tell a markdown viewer's Ask bar which agents a selected passage may
+    /// go to.
+    fn offer_markdown_ask_agents(
+        &mut self,
+        tab_id: &str,
+        view: &Entity<BrowserView>,
+        cx: &mut Context<Self>,
+    ) {
+        let last = view.read(cx).last_pick_target().map(str::to_owned);
+        let (agents, default) = self.resolve_pick_agents(tab_id, last.as_deref());
+        view.update(cx, |view, cx| view.set_markdown_ask_agents(agents, default, cx));
+    }
+
+    /// Bring a live agent's tab forward in the current worktree.
+    fn select_agent_tab(&mut self, terminal_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.current_tree().and_then(|(_, tree)| {
+            tree.all_panes().into_iter().find_map(|pane| {
+                let tab =
+                    pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
+                Some((pane.id.clone(), tab.id.clone()))
+            })
+        });
+        if let Some((pane_id, tab_id)) = found {
+            self.select_tab(&pane_id, &tab_id, window, cx);
+        }
+    }
+
+    /// Send a selected markdown passage to an agent (or start a new Claude
+    /// tab in continue mode when none is running, matching tempest2).
+    fn deliver_markdown_ask(
+        &mut self,
+        tab_id: &str,
+        view: Entity<BrowserView>,
+        delivery: MarkdownAskDelivery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let MarkdownAskDelivery { agent, file, selection, question, submit } = delivery;
+        let prompt = format_selection_prompt(&file.to_string_lossy(), &selection, Some(&question));
+        let Some(agent) = agent else {
+            let pane_id = self
+                .current_tree()
+                .and_then(|(_, tree)| {
+                    tree.all_panes()
+                        .into_iter()
+                        .find(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
+                        .map(|pane| pane.id.clone())
+                })
+                .or_else(|| self.current_pane().map(|pane| pane.id.clone()));
+            let Some(pane_id) = pane_id else {
+                view.update(cx, |view, cx| {
+                    view.markdown_ask_sent(
+                        None,
+                        Err("No pane is open to start Claude in.".into()),
+                        cx,
+                    )
+                });
+                return;
+            };
+            let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+            tab.terminal_id = default_worktree_tab(Some(PaneTabKind::Claude)).terminal_id;
+            tab.resume = true;
+            if let Some(terminal) = &tab.terminal_id {
+                self.first_prompts.insert(terminal.clone(), prompt);
+            }
+            view.update(cx, |view, cx| view.markdown_ask_sent(None, Ok(()), cx));
+            self.add_tab(&pane_id, tab, window, cx);
+            self.notice = Some("Started Claude with the passage.".to_owned());
+            cx.notify();
+            return;
+        };
+        let post: Option<Arc<dyn AgentPost>> = self.pick_post.clone().or_else(|| {
+            let host = self.host.clone()?;
+            Some(Arc::new(HerdrPost { host, paths: self.paths.clone() }) as Arc<dyn AgentPost>)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (id, label) = (agent.id.clone(), agent.label.clone());
+            let posted = cx
+                .background_executor()
+                .spawn(async move {
+                    match post {
+                        Some(post) => {
+                            post.post(&agent.id, &agent.label, &prompt, submit).map(|_| None)
+                        }
+                        None => Ok(Some(prompt)),
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let mut focus_agent = false;
+                let result = match posted {
+                    Ok(Some(text)) => {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                        this.notice = Some(
+                            "Terminals are not hosted by herdr-core here, so the passage was copied to the clipboard instead."
+                                .to_owned(),
+                        );
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        focus_agent = true;
+                        this.notice = Some(if submit {
+                            format!("Sent passage to {label}.")
+                        } else {
+                            format!("Pasted passage into {label}'s prompt.")
+                        });
+                        Ok(())
+                    }
+                    Err(why) => Err(why),
+                };
+                view.update(cx, |view, cx| view.markdown_ask_sent(Some(&id), result, cx));
+                if focus_agent {
+                    this.select_agent_tab(&id, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Send a pick to an agent, off the main thread, and tell the browser
@@ -1011,5 +1155,249 @@ mod tests {
         let notice = view.read_with(cx, |app, _| app.notice.clone()).unwrap();
         assert!(notice.starts_with("Could not download “report ("), "{notice}");
         assert!(!held("report (2).pdf") && !held("report (3).pdf"));
+    }
+
+    fn markdown_tab(
+        scratch: &super::super::test_support::Scratch,
+        view: &Entity<AppView>,
+        cx: &mut VisualTestContext,
+        name: &str,
+        content: &str,
+    ) -> Entity<BrowserView> {
+        let path = scratch.repo.join(name);
+        std::fs::write(&path, content).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        view.update_in(cx, |app, window, cx| app.open_in_viewer(&path_str, window, cx));
+        eventually(cx, "the markdown viewer has its view", |cx| {
+            view.read_with(cx, |app, _| app.browsers.len() == 1)
+        });
+        let browser = view.read_with(cx, |app, _| app.browsers.values().next().unwrap().clone());
+        // Wait for the background render to write the HTML preview.
+        let preview = scratch
+            .config
+            .join("markdown-previews")
+            .join(format!("{}.html", tempest_core::worktree::stable_id(&path_str)));
+        eventually(cx, "the markdown preview HTML is written", |_| preview.is_file());
+        browser
+    }
+
+    fn md_selected(text: &str, source_line: Option<usize>) -> PageEvent {
+        let json = serde_json::json!({
+            "kind": "markdown_selection",
+            "text": text,
+            "sourceLine": source_line,
+        });
+        PageEvent::MarkdownSelection(
+            tempest_core::markdown::SelectionMessage::parse(&json.to_string()).unwrap(),
+        )
+    }
+
+    fn md_cleared() -> PageEvent {
+        PageEvent::MarkdownSelection(
+            tempest_core::markdown::SelectionMessage::parse(
+                r#"{"kind":"markdown_selection_clear"}"#,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[gpui_kit::test]
+    fn markdown_selection_asks_agent_with_source_line_and_focuses_it(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let browser = markdown_tab(
+            &scratch,
+            &view,
+            cx,
+            "guide.md",
+            "# Guide\n\nIntro paragraph.\n\n```rust\nfn main() {}\n```\n",
+        );
+        // The rendered HTML preview carries source lines on blocks and code.
+        let path_str = scratch.repo.join("guide.md").to_string_lossy().into_owned();
+        let preview = scratch
+            .config
+            .join("markdown-previews")
+            .join(format!("{}.html", tempest_core::worktree::stable_id(&path_str)));
+        let html = std::fs::read_to_string(&preview).unwrap();
+        assert!(html.contains("<h1 data-source-line=\"1\">Guide</h1>"), "{html}");
+        assert!(html.contains("<p data-source-line=\"3\">Intro paragraph.</p>"), "{html}");
+        assert!(html.contains("data-source-line=\"5\""), "{html}");
+
+        agents_behind(&view, cx, &[("agent-a", "t1"), ("agent-b", "t2")]);
+        let recorder = recorder(&view, cx);
+
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(md_selected("fn main() {}", Some(5)), window, cx);
+        });
+        // Selecting text opens the Ask bar without stealing focus (so ⌘C works).
+        assert!(!browser.update_in(cx, |b, w, cx| b.markdown_question_is_focused(w, cx)));
+        let (sel, agents, target) = browser.read_with(cx, |b, _| b.markdown_ask_state()).unwrap();
+        assert_eq!(sel.text, "fn main() {}");
+        assert_eq!(sel.source_line, Some(5));
+        assert_eq!(
+            agents.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            ["agent-a", "agent-b"]
+        );
+        assert_eq!(target.as_deref(), Some("agent-a"));
+
+        // One-click Ask without typing a question matches tempest2's exact format.
+        browser.update(cx, |browser, cx| {
+            browser.choose_markdown_ask_agent("agent-b");
+            browser.trigger_markdown_ask(true, cx);
+        });
+        eventually(cx, "the passage is sent", |_| recorder.posted.lock().len() == 1);
+        let (id, text, submit) = recorder.posted.lock()[0].clone();
+        assert_eq!((id.as_str(), submit), ("agent-b", true));
+        assert_eq!(
+            text,
+            "Regarding this excerpt from `guide.md` (line 5):\n\n\"\"\"\nfn main() {}\n\"\"\"\n\n"
+        );
+        eventually(cx, "the Ask bar closes", |cx| {
+            browser.read_with(cx, |b, _| b.markdown_ask_state().is_none())
+        });
+        // The chosen agent tab is brought forward, as in tempest2.
+        let selected_terminal = view.read_with(cx, |app, _| {
+            app.current_pane()
+                .and_then(|pane| pane.selected_tab())
+                .and_then(|tab| tab.terminal_id.clone())
+        });
+        assert_eq!(selected_terminal.as_deref(), Some("agent-b"));
+
+        // Switch back to the markdown viewer tab so its input receives keystrokes.
+        view.update_in(cx, |app, window, cx| app.open_in_viewer(&path_str, window, cx));
+        cx.run_until_parked();
+
+        // Next selection defaults to the last agent used; typing a question and
+        // pressing Shift+Enter pastes without submitting.
+        browser.update_in(cx, |browser, window, cx| {
+            browser.page_event(md_selected("Intro paragraph.", Some(3)), window, cx);
+            browser.focus_markdown_question(window, cx);
+        });
+        assert_eq!(
+            browser.read_with(cx, |b, _| b.markdown_ask_state()).unwrap().2.as_deref(),
+            Some("agent-b")
+        );
+        cx.simulate_input("Clarify this?");
+        cx.simulate_keystrokes("shift-enter");
+        eventually(cx, "the passage is pasted", |_| recorder.posted.lock().len() == 2);
+        let (id, text, submit) = recorder.posted.lock()[1].clone();
+        assert_eq!((id.as_str(), submit), ("agent-b", false));
+        assert_eq!(
+            text,
+            "Regarding this excerpt from `guide.md` (line 3):\n\n\"\"\"\nIntro paragraph.\n\"\"\"\n\nClarify this?"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn markdown_selection_clear_and_refusal_and_non_viewer_behave_safely(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let browser = markdown_tab(&scratch, &view, cx, "notes.md", "# Notes\n\nBody.\n");
+        agents_behind(&view, cx, &[("agent-a", "t1")]);
+        let recorder = recorder(&view, cx);
+
+        // Clearing selection closes the bar when no question was typed.
+        browser.update_in(cx, |b, w, cx| b.page_event(md_selected("Body.", Some(3)), w, cx));
+        assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_some()));
+        browser.update_in(cx, |b, w, cx| b.page_event(md_cleared(), w, cx));
+        assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
+
+        // Clearing selection keeps the bar open if the user typed a draft question.
+        browser.update_in(cx, |b, w, cx| {
+            b.page_event(md_selected("Body.", Some(3)), w, cx);
+            b.focus_markdown_question(w, cx);
+        });
+        cx.simulate_input("Draft question");
+        browser.update_in(cx, |b, w, cx| b.page_event(md_cleared(), w, cx));
+        assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_some()));
+
+        // Refusal keeps the bar open with the notice until retried.
+        *recorder.refuse.lock() = Some("Claude is waiting at a prompt.".into());
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "the refusal is shown", |cx| {
+            browser.read_with(cx, |b, _| b.markdown_ask_notice()).as_deref()
+                == Some("Claude is waiting at a prompt.")
+        });
+        *recorder.refuse.lock() = None;
+        cx.simulate_keystrokes("enter");
+        eventually(cx, "retry succeeds", |_| recorder.posted.lock().len() == 1);
+        assert!(recorder.posted.lock()[0].1.ends_with("Draft question"));
+
+        // A copy button writes the formatted excerpt to the clipboard.
+        browser.update_in(cx, |b, w, cx| b.page_event(md_selected("Notes", Some(1)), w, cx));
+        browser.update(cx, |b, cx| b.trigger_markdown_copy(cx));
+        assert_eq!(
+            browser.read_with(cx, |b, _| b.markdown_ask_notice()).as_deref(),
+            Some("Copied.")
+        );
+
+        // Reloading the page (Committed) clears any stale selection bar.
+        browser.update_in(cx, |b, w, cx| b.page_event(PageEvent::Committed, w, cx));
+        assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn markdown_ask_starts_claude_continue_when_no_agent_is_running(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        // Stand-in executable for `claude` that records its arguments and exits.
+        let args_file = scratch.config.join("claude-args.txt");
+        let fake_claude = scratch.config.join("fake-claude");
+        std::fs::write(
+            &fake_claude,
+            format!("#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}'\n", args_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        view.update(cx, |app, _| {
+            app.config.claude_path = Some(fake_claude.to_string_lossy().into_owned());
+        });
+        let browser = markdown_tab(&scratch, &view, cx, "plan.md", "# Plan\n\nStep one.\n");
+
+        browser.update_in(cx, |b, w, cx| {
+            b.page_event(md_selected("Step one.", Some(3)), w, cx);
+        });
+        let (_, agents, target) = browser.read_with(cx, |b, _| b.markdown_ask_state()).unwrap();
+        assert!(agents.is_empty());
+        assert_eq!(target, None);
+
+        // Shift+Enter (paste) with no running agent does not start a new tab.
+        browser.update(cx, |b, cx| b.trigger_markdown_ask(false, cx));
+        let notice = browser.read_with(cx, |b, _| b.markdown_ask_notice()).unwrap();
+        assert!(notice.contains("No agent is running"), "{notice}");
+
+        // Enter (send) opens a new Claude tab with resume=true (`-c`) and passes the prompt.
+        browser.update(cx, |b, cx| b.trigger_markdown_ask(true, cx));
+        let (tab_kind, tab_resume) = view.read_with(cx, |app, _| {
+            let tab = app.current_pane().and_then(|p| p.selected_tab()).unwrap();
+            (tab.kind, tab.resume)
+        });
+        assert_eq!(tab_kind, PaneTabKind::Claude);
+        assert!(tab_resume, "new Claude tab should use continue mode (claude -c)");
+        assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
+
+        eventually(cx, "fake claude recorded its arguments", |_| args_file.is_file());
+        let raw = std::fs::read(&args_file).unwrap();
+        let args: Vec<String> = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "-c"), "expected -c in {args:?}");
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(
+                "Regarding this excerpt from `plan.md` (line 3):\n\n\"\"\"\nStep one.\n\"\"\"\n\n"
+            )
+        );
+    }
+
+    #[gpui_kit::test]
+    fn plain_browser_tab_ignores_markdown_selection_events(cx: &mut TestAppContext) {
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let browser = browser_tab(&view, cx);
+        browser.update_in(cx, |b, w, cx| {
+            b.page_event(md_selected("Should be ignored", Some(1)), w, cx);
+        });
+        assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
     }
 }

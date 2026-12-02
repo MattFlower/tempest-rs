@@ -24,6 +24,10 @@ use tempest_core::browser::pick::{
 use tempest_core::browser::{
     DownloadPlace, DownloadPlaces, classify_failure, failure_page, opens_in_pane, path_for_display,
 };
+use tempest_core::markdown::{
+    CLEAR_MARKDOWN_SELECTION_SCRIPT, MARKDOWN_SELECTION_SCRIPT, MarkdownSelection,
+    SelectionMessage, format_selection_prompt, selection_summary,
+};
 use tempest_core::url_utils::{host_of, is_navigable, resolve_omnibox_input};
 
 use gpui_kit::assets::IconName;
@@ -92,6 +96,8 @@ pub(crate) enum PageEvent {
     },
     /// A page arrived and is being shown.
     Committed,
+    /// A page finished loading.
+    Finished,
     /// A link or a script asked for a new window on this address. `from`
     /// is where the frame that asked is, and `request` what WebKit would
     /// have sent for the window.
@@ -113,6 +119,8 @@ pub(crate) enum PageEvent {
     },
     /// The picker sent what was picked, or that the user gave up.
     Picked(PickMessage),
+    /// Text was selected (or cleared) in a rendered markdown viewer.
+    MarkdownSelection(SelectionMessage),
 }
 
 /// The answer a download waits for: where to save, or `None` to give up.
@@ -163,6 +171,12 @@ pub enum BrowserViewEvent {
     PickOpened,
     /// Send a pick to an agent; the answer comes back by `pick_sent`.
     SendPick(PickDelivery),
+    /// The markdown Ask bar opened: it wants the agents a passage may go to
+    /// (`set_markdown_ask_agents`).
+    MarkdownAskOpened,
+    /// Ask an agent about a selected markdown passage; the answer comes
+    /// back by `markdown_ask_sent`.
+    AskAboutMarkdown(MarkdownAskDelivery),
 }
 
 /// An agent the Send bar offers, as the app lists them.
@@ -185,6 +199,31 @@ pub struct PickDelivery {
     pub full_capture: Option<PathBuf>,
     /// Press Enter after it (Enter), or leave it in the prompt (⇧Enter).
     pub submit: bool,
+}
+
+/// What the markdown Ask bar asks the app to send.
+#[derive(Clone, Debug)]
+pub struct MarkdownAskDelivery {
+    /// The chosen running agent, or `None` to start a new Claude
+    /// (Continue) tab when no agent is running in the worktree.
+    pub agent: Option<PickAgent>,
+    pub file: PathBuf,
+    pub selection: MarkdownSelection,
+    /// Optional user question typed in the bar.
+    pub question: String,
+    /// Press Enter after it (Enter), or leave it in the prompt (⇧Enter).
+    pub submit: bool,
+}
+
+/// The bar under a markdown viewer's header for asking an agent about the
+/// selected passage.
+struct MarkdownAskBar {
+    selection: MarkdownSelection,
+    question: Entity<InputState>,
+    agents: Vec<PickAgent>,
+    target: Option<String>,
+    sending: bool,
+    notice: Option<String>,
 }
 
 /// The bar under the toolbar that sends what was picked to an agent.
@@ -259,6 +298,8 @@ pub struct BrowserView {
     picking: bool,
     /// The Send bar, after a pick.
     pick_bar: Option<PickBar>,
+    /// The Ask bar, after text is selected in a markdown viewer.
+    markdown_ask: Option<MarkdownAskBar>,
     /// Where screenshots of picks are kept, once the app has said.
     captures_dir: Option<PathBuf>,
     /// The agent this pane last sent a pick to.
@@ -341,6 +382,7 @@ impl BrowserView {
             renaming: None,
             picking: false,
             pick_bar: None,
+            markdown_ask: None,
             captures_dir: None,
             last_pick_target: None,
         };
@@ -557,10 +599,24 @@ impl BrowserView {
                     Some(failure) if !failure.shown => failure.shown = true,
                     _ => self.failure = None,
                 }
-                // The picker went with the page it was in.
+                // The picker and any markdown selection went with the page they were in.
+                let mut changed = false;
                 if self.picking {
                     self.picking = false;
+                    changed = true;
+                }
+                if self.markdown_ask.take().is_some() {
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
+                }
+            }
+            PageEvent::Finished => {
+                if self.is_markdown_viewer()
+                    && let Some(page) = &self.page
+                {
+                    page.run_tempest_script(MARKDOWN_SELECTION_SCRIPT);
                 }
             }
             PageEvent::Picked(message) => {
@@ -570,6 +626,9 @@ impl BrowserView {
                     None => self.focus(window, cx),
                 }
                 cx.notify();
+            }
+            PageEvent::MarkdownSelection(message) => {
+                self.on_markdown_selection(message, window, cx);
             }
             PageEvent::NewWindow { url, from, request } => {
                 // There is no window to give it: it opens where it is.
@@ -1058,6 +1117,171 @@ impl BrowserView {
         cx.notify();
     }
 
+    fn is_markdown_viewer(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|viewer| viewer.markdown)
+    }
+
+    /// Update the markdown Ask bar when the user selects or clears text in
+    /// a rendered markdown document. Does not steal keyboard focus so ⌘C
+    /// still copies the selection.
+    fn on_markdown_selection(
+        &mut self,
+        message: SelectionMessage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_markdown_viewer() {
+            return;
+        }
+        match message {
+            SelectionMessage::Selected(selection) => {
+                if let Some(bar) = &mut self.markdown_ask {
+                    bar.selection = selection;
+                    bar.notice = None;
+                } else {
+                    let question = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder("Ask about this passage… (Enter sends, ⇧Enter pastes)")
+                    });
+                    cx.subscribe(&question, |this, _, event: &InputEvent, cx| {
+                        if let InputEvent::PressEnter { shift, .. } = event {
+                            this.send_markdown_ask(!*shift, cx);
+                        }
+                    })
+                    .detach();
+                    self.markdown_ask = Some(MarkdownAskBar {
+                        selection,
+                        question,
+                        agents: Vec::new(),
+                        target: None,
+                        sending: false,
+                        notice: None,
+                    });
+                }
+                cx.emit(BrowserViewEvent::MarkdownAskOpened);
+                cx.notify();
+            }
+            SelectionMessage::Cleared => {
+                let clear = self.markdown_ask.as_ref().is_some_and(|bar| {
+                    !bar.sending && bar.question.read(cx).value().trim().is_empty()
+                });
+                if clear {
+                    self.markdown_ask = None;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// The agents a markdown passage may go to, and the one to choose
+    /// unless the user already has.
+    pub fn set_markdown_ask_agents(
+        &mut self,
+        agents: Vec<PickAgent>,
+        default: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bar) = &mut self.markdown_ask else {
+            return;
+        };
+        let kept = bar.target.clone().filter(|target| agents.iter().any(|a| &a.id == target));
+        bar.target = kept.or(default);
+        bar.agents = agents;
+        cx.notify();
+    }
+
+    /// Send the selected markdown passage to the chosen agent, or start a
+    /// new Claude (Continue) tab when no agent is running.
+    fn send_markdown_ask(&mut self, submit: bool, cx: &mut Context<Self>) {
+        let Some(file) = self.viewer.as_ref().filter(|v| v.markdown).map(|v| v.file.clone()) else {
+            return;
+        };
+        let Some(bar) = &self.markdown_ask else {
+            return;
+        };
+        if bar.sending {
+            return;
+        }
+        let agent = bar
+            .target
+            .as_ref()
+            .and_then(|target| bar.agents.iter().find(|a| &a.id == target))
+            .cloned();
+        if agent.is_none() && !submit {
+            let bar = self.markdown_ask.as_mut().unwrap();
+            bar.notice = Some(
+                "No agent is running to paste into. Press Enter to start Claude, or Copy.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let selection = bar.selection.clone();
+        let question = bar.question.read(cx).value().to_string();
+        let bar = self.markdown_ask.as_mut().unwrap();
+        bar.sending = true;
+        bar.notice = None;
+        cx.emit(BrowserViewEvent::AskAboutMarkdown(MarkdownAskDelivery {
+            agent,
+            file,
+            selection,
+            question,
+            submit,
+        }));
+        cx.notify();
+    }
+
+    /// How a markdown ask went: the bar closes and the page selection is
+    /// cleared on success; on failure, the bar stays open with the reason.
+    pub fn markdown_ask_sent(
+        &mut self,
+        agent: Option<&str>,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bar) = &mut self.markdown_ask else {
+            return;
+        };
+        bar.sending = false;
+        match result {
+            Ok(()) => {
+                if let Some(agent) = agent {
+                    self.last_pick_target = Some(agent.to_owned());
+                }
+                self.markdown_ask = None;
+                if let Some(page) = &self.page {
+                    page.run_tempest_script(CLEAR_MARKDOWN_SELECTION_SCRIPT);
+                }
+            }
+            Err(why) => bar.notice = Some(why),
+        }
+        cx.notify();
+    }
+
+    /// Copy the formatted markdown excerpt prompt to the clipboard.
+    fn copy_markdown_ask(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.viewer.as_ref().filter(|v| v.markdown).map(|v| v.file.clone()) else {
+            return;
+        };
+        let Some(bar) = &mut self.markdown_ask else {
+            return;
+        };
+        let question = bar.question.read(cx).value().to_string();
+        let text =
+            format_selection_prompt(&file.to_string_lossy(), &bar.selection, Some(&question));
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+        bar.notice = Some("Copied.".into());
+        cx.notify();
+    }
+
+    fn close_markdown_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.markdown_ask = None;
+        if let Some(page) = &self.page {
+            page.run_tempest_script(CLEAR_MARKDOWN_SELECTION_SCRIPT);
+        }
+        self.focus(window, cx);
+        cx.notify();
+    }
+
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.check_viewer(window, cx);
         let Some(page) = &self.page else {
@@ -1358,6 +1582,11 @@ impl Render for BrowserView {
                 )))
         });
         let pick_bar = self.pick_bar.as_ref().map(|bar| self.render_pick_bar(bar, cx));
+        let markdown_ask_bar = self
+            .markdown_ask
+            .as_ref()
+            .zip(self.viewer.as_ref().filter(|v| v.markdown))
+            .map(|(bar, viewer)| self.render_markdown_ask_bar(bar, &viewer.file, cx));
         // A viewer has the file's name where a browser has its toolbar.
         let toolbar = match &self.viewer {
             None => toolbar,
@@ -1472,6 +1701,7 @@ impl Render for BrowserView {
             .children(find_bar)
             .children(rename_bar)
             .children(pick_bar)
+            .children(markdown_ask_bar)
             .child(div().flex_1().overflow_hidden().child(body))
     }
 }
@@ -1613,6 +1843,124 @@ impl BrowserView {
             }))
             .into_any_element()
     }
+
+    /// The Ask bar for a rendered markdown selection: file and source line,
+    /// optional question, target agent (or Start Claude), Ask, Copy, Cancel.
+    fn render_markdown_ask_bar(
+        &self,
+        bar: &MarkdownAskBar,
+        file: &Path,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let tool = |id: &'static str, icon: IconName, tip: &'static str| {
+            Button::new(id).ghost().small().icon(icon).tooltip(tip)
+        };
+        let summary = selection_summary(&file.to_string_lossy(), &bar.selection);
+        let chosen = bar.target.as_ref().and_then(|id| bar.agents.iter().find(|a| &a.id == id));
+        let view = cx.entity().downgrade();
+        let agents = bar.agents.clone();
+        let target = bar.target.clone();
+        let agent_label = match chosen {
+            Some(agent) => agent.label.clone(),
+            None if bar.agents.is_empty() => "Start Claude".to_owned(),
+            None => "Choose an agent".to_owned(),
+        };
+        let send_tip = if chosen.is_some() {
+            "Ask agent (Enter) · Paste without sending (⇧Enter)"
+        } else {
+            "Start Claude with this passage (Enter)"
+        };
+        let row =
+            div()
+                .h(px(32.))
+                .flex_none()
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(280.))
+                        .truncate()
+                        .px_2()
+                        .rounded_md()
+                        .bg(theme::surface0())
+                        .child(summary),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(120.))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::surface1())
+                        .child(Input::new(&bar.question).appearance(false)),
+                )
+                .child(
+                    Button::new("markdown-ask-agent")
+                        .ghost()
+                        .small()
+                        .label(agent_label)
+                        .disabled(bar.agents.is_empty())
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for agent in &agents {
+                                let (view, id) = (view.clone(), agent.id.clone());
+                                let checked = target.as_deref() == Some(agent.id.as_str());
+                                menu = menu.item(
+                                    PopupMenuItem::new(agent.label.clone())
+                                        .checked(checked)
+                                        .on_click(move |_, _, cx| {
+                                            let id = id.clone();
+                                            let _ = view.update(cx, |this, cx| {
+                                                if let Some(bar) = &mut this.markdown_ask {
+                                                    bar.target = Some(id);
+                                                    bar.notice = None;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                )
+                .child(
+                    tool("markdown-ask-send", IconName::Send, send_tip)
+                        .disabled(bar.sending)
+                        .on_click(cx.listener(|this, event: &gpui_kit::ClickEvent, _, cx| {
+                            this.send_markdown_ask(!event.modifiers().shift, cx)
+                        })),
+                )
+                .child(
+                    tool("markdown-ask-copy", IconName::Copy, "Copy excerpt")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_markdown_ask(cx))),
+                )
+                .child(tool("markdown-ask-close", IconName::X, "Cancel (Esc)").on_click(
+                    cx.listener(|this, _, window, cx| this.close_markdown_ask(window, cx)),
+                ));
+        let notice = bar.notice.clone().or_else(|| {
+            bar.sending.then(|| "Sending… (it waits while you are typing to the agent)".to_owned())
+        });
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(theme::surface0())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_markdown_ask(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(row)
+            .children(notice.map(|notice| {
+                div().px_3().pb_1().text_size(px(11.)).text_color(theme::overlay()).child(notice)
+            }))
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
@@ -1640,6 +1988,44 @@ impl BrowserView {
         if let Some(bar) = &mut self.pick_bar {
             bar.target = Some(id.to_owned());
         }
+    }
+
+    pub(crate) fn markdown_ask_state(
+        &self,
+    ) -> Option<(MarkdownSelection, Vec<PickAgent>, Option<String>)> {
+        self.markdown_ask
+            .as_ref()
+            .map(|bar| (bar.selection.clone(), bar.agents.clone(), bar.target.clone()))
+    }
+
+    pub(crate) fn markdown_ask_notice(&self) -> Option<String> {
+        self.markdown_ask.as_ref().and_then(|bar| bar.notice.clone())
+    }
+
+    pub(crate) fn markdown_question_is_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.markdown_ask
+            .as_ref()
+            .is_some_and(|bar| bar.question.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub(crate) fn focus_markdown_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(bar) = &self.markdown_ask {
+            bar.question.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    pub(crate) fn choose_markdown_ask_agent(&mut self, id: &str) {
+        if let Some(bar) = &mut self.markdown_ask {
+            bar.target = Some(id.to_owned());
+        }
+    }
+
+    pub(crate) fn trigger_markdown_ask(&mut self, submit: bool, cx: &mut Context<Self>) {
+        self.send_markdown_ask(submit, cx);
+    }
+
+    pub(crate) fn trigger_markdown_copy(&mut self, cx: &mut Context<Self>) {
+        self.copy_markdown_ask(cx);
     }
 
     pub(crate) fn find_is_open(&self) -> bool {
@@ -1743,6 +2129,7 @@ mod native {
     };
     use tempest_core::browser::pick::{CONTENT_WORLD, MESSAGE_HANDLER, PickMessage, Rect};
     use tempest_core::browser::{is_download, page_may_go_to};
+    use tempest_core::markdown::SelectionMessage;
 
     use super::{DownloadReply, PageEvent, PageState};
     use crate::theme;
@@ -1903,6 +2290,11 @@ mod native {
             #[unsafe(method(webView:didCommitNavigation:))]
             fn committed(&self, _: *mut AnyObject, _: *mut AnyObject) {
                 self.tell(PageEvent::Committed);
+            }
+
+            #[unsafe(method(webView:didFinishNavigation:))]
+            fn finished(&self, _: *mut AnyObject, _: *mut AnyObject) {
+                self.tell(PageEvent::Finished);
             }
 
             /// Whether the page may go where it is about to: to pages, not
@@ -2083,6 +2475,8 @@ mod native {
                 };
                 if let Some(pick) = PickMessage::parse(&text) {
                     self.tell(PageEvent::Picked(pick));
+                } else if let Some(selection) = SelectionMessage::parse(&text) {
+                    self.tell(PageEvent::MarkdownSelection(selection));
                 }
             }
 

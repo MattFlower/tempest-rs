@@ -793,7 +793,10 @@ mod tests {
         let document = arguments(json!({ "markdown": "# Plan\n\nText.", "title": "Plan" }));
         let shown = show_markdown(dir.path(), &Args(&document), &mut |file| {
             let page = std::fs::read_to_string(file).unwrap();
-            assert!(page.contains("<h1>Plan</h1>") && page.contains("<title>Plan</title>"));
+            assert!(
+                page.contains("<h1 data-source-line=\"1\">Plan</h1>")
+                    && page.contains("<title>Plan</title>")
+            );
             Some(true)
         })
         .unwrap();

@@ -3,6 +3,8 @@
 //!
 //! Sessions are read off the main thread; the view shows what came back.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -10,8 +12,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::text::{RangeHighlight, RenderedText, TextView, TextViewState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EventEmitter, Hsla, ListAlignment, ListState, SharedString,
-    Subscription, Window, canvas, div, list, px, uniform_list,
+    AnyElement, App, Context, Entity, EventEmitter, Hsla, ListAlignment, ListOffset, ListState,
+    SharedString, Subscription, Window, canvas, div, list, px, uniform_list,
 };
 use tempest_core::attention::elapsed;
 use tempest_core::diff::{self, Row, RowKind};
@@ -34,8 +36,23 @@ const ROW_HEIGHT: f32 = 46.;
 const MAX_MESSAGE_CHARS: usize = 4000;
 /// How much of a tool call's input is shown when it is opened.
 const MAX_CALL_CHARS: usize = 60_000;
-/// The most lines of a tool call's diff that are shown.
-const MAX_DIFF_LINES: usize = 300;
+/// Initial lines shown for an expanded tool-call diff before "Show more".
+const PREVIEW_DIFF_LINES: usize = 80;
+/// Upper bound for an expanded tool-call diff once "Show more" is clicked.
+const MAX_FULL_DIFF_LINES: usize = 2000;
+/// Largest JSON input (bytes) we attempt to diff; larger payloads fall back to raw text.
+const MAX_DIFF_INPUT_BYTES: usize = 256 * 1024;
+/// Most cached `HighlightedMarkdown` rows kept per session so scrolling never re-parses.
+const MAX_CACHED_MARKDOWN: usize = 256;
+
+/// Off-thread prepared body of an expanded tool call.
+#[derive(Clone, Debug, PartialEq)]
+enum CallPreview {
+    Diff { rows: Vec<Row>, hidden_lines: usize, expandable: bool },
+    Raw(String),
+}
+
+type MarkdownCache = Rc<RefCell<HashMap<usize, Entity<HighlightedMarkdown>>>>;
 
 pub enum HistoryViewEvent {
     /// Continue a session in a new tab: the agent, and what it resumes from.
@@ -64,10 +81,19 @@ pub struct HistoryView {
     messages: Rc<Vec<SessionMessage>>,
     message_list: ListState,
     /// The tool calls shown in full: the message's place, and the call's in it.
-    open_calls: Rc<std::collections::HashSet<(usize, usize)>>,
+    open_calls: Rc<HashSet<(usize, usize)>>,
+    /// Prepared previews (diff or raw text) built off the main thread for opened calls.
+    prepared_calls: Rc<HashMap<(usize, usize), CallPreview>>,
+    /// Cached markdown entities per message index so scrolling never re-parses.
+    markdown_states: MarkdownCache,
+    /// Message indices matching the current search query (text or tool calls).
+    matches: Rc<Vec<usize>>,
+    match_set: Rc<HashSet<usize>>,
+    current_match: usize,
     /// Count requests, so an answer to an older one is ignored.
     sessions_request: u64,
     messages_request: u64,
+    matches_request: u64,
     /// Look on disk for new and changed sessions before the next listing.
     rescan: bool,
     /// Whether the pane is narrow enough to show one column at a time.
@@ -165,6 +191,7 @@ impl HistoryView {
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 this.load_sessions(true, cx);
+                this.recompute_matches(cx);
             }
         })
         .detach();
@@ -195,8 +222,14 @@ impl HistoryView {
             messages: Rc::new(Vec::new()),
             message_list: ListState::new(0, ListAlignment::Top, px(600.)),
             open_calls: Default::default(),
+            prepared_calls: Default::default(),
+            markdown_states: Rc::default(),
+            matches: Rc::new(Vec::new()),
+            match_set: Rc::default(),
+            current_match: 0,
             sessions_request: 0,
             messages_request: 0,
+            matches_request: 0,
             rescan: false,
             narrow: false,
             showing_stream: false,
@@ -215,6 +248,76 @@ impl HistoryView {
         }
         self.worktree = worktree;
         self.load_sessions(false, cx);
+    }
+
+    /// Clear the chosen session and invalidate any in-flight message or match loads.
+    fn clear_selection(&mut self) {
+        self.messages_request += 1;
+        self.matches_request += 1;
+        self.selected = None;
+        self.showing_stream = false;
+        self.messages = Rc::new(Vec::new());
+        self.open_calls = Default::default();
+        self.prepared_calls = Default::default();
+        self.markdown_states.borrow_mut().clear();
+        self.matches = Rc::new(Vec::new());
+        self.match_set = Rc::default();
+        self.current_match = 0;
+        self.message_list.reset(0);
+    }
+
+    /// Recompute which loaded messages match the current search query off-thread.
+    fn recompute_matches(&mut self, cx: &mut Context<Self>) {
+        self.matches_request += 1;
+        let matches_req = self.matches_request;
+        let messages_req = self.messages_request;
+        let query = self.search.read(cx).value().trim().to_owned();
+        if query.is_empty() || self.messages.is_empty() {
+            self.matches = Rc::new(Vec::new());
+            self.match_set = Rc::default();
+            self.current_match = 0;
+            cx.notify();
+            return;
+        }
+        let messages = (*self.messages).clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { matching_messages(&messages, &query) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.matches_request != matches_req || this.messages_request != messages_req {
+                    return;
+                }
+                this.set_matches(found);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_matches(&mut self, found: Vec<usize>) {
+        let first = found.first().copied();
+        self.match_set = Rc::new(found.iter().copied().collect());
+        self.matches = Rc::new(found);
+        self.current_match = 0;
+        if let Some(item_ix) = first {
+            self.message_list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.) });
+        }
+    }
+
+    fn step_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.matches.is_empty() {
+            return;
+        }
+        let next = self
+            .current_match
+            .saturating_add_signed(delta)
+            .min(self.matches.len().saturating_sub(1));
+        self.current_match = next;
+        let item_ix = self.matches[next];
+        self.message_list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.) });
+        cx.notify();
     }
 
     /// List the sessions again: those matching the search, if there is one.
@@ -251,7 +354,7 @@ impl HistoryView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.sessions_request != request {
+                if this.sessions_request != request || this.provider != provider {
                     return;
                 }
                 this.loading = false;
@@ -263,10 +366,7 @@ impl HistoryView {
                     .as_ref()
                     .is_some_and(|path| !sessions.iter().any(|s| &s.file_path == path))
                 {
-                    this.selected = None;
-                    this.showing_stream = false;
-                    this.messages = Rc::new(Vec::new());
-                    this.message_list.reset(0);
+                    this.clear_selection();
                 }
                 this.sessions = Rc::new(sessions);
                 // Development aid, for screenshots: TEMPEST_HISTORY_SELECT=1
@@ -286,40 +386,71 @@ impl HistoryView {
 
     fn select_session(&mut self, file_path: String, cx: &mut Context<Self>) {
         self.messages_request += 1;
+        self.matches_request += 1;
         let request = self.messages_request;
         self.selected = Some(file_path.clone());
         self.showing_stream = true;
         self.messages = Rc::new(Vec::new());
+        self.open_calls = Default::default();
+        self.prepared_calls = Default::default();
+        self.markdown_states.borrow_mut().clear();
+        self.matches = Rc::new(Vec::new());
+        self.match_set = Rc::default();
+        self.current_match = 0;
         self.message_list.reset(0);
         let history = self.history.clone();
+        let query = self.search.read(cx).value().trim().to_owned();
+        let open_all = std::env::var_os("TEMPEST_HISTORY_OPEN_CALLS").is_some();
         cx.spawn(async move |this, cx| {
-            let messages = cx
+            let loaded_path = file_path.clone();
+            let search_query = query.clone();
+            let (messages, matches, open_calls, prepared_calls) = cx
                 .background_executor()
                 .spawn(async move {
-                    let messages = history.lock().messages(&file_path);
+                    let messages = history.lock().messages(&loaded_path);
                     // What has nothing to show is left out here, once.
-                    messages
+                    let messages: Vec<SessionMessage> = messages
                         .into_iter()
                         .map(|message| SessionMessage { text: readable(&message.text), ..message })
                         .filter(|m| !m.text.is_empty() || !m.tool_calls.is_empty())
-                        .collect::<Vec<_>>()
+                        .collect();
+                    let matches = matching_messages(&messages, &search_query);
+                    let mut open_calls = HashSet::new();
+                    let mut prepared_calls = HashMap::new();
+                    // Development aid, for screenshots: TEMPEST_HISTORY_OPEN_CALLS=1
+                    // pre-prepares the first few messages' tool calls off-thread.
+                    if open_all {
+                        for (index, message) in messages.iter().enumerate().take(12) {
+                            for (number, call) in message.tool_calls.iter().enumerate() {
+                                if call.input.as_deref().is_some_and(|i| !i.trim().is_empty()) {
+                                    open_calls.insert((index, number));
+                                    prepared_calls
+                                        .insert((index, number), prepare_call_preview(call, false));
+                                }
+                            }
+                        }
+                    }
+                    (messages, matches, open_calls, prepared_calls)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.messages_request != request {
+                if this.messages_request != request
+                    || this.selected.as_deref() != Some(file_path.as_str())
+                {
                     return;
                 }
-                this.open_calls = Default::default();
-                // Development aid, for screenshots: TEMPEST_HISTORY_OPEN_CALLS=1
-                // shows the first few messages' tool calls in full.
-                if std::env::var_os("TEMPEST_HISTORY_OPEN_CALLS").is_some() {
-                    let all = messages.iter().enumerate().take(12).flat_map(|(index, message)| {
-                        (0..message.tool_calls.len()).map(move |call| (index, call))
-                    });
-                    this.open_calls = Rc::new(all.collect());
-                }
+                this.open_calls = Rc::new(open_calls);
+                this.prepared_calls = Rc::new(prepared_calls);
+                this.markdown_states.borrow_mut().clear();
                 this.message_list.reset(messages.len());
                 this.messages = Rc::new(messages);
+                // Re-read the live query in case the user typed while the file loaded.
+                let live_query = this.search.read(cx).value().trim().to_owned();
+                if live_query == query {
+                    this.set_matches(matches);
+                } else {
+                    this.recompute_matches(cx);
+                }
                 cx.notify();
             });
         })
@@ -360,10 +491,8 @@ impl HistoryView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.provider != provider {
                             this.provider = provider;
-                            this.selected = None;
-                            this.showing_stream = false;
-                            this.messages = Rc::new(Vec::new());
-                            this.message_list.reset(0);
+                            this.sessions = Rc::new(Vec::new());
+                            this.clear_selection();
                             this.load_sessions(false, cx);
                         }
                     })),
@@ -524,12 +653,72 @@ impl HistoryView {
                     .on_click(cx.listener(|this, _, _, cx| this.resume(cx)))
                     .child("Resume in new tab"),
             );
+        let match_bar = (!self.matches.is_empty()).then(|| {
+            let total = self.matches.len();
+            let current = self.current_match.min(total - 1);
+            let can_prev = current > 0;
+            let can_next = current + 1 < total;
+            let label = if total == 1 {
+                "1 of 1 match".to_owned()
+            } else {
+                format!("{} of {total} matches", current + 1)
+            };
+            div()
+                .debug_selector(|| "history-match-bar".to_owned())
+                .flex_none()
+                .px_4()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(theme::yellow().opacity(0.08))
+                .border_b_1()
+                .border_color(theme::surface0())
+                .text_size(px(11.))
+                .child(div().flex_1().text_color(theme::subtext()).child(label))
+                .child(
+                    div()
+                        .id("history-match-prev")
+                        .debug_selector(|| "history-match-prev".to_owned())
+                        .px_1()
+                        .rounded_sm()
+                        .when(can_prev, |b| b.cursor_pointer().hover(|s| s.bg(theme::surface0())))
+                        .text_color(if can_prev { theme::text() } else { theme::overlay() })
+                        .on_click(cx.listener(|this, _, _, cx| this.step_match(-1, cx)))
+                        .child("▲"),
+                )
+                .child(
+                    div()
+                        .id("history-match-next")
+                        .debug_selector(|| "history-match-next".to_owned())
+                        .px_1()
+                        .rounded_sm()
+                        .when(can_next, |b| b.cursor_pointer().hover(|s| s.bg(theme::surface0())))
+                        .text_color(if can_next { theme::text() } else { theme::overlay() })
+                        .on_click(cx.listener(|this, _, _, cx| this.step_match(1, cx)))
+                        .child("▼"),
+                )
+        });
         let messages = self.messages.clone();
-        let (open, view) = (self.open_calls.clone(), cx.weak_entity());
+        let open = self.open_calls.clone();
+        let prepared = self.prepared_calls.clone();
+        let markdown_states = self.markdown_states.clone();
+        let match_set = self.match_set.clone();
+        let view = cx.weak_entity();
         let query: Rc<str> = self.search.read(cx).value().trim().into();
-        let stream = list(self.message_list.clone(), move |index, window, cx| {
-            message_row(&messages[index], index, &open, &view, &query, window, cx)
-                .into_any_element()
+        let stream = list(self.message_list.clone(), move |index, _, cx| {
+            message_row(
+                &messages[index],
+                index,
+                match_set.contains(&index),
+                &open,
+                &prepared,
+                &markdown_states,
+                &view,
+                &query,
+                cx,
+            )
+            .into_any_element()
         })
         .size_full();
         div()
@@ -537,6 +726,7 @@ impl HistoryView {
             .size_full()
             .flex()
             .flex_col()
+            .children(match_bar)
             .child(header)
             .child(div().flex_1().overflow_hidden().child(stream))
             .into_any_element()
@@ -545,14 +735,58 @@ impl HistoryView {
 
 impl HistoryView {
     /// Show a tool call in full, or fold it back to its summary.
+    /// Diff / raw preview preparation runs on the background executor so paint
+    /// never parses JSON or runs `diff::unified` on the main thread.
     fn toggle_call(&mut self, message: usize, call: usize, cx: &mut Context<Self>) {
+        let key = (message, call);
         let calls = Rc::make_mut(&mut self.open_calls);
-        if !calls.remove(&(message, call)) {
-            calls.insert((message, call));
+        if calls.remove(&key) {
+            self.message_list.remeasure_items(message..message + 1);
+            cx.notify();
+            return;
+        }
+        calls.insert(key);
+        if !self.prepared_calls.contains_key(&key) {
+            self.spawn_call_preview(message, call, false, cx);
         }
         // That row is another height now.
         self.message_list.remeasure_items(message..message + 1);
         cx.notify();
+    }
+
+    /// Expand a truncated tool-call diff up to `MAX_FULL_DIFF_LINES` off-thread.
+    fn expand_diff(&mut self, message: usize, call: usize, cx: &mut Context<Self>) {
+        self.spawn_call_preview(message, call, true, cx);
+    }
+
+    fn spawn_call_preview(
+        &mut self,
+        message: usize,
+        call: usize,
+        full: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(call_info) =
+            self.messages.get(message).and_then(|m| m.tool_calls.get(call)).cloned()
+        else {
+            return;
+        };
+        let request = self.messages_request;
+        cx.spawn(async move |this, cx| {
+            let preview = cx
+                .background_executor()
+                .spawn(async move { prepare_call_preview(&call_info, full) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.messages_request != request {
+                    return;
+                }
+                Rc::make_mut(&mut this.prepared_calls).insert((message, call), preview);
+                this.message_list.remeasure_items(message..message + 1);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -617,24 +851,73 @@ impl HighlightedMarkdown {
 }
 
 fn highlighted_markdown(
-    key: SharedString,
+    index: usize,
     text: &str,
     query: &str,
-    window: &mut Window,
+    cache: &MarkdownCache,
     cx: &mut App,
 ) -> TextView {
     let color = theme::yellow().opacity(0.35);
-    let holder =
-        window.use_keyed_state(key, cx, |_, cx| HighlightedMarkdown::new(text, query, color, cx));
+    let holder = {
+        let mut states = cache.borrow_mut();
+        if !states.contains_key(&index) && states.len() >= MAX_CACHED_MARKDOWN {
+            states.clear();
+        }
+        states
+            .entry(index)
+            .or_insert_with(|| cx.new(|cx| HighlightedMarkdown::new(text, query, color, cx)))
+            .clone()
+    };
     holder.update(cx, |this, cx| this.sync(text, query, color, cx));
     let state = holder.read(cx).state.clone();
     TextView::new(&state).selectable(true)
 }
 
-/// A tool call's change as unified diff rows, when it is an Edit or Write
-/// with something to compare.
-fn tool_call_diff(call: &ToolCallInfo) -> Option<Vec<Row>> {
-    let input: serde_json::Value = serde_json::from_str(call.input.as_deref()?).ok()?;
+/// Which messages in a session match `query` (in text or any tool call's name,
+/// summary, or input), case-insensitively — matching tempest2's `MessageStream`.
+fn matching_messages(messages: &[SessionMessage], query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let contains = |text: &str| text.to_lowercase().contains(&needle);
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| {
+            contains(&msg.text)
+                || msg.tool_calls.iter().any(|tc| {
+                    contains(&tc.tool)
+                        || contains(&tc.summary)
+                        || tc.input.as_deref().is_some_and(contains)
+                })
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Prepare a tool call's expanded preview (diff or bounded raw text) off the main thread.
+fn prepare_call_preview(call: &ToolCallInfo, full: bool) -> CallPreview {
+    let limit = if full { MAX_FULL_DIFF_LINES } else { PREVIEW_DIFF_LINES };
+    if let Some((rows, hidden_lines)) = tool_call_diff(call, limit) {
+        return CallPreview::Diff { rows, hidden_lines, expandable: !full && hidden_lines > 0 };
+    }
+    let raw = call.input.as_deref().unwrap_or_default();
+    CallPreview::Raw(raw.chars().take(MAX_CALL_CHARS).collect())
+}
+
+/// A tool call's change as unified diff rows (up to `limit` rows, plus the
+/// count of omitted rows), when it is an Edit or Write with something to compare.
+fn tool_call_diff(call: &ToolCallInfo, limit: usize) -> Option<(Vec<Row>, usize)> {
+    // Check the tool name and payload size before parsing JSON.
+    if !matches!(call.tool.as_str(), "Edit" | "Write") {
+        return None;
+    }
+    let raw = call.input.as_deref()?;
+    if raw.len() > MAX_DIFF_INPUT_BYTES {
+        return None;
+    }
+    let input: serde_json::Value = serde_json::from_str(raw).ok()?;
     let mut rows = match call.tool.as_str() {
         "Edit" => {
             if let (Some(old), Some(new)) = (
@@ -677,41 +960,30 @@ fn tool_call_diff(call: &ToolCallInfo) -> Option<Vec<Row>> {
         }
         "Write" => {
             let content = input.get("content").and_then(|v| v.as_str())?;
-            let shown: String = content.split_inclusive('\n').take(MAX_DIFF_LINES).collect();
-            let mut rows = diff::unified("", &shown, diff::CONTEXT);
-            let total = content.lines().count();
-            if total > MAX_DIFF_LINES {
-                rows.push(Row {
-                    kind: RowKind::Gap,
-                    old_line: None,
-                    new_line: None,
-                    text: format!("{} more lines", total - MAX_DIFF_LINES),
-                });
+            let shown: String = content.split_inclusive('\n').take(limit).collect();
+            let rows = diff::unified("", &shown, diff::CONTEXT);
+            if rows.is_empty() {
+                return None;
             }
-            return (!rows.is_empty()).then_some(rows);
+            let total = content.lines().count();
+            return Some((rows, total.saturating_sub(limit)));
         }
         _ => return None,
     };
     if rows.is_empty() {
         return None;
     }
-    if rows.len() > MAX_DIFF_LINES {
-        let more = rows.len() - MAX_DIFF_LINES;
-        rows.truncate(MAX_DIFF_LINES);
-        rows.push(Row {
-            kind: RowKind::Gap,
-            old_line: None,
-            new_line: None,
-            text: format!("{more} more lines"),
-        });
+    let hidden = rows.len().saturating_sub(limit);
+    if hidden > 0 {
+        rows.truncate(limit);
     }
-    Some(rows)
+    Some((rows, hidden))
 }
 
 fn diff_row(row: &Row) -> gpui_kit::Div {
     if row.kind == RowKind::Gap {
         return div()
-            .w_full()
+            .min_w_full()
             .h(px(16.))
             .px_2()
             .flex()
@@ -728,7 +1000,7 @@ fn diff_row(row: &Row) -> gpui_kit::Div {
     };
     let text = row.text.replace('\t', "    ");
     div()
-        .w_full()
+        .min_w_full()
         .h(px(16.))
         .px_2()
         .flex()
@@ -737,7 +1009,7 @@ fn diff_row(row: &Row) -> gpui_kit::Div {
         .text_color(fg)
         .when_some(bg, |line, bg| line.bg(bg))
         .child(div().flex_none().child(prefix))
-        .child(div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().child(text))
+        .child(div().flex_none().whitespace_nowrap().child(text))
 }
 
 /// Where some text appears in another, whatever the case: byte ranges
@@ -766,13 +1038,16 @@ fn occurrences(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     found
 }
 
+#[allow(clippy::too_many_arguments)]
 fn message_row(
     message: &SessionMessage,
     index: usize,
-    open: &Rc<std::collections::HashSet<(usize, usize)>>,
+    is_match: bool,
+    open: &Rc<HashSet<(usize, usize)>>,
+    prepared: &Rc<HashMap<(usize, usize), CallPreview>>,
+    markdown_states: &MarkdownCache,
     view: &gpui_kit::WeakEntity<HistoryView>,
     query: &str,
-    window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Div {
     let (who, color) = match message.kind.as_str() {
@@ -789,6 +1064,7 @@ fn message_row(
         .flex()
         .flex_col()
         .gap_1()
+        .when(is_match, |row| row.bg(theme::yellow().opacity(0.08)))
         .child(div().text_size(px(11.)).text_color(color).child(who));
     if !text.is_empty() {
         row = row.child(
@@ -804,11 +1080,7 @@ fn message_row(
                 // as it was typed.
                 .map(|bubble| {
                     if message.kind == "assistant" {
-                        let key = SharedString::from(format!(
-                            "history-message-{}-{index}",
-                            view.entity_id()
-                        ));
-                        bubble.child(highlighted_markdown(key, &text, query, window, cx))
+                        bubble.child(highlighted_markdown(index, &text, query, markdown_states, cx))
                     } else {
                         // What was searched for is picked out in what was typed.
                         let found = occurrences(&text, query);
@@ -825,21 +1097,22 @@ fn message_row(
     }
     for (number, call) in message.tool_calls.iter().enumerate() {
         // A call with more to it than its summary opens to show all of it.
-        let whole = call.input.as_deref().filter(|input| !input.trim().is_empty());
-        let is_open = whole.is_some() && open.contains(&(index, number));
-        let view = view.clone();
+        let has_input = call.input.as_deref().is_some_and(|input| !input.trim().is_empty());
+        let is_open = has_input && open.contains(&(index, number));
+        let click_view = view.clone();
         row = row.child(
             div()
                 .id(SharedString::from(format!("history-call-{index}-{number}")))
+                .debug_selector(move || format!("history-call-{index}-{number}"))
                 .px_2()
                 .flex()
                 .gap_2()
                 .text_size(px(11.))
-                .when(whole.is_some(), |line| {
+                .when(has_input, |line| {
                     line.cursor_pointer().rounded_sm().hover(|style| style.bg(theme::surface0()))
                 })
                 .on_click(move |_, _, cx| {
-                    let _ = view.update(cx, |this, cx| this.toggle_call(index, number, cx));
+                    let _ = click_view.update(cx, |this, cx| this.toggle_call(index, number, cx));
                 })
                 .child(div().flex_none().text_color(theme::blue()).child(call.tool.clone()))
                 .child(
@@ -851,37 +1124,109 @@ fn message_row(
                         .child(call.summary.lines().next().unwrap_or_default().to_owned()),
                 ),
         );
-        if let (true, Some(whole)) = (is_open, whole) {
-            if let Some(rows) = tool_call_diff(call) {
-                row = row.child(
-                    div()
-                        .mx_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(theme::mantle())
-                        .border_1()
-                        .border_color(theme::surface0())
-                        .overflow_hidden()
-                        .font_family("Menlo")
-                        .text_size(px(11.))
-                        .children(rows.iter().map(diff_row)),
-                );
-            } else {
-                row = row.child(
-                    div()
-                        .mx_2()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(theme::mantle())
-                        .border_1()
-                        .border_color(theme::surface0())
-                        .font_family("Menlo")
-                        .text_size(px(11.))
-                        .text_color(theme::subtext())
-                        // All of it, up to a size the list can still lay out.
-                        .child(whole.chars().take(MAX_CALL_CHARS).collect::<String>()),
-                );
+        if is_open {
+            match prepared.get(&(index, number)) {
+                Some(CallPreview::Diff { rows, hidden_lines, expandable }) => {
+                    let expand_view = view.clone();
+                    let hidden = *hidden_lines;
+                    let can_expand = *expandable;
+                    row = row.child(
+                        div()
+                            .mx_2()
+                            .rounded_md()
+                            .bg(theme::mantle())
+                            .border_1()
+                            .border_color(theme::surface0())
+                            .overflow_hidden()
+                            .font_family("Menlo")
+                            .text_size(px(11.))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "history-call-diff-{index}-{number}"
+                                    )))
+                                    .debug_selector(move || {
+                                        format!("history-call-diff-{index}-{number}")
+                                    })
+                                    .w_full()
+                                    .py_1()
+                                    .overflow_x_scroll()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_full()
+                                            .children(rows.iter().map(diff_row)),
+                                    ),
+                            )
+                            .when(hidden > 0, |box_div| {
+                                let label = if can_expand {
+                                    format!("Show {hidden} more lines")
+                                } else {
+                                    format!("{hidden} more lines")
+                                };
+                                box_div.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "history-diff-more-{index}-{number}"
+                                        )))
+                                        .debug_selector(move || {
+                                            format!("history-diff-more-{index}-{number}")
+                                        })
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .bg(theme::surface0())
+                                        .text_color(if can_expand {
+                                            theme::blue()
+                                        } else {
+                                            theme::overlay()
+                                        })
+                                        .when(can_expand, |btn| {
+                                            btn.cursor_pointer()
+                                                .hover(|s| s.bg(theme::surface1()))
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = expand_view.update(cx, |this, cx| {
+                                                        this.expand_diff(index, number, cx)
+                                                    });
+                                                })
+                                        })
+                                        .child(label),
+                                )
+                            }),
+                    );
+                }
+                Some(CallPreview::Raw(text)) => {
+                    row = row.child(
+                        div()
+                            .mx_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme::mantle())
+                            .border_1()
+                            .border_color(theme::surface0())
+                            .font_family("Menlo")
+                            .text_size(px(11.))
+                            .text_color(theme::subtext())
+                            .child(text.clone()),
+                    );
+                }
+                None => {
+                    row = row.child(
+                        div()
+                            .mx_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme::mantle())
+                            .border_1()
+                            .border_color(theme::surface0())
+                            .text_size(px(11.))
+                            .text_color(theme::overlay())
+                            .child("Loading…"),
+                    );
+                }
             }
         }
     }
@@ -1110,27 +1455,35 @@ mod tests {
         };
 
         // Claude / Codex / Antigravity Edit shape.
-        let edit = tool_call_diff(&call(
-            "Edit",
-            Some(json!({"file_path": "/ws/a.rs", "old_string": "a\nb\n", "new_string": "a\nc\n"})),
-        ))
+        let (edit, hidden) = tool_call_diff(
+            &call(
+                "Edit",
+                Some(json!({"file_path": "/ws/a.rs", "old_string": "a\nb\n", "new_string": "a\nc\n"})),
+            ),
+            PREVIEW_DIFF_LINES,
+        )
         .unwrap();
+        assert_eq!(hidden, 0);
         let kinds: Vec<RowKind> = edit.iter().map(|r| r.kind).collect();
         assert_eq!(kinds, [RowKind::Context, RowKind::Removed, RowKind::Added]);
         assert_eq!((edit[1].text.as_str(), edit[2].text.as_str()), ("b", "c"));
 
         // Pi multi-edit shape separates each edit with a gap.
-        let pi = tool_call_diff(&call(
-            "Edit",
-            Some(json!({
-                "path": "/ws/a.rs",
-                "edits": [
-                    {"oldText": "one", "newText": "ONE"},
-                    {"oldText": "two", "newText": "TWO"},
-                ],
-            })),
-        ))
+        let (pi, hidden) = tool_call_diff(
+            &call(
+                "Edit",
+                Some(json!({
+                    "path": "/ws/a.rs",
+                    "edits": [
+                        {"oldText": "one", "newText": "ONE"},
+                        {"oldText": "two", "newText": "TWO"},
+                    ],
+                })),
+            ),
+            PREVIEW_DIFF_LINES,
+        )
         .unwrap();
+        assert_eq!(hidden, 0);
         let kinds: Vec<RowKind> = pi.iter().map(|r| r.kind).collect();
         assert_eq!(
             kinds,
@@ -1138,31 +1491,82 @@ mod tests {
         );
 
         // Pi single-edit shape.
-        let pi_single = tool_call_diff(&call(
-            "Edit",
-            Some(json!({"path": "/ws/a.rs", "oldText": "x", "newText": "y"})),
-        ))
+        let (pi_single, _) = tool_call_diff(
+            &call("Edit", Some(json!({"path": "/ws/a.rs", "oldText": "x", "newText": "y"}))),
+            PREVIEW_DIFF_LINES,
+        )
         .unwrap();
         assert_eq!(pi_single.len(), 2);
 
-        // Write shows added lines, capped at MAX_DIFF_LINES with a trailing gap.
-        let content: String = (0..MAX_DIFF_LINES + 4).map(|n| format!("line {n}\n")).collect();
-        let write = tool_call_diff(&call("Write", Some(json!({"content": content})))).unwrap();
-        assert_eq!(write.len(), MAX_DIFF_LINES + 1);
-        assert_eq!(write[0].kind, RowKind::Added);
-        assert_eq!(write.last().unwrap().kind, RowKind::Gap);
-        assert_eq!(write.last().unwrap().text, "4 more lines");
+        // Long Write starts as an expandable preview and expands when asked.
+        let content: String = (0..PREVIEW_DIFF_LINES + 10).map(|n| format!("line {n}\n")).collect();
+        let write_call = call("Write", Some(json!({"content": content})));
+        match prepare_call_preview(&write_call, false) {
+            CallPreview::Diff { rows, hidden_lines, expandable } => {
+                assert_eq!(rows.len(), PREVIEW_DIFF_LINES);
+                assert_eq!(rows[0].kind, RowKind::Added);
+                assert_eq!(hidden_lines, 10);
+                assert!(expandable);
+            }
+            other => panic!("expected Diff preview, got {other:?}"),
+        }
+        match prepare_call_preview(&write_call, true) {
+            CallPreview::Diff { rows, hidden_lines, expandable } => {
+                assert_eq!(rows.len(), PREVIEW_DIFF_LINES + 10);
+                assert_eq!(hidden_lines, 0);
+                assert!(!expandable);
+            }
+            other => panic!("expected full Diff, got {other:?}"),
+        }
+
+        // Oversized inputs fall back to raw preview without diffing.
+        let huge = "a".repeat(MAX_DIFF_INPUT_BYTES + 100);
+        assert!(matches!(
+            prepare_call_preview(&call("Write", Some(json!({"content": huge}))), false),
+            CallPreview::Raw(_)
+        ));
 
         // Unchanged edits, non-edit tools and missing/malformed inputs fall back.
         assert!(
-            tool_call_diff(&call(
-                "Edit",
-                Some(json!({"old_string": "same", "new_string": "same"}))
-            ))
+            tool_call_diff(
+                &call("Edit", Some(json!({"old_string": "same", "new_string": "same"}))),
+                PREVIEW_DIFF_LINES,
+            )
             .is_none()
         );
-        assert!(tool_call_diff(&call("Bash", Some(json!({"command": "ls"})))).is_none());
-        assert!(tool_call_diff(&call("Edit", None)).is_none());
+        assert!(
+            tool_call_diff(&call("Bash", Some(json!({"command": "ls"}))), PREVIEW_DIFF_LINES)
+                .is_none()
+        );
+        assert!(tool_call_diff(&call("Edit", None), PREVIEW_DIFF_LINES).is_none());
+    }
+
+    #[test]
+    fn matching_messages_finds_text_and_tool_call_hits() {
+        let messages = vec![
+            SessionMessage {
+                kind: "user".into(),
+                text: "Check the router".into(),
+                tool_calls: Vec::new(),
+                timestamp: None,
+            },
+            SessionMessage {
+                kind: "assistant".into(),
+                text: "Done.".into(),
+                tool_calls: vec![ToolCallInfo {
+                    tool: "Edit".into(),
+                    summary: "/ws/auth.rs".into(),
+                    input: Some(r#"{"old_string":"secret_token","new_string":"tok"}"#.into()),
+                    input_param_count: 2,
+                }],
+                timestamp: None,
+            },
+        ];
+        assert_eq!(matching_messages(&messages, "ROUTER"), [0]);
+        assert_eq!(matching_messages(&messages, "auth.rs"), [1]);
+        assert_eq!(matching_messages(&messages, "secret_token"), [1]);
+        assert_eq!(matching_messages(&messages, "edit"), [1]);
+        assert!(matching_messages(&messages, "  ").is_empty());
     }
 
     #[gpui_kit::test]
@@ -1247,18 +1651,42 @@ mod tests {
         assert!(cx.debug_bounds("history-stream").is_none());
         assert!(cx.debug_bounds("history-back").is_none());
 
-        // Choosing a session switches to the stream with a Back button; opening
-        // its Edit call renders the diff and a search query highlights in both
-        // user text and assistant markdown without error.
+        // Set a search query, choose the session, and wait for messages + matches to load.
         view.update_in(cx, |v, window, cx| {
             v.search.update(cx, |input, cx| input.set_value("login", window, cx));
             v.select_session(session_path.clone(), cx);
-            v.toggle_call(1, 0, cx);
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("history-back").is_some());
         assert!(cx.debug_bounds("history-stream").is_some());
         assert!(cx.debug_bounds("history-list").is_none());
+
+        // Match bar counts both matching messages and steps between them.
+        assert!(cx.debug_bounds("history-match-bar").is_some());
+        assert_eq!(view.read_with(cx, |v, _| (*v.matches).clone()), vec![0, 1]);
+        assert_eq!(view.read_with(cx, |v, _| v.current_match), 0);
+        let next = cx.debug_bounds("history-match-next").unwrap().center();
+        cx.simulate_click(next, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.current_match), 1);
+        let prev = cx.debug_bounds("history-match-prev").unwrap().center();
+        cx.simulate_click(prev, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.current_match), 0);
+
+        // Clicking the loaded Edit tool call prepares its diff off-thread and draws it.
+        let call_row = cx.debug_bounds("history-call-1-0").expect("Edit call drawn").center();
+        cx.simulate_click(call_row, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("history-call-diff-1-0").is_some());
+        view.read_with(cx, |v, _| {
+            let Some(CallPreview::Diff { rows, hidden_lines, .. }) = v.prepared_calls.get(&(1, 0))
+            else {
+                panic!("expected prepared Diff for (1, 0)");
+            };
+            assert_eq!(rows.len(), 2);
+            assert_eq!(*hidden_lines, 0);
+        });
 
         // Clicking Back returns to the session list while keeping the selection.
         let back = cx.debug_bounds("history-back").unwrap().center();
@@ -1278,5 +1706,15 @@ mod tests {
         assert!(cx.debug_bounds("history-list").is_some());
         assert!(cx.debug_bounds("history-stream").is_some());
         assert!(cx.debug_bounds("history-back").is_none());
+
+        // Clearing selection invalidates in-flight message loads.
+        let req_before = view.read_with(cx, |v, _| v.messages_request);
+        view.update(cx, |v, cx| {
+            v.clear_selection();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.messages_request > req_before));
+        assert!(view.read_with(cx, |v, _| v.messages.is_empty()));
     }
 }

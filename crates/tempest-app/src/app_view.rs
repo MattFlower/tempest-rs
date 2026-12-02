@@ -455,8 +455,8 @@ pub struct AppView {
     browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
     /// The session's browser downloads, shared by every browser tab.
     browser_downloads: Entity<tempest_core::browser::DownloadHistory>,
-    /// The Chat History view, shared by every history tab.
-    history_view: Option<Entity<crate::history_view::HistoryView>>,
+    /// Chat History views, by tab id, so split panes keep their own layout state.
+    history_views: HashMap<String, Entity<crate::history_view::HistoryView>>,
     /// The Code Review view, made the first time it is shown.
     code_review: Option<Entity<crate::code_review_view::CodeReviewView>>,
     /// Whether Code Review covers the window: everything right of the
@@ -702,7 +702,7 @@ impl AppView {
             pages_to_show: Vec::new(),
             browsers: HashMap::new(),
             browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
-            history_view: None,
+            history_views: HashMap::new(),
             code_review: None,
             code_review_open: false,
             code_review_shown: false,
@@ -3912,10 +3912,12 @@ impl AppView {
                     None => div().into_any_element(),
                 }
             }
-            Some(tab) if tab.kind == PaneTabKind::HistoryViewer => match &self.history_view {
-                Some(view) => view.clone().into_any_element(),
-                None => div().into_any_element(),
-            },
+            Some(tab) if tab.kind == PaneTabKind::HistoryViewer => {
+                match self.history_views.get(&tab.id) {
+                    Some(view) => view.clone().into_any_element(),
+                    None => div().into_any_element(),
+                }
+            }
             Some(tab) => match self.terminal_for(tab, worktree_path, cx) {
                 Some(terminal) => terminal.into_any_element(),
                 None => div()

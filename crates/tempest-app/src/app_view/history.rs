@@ -35,29 +35,39 @@ impl AppView {
         }
     }
 
-    /// Make the history view when a history tab is open, and keep it on
-    /// the selected worktree.
+    /// Make a history view for each open history tab, drop closed ones, and
+    /// keep every open view on the selected worktree.
     pub(super) fn sync_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.current_tree().is_some_and(|(_, tree)| {
-            tree.all_panes()
-                .into_iter()
-                .any(|pane| pane.tabs.iter().any(|tab| tab.kind == PaneTabKind::HistoryViewer))
-        });
-        if !open {
-            return;
-        }
+        let open_ids: Vec<String> = self
+            .trees
+            .values()
+            .flat_map(|tree| tree.all_panes())
+            .flat_map(|pane| pane.tabs.iter())
+            .filter(|tab| tab.kind == PaneTabKind::HistoryViewer)
+            .map(|tab| tab.id.clone())
+            .collect();
+        self.history_views.retain(|id, _| open_ids.iter().any(|open| open == id));
+        let visible_ids: Vec<String> = self
+            .current_tree()
+            .into_iter()
+            .flat_map(|(_, tree)| tree.all_panes())
+            .flat_map(|pane| pane.tabs.iter())
+            .filter(|tab| tab.kind == PaneTabKind::HistoryViewer)
+            .map(|tab| tab.id.clone())
+            .collect();
         let worktree = self.selected.clone();
-        match &self.history_view {
-            Some(view) => view.update(cx, |view, cx| view.set_worktree(worktree, cx)),
-            None => {
+        for tab_id in visible_ids {
+            if let Some(view) = self.history_views.get(&tab_id) {
+                view.update(cx, |view, cx| view.set_worktree(worktree.clone(), cx));
+            } else {
                 let history = self.history.clone();
-                let view = cx.new(|cx| HistoryView::new(history, worktree, window, cx));
+                let view = cx.new(|cx| HistoryView::new(history, worktree.clone(), window, cx));
                 cx.subscribe_in(&view, window, |this, _, event: &HistoryViewEvent, window, cx| {
                     let HistoryViewEvent::Resume(provider, id) = event;
                     this.resume_session(*provider, id.clone(), window, cx);
                 })
                 .detach();
-                self.history_view = Some(view);
+                self.history_views.insert(tab_id, view);
             }
         }
     }

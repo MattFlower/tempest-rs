@@ -15,6 +15,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- A script or command that printed and ended at once could show nothing in its terminal when the machine was busy: macOS throws away output nobody has read about half a second after a terminal's program ends. Tempest now holds the terminal open until it has read everything the program wrote.
+
 ### Changed
 
 ### Removed

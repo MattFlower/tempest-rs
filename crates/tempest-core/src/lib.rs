@@ -6,6 +6,7 @@ pub mod attention;
 pub mod bookmarks;
 pub mod browser;
 pub mod commands;
+pub mod companion;
 pub mod config;
 pub mod diff;
 pub mod disk_usage;

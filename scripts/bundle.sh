@@ -10,8 +10,13 @@
 # "Tempest Dev", com.tempest.app.dev, with data in ~/.config/tempest3-dev
 # and its own session, so it can be installed and run beside the real one.
 #
-# The bundle holds the app and, beside it, the `tempest` command line and
-# the hook helper, which the app looks for next to its own executable.
+# The bundle holds the app and, beside it, the `tempest` command line, the
+# hook helper and the phone daemon (`tempest-companion`), which the app
+# looks for next to its own executable. The daemon's launchd plist is in
+# Contents/Library/LaunchAgents, where SMAppService finds it when Settings →
+# Phone turns it on; its label and port differ between the channels
+# (tempest_core::companion), so a dev build's daemon runs beside a
+# released one's.
 # It is signed ad hoc, which is enough to run it on this machine. For a
 # release, SIGN_IDENTITY names a Developer ID certificate to sign with
 # (hardened runtime, timestamped, packaging/entitlements.plist), and DMG=1
@@ -27,8 +32,8 @@ cd "$(dirname "$0")/.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 channel="${CHANNEL:-dev}"
 case "$channel" in
-    stable) name="Tempest"; identifier="com.tempest.app" ;;
-    dev) name="Tempest Dev"; identifier="com.tempest.app.dev" ;;
+    stable) name="Tempest"; identifier="com.tempest.app"; companion_label="com.tempest.app.companion" ;;
+    dev) name="Tempest Dev"; identifier="com.tempest.app.dev"; companion_label="com.tempest.app.dev.companion" ;;
     *) echo "CHANNEL must be stable or dev, not '$channel'" >&2; exit 1 ;;
 esac
 app="target/bundle/$name.app"
@@ -45,13 +50,15 @@ fi
 cargo build --release --workspace
 
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Library/LaunchAgents"
 cp "$built/tempest-app" "$app/Contents/MacOS/tempest-app"
 cp "$built/tempest" "$app/Contents/MacOS/tempest"
 cp "$built/tempest-hook" "$app/Contents/MacOS/tempest-hook"
+cp "$built/tempest-companion" "$app/Contents/MacOS/tempest-companion"
 # The release profile keeps line tables for profiling; a shipped app does
 # without them.
-strip -S "$app/Contents/MacOS/tempest-app" "$app/Contents/MacOS/tempest" "$app/Contents/MacOS/tempest-hook"
+strip -S "$app/Contents/MacOS/tempest-app" "$app/Contents/MacOS/tempest" \
+    "$app/Contents/MacOS/tempest-hook" "$app/Contents/MacOS/tempest-companion"
 iconutil -c icns assets/icon.iconset -o "$app/Contents/Resources/Tempest.icns"
 
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -77,6 +84,25 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# The phone daemon, off until Settings → Phone registers this plist with
+# SMAppService. launchd keeps it running (KeepAlive) and starts it without
+# Tempest's environment, so it uses the channel's own data directory, port
+# and hc session. The label must match tempest_core::companion.
+cat > "$app/Contents/Library/LaunchAgents/$companion_label.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$companion_label</string>
+    <key>BundleProgram</key><string>Contents/MacOS/tempest-companion</string>
+    <key>ProgramArguments</key><array><string>tempest-companion</string></array>
+    <key>AssociatedBundleIdentifiers</key><array><string>$identifier</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+</dict>
+</plist>
+PLIST
+
 if [ -n "${SIGN_IDENTITY:-}" ]; then
     sign() {
         codesign --force --options runtime --timestamp \
@@ -93,7 +119,8 @@ else
     sign() { codesign --force --sign - "$@"; }
 fi
 # Inside out: the helpers, then the bundle that holds them.
-sign "$app/Contents/MacOS/tempest" "$app/Contents/MacOS/tempest-hook"
+sign "$app/Contents/MacOS/tempest" "$app/Contents/MacOS/tempest-hook" \
+    "$app/Contents/MacOS/tempest-companion"
 sign "$app"
 codesign --verify --strict "$app"
 

@@ -13,7 +13,7 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 - `crates/tempest-cli`: the `tempest` binary, a thin shell over `tempest-control`.
 - `crates/tempest-lsp`: language servers: recipes, installers, processes and the registry that keeps them told about open files. No UI dependency; `tempest-app/src/lsp.rs` adapts it to the editor.
 - `crates/tempest-history`: past agent sessions: parsers for the transcripts Claude, Codex, Pi and Antigravity leave on disk. No UI dependency.
-- `crates/tempest-companion`: the daemon phones talk to, off by default (`docs/companion-exception.md`, `docs/companion-api.md`). Serves the companion API, works out agents' status on this side, and checks its schema (`schema/v1.json`) only grows. No UI dependency.
+- `crates/tempest-companion`: the daemon phones talk to, off by default (`docs/companion-exception.md`, `docs/companion-api.md`). Serves the companion API, works out agents' status on this side, and checks its schema (`schema/v1.json`) only grows. No UI dependency. Settings → Phone registers it with launchd (`SMAppService`, from a bundle only); `tempest_core::companion` holds the per-channel label and port, and `tempest companion status` reports on it with Tempest closed.
 - `crates/tempest-hook`: the helper agents run from their hooks; reports status to herdr-core. The app looks for it beside its own executable, so build the whole workspace (`cargo build --release`), not just the app.
 - `crates/tempest-term`: PTY, terminal emulator, paint-ready snapshots. No UI dependency.
 - `crates/tempest-app`: the GPUI application. `examples/` holds the Phase 0 spikes.
@@ -51,7 +51,8 @@ cargo fmt --all && cargo clippy --workspace --all-targets
 # TEMPEST_TERMINAL_FIND=text opens the search bar of the terminal in front and looks for it
 # TEMPEST_RUN_COMMANDS=run-script with TEMPEST_RUN_SCRIPT=name runs that script in the Run pane
 # TEMPEST_EDITOR_SHOW=references|rename|symbols|signature|code-actions|code-action-apply with TEMPEST_OPEN_FILE=path:line does that in the editor once its language server is ready ("@7" puts the cursor at that column first, "+4" waits four more seconds)
-# TEMPEST_SETTINGS_PAGE=general|editor|notifications|agents|environment|ssh-hosts|keyboard|programs|diagnostics (or 0-based index) selects that page when open-settings runs
+# TEMPEST_SETTINGS_PAGE=general|editor|notifications|agents|environment|ssh-hosts|keyboard|programs|diagnostics|phone (or 0-based index) selects that page when open-settings runs
+# TEMPEST_RUN_COMMANDS=debug.phone-on (or debug.phone-off) does what the switch in Settings → Phone does. It registers a real LaunchAgent: from the dev bundle only, and turn it off again afterwards
 # TEMPEST_KEYCHAIN_SERVICE=name overrides the Keychain service for agent environment variables (use a scratch service name in tests/smoke runs and delete the item afterwards)
 # TEMPEST_MARKDOWN_SELECT=selector selects that element's text in a rendered markdown viewer once loaded, opening the Ask bar through the real selection watcher
 # TEMPEST_BROWSER_SCRIPT=script runs it in the open browser pages after 3 s; TEMPEST_BROWSER_KEYS="cmd-= cmd-f" presses those keys in the page in front

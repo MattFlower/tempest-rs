@@ -1,5 +1,5 @@
 //! The parts of the desktop that GPUI does not reach: the Dock badge,
-//! notifications and sounds.
+//! notifications, sounds, and the phone daemon's login item.
 //!
 //! Notifications go to the notification centre (UNUserNotificationCenter,
 //! through GPUI) when the app runs from its bundle: the banners are
@@ -99,6 +99,131 @@ pub fn press_close_buttons() {
 
 #[cfg(not(target_os = "macos"))]
 pub fn press_close_buttons() {}
+
+/// The phone daemon's registration with launchd, through `SMAppService`
+/// (macOS 13+). The agent's plist is in the bundle's
+/// `Contents/Library/LaunchAgents` (`scripts/bundle.sh`). These calls may
+/// wait on a system service: never on the main thread.
+#[cfg(target_os = "macos")]
+pub mod login_item {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use tempest_core::companion::Registration;
+
+    #[link(name = "ServiceManagement", kind = "framework")]
+    unsafe extern "C" {}
+
+    /// `SMAppService.agent(plistName:)`, autoreleased.
+    fn service(plist: &str) -> Option<*mut AnyObject> {
+        let name = std::ffi::CString::new(plist).ok()?;
+        // SAFETY: plain Foundation and ServiceManagement calls with a valid
+        // C string; the objects returned are autoreleased and used inside
+        // the caller's autorelease pool.
+        unsafe {
+            let name: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
+            let service: *mut AnyObject =
+                msg_send![class!(SMAppService), agentServiceWithPlistName: name];
+            (!service.is_null()).then_some(service)
+        }
+    }
+
+    fn registration_of(service: *mut AnyObject) -> Registration {
+        // SAFETY: `service` is a live SMAppService; `status` is an NSInteger.
+        let status: isize = unsafe { msg_send![service, status] };
+        match status {
+            0 => Registration::NotRegistered,
+            1 => Registration::Enabled,
+            2 => Registration::RequiresApproval,
+            _ => Registration::NotFound,
+        }
+    }
+
+    /// An NSError's description.
+    fn describe(error: *mut AnyObject) -> String {
+        if error.is_null() {
+            return "macOS gave no reason".into();
+        }
+        // SAFETY: `error` is a live NSError; `UTF8String` points into the
+        // description, which lives as long as the autorelease pool.
+        unsafe {
+            let text: *mut AnyObject = msg_send![error, localizedDescription];
+            let utf8: *const std::ffi::c_char = msg_send![text, UTF8String];
+            if utf8.is_null() {
+                return "macOS gave no reason".into();
+            }
+            std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned()
+        }
+    }
+
+    pub fn status(plist: &str) -> Registration {
+        objc2::rc::autoreleasepool(|_| {
+            service(plist).map_or(Registration::NotFound, registration_of)
+        })
+    }
+
+    /// Register the agent, which starts it (it is `RunAtLoad`). Returns the
+    /// registration afterwards, which may be "requires approval".
+    pub fn register(plist: &str) -> Result<Registration, String> {
+        objc2::rc::autoreleasepool(|_| {
+            let service = service(plist).ok_or("Could not ask macOS for the login item")?;
+            let mut error: *mut AnyObject = std::ptr::null_mut();
+            // SAFETY: `registerAndReturnError:` takes an out-pointer to an
+            // autoreleased NSError.
+            let ok: bool = unsafe { msg_send![service, registerAndReturnError: &mut error] };
+            let now = registration_of(service);
+            // Registered but waiting for the user's approval is reported as
+            // an error too; it is a state, not a failure.
+            if ok || now == Registration::RequiresApproval || now == Registration::Enabled {
+                Ok(now)
+            } else {
+                Err(describe(error))
+            }
+        })
+    }
+
+    /// Unregister it, which stops it.
+    pub fn unregister(plist: &str) -> Result<(), String> {
+        objc2::rc::autoreleasepool(|_| {
+            let service = service(plist).ok_or("Could not ask macOS for the login item")?;
+            let mut error: *mut AnyObject = std::ptr::null_mut();
+            // SAFETY: as in `register`.
+            let ok: bool = unsafe { msg_send![service, unregisterAndReturnError: &mut error] };
+            if ok || registration_of(service) == Registration::NotRegistered {
+                Ok(())
+            } else {
+                Err(describe(error))
+            }
+        })
+    }
+
+    /// System Settings → General → Login Items, where the user allows it.
+    pub fn open_login_items_settings() {
+        // SAFETY: a class method with no arguments.
+        unsafe {
+            let _: () = msg_send![class!(SMAppService), openSystemSettingsLoginItems];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub mod login_item {
+    use tempest_core::companion::Registration;
+
+    pub fn status(_plist: &str) -> Registration {
+        Registration::NotFound
+    }
+
+    pub fn register(_plist: &str) -> Result<Registration, String> {
+        Err("The phone daemon runs only on macOS".into())
+    }
+
+    pub fn unregister(_plist: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn open_login_items_settings() {}
+}
 
 /// How notifications reach the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

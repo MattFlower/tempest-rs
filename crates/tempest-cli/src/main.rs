@@ -221,6 +221,11 @@ fn main() {
             Err(code) => std::process::exit(code),
         }
     }
+    // `tempest companion status`: the phone daemon, for debugging; it
+    // works with Tempest closed and touches nothing.
+    if args.first().map(String::as_str) == Some("companion") {
+        std::process::exit(companion(&args[1..]));
+    }
     // Run by an agent, this inherits the keys Tempest gave that agent. They
     // are the agent's alone: what this starts (a prepare script, git, jj)
     // must not see them. An agent launched from here is given its own,
@@ -291,6 +296,25 @@ fn main() {
     let mut io = Io { out: &mut stdout.lock(), err: &mut stderr.lock(), stdin: &mut stdin.lock() };
     let code = cli::run(&args, &mut io, &mut connect);
     std::process::exit(code);
+}
+
+/// `tempest companion status [--json]`. Exits 0 when the daemon answers.
+fn companion(args: &[String]) -> i32 {
+    let json = args.iter().any(|arg| arg == "--json");
+    let rest: Vec<&str> = args.iter().map(String::as_str).filter(|arg| *arg != "--json").collect();
+    if rest != ["status"] {
+        eprintln!("usage: tempest companion status [--json]");
+        return 2;
+    }
+    // The daemon launchd runs always uses its channel's own data directory,
+    // whatever TEMPEST_CONFIG_DIR says (Tempest sets it in its terminals).
+    let report = tempest_core::companion::Report::gather(&tempest_core::companion::launchd_paths());
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report.json()).unwrap_or_default());
+    } else {
+        print!("{}", report.text());
+    }
+    if report.answering() { 0 } else { 1 }
 }
 
 #[cfg(test)]

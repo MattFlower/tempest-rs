@@ -22,6 +22,7 @@ here. `PORTING.md` has the full account of what was carried over and how.
 ### Changed
 
 - **The phone daemon speaks only TLS, to paired phones only.** It makes its own certificate the first time it runs, which phones recognise by its fingerprint from the QR code, and every connection must prove it holds a paired phone's key. The temporary development token is gone, with its row in Settings → Phone; nothing on this Mac or the network gets more than the daemon's name without pairing.
+- **A worktree with several agents shows Working until all of them are done.** Its dot and toolbar badge used to turn blue (Finished) as soon as one agent finished, even with another still running. Now the order is **Needs Input > Working > Done (unseen) > Idle**: red if any agent is asking a question, green while any is working, and blue only once none is. Antigravity and Pi cannot tell Tempest they are waiting at a prompt, so while one of them is working a finished turn from another agent still shows blue. The phone daemon's worktree `status` follows the same order. Each tab's own dot and the Attention list are unchanged.
 
 ### Removed
 

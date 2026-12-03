@@ -122,7 +122,7 @@
               "type": "null"
             }
           ],
-          "description": "The most urgent status among its agents (`needsInput` first, then\n`finishedUnseen`, `working`, `idle`, `exited`); null with no agents."
+          "description": "One status for all its agents: the first of `needsInput`, `working`,\n`finishedUnseen`, `idle`, `exited` that any of them has, except that\n`working` from a kind that never reports `needsInput` (Antigravity,\nPi) comes after `finishedUnseen`; null with no agents."
         }
       },
       "required": [

@@ -1493,13 +1493,16 @@ impl AppView {
         self.hosted.get(tab.terminal_id.as_ref()?)?.activity()
     }
 
-    /// The most urgent activity among a worktree's agents.
+    /// One activity for all of a worktree's agents (`Activity::summary`).
     pub(super) fn worktree_activity(&self, worktree_path: &str) -> Option<Activity> {
-        self.hosted
-            .values()
-            .filter(|hosted| hosted.worktree == worktree_path)
-            .filter_map(Hosted::activity)
-            .min()
+        Activity::summary(
+            self.hosted.values().filter(|hosted| hosted.worktree == worktree_path).filter_map(
+                |hosted| {
+                    let asks = tempest_core::attention::reports_needing_input(&hosted.kind);
+                    Some((hosted.activity()?, asks))
+                },
+            ),
+        )
     }
 
     /// The user is looking at these terminals: whatever they finished is

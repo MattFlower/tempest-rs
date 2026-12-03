@@ -631,6 +631,7 @@ fn client_capabilities() -> Value {
                 },
             },
             "references": { "dynamicRegistration": false },
+            "callHierarchy": { "dynamicRegistration": false },
             "documentSymbol": {
                 "dynamicRegistration": false,
                 "hierarchicalDocumentSymbolSupport": true,
@@ -710,4 +711,17 @@ fn initialization_options() -> Value {
             "includeInlayEnumMemberValueHints": true,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_client_asks_for_the_call_hierarchy() {
+        let capabilities = client_capabilities();
+        let document = &capabilities["textDocument"];
+        assert_eq!(document["callHierarchy"], json!({ "dynamicRegistration": false }));
+        assert_eq!(document["references"], json!({ "dynamicRegistration": false }));
+    }
 }

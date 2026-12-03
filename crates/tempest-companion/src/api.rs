@@ -52,14 +52,20 @@ pub enum AgentStatus {
 }
 
 impl AgentStatus {
-    /// Most urgent first, for a worktree's summary.
-    pub fn urgency(self) -> u8 {
+    /// The order a worktree's summary takes its agents in, lowest first: a
+    /// question from any of them, then any still working, and a finished
+    /// turn only when none is. An agent of a kind that cannot say it needs
+    /// the person may be stopped at a prompt while `working`, so its
+    /// `working` comes after a finished turn. The app's dots go the same
+    /// way (`tempest_core::attention::Activity::summary`).
+    pub fn urgency(self, kind: AgentKind) -> u8 {
         match self {
             AgentStatus::NeedsInput => 0,
-            AgentStatus::FinishedUnseen => 1,
-            AgentStatus::Working => 2,
-            AgentStatus::Idle => 3,
-            AgentStatus::Exited => 4,
+            AgentStatus::Working if kind.reports_needing_input() => 1,
+            AgentStatus::FinishedUnseen => 2,
+            AgentStatus::Working => 3,
+            AgentStatus::Idle => 4,
+            AgentStatus::Exited => 5,
         }
     }
 }
@@ -76,6 +82,18 @@ pub enum AgentKind {
 }
 
 impl AgentKind {
+    /// Whether this kind reports `needsInput` at all
+    /// (`tempest_core::attention::reports_needing_input`).
+    pub fn reports_needing_input(self) -> bool {
+        let kind = match self {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+            AgentKind::Pi => "pi",
+            AgentKind::Antigravity => "antigravity",
+        };
+        tempest_core::attention::reports_needing_input(kind)
+    }
+
     pub fn of(kind: tempest_control::types::AgentKind) -> AgentKind {
         use tempest_control::types::AgentKind as Kind;
         match kind {
@@ -126,8 +144,10 @@ pub struct Worktree {
     pub path: String,
     pub repo_id: String,
     pub repo_name: String,
-    /// The most urgent status among its agents (`needsInput` first, then
-    /// `finishedUnseen`, `working`, `idle`, `exited`); null with no agents.
+    /// One status for all its agents: the first of `needsInput`, `working`,
+    /// `finishedUnseen`, `idle`, `exited` that any of them has, except that
+    /// `working` from a kind that never reports `needsInput` (Antigravity,
+    /// Pi) comes after `finishedUnseen`; null with no agents.
     pub status: Option<AgentStatus>,
 }
 

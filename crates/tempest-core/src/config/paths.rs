@@ -85,6 +85,12 @@ paths! {
     lsp_install_dir => "lsp";
     perf_log_file => "perf", "backend.jsonl";
     scrollback_dir => "scrollback";
+    /// Persistent per-PR review state (viewed hunk hashes, interdiff snapshots).
+    review_state_dir => "review-state";
+    /// Cached verified PR understanding guides keyed by commit range.
+    review_cache_dir => "review-cache";
+    /// Local-only beta telemetry for Code Review comprehension work.
+    review_telemetry_file => "review-telemetry.jsonl";
 }
 
 /// The user's home directory.

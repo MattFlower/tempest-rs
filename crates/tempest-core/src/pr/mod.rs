@@ -3,8 +3,12 @@
 //!
 //! Everything here runs `git`, `jj` or `gh` and blocks.
 
+pub mod blast_radius;
 pub mod detail;
 pub mod review;
+pub mod review_state;
+pub mod signals;
+pub mod understanding;
 pub mod unified_diff;
 pub mod watch;
 

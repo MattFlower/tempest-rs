@@ -509,6 +509,49 @@ impl WorktreeManager {
         Ok(CreatedWorktree { worktree, prepare_error })
     }
 
+    /// Create a new worktree with a fresh branch named `name`, starting from
+    /// `base_branch` (or the repository's current HEAD when `None`), and run
+    /// the repository's prepare script.
+    pub fn create_worktree_from_base(
+        &mut self,
+        repo_id: &str,
+        name: &str,
+        base_branch: Option<&str>,
+    ) -> Result<CreatedWorktree, VcsError> {
+        if !is_valid_worktree_name(name) {
+            return Err(VcsError::new("Name contains invalid characters"));
+        }
+        if base_branch.is_some_and(|branch| branch.starts_with('-') || branch.is_empty()) {
+            return Err(VcsError::new("That is not a branch's name"));
+        }
+        let entry = self.entry(repo_id).ok_or_else(|| VcsError::new("Repository not found"))?;
+        let repo_path = entry.repo.path.clone();
+        let provider = entry.provider.clone();
+        let root = self.worktree_root(&repo_path).join(name);
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
+        }
+        provider.create_worktree_from_base(name, &root, base_branch)?;
+
+        let path = root.to_string_lossy().into_owned();
+        let worktree = Worktree {
+            id: stable_id(&path),
+            name: name.to_owned(),
+            path,
+            repo_path: repo_path.clone(),
+        };
+        if let Some(entry) = self.entry_mut(repo_id) {
+            entry.worktrees.push(worktree.clone());
+        }
+
+        let prepare = self.repo_settings.get(&repo_path).prepare_script;
+        let prepare_error = (!prepare.trim().is_empty())
+            .then(|| run_script(&prepare, &root))
+            .filter(|result| result.exit_code != 0)
+            .map(|result| script_failure("Prepare", &result));
+        Ok(CreatedWorktree { worktree, prepare_error })
+    }
+
     /// Rename a worktree and move its directory. The worktree gets a new
     /// id, because ids derive from paths.
     pub fn rename_worktree(

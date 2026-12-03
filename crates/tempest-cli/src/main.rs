@@ -5,12 +5,14 @@
 use std::path::{Path, PathBuf};
 
 use tempest_control::cli::{self, Io};
+use tempest_control::schedule::{ScheduleEnv, SystemFailureNotifier};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::ControlError;
 use tempest_core::agents::{HOST_AGENT_ARGS_ENV, HOST_MACHINE_ENV, HostAgentArgs, MCP_TOOLS_ENV};
 use tempest_core::config::{McpToolConfig, PathResolver, Paths, home_dir};
 use tempest_core::host_helpers::REMOTE_DATA_REL;
 use tempest_core::hosts;
+use tempest_core::schedule::default_scheduler;
 use tempest_hc::HcClient;
 
 /// Reach the core that hosts Tempest's terminals: the one this terminal
@@ -294,7 +296,20 @@ fn main() {
     }
     let (stdout, stderr, stdin) = (std::io::stdout(), std::io::stderr(), std::io::stdin());
     let mut io = Io { out: &mut stdout.lock(), err: &mut stderr.lock(), stdin: &mut stdin.lock() };
-    let code = cli::run(&args, &mut io, &mut connect);
+    let backend = default_scheduler();
+    let notifier = SystemFailureNotifier;
+    let current_exe = std::env::current_exe().ok();
+    let hc_override = std::env::var("TEMPEST_HC_SESSION").ok().filter(|v| !v.trim().is_empty());
+    let schedule_env = ScheduleEnv {
+        paths: &paths,
+        backend: backend.as_ref(),
+        tempest_binary: current_exe.as_deref(),
+        hc_session_override: hc_override.as_deref(),
+        notifier: &notifier,
+        on_host,
+        cwd: &cwd,
+    };
+    let code = cli::run_with_schedule(&args, &mut io, &schedule_env, &mut connect);
     std::process::exit(code);
 }
 

@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Paths, home_dir, is_release};
+pub use crate::launchd::LaunchdJob;
 
 /// The port a released Tempest's daemon listens on.
 pub const STABLE_PORT: u16 = 7419;
@@ -208,78 +209,15 @@ fn parse_hello_reply(reply: &[u8], port: u16) -> Result<Hello, String> {
     Ok(hello)
 }
 
-/// What `launchctl print` says about a job.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LaunchdJob {
-    pub state: Option<String>,
-    pub pid: Option<u32>,
-    pub runs: Option<u32>,
-    /// As launchd words it: a number, or "(never exited)".
-    pub last_exit: Option<String>,
-    /// The program, relative to the bundle for a job `SMAppService`
-    /// registered.
-    pub program: Option<String>,
-    /// The bundle that registered it.
-    pub parent_bundle: Option<String>,
-}
-
-fn gui_domain() -> String {
-    // SAFETY: getuid cannot fail.
-    format!("gui/{}", unsafe { libc::getuid() })
-}
-
 /// The job launchd knows by `label` in this user's GUI domain, if any.
 pub fn launchd_job(label: &str) -> Option<LaunchdJob> {
-    let output = std::process::Command::new("/bin/launchctl")
-        .arg("print")
-        .arg(format!("{}/{label}", gui_domain()))
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    output.status.success().then(|| parse_launchctl_print(&String::from_utf8_lossy(&output.stdout)))
-}
-
-fn parse_launchctl_print(text: &str) -> LaunchdJob {
-    let mut job = LaunchdJob::default();
-    // Only the job's own top-level fields, one tab in: nested blocks (its
-    // endpoints, its environment) have fields of the same names.
-    for line in text.lines() {
-        let Some(field) = line.strip_prefix('\t').filter(|rest| !rest.starts_with('\t')) else {
-            continue;
-        };
-        let Some((key, value)) = field.split_once(" = ") else {
-            continue;
-        };
-        let value = value.trim().to_owned();
-        match key.trim() {
-            "state" => job.state = Some(value),
-            "pid" => job.pid = value.parse().ok(),
-            "runs" => job.runs = value.parse().ok(),
-            "last exit code" => job.last_exit = Some(value),
-            "program identifier" => {
-                job.program = Some(value.split(" (").next().unwrap_or(&value).to_owned())
-            }
-            "parent bundle identifier" => job.parent_bundle = Some(value),
-            _ => {}
-        }
-    }
-    job
+    crate::launchd::job(label)
 }
 
 /// Stop the job and start it again at once (`launchctl kickstart -k`),
 /// which runs whatever binary is in the bundle now.
 pub fn restart_job(label: &str) -> Result<(), String> {
-    let output = std::process::Command::new("/bin/launchctl")
-        .args(["kickstart", "-k", &format!("{}/{label}", gui_domain())])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
-    }
+    crate::launchd::restart_job(label)
 }
 
 /// Whether a running daemon should be restarted to pick up a new build:
@@ -593,7 +531,7 @@ mod tests {
     #[test]
     fn launchctl_print_is_read_at_the_top_level_only() {
         let text = "gui/501/com.tempest.app.dev.companion = {\n\tactive count = 1\n\tstate = running\n\n\tprogram identifier = Contents/MacOS/tempest-companion (mode: 2)\n\tparent bundle identifier = com.tempest.app.dev\n\truns = 3\n\tpid = 98109\n\tlast exit code = (never exited)\n\tendpoints = {\n\t\tstate = active\n\t}\n}\n";
-        let job = parse_launchctl_print(text);
+        let job = crate::launchd::parse_launchctl_print(text);
         assert_eq!(job.state.as_deref(), Some("running"));
         assert_eq!(job.pid, Some(98109));
         assert_eq!(job.runs, Some(3));

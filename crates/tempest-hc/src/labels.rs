@@ -38,3 +38,7 @@ pub const SEEN: &str = "tempest.seen";
 /// A page the terminal's agent wants shown: a counter, a colon, and the
 /// file's path. The counter makes showing the same page again a change.
 pub const SHOW: &str = "tempest.show";
+/// The schedule id that launched this terminal, when started by Scheduled Work.
+pub const SCHEDULE: &str = "tempest.schedule";
+/// The run id of the Scheduled Work invocation that launched this terminal.
+pub const SCHEDULE_RUN: &str = "tempest.schedule-run";

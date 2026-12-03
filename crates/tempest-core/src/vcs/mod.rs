@@ -104,6 +104,18 @@ pub trait VcsProvider: Send + Sync {
         use_existing_branch: bool,
     ) -> Result<(), VcsError>;
 
+    /// Create a worktree at `at_path` with a fresh branch named `name`,
+    /// starting from `base_branch` (or the repository's current HEAD when `None`).
+    fn create_worktree_from_base(
+        &self,
+        name: &str,
+        at_path: &Path,
+        base_branch: Option<&str>,
+    ) -> Result<(), VcsError> {
+        let _ = base_branch;
+        self.create_worktree(name, at_path, None, false)
+    }
+
     /// Every worktree the VCS knows. `worktree_root` is where Tempest
     /// keeps this repository's worktrees; Jujutsu needs it because it does
     /// not record worktree paths.

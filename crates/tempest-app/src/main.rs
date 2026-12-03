@@ -23,6 +23,7 @@ mod lsp;
 mod mermaid_render;
 mod native;
 mod palette;
+mod scheduled_work_view;
 mod session_panel;
 mod terminal_view;
 mod theme;

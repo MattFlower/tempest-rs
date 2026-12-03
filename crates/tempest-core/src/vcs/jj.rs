@@ -111,6 +111,19 @@ impl VcsProvider for JjProvider {
         Ok(())
     }
 
+    fn create_worktree_from_base(
+        &self,
+        name: &str,
+        at_path: &Path,
+        base_branch: Option<&str>,
+    ) -> Result<(), VcsError> {
+        let mut args = vec!["workspace", "add", path_str(at_path), "--name", name];
+        if let Some(base) = base_branch {
+            args.extend(["--revision", base]);
+        }
+        self.jj.run(&args, &self.repo_path).map(drop)
+    }
+
     fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {
         let output = self.jj.run(&["workspace", "list"], &self.repo_path)?;
         Ok(output

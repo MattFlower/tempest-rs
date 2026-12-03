@@ -25,6 +25,19 @@ Usage:
   tempest sessions [list] [--json]       Terminals and agents running in the background
   tempest sessions stop <id> | --all     Stop one, or all of them (works while Tempest is closed)
 
+  tempest schedule list [--repo <id|name>] [--enabled | --paused] [--json]
+  tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text>
+      (--hourly <min> | --daily <HH:MM> | --weekdays <HH:MM> | --weekly <day@HH:MM> | --calendar <spec>)
+      [--repo <id|name>] [--worktree <id|name|path> | --new-worktree <pattern> [--base-branch <branch>]]
+      [--model <model>] [--effort <level>] [--permission-mode <default|plan|auto-edit|bypass>]
+      [--prompt-file <path|->] [--paused] [--json]
+  tempest schedule edit <id|name> [options] [--json]
+  tempest schedule remove <id|name> [--json]
+  tempest schedule enable <id|name> [--json]
+  tempest schedule disable <id|name> [--json]
+  tempest schedule run <id|name> [--scheduled] [--force] [--json]
+  tempest schedule history [id|name] [--limit <N>] [--json]
+
   tempest --skill | manual    Print the concise agent-readable manual
   tempest --help  | help      Show this usage summary
 
@@ -96,6 +109,22 @@ targets your current worktree and attaches your agent ID automatically.
   - Prints your own `agentId`, `kind`, `worktree`, `parentAgentId`, and `lastSenderAgentId`.
 - `tempest --skill` (alias: `tempest manual`)
   - Prints this manual.
+
+### Scheduled Work (macOS launchd, works with Tempest closed)
+- `tempest schedule list [--repo <id|name>] [--enabled | --paused] [--json]`
+  - Lists configured schedules with next run time, last outcome, and LaunchAgent status.
+- `tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text> (<cadence>) [options] [--json]`
+  - Cadence (one of): `--hourly <0-59>`, `--daily <HH:MM>`, `--weekdays <HH:MM>`, `--weekly <sun..sat>@<HH:MM>`, or repeatable `--calendar month=M,day=D,weekday=W,hour=H,minute=M`.
+  - Target: `--worktree <id|name|path>` (existing local worktree) or `--new-worktree <pattern> [--base-branch <branch>]` (`{date}`, `{time}`, `{datetime}`, `{timestamp}`, `{name}`). SSH hosts are not supported.
+  - Permission mode: `--permission-mode default` (default; normal approval prompts), `plan` (Claude only), `auto-edit` (Claude/Codex), or `bypass` (Claude/Codex/Antigravity — unattended full access).
+  - Installs a per-user LaunchAgent plist in `~/Library/LaunchAgents` under this build's channel prefix (`com.tempest.app.schedule.<id>` or `com.tempest.app.dev.schedule.<id>`). Never stores Keychain values in plists.
+- `tempest schedule edit <id|name> [--name <name>] [--repo ...] [--worktree ... | --new-worktree ...] [--agent ...] [--model ... | --clear-model] [--effort ... | --clear-effort] [--permission-mode ...] [--prompt ... | --prompt-file ...] [<cadence>] [--enabled | --paused] [--json]`
+- `tempest schedule enable <id|name> [--json]` / `tempest schedule disable <id|name> [--json]`
+- `tempest schedule remove <id|name> [--json]`
+- `tempest schedule run <id|name> [--scheduled] [--force] [--json]`
+  - Acquires an overlap lock, makes at most one catch-up run after Mac sleep, enforces the concurrency cap (default 2 active scheduled runs; `--force` bypasses the cap), creates the worktree (including prepare script) if configured, launches the agent into herdr-core, and appends to run history.
+- `tempest schedule history [id|name] [--limit <N>] [--json]`
+  - Shows recent run records (time, trigger, outcome, worktree, agent id, error).
 
 ## `agent wait` Exit Codes
 

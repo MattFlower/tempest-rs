@@ -1,6 +1,11 @@
 //! The `tempest` command line: turning arguments into a [`Command`].
 //! Flags, defaults and messages match Tempest 2.
 
+use tempest_core::agents::PermissionMode;
+use tempest_core::schedule::{
+    ScheduleCadence, ScheduledAgent, parse_calendar_interval, parse_hhmm, parse_weekly_spec,
+};
+
 use crate::types::{AgentKind, WaitTarget};
 
 /// What the user asked for.
@@ -66,6 +71,59 @@ pub enum Command {
         id: Option<String>,
         all: bool,
     },
+    ScheduleList {
+        repo: Option<String>,
+        enabled: Option<bool>,
+    },
+    ScheduleAdd {
+        name: String,
+        repo: Option<String>,
+        worktree: Option<String>,
+        new_worktree: Option<String>,
+        base_branch: Option<String>,
+        agent: ScheduledAgent,
+        model: Option<String>,
+        effort: Option<String>,
+        permission_mode: PermissionMode,
+        prompt: Option<String>,
+        prompt_file: Option<String>,
+        cadence: ScheduleCadence,
+        enabled: bool,
+    },
+    ScheduleEdit {
+        target: String,
+        name: Option<String>,
+        repo: Option<String>,
+        worktree: Option<String>,
+        new_worktree: Option<String>,
+        base_branch: Option<String>,
+        agent: Option<ScheduledAgent>,
+        model: Option<Option<String>>,
+        effort: Option<Option<String>>,
+        permission_mode: Option<PermissionMode>,
+        prompt: Option<String>,
+        prompt_file: Option<String>,
+        cadence: Option<ScheduleCadence>,
+        enabled: Option<bool>,
+    },
+    ScheduleRemove {
+        target: String,
+    },
+    ScheduleEnable {
+        target: String,
+    },
+    ScheduleDisable {
+        target: String,
+    },
+    ScheduleRun {
+        target: String,
+        scheduled: bool,
+        force: bool,
+    },
+    ScheduleHistory {
+        target: Option<String>,
+        limit: Option<usize>,
+    },
 }
 
 /// The options shared by `agent launch` and `worktree create --agent`.
@@ -101,6 +159,7 @@ pub struct ArgError {
 
 /// A flag a command accepts: its name, a one-letter form, and whether it
 /// takes a value.
+#[derive(Clone, Copy)]
 struct Flag(&'static str, Option<char>, bool);
 
 const JSON: Flag = Flag("json", None, false);
@@ -122,6 +181,19 @@ impl Flags {
         let value = self.values.remove(index).1;
         self.values.retain(|(flag, _)| *flag != name);
         Some(value)
+    }
+
+    fn take_all(&mut self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        self.values.retain(|(flag, value)| {
+            if *flag == name {
+                out.push(value.clone());
+                false
+            } else {
+                true
+            }
+        });
+        out
     }
 
     fn has(&mut self, name: &str) -> bool {
@@ -241,6 +313,97 @@ fn launch_options(flags: &mut Flags, json: bool) -> Result<Launch, ArgError> {
     }
     Ok(launch)
 }
+
+fn scheduled_agent_kind(text: &str, json: bool) -> Result<ScheduledAgent, ArgError> {
+    ScheduledAgent::parse(text).ok_or_else(|| ArgError {
+        message: format!(
+            "Unsupported agent '{text}'. Expected one of: claude, codex, pi, antigravity"
+        ),
+        json,
+    })
+}
+
+fn permission_mode_arg(text: &str, json: bool) -> Result<PermissionMode, ArgError> {
+    PermissionMode::parse(text).ok_or_else(|| ArgError {
+        message: format!(
+            "Invalid --permission-mode '{text}'. Expected one of: default, plan, auto-edit, bypass"
+        ),
+        json,
+    })
+}
+
+fn parse_cadence_flags(flags: &mut Flags, json: bool) -> Result<Option<ScheduleCadence>, ArgError> {
+    let fail = |message: String| Err(ArgError { message, json });
+    let hourly = flags.take("hourly");
+    let daily = flags.take("daily");
+    let weekdays = flags.take("weekdays");
+    let weekly = flags.take("weekly");
+    let calendars = flags.take_all("calendar");
+
+    let count = usize::from(hourly.is_some())
+        + usize::from(daily.is_some())
+        + usize::from(weekdays.is_some())
+        + usize::from(weekly.is_some())
+        + usize::from(!calendars.is_empty());
+    if count == 0 {
+        return Ok(None);
+    }
+    if count > 1 {
+        return fail(
+            "Specify only one schedule cadence (--hourly, --daily, --weekdays, --weekly, or --calendar)."
+                .into(),
+        );
+    }
+    let cadence = if let Some(raw) = hourly {
+        let minute =
+            raw.trim().strip_prefix(':').unwrap_or(raw.trim()).parse::<u8>().map_err(|_| {
+                ArgError {
+                    message: format!("Invalid --hourly minute '{raw}': expected 0..=59"),
+                    json,
+                }
+            })?;
+        ScheduleCadence::Hourly { minute }
+    } else if let Some(raw) = daily {
+        let (hour, minute) = parse_hhmm(&raw).map_err(|message| ArgError { message, json })?;
+        ScheduleCadence::Daily { hour, minute }
+    } else if let Some(raw) = weekdays {
+        let (hour, minute) = parse_hhmm(&raw).map_err(|message| ArgError { message, json })?;
+        ScheduleCadence::Weekdays { hour, minute }
+    } else if let Some(raw) = weekly {
+        let (weekday, hour, minute) =
+            parse_weekly_spec(&raw).map_err(|message| ArgError { message, json })?;
+        ScheduleCadence::Weekly { weekday, hour, minute }
+    } else {
+        let mut intervals = Vec::with_capacity(calendars.len());
+        for raw in calendars {
+            intervals
+                .push(parse_calendar_interval(&raw).map_err(|message| ArgError { message, json })?);
+        }
+        ScheduleCadence::Custom { intervals }
+    };
+    cadence.validate().map_err(|message| ArgError { message, json })?;
+    Ok(Some(cadence))
+}
+
+const SCHEDULE_SPEC_FLAGS: [Flag; 17] = [
+    Flag("repo", Some('r'), true),
+    Flag("worktree", Some('w'), true),
+    Flag("new-worktree", None, true),
+    Flag("base-branch", Some('b'), true),
+    Flag("agent", Some('a'), true),
+    Flag("model", Some('m'), true),
+    Flag("effort", Some('e'), true),
+    Flag("permission-mode", None, true),
+    Flag("prompt", Some('p'), true),
+    Flag("prompt-file", None, true),
+    Flag("hourly", None, true),
+    Flag("daily", None, true),
+    Flag("weekdays", None, true),
+    Flag("weekly", None, true),
+    Flag("calendar", None, true),
+    Flag("paused", None, false),
+    JSON,
+];
 
 fn agent_kind(text: &str, json: bool) -> Result<AgentKind, ArgError> {
     AgentKind::parse(text).ok_or_else(|| ArgError {
@@ -567,6 +730,278 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             verb.unwrap_or_default()
         )),
 
+        ("schedule" | "schedules", Some("list") | None) if verb.is_some() || rest.is_empty() => {
+            let mut flags = parse_flags(
+                rest,
+                &[
+                    Flag("repo", Some('r'), true),
+                    Flag("enabled", None, false),
+                    Flag("paused", None, false),
+                    JSON,
+                ],
+            )?;
+            let json = flags.has("json");
+            no_extra(&flags.positionals, json)?;
+            let only_enabled = flags.has("enabled");
+            let only_paused = flags.has("paused");
+            if only_enabled && only_paused {
+                return Err(ArgError {
+                    message: "Cannot specify both --enabled and --paused".into(),
+                    json,
+                });
+            }
+            let enabled = if only_enabled {
+                Some(true)
+            } else if only_paused {
+                Some(false)
+            } else {
+                None
+            };
+            done(Command::ScheduleList { repo: flags.take("repo"), enabled }, json)
+        }
+        ("schedule" | "schedules", Some("add")) => {
+            let mut flags = parse_flags(rest, &SCHEDULE_SPEC_FLAGS)?;
+            let json = flags.has("json");
+            let Some(name) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text> (--hourly <min>|--daily <HH:MM>|--weekdays <HH:MM>|--weekly <day@HH:MM>|--calendar <spec>) [options]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let worktree = flags.take("worktree");
+            let new_worktree = flags.take("new-worktree");
+            let base_branch = flags.take("base-branch");
+            if worktree.is_some() && new_worktree.is_some() {
+                return Err(ArgError {
+                    message: "Specify either --worktree or --new-worktree, not both".into(),
+                    json,
+                });
+            }
+            if base_branch.is_some() && new_worktree.is_none() {
+                return Err(ArgError {
+                    message: "--base-branch requires --new-worktree".into(),
+                    json,
+                });
+            }
+            let Some(agent_raw) = flags.take("agent") else {
+                return Err(ArgError {
+                    message: "--agent <claude|codex|pi|antigravity> is required".into(),
+                    json,
+                });
+            };
+            let agent = scheduled_agent_kind(&agent_raw, json)?;
+            let prompt = flags.take("prompt");
+            let prompt_file = flags.take("prompt-file");
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err(ArgError {
+                    message: "Provide either --prompt or --prompt-file (not both)".into(),
+                    json,
+                });
+            }
+            if prompt.is_none() && prompt_file.is_none() {
+                return Err(ArgError {
+                    message: "--prompt <text> or --prompt-file <path|-> is required".into(),
+                    json,
+                });
+            }
+            let Some(cadence) = parse_cadence_flags(&mut flags, json)? else {
+                return Err(ArgError {
+                    message: "Specify when to run: --hourly <min>, --daily <HH:MM>, --weekdays <HH:MM>, --weekly <day@HH:MM>, or --calendar <spec>".into(),
+                    json,
+                });
+            };
+            let permission_mode = match flags.take("permission-mode") {
+                Some(raw) => permission_mode_arg(&raw, json)?,
+                None => PermissionMode::Default,
+            };
+            done(
+                Command::ScheduleAdd {
+                    name,
+                    repo: flags.take("repo"),
+                    worktree,
+                    new_worktree,
+                    base_branch,
+                    agent,
+                    model: flags.take("model"),
+                    effort: flags.take("effort"),
+                    permission_mode,
+                    prompt,
+                    prompt_file,
+                    cadence,
+                    enabled: !flags.has("paused"),
+                },
+                json,
+            )
+        }
+        ("schedule" | "schedules", Some("edit")) => {
+            let mut spec = SCHEDULE_SPEC_FLAGS.to_vec();
+            spec.extend([
+                Flag("name", None, true),
+                Flag("enabled", None, false),
+                Flag("clear-model", None, false),
+                Flag("clear-effort", None, false),
+            ]);
+            let mut flags = parse_flags(rest, &spec)?;
+            let json = flags.has("json");
+            let Some(target) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest schedule edit <id|name> [options]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let worktree = flags.take("worktree");
+            let new_worktree = flags.take("new-worktree");
+            let base_branch = flags.take("base-branch");
+            if worktree.is_some() && new_worktree.is_some() {
+                return Err(ArgError {
+                    message: "Specify either --worktree or --new-worktree, not both".into(),
+                    json,
+                });
+            }
+            let prompt = flags.take("prompt");
+            let prompt_file = flags.take("prompt-file");
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err(ArgError {
+                    message: "Provide either --prompt or --prompt-file (not both)".into(),
+                    json,
+                });
+            }
+            let agent =
+                flags.take("agent").map(|raw| scheduled_agent_kind(&raw, json)).transpose()?;
+            let permission_mode = flags
+                .take("permission-mode")
+                .map(|raw| permission_mode_arg(&raw, json))
+                .transpose()?;
+            let cadence = parse_cadence_flags(&mut flags, json)?;
+            let set_enabled = flags.has("enabled");
+            let set_paused = flags.has("paused");
+            if set_enabled && set_paused {
+                return Err(ArgError {
+                    message: "Cannot specify both --enabled and --paused".into(),
+                    json,
+                });
+            }
+            let enabled = if set_enabled {
+                Some(true)
+            } else if set_paused {
+                Some(false)
+            } else {
+                None
+            };
+            let model =
+                if flags.has("clear-model") { Some(None) } else { flags.take("model").map(Some) };
+            let effort =
+                if flags.has("clear-effort") { Some(None) } else { flags.take("effort").map(Some) };
+            done(
+                Command::ScheduleEdit {
+                    target,
+                    name: flags.take("name"),
+                    repo: flags.take("repo"),
+                    worktree,
+                    new_worktree,
+                    base_branch,
+                    agent,
+                    model,
+                    effort,
+                    permission_mode,
+                    prompt,
+                    prompt_file,
+                    cadence,
+                    enabled,
+                },
+                json,
+            )
+        }
+        ("schedule" | "schedules", Some("remove" | "delete" | "rm")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let Some(target) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest schedule remove <id|name> [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(Command::ScheduleRemove { target }, json)
+        }
+        ("schedule" | "schedules", Some("enable")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let Some(target) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest schedule enable <id|name> [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(Command::ScheduleEnable { target }, json)
+        }
+        ("schedule" | "schedules", Some("disable" | "pause")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let Some(target) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest schedule disable <id|name> [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(Command::ScheduleDisable { target }, json)
+        }
+        ("schedule" | "schedules", Some("run")) => {
+            let mut flags = parse_flags(
+                rest,
+                &[Flag("scheduled", None, false), Flag("force", None, false), JSON],
+            )?;
+            let json = flags.has("json");
+            let Some(target) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message:
+                        "Usage: tempest schedule run <id|name> [--scheduled] [--force] [--json]"
+                            .into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(
+                Command::ScheduleRun {
+                    target,
+                    scheduled: flags.has("scheduled"),
+                    force: flags.has("force"),
+                },
+                json,
+            )
+        }
+        ("schedule" | "schedules", Some("history")) => {
+            let mut flags = parse_flags(rest, &[Flag("limit", Some('n'), true), JSON])?;
+            let json = flags.has("json");
+            no_extra(flags.positionals.get(1..).unwrap_or_default(), json)?;
+            let limit = match flags.take("limit") {
+                None => None,
+                Some(text) => match text.parse::<usize>() {
+                    Ok(limit) if limit > 0 => Some(limit),
+                    _ => {
+                        return Err(ArgError {
+                            message: format!(
+                                "Invalid --limit value '{text}': expected positive integer"
+                            ),
+                            json,
+                        });
+                    }
+                },
+            };
+            done(
+                Command::ScheduleHistory { target: flags.positionals.first().cloned(), limit },
+                json,
+            )
+        }
+        ("schedule" | "schedules", verb) => fail(format!(
+            "Unknown schedule command '{}'. Expected: list, add, edit, remove, enable, disable, run, history",
+            verb.unwrap_or_default()
+        )),
+
         ("sessions", verb) => {
             let words: Vec<&String> = args[1..].iter().filter(|arg| *arg != "--json").collect();
             match (verb.filter(|verb| *verb != "--json"), words.as_slice()) {
@@ -829,5 +1264,70 @@ mod tests {
         assert!(run("agent read --json").unwrap_err().json);
         assert!(!run("agent read").unwrap_err().json);
         assert!(run("agent launch --json gemini").unwrap_err().json);
+    }
+
+    #[test]
+    fn schedule_commands_parse_presets_custom_calendar_and_flags() {
+        let added = run(
+            "schedule add Nightly --agent claude --prompt Check --weekdays 09:00 --new-worktree nightly-{date} --base-branch main --model sonnet --effort high --permission-mode auto-edit --paused --json",
+        )
+        .unwrap();
+        assert!(added.json);
+        assert_eq!(
+            added.command,
+            Command::ScheduleAdd {
+                name: "Nightly".into(),
+                repo: None,
+                worktree: None,
+                new_worktree: Some("nightly-{date}".into()),
+                base_branch: Some("main".into()),
+                agent: ScheduledAgent::Claude,
+                model: Some("sonnet".into()),
+                effort: Some("high".into()),
+                permission_mode: PermissionMode::AutoEdit,
+                prompt: Some("Check".into()),
+                prompt_file: None,
+                cadence: ScheduleCadence::Weekdays { hour: 9, minute: 0 },
+                enabled: false,
+            }
+        );
+
+        let custom = run(
+            "schedule add Monthly --agent codex --prompt Audit --calendar day=1,hour=8,minute=0 --calendar day=15,hour=8,minute=0",
+        )
+        .unwrap();
+        match custom.command {
+            Command::ScheduleAdd { cadence: ScheduleCadence::Custom { intervals }, .. } => {
+                assert_eq!(intervals.len(), 2);
+                assert_eq!(intervals[0].day, Some(1));
+                assert_eq!(intervals[1].day, Some(15));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        assert!(
+            run("schedule add Bad --agent claude --prompt x --hourly 0 --daily 09:00").is_err()
+        );
+        assert!(
+            run("schedule add Bad --agent claude --prompt x --daily 09:00 --worktree a --new-worktree b")
+                .is_err()
+        );
+        assert!(
+            run("schedule add Bad --agent claude --prompt x --daily 09:00 --base-branch main")
+                .is_err()
+        );
+
+        assert_eq!(
+            run("schedule run s-123 --scheduled --force").unwrap().command,
+            Command::ScheduleRun { target: "s-123".into(), scheduled: true, force: true }
+        );
+        assert_eq!(
+            run("schedule history s-123 --limit 10").unwrap().command,
+            Command::ScheduleHistory { target: Some("s-123".into()), limit: Some(10) }
+        );
+        assert_eq!(
+            run("schedule list --paused").unwrap().command,
+            Command::ScheduleList { repo: None, enabled: Some(false) }
+        );
     }
 }

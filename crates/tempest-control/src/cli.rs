@@ -6,12 +6,18 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use tempest_core::config::Paths;
+use tempest_core::schedule::default_scheduler;
 use tempest_hc::labels;
 
 use crate::args::{self, Command, Launch};
 use crate::format;
 use crate::manual::{HELP_TEXT, SKILL_MANUAL};
 use crate::old_names;
+use crate::schedule::{
+    self, AddScheduleParams, EditScheduleParams, RunScheduleOptions, ScheduleEnv,
+    SystemFailureNotifier, TargetSpec,
+};
 use crate::service::Control;
 use crate::time::iso8601;
 use crate::types::{
@@ -53,10 +59,12 @@ impl Io<'_> {
     }
 }
 
-/// The prompt for a launch: given outright, or read from a file or
-/// standard input.
-fn prompt_of(launch: &Launch, io: &mut Io) -> Result<Option<String>, ControlError> {
-    match (&launch.prompt, launch.prompt_file.as_deref()) {
+fn read_prompt_source(
+    prompt: &Option<String>,
+    prompt_file: Option<&str>,
+    io: &mut Io,
+) -> Result<Option<String>, ControlError> {
+    match (prompt, prompt_file) {
         (Some(prompt), _) => Ok(Some(prompt.clone())),
         (None, None) => Ok(None),
         (None, Some("-")) => Ok(Some(io.read_all())),
@@ -72,6 +80,12 @@ fn prompt_of(launch: &Launch, io: &mut Io) -> Result<Option<String>, ControlErro
     }
 }
 
+/// The prompt for a launch: given outright, or read from a file or
+/// standard input.
+fn prompt_of(launch: &Launch, io: &mut Io) -> Result<Option<String>, ControlError> {
+    read_prompt_source(&launch.prompt, launch.prompt_file.as_deref(), io)
+}
+
 fn launch_params(
     launch: &Launch,
     worktree: Option<String>,
@@ -85,10 +99,13 @@ fn launch_params(
         model: launch.model.clone(),
         effort: launch.effort.clone(),
         plan_mode: launch.plan_mode,
+        permission_mode: None,
         label: launch.label.clone(),
         focus: launch.focus,
         from_agent_id: launch.from.clone(),
         no_header: launch.no_header,
+        schedule_id: None,
+        schedule_run_id: None,
     })
 }
 
@@ -96,6 +113,7 @@ fn execute(
     command: Command,
     json: bool,
     io: &mut Io,
+    schedule_env: &ScheduleEnv<'_>,
     connect: &mut dyn FnMut() -> Result<Control, ControlError>,
 ) -> Result<ExitCode, ControlError> {
     match command {
@@ -269,20 +287,135 @@ fn execute(
             }
             return Ok(if stopped { ExitCode::Idle } else { ExitCode::Error });
         }
+        Command::ScheduleList { repo, enabled } => {
+            let items = schedule::list_schedules(schedule_env, repo.as_deref(), enabled)?;
+            io.show(json, &json!({ "ok": true, "schedules": items }), format::schedules(&items));
+        }
+        Command::ScheduleAdd {
+            name,
+            repo,
+            worktree,
+            new_worktree,
+            base_branch,
+            agent,
+            model,
+            effort,
+            permission_mode,
+            prompt,
+            prompt_file,
+            cadence,
+            enabled,
+        } => {
+            let prompt =
+                read_prompt_source(&prompt, prompt_file.as_deref(), io)?.unwrap_or_default();
+            let target = match new_worktree {
+                Some(name_pattern) => TargetSpec::NewWorktree { name_pattern, base_branch },
+                None => TargetSpec::ExistingWorktree { worktree },
+            };
+            let created = schedule::add_schedule(
+                schedule_env,
+                AddScheduleParams {
+                    name,
+                    repo,
+                    target,
+                    agent,
+                    model,
+                    effort,
+                    permission_mode,
+                    prompt,
+                    cadence,
+                    enabled,
+                },
+            )?;
+            io.show(json, &created, format::schedule_mutation("Created", &created));
+        }
+        Command::ScheduleEdit {
+            target,
+            name,
+            repo,
+            worktree,
+            new_worktree,
+            base_branch,
+            agent,
+            model,
+            effort,
+            permission_mode,
+            prompt,
+            prompt_file,
+            cadence,
+            enabled,
+        } => {
+            let prompt = read_prompt_source(&prompt, prompt_file.as_deref(), io)?;
+            let target_spec = if let Some(name_pattern) = new_worktree {
+                Some(TargetSpec::NewWorktree { name_pattern, base_branch })
+            } else if worktree.is_some() {
+                Some(TargetSpec::ExistingWorktree { worktree })
+            } else {
+                None
+            };
+            let updated = schedule::edit_schedule(
+                schedule_env,
+                &target,
+                EditScheduleParams {
+                    name,
+                    repo,
+                    target: target_spec,
+                    agent,
+                    model,
+                    effort,
+                    permission_mode,
+                    prompt,
+                    cadence,
+                    enabled,
+                },
+            )?;
+            io.show(json, &updated, format::schedule_mutation("Updated", &updated));
+        }
+        Command::ScheduleRemove { target } => {
+            let removed = schedule::remove_schedule(schedule_env, &target)?;
+            io.show(json, &removed, format::schedule_removed(&removed));
+        }
+        Command::ScheduleEnable { target } => {
+            let updated = schedule::set_schedule_enabled(schedule_env, &target, true)?;
+            io.show(json, &updated, format::schedule_mutation("Enabled", &updated));
+        }
+        Command::ScheduleDisable { target } => {
+            let updated = schedule::set_schedule_enabled(schedule_env, &target, false)?;
+            io.show(json, &updated, format::schedule_mutation("Paused", &updated));
+        }
+        Command::ScheduleRun { target, scheduled, force } => {
+            let result = schedule::run_schedule(
+                schedule_env,
+                &target,
+                RunScheduleOptions { scheduled, force, now_ms: None },
+                connect,
+            )?;
+            io.show(json, &result, format::schedule_run(&result));
+        }
+        Command::ScheduleHistory { target, limit } => {
+            let records = schedule::schedule_history(schedule_env, target.as_deref(), limit)?;
+            io.show(
+                json,
+                &json!({ "ok": true, "runs": records }),
+                format::schedule_history(&records),
+            );
+        }
     }
     Ok(ExitCode::Idle)
 }
 
-/// Run one command and return the process's exit code. `connect` reaches
-/// herdr-core; it is called only by commands that need it, so `--help`
-/// works with nothing running.
-pub fn run(
+/// Run one command with an explicit [`ScheduleEnv`] and return the process's
+/// exit code.
+pub fn run_with_schedule(
     args: &[String],
     io: &mut Io,
+    schedule_env: &ScheduleEnv<'_>,
     connect: &mut dyn FnMut() -> Result<Control, ControlError>,
 ) -> i32 {
     let (json, outcome) = match args::parse(args) {
-        Ok(parsed) => (parsed.json, execute(parsed.command, parsed.json, io, connect)),
+        Ok(parsed) => {
+            (parsed.json, execute(parsed.command, parsed.json, io, schedule_env, connect))
+        }
         Err(error) => (error.json, Err(ControlError::new(400, "invalid_args", error.message))),
     };
     match outcome {
@@ -301,6 +434,31 @@ pub fn run(
             error.exit_code as i32
         }
     }
+}
+
+/// Run one command and return the process's exit code. `connect` reaches
+/// herdr-core; it is called only by commands that need it, so `--help`
+/// works with nothing running.
+pub fn run(
+    args: &[String],
+    io: &mut Io,
+    connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+) -> i32 {
+    let paths = Paths::from_env();
+    let backend = default_scheduler();
+    let notifier = SystemFailureNotifier;
+    let cwd =
+        std::env::current_dir().map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default();
+    let schedule_env = ScheduleEnv {
+        paths: &paths,
+        backend: backend.as_ref(),
+        tempest_binary: None,
+        hc_session_override: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+    run_with_schedule(args, io, &schedule_env, connect)
 }
 
 #[cfg(test)]

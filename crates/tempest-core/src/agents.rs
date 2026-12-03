@@ -700,6 +700,171 @@ fn pi_extension_path(paths: &Paths) -> std::io::Result<PathBuf> {
 
 // --- The launcher ---
 
+/// Permission policy for an unattended (scheduled) agent launch.
+///
+/// Interactive tabs leave `LaunchParams::permission_mode` as `None` and inherit
+/// the user's configured agent arguments as-is. Scheduled runs always pass
+/// `Some(...)` so an unattended launch defaults to the agent's normal approval
+/// mode even when the user's interactive `claudeArgs` contains
+/// `--dangerously-skip-permissions`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    /// Agent's normal permission mode: prompts for approval when needed
+    /// (surfaced by Tempest's attention system).
+    #[default]
+    Default,
+    /// Read-only planning mode (Claude only).
+    Plan,
+    /// Auto-approve edits while keeping shell/sandbox guardrails
+    /// (Claude `--permission-mode acceptEdits`, Codex `--full-auto`).
+    AutoEdit,
+    /// Bypass all permission prompts unattended (Claude/Antigravity
+    /// `--dangerously-skip-permissions`, Codex
+    /// `--dangerously-bypass-approvals-and-sandbox`).
+    Bypass,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PermissionMode::Default => "default",
+            PermissionMode::Plan => "plan",
+            PermissionMode::AutoEdit => "auto-edit",
+            PermissionMode::Bypass => "bypass",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "default" | "normal" => Some(PermissionMode::Default),
+            "plan" => Some(PermissionMode::Plan),
+            "auto-edit" | "autoedit" | "accept-edits" | "full-auto" => {
+                Some(PermissionMode::AutoEdit)
+            }
+            "bypass" | "bypass-permissions" | "dangerously-skip-permissions" => {
+                Some(PermissionMode::Bypass)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PermissionMode::Default => "Normal (ask for approval)",
+            PermissionMode::Plan => "Plan mode (read-only)",
+            PermissionMode::AutoEdit => "Auto-approve edits",
+            PermissionMode::Bypass => "Bypass all permissions",
+        }
+    }
+
+    /// True when this mode grants unattended write or execution permissions
+    /// beyond the agent's normal approval prompts.
+    pub fn is_permissive(self) -> bool {
+        matches!(self, PermissionMode::AutoEdit | PermissionMode::Bypass)
+    }
+
+    /// Plain-language warning shown whenever a permissive mode is chosen.
+    pub fn warning(self) -> Option<&'static str> {
+        match self {
+            PermissionMode::Default | PermissionMode::Plan => None,
+            PermissionMode::AutoEdit => Some(
+                "Warning: this schedule will automatically edit files without waiting for your approval.",
+            ),
+            PermissionMode::Bypass => Some(
+                "Warning: this schedule runs unattended with all permission prompts bypassed. The agent can modify files and run shell commands without asking.",
+            ),
+        }
+    }
+}
+
+/// Remove permission-mode / skip-permission flags from Claude extra args so a
+/// scheduled run's explicit `PermissionMode` is authoritative.
+fn strip_claude_permission_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            out.push(arg.clone());
+            out.extend(iter.cloned());
+            break;
+        }
+        if arg == "--dangerously-skip-permissions"
+            || arg == "--allow-dangerously-skip-permissions"
+            || arg.starts_with("--permission-mode=")
+        {
+            continue;
+        }
+        if arg == "--permission-mode" {
+            let _ = iter.next();
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+/// Remove approval/sandbox bypass flags from Codex extra args so a scheduled
+/// run's explicit `PermissionMode` is authoritative.
+fn strip_codex_permission_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            out.push(arg.clone());
+            out.extend(iter.cloned());
+            break;
+        }
+        if arg == "--dangerously-bypass-approvals-and-sandbox"
+            || arg == "--full-auto"
+            || arg.starts_with("--ask-for-approval=")
+            || arg.starts_with("--sandbox=")
+        {
+            continue;
+        }
+        if matches!(arg.as_str(), "-a" | "--ask-for-approval" | "-s" | "--sandbox") {
+            let _ = iter.next();
+            continue;
+        }
+        if (arg == "-c" || arg == "--config")
+            && iter.peek().is_some_and(|next| {
+                let key = next.split_once('=').map_or(next.as_str(), |(k, _)| k).trim();
+                matches!(key, "approval_policy" | "sandbox_mode")
+            })
+        {
+            let _ = iter.next();
+            continue;
+        }
+        if let Some(cfg) = arg.strip_prefix("--config=") {
+            let key = cfg.split_once('=').map_or(cfg, |(k, _)| k).trim();
+            if matches!(key, "approval_policy" | "sandbox_mode") {
+                continue;
+            }
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+/// Remove permission-bypass flags from Antigravity extra args so a scheduled
+/// run's explicit `PermissionMode` is authoritative.
+fn strip_antigravity_permission_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            out.push(arg.clone());
+            out.extend(iter.cloned());
+            break;
+        }
+        if arg == "--dangerously-skip-permissions" || arg == "--yolo" || arg == "-y" {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
 /// What every agent launch can take.
 #[derive(Clone, Debug, Default)]
 pub struct LaunchParams {
@@ -713,6 +878,9 @@ pub struct LaunchParams {
     pub session_id: Option<String>,
     /// Claude only.
     pub plan_mode: bool,
+    /// Explicit permission mode for scheduled runs; `None` inherits the user's
+    /// configured extra arguments unchanged.
+    pub permission_mode: Option<PermissionMode>,
     pub prompt: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -839,10 +1007,30 @@ impl<'a> AgentLauncher<'a> {
         if let Some(mcp_config) = &mcp_config {
             parts.extend(["--mcp-config".to_owned(), mcp_config.to_string_lossy().into_owned()]);
         }
-        if params.plan_mode {
-            parts.extend(["--permission-mode".to_owned(), "plan".to_owned()]);
+        if let Some(mode) = params.permission_mode {
+            parts.extend(strip_claude_permission_args(&self.config.claude_args));
+            match mode {
+                PermissionMode::Default => {
+                    if params.plan_mode {
+                        parts.extend(["--permission-mode".to_owned(), "plan".to_owned()]);
+                    }
+                }
+                PermissionMode::Plan => {
+                    parts.extend(["--permission-mode".to_owned(), "plan".to_owned()]);
+                }
+                PermissionMode::AutoEdit => {
+                    parts.extend(["--permission-mode".to_owned(), "acceptEdits".to_owned()]);
+                }
+                PermissionMode::Bypass => {
+                    parts.push("--dangerously-skip-permissions".to_owned());
+                }
+            }
+        } else {
+            if params.plan_mode {
+                parts.extend(["--permission-mode".to_owned(), "plan".to_owned()]);
+            }
+            parts.extend(self.config.claude_args.iter().cloned());
         }
-        parts.extend(self.config.claude_args.iter().cloned());
         if let Some(model) = &params.model {
             parts.extend(["--model".to_owned(), model.clone()]);
         }
@@ -903,7 +1091,18 @@ impl<'a> AgentLauncher<'a> {
         }
 
         // The user's arguments go after ours, so their own overrides win.
-        parts.extend(user_args);
+        if let Some(mode) = params.permission_mode {
+            parts.extend(strip_codex_permission_args(&user_args));
+            match mode {
+                PermissionMode::Default | PermissionMode::Plan => {}
+                PermissionMode::AutoEdit => parts.push("--full-auto".to_owned()),
+                PermissionMode::Bypass => {
+                    parts.push("--dangerously-bypass-approvals-and-sandbox".to_owned())
+                }
+            }
+        } else {
+            parts.extend(user_args);
+        }
         if let Some(model) = &params.model {
             parts.extend(["--model".to_owned(), model.clone()]);
         }
@@ -992,7 +1191,14 @@ impl<'a> AgentLauncher<'a> {
         {
             parts.extend(["--settings".to_owned(), settings]);
         }
-        parts.extend(user_args);
+        if let Some(mode) = params.permission_mode {
+            parts.extend(strip_antigravity_permission_args(&user_args));
+            if mode == PermissionMode::Bypass {
+                parts.push("--dangerously-skip-permissions".to_owned());
+            }
+        } else {
+            parts.extend(user_args);
+        }
         if let Some(model) = &params.model {
             parts.extend(["--model".to_owned(), model.clone()]);
         }
@@ -1731,5 +1937,101 @@ mod tests {
             shell_line(&plain),
             format!("exec '{}' '--continue' '--no-color'", fixture.bin("pi"))
         );
+    }
+
+    #[test]
+    fn scheduled_permission_modes_override_user_bypass_flags() {
+        let mut fixture = Fixture::new();
+        fixture.config.claude_args = vec![
+            "--dangerously-skip-permissions".into(),
+            "--verbose".into(),
+            "--permission-mode".into(),
+            "bypassPermissions".into(),
+        ];
+        fixture.config.codex_args = vec![
+            "--dangerously-bypass-approvals-and-sandbox".into(),
+            "--full-auto".into(),
+            "-c".into(),
+            "approval_policy=never".into(),
+            "--search".into(),
+        ]
+        .into();
+        fixture.config.antigravity_args =
+            Some(vec!["--dangerously-skip-permissions".into(), "--debug".into()]);
+
+        // Default mode strips dangerous bypass flags while keeping non-permission flags.
+        let claude_default = fixture
+            .launcher()
+            .claude(&LaunchParams {
+                permission_mode: Some(PermissionMode::Default),
+                ..Default::default()
+            })
+            .unwrap();
+        let line = shell_line(&claude_default);
+        assert!(!line.contains("--dangerously-skip-permissions"), "{line}");
+        assert!(!line.contains("--permission-mode"), "{line}");
+        assert!(line.contains("'--verbose'"), "{line}");
+
+        let claude_edit = fixture
+            .launcher()
+            .claude(&LaunchParams {
+                permission_mode: Some(PermissionMode::AutoEdit),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(shell_line(&claude_edit).contains("'--permission-mode' 'acceptEdits'"));
+
+        let claude_bypass = fixture
+            .launcher()
+            .claude(&LaunchParams {
+                permission_mode: Some(PermissionMode::Bypass),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(shell_line(&claude_bypass).contains("'--dangerously-skip-permissions'"));
+
+        // Codex strips bypass/full-auto/approval_policy in Default, emits --full-auto in AutoEdit.
+        let codex_default = fixture
+            .launcher()
+            .codex(&LaunchParams {
+                permission_mode: Some(PermissionMode::Default),
+                ..Default::default()
+            })
+            .unwrap();
+        let line = shell_line(&codex_default);
+        assert!(!line.contains("dangerously-bypass"), "{line}");
+        assert!(!line.contains("--full-auto"), "{line}");
+        assert!(!line.contains("approval_policy"), "{line}");
+        assert!(line.contains("'--search'"), "{line}");
+
+        let codex_auto = fixture
+            .launcher()
+            .codex(&LaunchParams {
+                permission_mode: Some(PermissionMode::AutoEdit),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(shell_line(&codex_auto).contains("'--full-auto'"));
+
+        // Antigravity strips bypass in Default and re-adds it only in Bypass.
+        let agy_default = fixture
+            .launcher()
+            .antigravity(&LaunchParams {
+                permission_mode: Some(PermissionMode::Default),
+                ..Default::default()
+            })
+            .unwrap();
+        let line = shell_line(&agy_default);
+        assert!(!line.contains("--dangerously-skip-permissions"), "{line}");
+        assert!(line.contains("'--debug'"), "{line}");
+
+        let agy_bypass = fixture
+            .launcher()
+            .antigravity(&LaunchParams {
+                permission_mode: Some(PermissionMode::Bypass),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(shell_line(&agy_bypass).contains("'--dangerously-skip-permissions'"));
     }
 }

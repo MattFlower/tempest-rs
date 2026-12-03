@@ -1,0 +1,910 @@
+//! Scheduled Work management and execution (`tempest schedule ...`).
+//!
+//! Management commands (`list`, `add`, `edit`, `remove`, `enable`, `disable`,
+//! `history`) operate directly on `schedules.json`, `schedules/history.jsonl`,
+//! and the platform scheduler (`launchd` on macOS) without requiring Tempest
+//! or herdr-core to be running.
+//!
+//! `run` acquires the overlap lock, handles wake catch-up, enforces the
+//! concurrency cap against live scheduled terminals in herdr-core, optionally
+//! creates a new worktree (including its prepare script), launches the agent
+//! through [`Control::launch`] (same path as `tempest agent launch`), and
+//! records the outcome in `schedules/history.jsonl`.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::Map;
+use tempest_core::agents::PermissionMode;
+use tempest_core::config::{PathResolver, Paths};
+use tempest_core::hosts;
+use tempest_core::schedule::{
+    CatchUpDecision, ConcurrencyGateLock, HistoryStore, LocalDateTime, RunOutcome, RunRecord,
+    RunTrigger, Schedule, ScheduleCadence, ScheduleLock, ScheduleStore, ScheduleTarget,
+    ScheduledAgent, SchedulerBackend, build_job_spec, concurrency_cap_reached, decide_catch_up,
+    expand_worktree_pattern, new_schedule_id, resolve_tempest_binary, terminal_counts_as_active,
+    validate_schedule,
+};
+use tempest_core::worktree::WorktreeManager;
+use tempest_hc::labels;
+
+use crate::resolve;
+use crate::service::Control;
+use crate::time::{iso8601, now_ms};
+use crate::types::{AgentKind, ControlError, LaunchAgentParams, LaunchAgentResult};
+
+/// How long `tempest schedule run` waits for the short-lived concurrency gate
+/// lock when multiple schedules fire at the exact same minute.
+const CONCURRENCY_GATE_WAIT: Duration = Duration::from_secs(10);
+
+/// Posts a user-visible notification when a scheduled run fails (e.g.,
+/// herdr-core is not installed or unreachable).
+pub trait FailureNotifier: Send + Sync {
+    fn notify(&self, title: &str, body: &str);
+}
+
+/// Best-effort macOS notification via `osascript` (skipped if
+/// `TEMPEST_NO_NOTIFY=1` or on non-macOS).
+pub struct SystemFailureNotifier;
+
+impl FailureNotifier for SystemFailureNotifier {
+    fn notify(&self, title: &str, body: &str) {
+        if std::env::var("TEMPEST_NO_NOTIFY").ok().as_deref() == Some("1") {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let script = format!(
+                "display notification \"{}\" with title \"{}\"",
+                applescript_escape(body),
+                applescript_escape(title)
+            );
+            let _ = std::process::Command::new("/usr/bin/osascript")
+                .args(["-e", &script])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (title, body);
+        }
+    }
+}
+
+/// Silent notifier for tests.
+pub struct NoopNotifier;
+
+impl FailureNotifier for NoopNotifier {
+    fn notify(&self, _title: &str, _body: &str) {}
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn applescript_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Runtime environment for schedule commands.
+pub struct ScheduleEnv<'a> {
+    pub paths: &'a Paths,
+    pub backend: &'a dyn SchedulerBackend,
+    /// Path to `tempest` embedded in LaunchAgent plists. Resolved via
+    /// [`resolve_tempest_binary`] when `None`.
+    pub tempest_binary: Option<&'a Path>,
+    /// Explicit `TEMPEST_HC_SESSION` to pass through the plist, if overridden.
+    pub hc_session_override: Option<&'a str>,
+    pub notifier: &'a dyn FailureNotifier,
+    /// True when running inside an SSH host terminal (`TEMPEST_HOST_MACHINE`).
+    pub on_host: bool,
+    pub cwd: &'a str,
+}
+
+impl ScheduleEnv<'_> {
+    fn ensure_local(&self, action: &str) -> Result<(), ControlError> {
+        if self.on_host {
+            return Err(ControlError::new(
+                400,
+                "unsupported_on_host",
+                format!(
+                    "Scheduled Work ({action}) is not supported on SSH hosts: schedules run locally on your Mac via launchd."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn sync_backend(&self, schedule: &Schedule) -> Result<(), ControlError> {
+        if !schedule.enabled {
+            self.backend
+                .uninstall(&schedule.id)
+                .map_err(|err| ControlError::new(500, "scheduler_error", err))?;
+            return Ok(());
+        }
+        let binary = match self.tempest_binary {
+            Some(path) => path.to_path_buf(),
+            None => resolve_tempest_binary()
+                .map_err(|err| ControlError::new(500, "tempest_binary_not_found", err))?,
+        };
+        let spec = build_job_spec(
+            self.backend,
+            &schedule.id,
+            &binary,
+            self.paths,
+            schedule.cadence.to_launchd_intervals(),
+            self.hc_session_override,
+        );
+        self.backend.install(&spec).map_err(|err| ControlError::new(500, "scheduler_error", err))
+    }
+}
+
+/// One schedule enriched with computed display metadata for CLI/UI listing.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleSummary {
+    pub schedule: Schedule,
+    pub cadence_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<RunRecord>,
+    pub launchd_label: String,
+    pub installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_warning: Option<String>,
+}
+
+/// Target specification when creating or editing a schedule.
+#[derive(Clone, Debug)]
+pub enum TargetSpec {
+    ExistingWorktree { worktree: Option<String> },
+    NewWorktree { name_pattern: String, base_branch: Option<String> },
+}
+
+/// Parameters for `tempest schedule add`.
+#[derive(Clone, Debug)]
+pub struct AddScheduleParams {
+    pub name: String,
+    pub repo: Option<String>,
+    pub target: TargetSpec,
+    pub agent: ScheduledAgent,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: PermissionMode,
+    pub prompt: String,
+    pub cadence: ScheduleCadence,
+    pub enabled: bool,
+}
+
+/// Parameters for `tempest schedule edit`.
+#[derive(Clone, Debug, Default)]
+pub struct EditScheduleParams {
+    pub name: Option<String>,
+    pub repo: Option<String>,
+    pub target: Option<TargetSpec>,
+    pub agent: Option<ScheduledAgent>,
+    pub model: Option<Option<String>>,
+    pub effort: Option<Option<String>>,
+    pub permission_mode: Option<PermissionMode>,
+    pub prompt: Option<String>,
+    pub cadence: Option<ScheduleCadence>,
+    pub enabled: Option<bool>,
+}
+
+/// Result of `add`, `edit`, `enable`, or `disable`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleMutationResult {
+    pub schedule: Schedule,
+    pub launchd_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_warning: Option<String>,
+}
+
+/// Result of `remove`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveScheduleResult {
+    pub id: String,
+    pub name: String,
+    pub launchd_label: String,
+}
+
+/// Options for `tempest schedule run`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunScheduleOptions {
+    /// True when invoked by launchd (`--scheduled`). Enables catch-up detection
+    /// and ignores runs if the schedule was paused.
+    pub scheduled: bool,
+    /// Bypass the global concurrency cap (still respects the per-schedule overlap lock).
+    pub force: bool,
+    /// Override wall-clock ms (for deterministic tests).
+    pub now_ms: Option<u64>,
+}
+
+/// Result of `tempest schedule run`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunScheduleResult {
+    pub record: RunRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<LaunchAgentResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare_script_error: Option<String>,
+}
+
+fn reject_ssh_spec(spec: Option<&str>) -> Result<(), ControlError> {
+    if let Some(value) = spec
+        && hosts::is_host_path(value.trim())
+    {
+        return Err(ControlError::new(
+            400,
+            "unsupported_on_host",
+            format!(
+                "Scheduled Work does not support SSH hosts ('{value}'); choose a local repository or worktree."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_repo_and_target(
+    paths: &Paths,
+    cwd: &str,
+    repo_spec: Option<&str>,
+    target_spec: &TargetSpec,
+) -> Result<(String, ScheduleTarget), ControlError> {
+    reject_ssh_spec(repo_spec)?;
+    if let TargetSpec::ExistingWorktree { worktree } = target_spec {
+        reject_ssh_spec(worktree.as_deref())?;
+    }
+
+    let manager = WorktreeManager::load(paths.clone(), PathResolver::default(), &|_| false);
+    let repos = manager.repos();
+    let worktrees = manager.all_worktrees();
+
+    match target_spec {
+        TargetSpec::ExistingWorktree { worktree } => {
+            if let Some(wt_spec) = worktree.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let wt = resolve::worktree(&repos, &worktrees, Some(wt_spec), Some(cwd))?;
+                if let Some(r_spec) = repo_spec.map(str::trim).filter(|s| !s.is_empty()) {
+                    let repo = resolve::repo(&repos, &worktrees, Some(r_spec), Some(cwd))?;
+                    if wt.repo_path != repo.path {
+                        return Err(ControlError::bad_request(format!(
+                            "Worktree '{}' belongs to '{}', not '{}'.",
+                            wt.name, wt.repo_path, repo.name
+                        )));
+                    }
+                }
+                Ok((
+                    wt.repo_path.clone(),
+                    ScheduleTarget::ExistingWorktree { worktree_path: wt.path.clone() },
+                ))
+            } else {
+                let repo = resolve::repo(&repos, &worktrees, repo_spec, Some(cwd))?;
+                // Default to the repository's own checkout worktree.
+                let wt = worktrees
+                    .iter()
+                    .find(|w| w.repo_path == repo.path && w.path == repo.path)
+                    .or_else(|| worktrees.iter().find(|w| w.repo_path == repo.path))
+                    .ok_or_else(|| {
+                        ControlError::not_found(
+                            "workspace_not_found",
+                            format!("No worktree found for repository '{}'.", repo.name),
+                        )
+                    })?;
+                Ok((
+                    repo.path.clone(),
+                    ScheduleTarget::ExistingWorktree { worktree_path: wt.path.clone() },
+                ))
+            }
+        }
+        TargetSpec::NewWorktree { name_pattern, base_branch } => {
+            let repo = resolve::repo(&repos, &worktrees, repo_spec, Some(cwd))?;
+            Ok((
+                repo.path.clone(),
+                ScheduleTarget::NewWorktree {
+                    name_pattern: name_pattern.trim().to_owned(),
+                    base_branch: base_branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                },
+            ))
+        }
+    }
+}
+
+/// List all schedules (offline).
+pub fn list_schedules(
+    env: &ScheduleEnv<'_>,
+    repo_filter: Option<&str>,
+    enabled_filter: Option<bool>,
+) -> Result<Vec<ScheduleSummary>, ControlError> {
+    env.ensure_local("list")?;
+    reject_ssh_spec(repo_filter)?;
+    let store = ScheduleStore::of(env.paths);
+    let history = HistoryStore::of(env.paths);
+    let file = store.load();
+    let now = now_ms();
+
+    let resolved_repo_path = match repo_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => {
+            let manager =
+                WorktreeManager::load(env.paths.clone(), PathResolver::default(), &|_| false);
+            let repos = manager.repos();
+            let worktrees = manager.all_worktrees();
+            Some(resolve::repo(&repos, &worktrees, Some(spec), Some(env.cwd))?.path.clone())
+        }
+        None => None,
+    };
+
+    let summaries = file
+        .schedules
+        .into_iter()
+        .filter(|s| resolved_repo_path.as_deref().is_none_or(|p| s.repo_path == p))
+        .filter(|s| enabled_filter.is_none_or(|wanted| s.enabled == wanted))
+        .map(|schedule| {
+            let cadence_label = schedule.cadence.describe();
+            let next_run_at = schedule.next_run_ms(now).map(iso8601);
+            let last_run = history.latest_for(&schedule.id);
+            let launchd_label = env.backend.label_for(&schedule.id);
+            let installed = env.backend.status(&schedule.id).is_some_and(|st| st.loaded);
+            let permission_warning = schedule.permission_mode.warning().map(str::to_owned);
+            ScheduleSummary {
+                schedule,
+                cadence_label,
+                next_run_at,
+                last_run,
+                launchd_label,
+                installed,
+                permission_warning,
+            }
+        })
+        .collect();
+    Ok(summaries)
+}
+
+/// Create a new schedule and register its LaunchAgent if enabled.
+pub fn add_schedule(
+    env: &ScheduleEnv<'_>,
+    params: AddScheduleParams,
+) -> Result<ScheduleMutationResult, ControlError> {
+    env.ensure_local("add")?;
+    let (repo_path, target) =
+        resolve_repo_and_target(env.paths, env.cwd, params.repo.as_deref(), &params.target)?;
+    let now = iso8601(now_ms());
+    let schedule = Schedule {
+        id: new_schedule_id(),
+        name: params.name.trim().to_owned(),
+        repo_path,
+        target,
+        agent: params.agent,
+        model: params.model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()),
+        effort: params.effort.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty()),
+        permission_mode: params.permission_mode,
+        prompt: params.prompt.trim().to_owned(),
+        cadence: params.cadence.normalized(),
+        enabled: params.enabled,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        enabled_at: params.enabled.then_some(now),
+        unknown: Map::new(),
+    };
+    validate_schedule(&schedule).map_err(ControlError::bad_request)?;
+
+    let store = ScheduleStore::of(env.paths);
+    store
+        .mutate(|file| {
+            file.schedules.push(schedule.clone());
+            Ok(())
+        })
+        .map_err(|err| ControlError::new(500, "schedule_save_failed", err))?;
+
+    if let Err(err) = env.sync_backend(&schedule) {
+        // Roll back the file entry so disk and launchd never drift out of sync.
+        let _ = store.mutate(|file| {
+            file.schedules.retain(|s| s.id != schedule.id);
+            Ok(())
+        });
+        return Err(err);
+    }
+
+    let next_run_at = schedule.next_run_ms(now_ms()).map(iso8601);
+    let permission_warning = schedule.permission_mode.warning().map(str::to_owned);
+    let launchd_label = env.backend.label_for(&schedule.id);
+    Ok(ScheduleMutationResult { schedule, launchd_label, next_run_at, permission_warning })
+}
+
+/// Edit an existing schedule and re-sync its LaunchAgent.
+pub fn edit_schedule(
+    env: &ScheduleEnv<'_>,
+    id_or_name: &str,
+    patch: EditScheduleParams,
+) -> Result<ScheduleMutationResult, ControlError> {
+    env.ensure_local("edit")?;
+    reject_ssh_spec(patch.repo.as_deref())?;
+    let store = ScheduleStore::of(env.paths);
+
+    // Load first to resolve target/repo if either changed.
+    let current = store
+        .load()
+        .find(id_or_name)
+        .cloned()
+        .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
+
+    let (new_repo_path, new_target) = match (&patch.repo, &patch.target) {
+        (None, None) => (current.repo_path.clone(), current.target.clone()),
+        (repo, Some(target_spec)) => resolve_repo_and_target(
+            env.paths,
+            env.cwd,
+            repo.as_deref().or(Some(current.repo_path.as_str())),
+            target_spec,
+        )?,
+        (Some(repo), None) => {
+            let target_spec = match &current.target {
+                ScheduleTarget::ExistingWorktree { .. } => {
+                    TargetSpec::ExistingWorktree { worktree: None }
+                }
+                ScheduleTarget::NewWorktree { name_pattern, base_branch } => {
+                    TargetSpec::NewWorktree {
+                        name_pattern: name_pattern.clone(),
+                        base_branch: base_branch.clone(),
+                    }
+                }
+            };
+            resolve_repo_and_target(env.paths, env.cwd, Some(repo.as_str()), &target_spec)?
+        }
+    };
+
+    let now = iso8601(now_ms());
+    let mut updated = current.clone();
+    if let Some(name) = patch.name {
+        updated.name = name.trim().to_owned();
+    }
+    updated.repo_path = new_repo_path;
+    updated.target = new_target;
+    if let Some(agent) = patch.agent {
+        updated.agent = agent;
+    }
+    if let Some(model) = patch.model {
+        updated.model = model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+    }
+    if let Some(effort) = patch.effort {
+        updated.effort = effort.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty());
+    }
+    if let Some(mode) = patch.permission_mode {
+        updated.permission_mode = mode;
+    }
+    if let Some(prompt) = patch.prompt {
+        updated.prompt = prompt.trim().to_owned();
+    }
+    if let Some(cadence) = patch.cadence {
+        updated.cadence = cadence.normalized();
+    }
+    if let Some(enabled) = patch.enabled {
+        if enabled && !updated.enabled {
+            updated.enabled_at = Some(now.clone());
+        }
+        updated.enabled = enabled;
+    }
+    updated.updated_at = now;
+    validate_schedule(&updated).map_err(ControlError::bad_request)?;
+
+    let saved = store
+        .mutate(|file| {
+            let slot = file.find_mut(&current.id)?;
+            *slot = updated.clone();
+            Ok(updated.clone())
+        })
+        .map_err(|err| ControlError::new(500, "schedule_save_failed", err))?;
+
+    if let Err(err) = env.sync_backend(&saved) {
+        // Restore previous definition on scheduler failure.
+        let _ = store.mutate(|file| {
+            if let Ok(slot) = file.find_mut(&current.id) {
+                *slot = current.clone();
+            }
+            Ok(())
+        });
+        return Err(err);
+    }
+
+    let next_run_at = saved.next_run_ms(now_ms()).map(iso8601);
+    let permission_warning = saved.permission_mode.warning().map(str::to_owned);
+    let launchd_label = env.backend.label_for(&saved.id);
+    Ok(ScheduleMutationResult { schedule: saved, launchd_label, next_run_at, permission_warning })
+}
+
+/// Enable or disable (pause) a schedule and update its LaunchAgent.
+pub fn set_schedule_enabled(
+    env: &ScheduleEnv<'_>,
+    id_or_name: &str,
+    enabled: bool,
+) -> Result<ScheduleMutationResult, ControlError> {
+    edit_schedule(
+        env,
+        id_or_name,
+        EditScheduleParams { enabled: Some(enabled), ..Default::default() },
+    )
+}
+
+/// Uninstall a schedule's LaunchAgent and delete it from `schedules.json`.
+pub fn remove_schedule(
+    env: &ScheduleEnv<'_>,
+    id_or_name: &str,
+) -> Result<RemoveScheduleResult, ControlError> {
+    env.ensure_local("remove")?;
+    let store = ScheduleStore::of(env.paths);
+    let target = store
+        .load()
+        .find(id_or_name)
+        .cloned()
+        .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
+
+    env.backend
+        .uninstall(&target.id)
+        .map_err(|err| ControlError::new(500, "scheduler_error", err))?;
+
+    store
+        .mutate(|file| {
+            file.schedules.retain(|s| s.id != target.id);
+            Ok(())
+        })
+        .map_err(|err| ControlError::new(500, "schedule_save_failed", err))?;
+
+    Ok(RemoveScheduleResult {
+        id: target.id.clone(),
+        name: target.name,
+        launchd_label: env.backend.label_for(&target.id),
+    })
+}
+
+/// Read run history, newest first.
+pub fn schedule_history(
+    env: &ScheduleEnv<'_>,
+    id_or_name: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<RunRecord>, ControlError> {
+    env.ensure_local("history")?;
+    let schedule_id = match id_or_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(query) => {
+            let store = ScheduleStore::of(env.paths);
+            let file = store.load();
+            // Allow looking up history by schedule id even if the schedule was removed.
+            match file.find(query) {
+                Ok(schedule) => Some(schedule.id.clone()),
+                Err(_) => Some(query.to_owned()),
+            }
+        }
+        None => None,
+    };
+    let history = HistoryStore::of(env.paths);
+    Ok(history.list(schedule_id.as_deref(), Some(limit.unwrap_or(50).clamp(1, 500))))
+}
+
+/// Execute a schedule (`tempest schedule run <id>`).
+pub fn run_schedule(
+    env: &ScheduleEnv<'_>,
+    id_or_name: &str,
+    opts: RunScheduleOptions,
+    connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+) -> Result<RunScheduleResult, ControlError> {
+    env.ensure_local("run")?;
+    let store = ScheduleStore::of(env.paths);
+    let history = HistoryStore::of(env.paths);
+    let file = store.load();
+    let schedule = file
+        .find(id_or_name)
+        .cloned()
+        .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
+    let max_concurrent = file.effective_max_concurrent_runs();
+
+    let now = opts.now_ms.unwrap_or_else(now_ms);
+    let started_at = iso8601(now);
+    let run_id = format!("run-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+
+    let make_record = |trigger: RunTrigger,
+                       scheduled_for: Option<String>,
+                       outcome: RunOutcome,
+                       worktree_path: Option<String>,
+                       agent_id: Option<String>,
+                       error: Option<String>,
+                       warning: Option<String>| RunRecord {
+        id: run_id.clone(),
+        schedule_id: schedule.id.clone(),
+        schedule_name: schedule.name.clone(),
+        started_at: started_at.clone(),
+        scheduled_for,
+        trigger,
+        outcome,
+        worktree_path,
+        agent_id,
+        error,
+        warning,
+        unknown: Map::new(),
+    };
+
+    // If launchd fired a stale trigger for a paused schedule, skip quietly.
+    if opts.scheduled && !schedule.enabled {
+        let record = make_record(
+            RunTrigger::Scheduled,
+            None,
+            RunOutcome::SkippedDuplicate,
+            None,
+            None,
+            Some("Skipped: schedule is paused.".into()),
+            None,
+        );
+        let _ = history.append(&record);
+        return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
+    }
+
+    // 1. Per-schedule overlap lock (prevents two simultaneous `schedule run` processes).
+    let Some(_schedule_lock) =
+        ScheduleLock::try_acquire(env.paths, &schedule.id).map_err(|err| {
+            ControlError::new(500, "lock_failed", format!("Could not acquire schedule lock: {err}"))
+        })?
+    else {
+        let trigger = if opts.scheduled { RunTrigger::Scheduled } else { RunTrigger::Manual };
+        let record = make_record(
+            trigger,
+            None,
+            RunOutcome::SkippedOverlap,
+            None,
+            None,
+            Some("Skipped: another run of this schedule is already starting.".into()),
+            None,
+        );
+        let _ = history.append(&record);
+        return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
+    };
+
+    // 2. Catch-up decision for scheduled triggers (at most one catch-up run on wake).
+    let (trigger, scheduled_for) = if opts.scheduled {
+        let prev_slot = schedule.cadence.prev_run_ms(now);
+        let last_slot = history.last_scheduled_slot_ms(&schedule.id);
+        match decide_catch_up(prev_slot, now, schedule.enabled_at_ms(), last_slot) {
+            CatchUpDecision::OnTime { scheduled_for_ms } => {
+                (RunTrigger::Scheduled, Some(iso8601(scheduled_for_ms)))
+            }
+            CatchUpDecision::CatchUp { scheduled_for_ms } => {
+                (RunTrigger::CatchUp, Some(iso8601(scheduled_for_ms)))
+            }
+            CatchUpDecision::Skip { reason } => {
+                let record = make_record(
+                    RunTrigger::Scheduled,
+                    prev_slot.map(iso8601),
+                    RunOutcome::SkippedDuplicate,
+                    None,
+                    None,
+                    Some(reason),
+                    None,
+                );
+                let _ = history.append(&record);
+                return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
+            }
+        }
+    } else {
+        (RunTrigger::Manual, None)
+    };
+
+    // 3. Serialize concurrency checks across schedules firing at the same minute.
+    let Some(_gate_lock) =
+        ConcurrencyGateLock::acquire(env.paths, CONCURRENCY_GATE_WAIT).map_err(|err| {
+            ControlError::new(
+                500,
+                "lock_failed",
+                format!("Could not acquire concurrency gate: {err}"),
+            )
+        })?
+    else {
+        let record = make_record(
+            trigger,
+            scheduled_for,
+            RunOutcome::SkippedConcurrencyCap,
+            None,
+            None,
+            Some("Skipped: timed out waiting for concurrent schedule launches.".into()),
+            None,
+        );
+        let _ = history.append(&record);
+        return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
+    };
+
+    // Helper to record failure + post notification on error.
+    let fail = |worktree_path: Option<String>,
+                error: ControlError|
+     -> Result<RunScheduleResult, ControlError> {
+        let record = make_record(
+            trigger,
+            scheduled_for.clone(),
+            RunOutcome::Failed,
+            worktree_path,
+            None,
+            Some(error.message.clone()),
+            None,
+        );
+        let _ = history.append(&record);
+        env.notifier.notify(&format!("Tempest schedule failed: {}", schedule.name), &error.message);
+        Err(error)
+    };
+
+    // 4. Connect to herdr-core (records failure + notifies if missing or unreachable).
+    let mut control = match connect() {
+        Ok(control) => control,
+        Err(error) => return fail(None, error),
+    };
+
+    // 5. Inspect live scheduled terminals for overlap and concurrency cap.
+    let sessions = match control.sessions() {
+        Ok(sessions) => sessions,
+        Err(error) => return fail(None, error),
+    };
+    let same_schedule_active = sessions.iter().any(|terminal| {
+        terminal.labels.get(labels::SCHEDULE).map(String::as_str) == Some(schedule.id.as_str())
+            && terminal_counts_as_active(terminal.is_live(), terminal.reported_state())
+    });
+    if same_schedule_active {
+        let record = make_record(
+            trigger,
+            scheduled_for,
+            RunOutcome::SkippedOverlap,
+            None,
+            None,
+            Some("Skipped: a previous run of this schedule is still active.".into()),
+            None,
+        );
+        let _ = history.append(&record);
+        return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
+    }
+
+    if !opts.force {
+        let active_scheduled = sessions
+            .iter()
+            .filter(|terminal| {
+                terminal.labels.contains_key(labels::SCHEDULE)
+                    && terminal_counts_as_active(terminal.is_live(), terminal.reported_state())
+            })
+            .count();
+        if concurrency_cap_reached(active_scheduled, max_concurrent) {
+            let record = make_record(
+                trigger,
+                scheduled_for,
+                RunOutcome::SkippedConcurrencyCap,
+                None,
+                None,
+                Some(format!(
+                    "Skipped: {active_scheduled} scheduled runs already active (limit: {max_concurrent})."
+                )),
+                None,
+            );
+            let _ = history.append(&record);
+            return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
+        }
+    }
+
+    // 6. Prepare the target worktree (existing or newly created with prepare script).
+    let (worktree_path, prepare_script_error) = match &schedule.target {
+        ScheduleTarget::ExistingWorktree { worktree_path } => {
+            if !Path::new(worktree_path).is_dir() {
+                return fail(
+                    Some(worktree_path.clone()),
+                    ControlError::not_found(
+                        "workspace_not_found",
+                        format!("Worktree directory no longer exists: {worktree_path}"),
+                    ),
+                );
+            }
+            (worktree_path.clone(), None)
+        }
+        ScheduleTarget::NewWorktree { name_pattern, base_branch } => {
+            let repos = control.manager().repos();
+            let repo = match repos.iter().find(|r| r.path == schedule.repo_path).cloned() {
+                Some(repo) => repo,
+                None => {
+                    return fail(
+                        None,
+                        ControlError::not_found(
+                            "repo_not_found",
+                            format!(
+                                "Repository is no longer configured in Tempest: {}",
+                                schedule.repo_path
+                            ),
+                        ),
+                    );
+                }
+            };
+            let existing: HashSet<String> =
+                control.manager().worktrees(&repo.id).into_iter().map(|w| w.name).collect();
+            let local_now = LocalDateTime::from_epoch_ms(now)
+                .unwrap_or_else(|| LocalDateTime::new(1970, 1, 1, 0, 0));
+            let name = expand_worktree_pattern(
+                name_pattern,
+                &schedule.name,
+                local_now,
+                now / 1000,
+                &existing,
+            );
+            match control.manager().create_worktree_from_base(
+                &repo.id,
+                &name,
+                base_branch.as_deref(),
+            ) {
+                Ok(created) => (created.worktree.path, created.prepare_error),
+                Err(err) => {
+                    return fail(
+                        None,
+                        ControlError::new(
+                            400,
+                            "workspace_create_failed",
+                            format!("Failed to create worktree '{name}': {}", err.0),
+                        ),
+                    );
+                }
+            }
+        }
+    };
+
+    // 7. Launch the agent through the same path as `tempest agent launch`.
+    let launch_params = LaunchAgentParams {
+        agent: Some(AgentKind::from(schedule.agent)),
+        prompt: Some(schedule.prompt.clone()),
+        worktree: Some(worktree_path.clone()),
+        cwd_fallback: None,
+        model: schedule.model.clone(),
+        effort: schedule.effort.clone(),
+        plan_mode: schedule.permission_mode == PermissionMode::Plan,
+        permission_mode: Some(schedule.permission_mode),
+        label: Some(schedule.name.clone()),
+        focus: false,
+        from_agent_id: None,
+        no_header: true,
+        schedule_id: Some(schedule.id.clone()),
+        schedule_run_id: Some(run_id.clone()),
+    };
+    let launched = match control.launch(launch_params) {
+        Ok(agent) => agent,
+        Err(error) => return fail(Some(worktree_path), error),
+    };
+
+    let record = make_record(
+        trigger,
+        scheduled_for,
+        RunOutcome::Launched,
+        Some(worktree_path),
+        Some(launched.id.clone()),
+        None,
+        prepare_script_error.clone(),
+    );
+    let _ = history.append(&record);
+    Ok(RunScheduleResult { record, agent: Some(launched), prepare_script_error })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applescript_escaping_neutralizes_quotes_backslashes_and_newlines() {
+        assert_eq!(
+            applescript_escape("line 1\n\"quoted\" \\path\x07"),
+            "line 1 \\\"quoted\\\" \\\\path"
+        );
+    }
+}

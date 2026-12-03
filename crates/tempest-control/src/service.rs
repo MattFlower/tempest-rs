@@ -599,6 +599,7 @@ impl Control {
                 focus: params.focus,
                 from_agent_id: params.from_agent_id,
                 no_header: params.no_header,
+                ..Default::default()
             })?),
             None => None,
         };
@@ -1046,6 +1047,8 @@ impl Control {
             (labels::HOOKS_REASON, command.hooks_disabled_reason.clone()),
             (labels::PARENT, parent.clone()),
             (labels::FOCUS, params.focus.then(|| "1".to_owned())),
+            (labels::SCHEDULE, params.schedule_id.clone()),
+            (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
         ];
         for (name, value) in optional {
             if let Some(value) = value {
@@ -1130,6 +1133,7 @@ impl Control {
                 worktree_path: worktree.path.clone(),
                 terminal_id: Some(terminal_id.clone()),
                 plan_mode: params.plan_mode,
+                permission_mode: params.permission_mode,
                 prompt,
                 model: params.model,
                 effort: params.effort,
@@ -1177,6 +1181,8 @@ impl Control {
             (labels::HOOKS_REASON, command.hooks_disabled_reason.clone()),
             (labels::PARENT, parent.clone()),
             (labels::FOCUS, params.focus.then(|| "1".to_owned())),
+            (labels::SCHEDULE, params.schedule_id.clone()),
+            (labels::SCHEDULE_RUN, params.schedule_run_id.clone()),
         ];
         for (name, value) in optional {
             if let Some(value) = value {

@@ -2,6 +2,8 @@
 //! wire are camelCase, as in Tempest 2, so `--json` output is unchanged.
 
 use serde::{Deserialize, Serialize};
+use tempest_core::agents::PermissionMode;
+use tempest_core::schedule::ScheduledAgent;
 
 /// The coding agents Tempest can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -38,6 +40,28 @@ impl AgentKind {
             AgentKind::Codex => "Codex",
             AgentKind::Pi => "Pi",
             AgentKind::Antigravity => "Antigravity",
+        }
+    }
+}
+
+impl From<ScheduledAgent> for AgentKind {
+    fn from(agent: ScheduledAgent) -> Self {
+        match agent {
+            ScheduledAgent::Claude => AgentKind::Claude,
+            ScheduledAgent::Codex => AgentKind::Codex,
+            ScheduledAgent::Pi => AgentKind::Pi,
+            ScheduledAgent::Antigravity => AgentKind::Antigravity,
+        }
+    }
+}
+
+impl From<AgentKind> for ScheduledAgent {
+    fn from(kind: AgentKind) -> Self {
+        match kind {
+            AgentKind::Claude => ScheduledAgent::Claude,
+            AgentKind::Codex => ScheduledAgent::Codex,
+            AgentKind::Pi => ScheduledAgent::Pi,
+            AgentKind::Antigravity => ScheduledAgent::Antigravity,
         }
     }
 }
@@ -256,11 +280,20 @@ pub struct LaunchAgentParams {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub plan_mode: bool,
+    /// Explicit permission mode for scheduled runs; `None` keeps interactive defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
     pub label: Option<String>,
     pub focus: bool,
     /// The sending agent, for the header on the prompt.
     pub from_agent_id: Option<String>,
     pub no_header: bool,
+    /// Set when launched by Scheduled Work (`tempest.schedule` label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
+    /// Set when launched by Scheduled Work (`tempest.schedule-run` label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_run_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

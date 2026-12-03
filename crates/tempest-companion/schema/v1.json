@@ -1,0 +1,422 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "tempest-companion API v1",
+  "description": "See docs/companion-api.md. Within v1 the API only grows. Clients ignore unknown fields, unknown event types and unknown enum values.",
+  "x-endpoints": {
+    "GET /v1/hello": {
+      "reply": "#/$defs/Hello",
+      "auth": false
+    },
+    "GET /v1/worktrees": {
+      "reply": "#/$defs/WorktreeList",
+      "auth": true
+    },
+    "GET /v1/agents": {
+      "reply": "#/$defs/AgentList",
+      "auth": true
+    },
+    "GET /v1/events": {
+      "websocket": true,
+      "message": "#/$defs/Event",
+      "query": {
+        "epoch": "string",
+        "since": "integer"
+      },
+      "auth": true
+    },
+    "errors": {
+      "reply": "#/$defs/ErrorReply"
+    }
+  },
+  "$defs": {
+    "Hello": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Always `tempest-companion`."
+        },
+        "version": {
+          "type": "string",
+          "description": "The daemon's version, which is the Tempest version it shipped with.\nFor display and bug reports only."
+        },
+        "apiVersions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The API versions served, such as `v1`."
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What this daemon can do: `worktrees`, `agents`, `events`, and later\nothers. Unknown names are ignored."
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "apiVersions",
+        "features"
+      ],
+      "description": "`GET /v1/hello`. Needs no token, so a phone can tell an old daemon\nfrom a wrong token."
+    },
+    "WorktreeList": {
+      "type": "object",
+      "properties": {
+        "worktrees": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Worktree"
+          }
+        }
+      },
+      "required": [
+        "worktrees"
+      ],
+      "description": "`GET /v1/worktrees`."
+    },
+    "Worktree": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "repoId": {
+          "type": "string"
+        },
+        "repoName": {
+          "type": "string"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The most urgent status among its agents (`needsInput` first, then\n`finishedUnseen`, `working`, `idle`, `exited`); null with no agents."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "path",
+        "repoId",
+        "repoName"
+      ],
+      "description": "A worktree of one of Tempest's repositories."
+    },
+    "AgentStatus": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "working",
+          "description": "Running a turn."
+        },
+        {
+          "type": "string",
+          "const": "needsInput",
+          "description": "Waiting for the person: a permission prompt or a question."
+        },
+        {
+          "type": "string",
+          "const": "finishedUnseen",
+          "description": "Finished a turn the person has not looked at yet."
+        },
+        {
+          "type": "string",
+          "const": "idle",
+          "description": "Waiting for a prompt, with nothing unseen."
+        },
+        {
+          "type": "string",
+          "const": "exited",
+          "description": "Its program has ended. The agent stays listed until its terminal is\nremoved."
+        }
+      ],
+      "description": "What an agent is doing, worked out on the Mac by the rules Tempest's\nown sidebar uses. A phone must treat a value it does not know as\n`unknown` (a grey dot), since new values may be added."
+    },
+    "AgentList": {
+      "type": "object",
+      "properties": {
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Agent"
+          }
+        }
+      },
+      "required": [
+        "agents"
+      ],
+      "description": "`GET /v1/agents`."
+    },
+    "Agent": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "The agent's id: the same id `tempest agent list` shows and\n`TEMPEST_AGENT_ID` holds. Stable for the agent's life."
+        },
+        "kind": {
+          "$ref": "#/$defs/AgentKind"
+        },
+        "label": {
+          "type": "string",
+          "description": "The tab's title in Tempest."
+        },
+        "status": {
+          "$ref": "#/$defs/AgentStatus"
+        },
+        "needs": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "For `needsInput`, what it waits on when the agent said: `permission`,\n`question` or `auth`. Other words may appear."
+        },
+        "statusSince": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "When `status` last changed, in milliseconds since 1970, if known."
+        },
+        "worktreePath": {
+          "type": "string",
+          "description": "The folder of the worktree it belongs to. On an SSH host, a host\nfolder (`ssh://host/path`)."
+        },
+        "worktreeId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The worktree's id, when Tempest knows the worktree."
+        },
+        "worktreeName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The machine it runs on, for an agent on an SSH host; null on this Mac."
+        },
+        "parentId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The agent that launched this one, if any."
+        },
+        "createdAt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "When it started, in milliseconds since 1970."
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "label",
+        "status",
+        "worktreePath"
+      ],
+      "description": "One coding agent in a Tempest terminal."
+    },
+    "AgentKind": {
+      "type": "string",
+      "enum": [
+        "claude",
+        "codex",
+        "pi",
+        "antigravity"
+      ],
+      "description": "Which coding agent it is. A phone must treat a value it does not know\nas a generic agent, since new kinds may be added."
+    },
+    "Event": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "snapshot"
+            },
+            "seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "epoch": {
+              "type": "string",
+              "description": "Names this run of the daemon. A `since` from another epoch\ncannot be resumed."
+            },
+            "worktrees": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Worktree"
+              }
+            },
+            "agents": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Agent"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "seq",
+            "epoch",
+            "worktrees",
+            "agents"
+          ],
+          "description": "Everything, as it is now. Sent first, after a gap the daemon cannot\nfill, and whenever its own view of herdr-core had to be rebuilt."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "agent"
+            },
+            "seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "agent": {
+              "$ref": "#/$defs/Agent"
+            }
+          },
+          "required": [
+            "type",
+            "seq",
+            "agent"
+          ],
+          "description": "An agent appeared or changed. Replace any agent with the same id."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "agentRemoved"
+            },
+            "seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "seq",
+            "id"
+          ],
+          "description": "An agent's terminal was removed."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "worktrees"
+            },
+            "seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "worktrees": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Worktree"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "seq",
+            "worktrees"
+          ],
+          "description": "The list of worktrees changed (or their summaries did)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "heartbeat"
+            },
+            "seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "seq"
+          ],
+          "description": "Sent every 15 seconds with the latest `seq`, so a phone can tell a\nquiet daemon from a dead connection."
+        }
+      ],
+      "description": "One message on `GET /v1/events`, from the daemon to the phone. A phone\nignores a `type` it does not know.\n\n`seq` counts up by one for each change within one `epoch`. A\n`snapshot` replaces everything the phone knew; the changes that follow\nit apply in order."
+    },
+    "ErrorReply": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ApiError"
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "description": "The body of every error reply."
+    },
+    "ApiError": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "`unauthorized`, `not_found`, `bad_request`, `herdr_core_unavailable`,\n`internal`. More kinds may be added; treat an unknown one as `internal`."
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ],
+      "description": "What went wrong. Clients act on `kind`, which is stable; `message` is\nfor people and may change."
+    }
+  }
+}

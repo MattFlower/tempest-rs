@@ -13,6 +13,7 @@ and run the sync routine (PLAN.md section 5) at the start of each session.
 - `crates/tempest-cli`: the `tempest` binary, a thin shell over `tempest-control`.
 - `crates/tempest-lsp`: language servers: recipes, installers, processes and the registry that keeps them told about open files. No UI dependency; `tempest-app/src/lsp.rs` adapts it to the editor.
 - `crates/tempest-history`: past agent sessions: parsers for the transcripts Claude, Codex, Pi and Antigravity leave on disk. No UI dependency.
+- `crates/tempest-companion`: the daemon phones talk to, off by default (`docs/companion-exception.md`, `docs/companion-api.md`). Serves the companion API, works out agents' status on this side, and checks its schema (`schema/v1.json`) only grows. No UI dependency.
 - `crates/tempest-hook`: the helper agents run from their hooks; reports status to herdr-core. The app looks for it beside its own executable, so build the whole workspace (`cargo build --release`), not just the app.
 - `crates/tempest-term`: PTY, terminal emulator, paint-ready snapshots. No UI dependency.
 - `crates/tempest-app`: the GPUI application. `examples/` holds the Phase 0 spikes.

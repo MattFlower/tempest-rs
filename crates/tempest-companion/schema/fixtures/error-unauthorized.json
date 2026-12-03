@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "unauthorized",
+    "message": "Send the development token as `Authorization: Bearer <token>`"
+  }
+}

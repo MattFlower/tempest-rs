@@ -15,9 +15,10 @@ they outlive the app. The app is one client of it among several:
 | The app | `tempest-app` through `tempest-term::hosted` | Starts terminals for tabs, attaches to the ones on screen, follows events |
 | `tempest` (CLI and `tempest mcp`) | `tempest-cli` over `tempest-control` | Launches agents, sends to them, reads them, waits for them |
 | `tempest-hook` | `tempest-hook` | Run by an agent's hooks; reports its status and session id |
+| `tempest-companion` | `tempest-companion` | Off by default. Serves paired phones the companion API (`docs/companion-api.md`): worktrees, agents and their status, events |
 
 There is no server inside the app and no socket of the app's own
-(PLAN.md, Phase 4). Everything the three need to share is in herdr-core:
+(PLAN.md, Phase 4). Everything they need to share is in herdr-core:
 the terminal's screen and history, its status, and its **labels**.
 
 `TEMPEST_NO_DAEMON=1` runs without herdr-core: terminals are then local

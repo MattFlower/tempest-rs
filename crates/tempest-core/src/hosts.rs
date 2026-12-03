@@ -7,7 +7,7 @@
 //! aliases of `~/.ssh/config` to offer, and the line that starts an agent
 //! there.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,7 @@ use crate::agents::{
 };
 use crate::config::{Paths, write_atomic};
 use crate::file_tree::{self, DEFAULT_IGNORED_DIRS, DirEntry};
+use crate::host_helpers::validate_remote_session_id;
 
 const PREFIX: &str = "ssh://";
 
@@ -453,6 +454,22 @@ impl HostFolder {
     }
 }
 
+/// Per-host preferences stored in `hosts.json` (never secrets or passwords).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HostSettings {
+    /// Whether Keychain environment variables configured in Settings -> Environment
+    /// are forwarded to coding agents launched on this host. Always defaults to
+    /// `false` so no secret leaves this Mac without explicit per-host consent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_keys: bool,
+    /// Exact herdr-core `Machine.target` (SSH destination) approved when
+    /// `forward_keys` was enabled, so replacing a machine registration under
+    /// the same name with a different target never inherits the old grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_keys_target: Option<String>,
+}
+
 /// The folders on other machines, kept in `hosts.json` beside the settings.
 /// The machines themselves are herdr-core's to remember.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,6 +481,9 @@ pub struct HostFolders {
     /// herdr-core session used there. Made when the first host is added.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// Per-machine choices, keyed by herdr-core's machine name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_settings: BTreeMap<String, HostSettings>,
 }
 
 fn file(paths: &Paths) -> PathBuf {
@@ -478,6 +498,7 @@ impl HostFolders {
             .and_then(|raw| serde_json::from_slice(&raw).ok())
             .unwrap_or_default();
         folders.folders.retain(|folder| host_path(&folder.machine, &folder.path).is_some());
+        folders.host_settings.retain(|machine, _| is_machine_name(machine));
         folders
     }
 
@@ -494,6 +515,71 @@ impl HostFolders {
             .client_id
             .get_or_insert_with(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_owned());
         format!("tempest-{id}")
+    }
+
+    /// Whether the user has explicitly opted in to sending Keychain agent
+    /// environment variables to `machine` at its exact current SSH `target`.
+    /// Defaults to `false`, and returns `false` if `machine` was re-registered
+    /// with a different target (or if no target was bound).
+    pub fn forward_keys_for(&self, machine: &str, target: &str) -> bool {
+        if target.trim().is_empty() {
+            return false;
+        }
+        self.host_settings.get(machine).is_some_and(|settings| {
+            settings.forward_keys && settings.forward_keys_target.as_deref() == Some(target)
+        })
+    }
+
+    /// Whether any Keychain forwarding grant is currently recorded for `machine`.
+    pub fn forward_keys(&self, machine: &str) -> bool {
+        self.host_settings
+            .get(machine)
+            .is_some_and(|settings| settings.forward_keys && settings.forward_keys_target.is_some())
+    }
+
+    /// Set whether Keychain agent environment variables may be sent to `machine`
+    /// bound to `target`. Disabling clears both the flag and the bound target.
+    pub fn set_forward_keys_for(&mut self, machine: &str, target: Option<&str>, forward: bool) {
+        if !is_machine_name(machine) {
+            return;
+        }
+        if forward {
+            let Some(target) = target.map(str::trim).filter(|t| !t.is_empty()) else {
+                return;
+            };
+            let entry = self.host_settings.entry(machine.to_owned()).or_default();
+            entry.forward_keys = true;
+            entry.forward_keys_target = Some(target.to_owned());
+        } else if let Some(settings) = self.host_settings.get_mut(machine) {
+            settings.forward_keys = false;
+            settings.forward_keys_target = None;
+            if *settings == HostSettings::default() {
+                self.host_settings.remove(machine);
+            }
+        }
+    }
+
+    /// Convenience setter used by unit tests; binds to `machine` as target when
+    /// enabling. Production callers should use [`Self::set_forward_keys_for`]
+    /// with the live `Machine.target`.
+    pub fn set_forward_keys(&mut self, machine: &str, forward: bool) {
+        self.set_forward_keys_for(machine, forward.then_some(machine), forward);
+    }
+
+    /// Revoke any `forward_keys` grant on `machine` whose bound target differs
+    /// from `current_target`. Returns `true` if a stale grant was revoked.
+    pub fn revoke_forward_keys_if_target_changed(
+        &mut self,
+        machine: &str,
+        current_target: &str,
+    ) -> bool {
+        let mismatch = self.host_settings.get(machine).is_some_and(|settings| {
+            settings.forward_keys && settings.forward_keys_target.as_deref() != Some(current_target)
+        });
+        if mismatch {
+            self.set_forward_keys_for(machine, None, false);
+        }
+        mismatch
     }
 
     /// Add a folder, named after its last part. Returns its worktree
@@ -517,9 +603,12 @@ impl HostFolders {
         self.folders.retain(|folder| folder.worktree_path() != worktree_path);
     }
 
-    /// Forget a machine's folders, when the machine itself is forgotten.
+    /// Forget a machine's folders and per-host settings when the machine itself
+    /// is forgotten, so a future machine reusing its name never inherits
+    /// `forward_keys`.
     pub fn remove_machine(&mut self, machine: &str) {
         self.folders.retain(|folder| folder.machine != machine);
+        self.host_settings.remove(machine);
     }
 
     pub fn of<'a>(&'a self, machine: &'a str) -> impl Iterator<Item = &'a HostFolder> {
@@ -542,53 +631,387 @@ impl HostFolders {
 /// the program and its arguments travel in a variable, and are read by
 /// `/bin/sh`, for which they are quoted.
 pub fn login_line(program: &str, arguments: &[String]) -> String {
+    login_line_with_path(program, arguments, None)
+}
+
+/// Like [`login_line`], optionally prepending `prepend_path` (such as
+/// `~/.local/share/tempest/bin`) to `PATH` *after* the user's login shell has
+/// initialized its own `PATH`.
+pub fn login_line_with_path(
+    program: &str,
+    arguments: &[String],
+    prepend_path: Option<&str>,
+) -> String {
     let command = std::iter::once(program)
         .chain(arguments.iter().map(String::as_str))
         .map(shell_quote)
         .collect::<Vec<_>>()
         .join(" ");
-    let carried = shell_quote(&format!("unset TEMPEST_RUN; exec {command}"));
+    let prefix = match prepend_path.filter(|dir| !dir.is_empty()) {
+        Some(dir) => format!("PATH={}:\"$PATH\"; export PATH; ", shell_quote(dir)),
+        None => String::new(),
+    };
+    let carried = shell_quote(&format!("unset TEMPEST_RUN; {prefix}exec {command}"));
     format!(
         "TEMPEST_RUN={carried}; export TEMPEST_RUN; exec \"${{SHELL:-/bin/sh}}\" -l -c 'exec /bin/sh -c \"$TEMPEST_RUN\"'"
     )
 }
 
-/// The program and arguments that start an agent on another machine:
-/// `kind` is claude, codex, pi or antigravity; `resume` picks up its last
-/// conversation in that folder; `configured` are the arguments the
-/// settings give that agent; `folder` is the working directory on that
-/// machine (used by Antigravity to trust the folder for this session only,
-/// without touching its config). Nothing of this machine's is passed: no
-/// hooks, no MCP server and no keys, which are files and secrets here.
+/// Hook and MCP configuration prepared on a remote host for one agent launch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostAgentInjection {
+    /// Directory containing `tempest` and `tempest-hook` on the host, prepended
+    /// to `PATH` so tools and subshells can invoke `tempest` directly.
+    pub bin_dir: Option<String>,
+    /// Claude: path to the written `--settings` JSON on the host.
+    pub claude_settings: Option<String>,
+    /// Claude: path to the written `--mcp-config` JSON on the host.
+    pub claude_mcp_config: Option<String>,
+    /// Codex: inline TOML for `-c hooks=<value>` (already carrying trusted hashes).
+    pub codex_hooks_toml: Option<String>,
+    /// Codex: inline TOML for `-c mcp_servers.tempest=<value>`.
+    pub codex_mcp_toml: Option<String>,
+    /// Antigravity: private `--add-dir` directory containing `.agents/hooks.json`
+    /// and `.agents/mcp_config.json`.
+    pub antigravity_add_dir: Option<String>,
+    /// Pi: path to `pi-tempest-extension.ts` on the host.
+    pub pi_extension: Option<String>,
+}
+
+/// Everything needed to assemble a remote agent command line.
+#[derive(Clone, Debug, Default)]
+pub struct HostAgentSpec<'a> {
+    pub kind: &'a str,
+    pub resume: bool,
+    /// Validated session id (or remote Pi session file path) confirmed to exist
+    /// on the host when `Some`.
+    pub session_id: Option<&'a str>,
+    pub plan_mode: bool,
+    pub configured: &'a [String],
+    pub folder: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub injection: Option<&'a HostAgentInjection>,
+}
+
+/// Build the `/bin/sh -c <login_line>` argv for an agent running on an SSH host,
+/// with optional hook/MCP injection, session resume, and options.
+pub fn host_agent_command(spec: &HostAgentSpec<'_>) -> Option<Vec<String>> {
+    let program = match spec.kind {
+        "claude" => "claude",
+        "codex" => "codex",
+        "pi" => "pi",
+        "antigravity" => "agy",
+        _ => return None,
+    };
+    let valid_session = spec.session_id.and_then(|id| validate_remote_session_id(spec.kind, id));
+    let mut arguments: Vec<String> = Vec::new();
+
+    match spec.kind {
+        "claude" => {
+            match (valid_session.as_deref(), spec.resume) {
+                (Some(id), true) => arguments.extend(["--resume".to_owned(), id.to_owned()]),
+                (None, true) => arguments.push("-c".to_owned()),
+                _ => {}
+            }
+            if let Some(inj) = spec.injection {
+                if let Some(settings) = &inj.claude_settings {
+                    arguments.extend(["--settings".to_owned(), settings.clone()]);
+                }
+                if let Some(mcp) = &inj.claude_mcp_config {
+                    arguments.extend(["--mcp-config".to_owned(), mcp.clone()]);
+                }
+            }
+            if spec.plan_mode {
+                arguments.extend(["--permission-mode".to_owned(), "plan".to_owned()]);
+            }
+            arguments.extend(spec.configured.iter().cloned());
+            if let Some(model) = spec.model {
+                arguments.extend(["--model".to_owned(), model.to_owned()]);
+            }
+            if let Some(effort) = spec.effort {
+                arguments.extend(["--effort".to_owned(), effort.to_owned()]);
+            }
+            if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+                arguments.extend(["--".to_owned(), prompt.to_owned()]);
+            }
+        }
+        "codex" => {
+            // Codex takes its `resume` subcommand first.
+            match (valid_session.as_deref(), spec.resume) {
+                (Some(id), _) => arguments.extend(["resume".to_owned(), id.to_owned()]),
+                (None, true) => arguments.extend(["resume".to_owned(), "--last".to_owned()]),
+                (None, false) => {}
+            }
+            if let Some(inj) = spec.injection {
+                if let Some(mcp) = &inj.codex_mcp_toml {
+                    arguments.extend([
+                        "-c".to_owned(),
+                        format!("mcp_servers.{}={mcp}", crate::agents::MCP_SERVER_NAME),
+                    ]);
+                }
+                if let Some(hooks) = &inj.codex_hooks_toml {
+                    arguments.extend(["-c".to_owned(), format!("hooks={hooks}")]);
+                }
+            }
+            arguments.extend(spec.configured.iter().cloned());
+            if let Some(model) = spec.model {
+                arguments.extend(["--model".to_owned(), model.to_owned()]);
+            }
+            if let Some(effort) = spec.effort {
+                arguments.extend([
+                    "-c".to_owned(),
+                    format!("model_reasoning_effort={}", serde_json::Value::from(effort)),
+                ]);
+            }
+            if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+                arguments.extend(["--".to_owned(), prompt.to_owned()]);
+            }
+        }
+        "antigravity" => {
+            match (valid_session.as_deref(), spec.resume) {
+                (Some(id), _) => arguments.extend(["--conversation".to_owned(), id.to_owned()]),
+                (None, true) => arguments.push("--continue".to_owned()),
+                (None, false) => {}
+            }
+            if let Some(inj) = spec.injection
+                && let Some(dir) = &inj.antigravity_add_dir
+            {
+                arguments.extend(["--add-dir".to_owned(), dir.clone()]);
+            }
+            if !antigravity_args_override_settings(spec.configured)
+                && let Some(settings) = spec.folder.and_then(antigravity_remote_trust_settings)
+            {
+                arguments.extend(["--settings".to_owned(), settings]);
+            }
+            arguments.extend(spec.configured.iter().cloned());
+            if let Some(model) = spec.model {
+                arguments.extend(["--model".to_owned(), model.to_owned()]);
+            }
+            if let Some(effort) = spec.effort {
+                arguments.extend(["--effort".to_owned(), effort.to_owned()]);
+            }
+            if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+                arguments.extend(["--prompt-interactive".to_owned(), prompt.to_owned()]);
+            }
+        }
+        "pi" => {
+            if let Some(inj) = spec.injection
+                && let Some(ext) = &inj.pi_extension
+            {
+                arguments.extend(["-e".to_owned(), ext.clone()]);
+            }
+            match (valid_session.as_deref(), spec.resume) {
+                (Some(file), _) => arguments.extend(["--session".to_owned(), file.to_owned()]),
+                (None, true) => arguments.push("--continue".to_owned()),
+                (None, false) => {}
+            }
+            arguments.extend(spec.configured.iter().cloned());
+            if let Some(model) = spec.model {
+                arguments.extend(["--model".to_owned(), model.to_owned()]);
+            }
+            if let Some(effort) = spec.effort {
+                arguments.extend(["--thinking".to_owned(), effort.to_owned()]);
+            }
+            if let Some(prompt) = spec.prompt.filter(|p| !p.is_empty()) {
+                arguments.extend(["--".to_owned(), prompt.to_owned()]);
+            }
+        }
+        _ => return None,
+    }
+
+    let prepend = spec.injection.and_then(|inj| inj.bin_dir.as_deref());
+    Some(vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        login_line_with_path(program, &arguments, prepend),
+    ])
+}
+
+/// The program and arguments that start an agent on another machine without
+/// hooks, MCP server, or keys (used when host helpers are not installed).
 pub fn agent_command(
     kind: &str,
     resume: bool,
     configured: &[String],
     folder: Option<&str>,
 ) -> Option<Vec<String>> {
-    let (program, resuming): (&str, &[&str]) = match kind {
-        "claude" => ("claude", &["-c"]),
-        "codex" => ("codex", &["resume", "--last"]),
-        "pi" => ("pi", &["--continue"]),
-        "antigravity" => ("agy", &["--continue"]),
-        _ => return None,
-    };
-    let mut arguments: Vec<String> = Vec::new();
-    // Codex takes its subcommand first.
-    if resume && kind == "codex" {
-        arguments.extend(resuming.iter().map(|word| (*word).to_owned()));
-    }
-    if kind == "antigravity"
-        && !antigravity_args_override_settings(configured)
-        && let Some(settings) = folder.and_then(antigravity_remote_trust_settings)
-    {
-        arguments.extend(["--settings".to_owned(), settings]);
-    }
-    arguments.extend(configured.iter().cloned());
-    if resume && kind != "codex" {
-        arguments.extend(resuming.iter().map(|word| (*word).to_owned()));
-    }
-    Some(vec!["/bin/sh".to_owned(), "-c".to_owned(), login_line(program, &arguments)])
+    host_agent_command(&HostAgentSpec { kind, resume, configured, folder, ..Default::default() })
+}
+
+/// POSIX `/bin/sh` script (`$1` = dir, `$2` = filename) that ensures `$1`
+/// exists as a non-symlink directory with mode `0700` (and its parent data dir
+/// with mode `0700`) and atomically writes stdin to `$1/$2` with mode `0600`.
+pub const REMOTE_WRITE_PRIVATE_FILE_SCRIPT: &str = "\
+set -eu
+dir=$1 name=$2
+case \"$dir\" in /*) ;; *) exit 22;; esac
+case \"$name\" in ''|*/*|*..*) exit 22;; esac
+parent=$(dirname -- \"$dir\")
+[ ! -L \"$parent\" ] || exit 18
+[ ! -L \"$dir\" ] || exit 18
+mkdir -p -- \"$dir\"
+chmod 700 \"$parent\" \"$dir\"
+[ ! -L \"$dir/$name\" ] || exit 18
+tmp=\"$dir/.tmp-$name-$$\"
+(umask 077 && cat > \"$tmp\")
+chmod 600 \"$tmp\"
+mv -f -- \"$tmp\" \"$dir/$name\"";
+
+/// POSIX `/bin/sh` script (`$1` = raw_cwd, `$2` = canonical_cwd,
+/// `$3` = hooks_json, `$4` = mcp_json) that securely allocates a private
+/// `0700` directory directly inside sticky `/tmp` or `/var/tmp` via `mktemp -d`
+/// (with no shared intermediate parent), verifies that both its spelling and
+/// its canonical `pwd -P` path sort strictly after `$1` and `$2` in byte order,
+/// writes `.agents/hooks.json` and `.agents/mcp_config.json` (`0600`), and
+/// prints the canonical injection directory path to stdout.
+pub const REMOTE_AGY_INJECT_SCRIPT: &str = r#"set -eu
+raw_cwd=$1 canon_cwd=$2 hooks=$3 mcp=$4
+chosen=''
+for root in /tmp /var/tmp; do
+  [ -d "$root" ] || continue
+  dir=$(umask 077 && mktemp -d "$root/tempest-agy-XXXXXX") || continue
+  chmod 700 "$dir"
+  canon=$(cd -- "$dir" && pwd -P) || { rmdir -- "$dir" 2>/dev/null || true; continue; }
+  if A="$dir" B="$canon" C="$raw_cwd" D="$canon_cwd" LC_ALL=C awk \
+      'BEGIN { exit !(ENVIRON["A"] > ENVIRON["C"] && ENVIRON["A"] > ENVIRON["D"] && ENVIRON["B"] > ENVIRON["C"] && ENVIRON["B"] > ENVIRON["D"]) }'; then
+    chosen=$canon
+    break
+  fi
+  rmdir -- "$dir" 2>/dev/null || true
+done
+[ -n "$chosen" ] || exit 43
+agents="$chosen/.agents"
+if ! (
+  umask 077
+  mkdir -- "$agents"
+  chmod 700 "$agents"
+  printf '%s' "$hooks" > "$agents/hooks.json"
+  printf '%s' "$mcp" > "$agents/mcp_config.json"
+  chmod 600 "$agents/hooks.json" "$agents/mcp_config.json"
+); then
+  rm -rf -- "$chosen" 2>/dev/null || true
+  exit 1
+fi
+printf '%s\n' "$chosen"
+"#;
+
+/// POSIX `/bin/sh` script (`$1` = dir) that prints its canonical physical path
+/// (`pwd -P`), falling back to `$1`.
+pub const REMOTE_CANONICAL_DIR_SCRIPT: &str = "\
+if cd -- \"$1\" 2>/dev/null; then pwd -P; else printf '%s\\n' \"$1\"; fi";
+
+/// POSIX `/bin/sh` script (`$1` = session_id, `$2` = claude_project_dir_name)
+/// exiting 0 if the Claude session JSONL exists under `~/.claude/projects`.
+pub const REMOTE_CLAUDE_SESSION_EXISTS_SCRIPT: &str = "\
+id=$1 proj=$2
+case \"$id\" in ''|*/*|.*|*..*) exit 1;; esac
+base=\"${HOME}/.claude/projects\"
+if [ -f \"$base/$proj/$id.jsonl\" ]; then exit 0; fi
+for d in \"$base\"/*; do
+  [ -f \"$d/$id.jsonl\" ] && exit 0
+done
+exit 1";
+
+/// POSIX `/bin/sh` script (`$1` = session_id) exiting:
+/// - `0` if a Codex session rollout file (`.jsonl` or `.jsonl.zst`) matching
+///   `<id>` exists under `$CODEX_HOME/sessions` or `$CODEX_HOME/archived_sessions`
+///   (defaulting to `~/.codex`),
+/// - `1` ONLY if traversal succeeded without error and no matching rollout exists,
+/// - `2` if any sessions directory or subtree could not be traversed/read
+///   (so callers treat probe errors as transient rather than a confirmed miss).
+pub const REMOTE_CODEX_SESSION_EXISTS_SCRIPT: &str = "\
+id=$1
+case \"$id\" in ''|*[!A-Za-z0-9_-]*) exit 1;; esac
+codex_home=\"${CODEX_HOME:-${HOME}/.codex}\"
+err=0
+for root in \"$codex_home/sessions\" \"$codex_home/archived_sessions\"; do
+  [ -e \"$root\" ] || continue
+  if [ ! -d \"$root\" ] || [ ! -r \"$root\" ] || [ ! -x \"$root\" ]; then
+    err=2
+    continue
+  fi
+  if found=$(find \"$root\" -maxdepth 5 -type f \\( -name \"*-${id}.jsonl\" -o -name \"${id}.jsonl\" -o -name \"*-${id}.jsonl.zst\" -o -name \"${id}.jsonl.zst\" \\) -print 2>/dev/null); then
+    if [ -n \"$found\" ]; then exit 0; fi
+  else
+    if [ -n \"$found\" ]; then exit 0; fi
+    err=2
+  fi
+done
+[ \"$err\" -eq 0 ] && exit 1
+exit \"$err\"";
+
+/// POSIX `/bin/sh` script (`$1` = conversation_id) exiting 0 if the Antigravity
+/// conversation exists under `~/.gemini/antigravity-cli`.
+pub const REMOTE_AGY_SESSION_EXISTS_SCRIPT: &str = "\
+id=$1
+case \"$id\" in ''|*/*|.*|*..*) exit 1;; esac
+base=\"${HOME}/.gemini/antigravity-cli\"
+[ -e \"$base/conversations/$id.db\" ] || [ -e \"$base/conversations/$id.pb\" ] || [ -e \"$base/brain/$id\" ]";
+
+/// POSIX `/bin/sh` script (`$1` = file_path) exiting 0 if `$1` is a regular file.
+pub const REMOTE_FILE_EXISTS_SCRIPT: &str = "[ -f \"$1\" ]";
+
+/// POSIX `/bin/sh` script (`$1` = cwd, `$2` = carried command for `codex app-server`,
+/// `$3` = newline-separated JSON-RPC requests) that runs Codex's hook trust probe
+/// on the host, prints stdout until the `id: 2` response arrives, and terminates
+/// the probe cleanly.
+pub const REMOTE_CODEX_PROBE_SCRIPT: &str = r#"set -u
+cwd=$1 carried=$2 req=$3
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/tempest-codex-probe.XXXXXX") || exit 1
+pid=''
+cleanup() {
+  [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+  rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+mkfifo "$tmp/in" "$tmp/out" || exit 1
+cd -- "$cwd" || exit 1
+TEMPEST_RUN=$carried
+export TEMPEST_RUN
+"${SHELL:-/bin/sh}" -l -c 'exec /bin/sh -c "$TEMPEST_RUN"' <"$tmp/in" >"$tmp/out" 2>/dev/null &
+pid=$!
+exec 3>"$tmp/in"
+printf '%s\n' "$req" >&3
+while IFS= read -r line; do
+  printf '%s\n' "$line"
+  case "$line" in
+    *'"id":2'*|*'"id": 2'*) break ;;
+  esac
+done <"$tmp/out"
+exec 3>&-
+"#;
+
+/// Build the carried command and JSON-RPC request payload for [`REMOTE_CODEX_PROBE_SCRIPT`].
+pub fn codex_probe_inputs(hooks_toml: &str, remote_cwd: &str) -> (String, String) {
+    let args = ["app-server".to_owned(), "-c".to_owned(), format!("hooks={hooks_toml}")];
+    let cmd = std::iter::once("codex")
+        .chain(args.iter().map(String::as_str))
+        .map(shell_quote)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let carried = format!("unset TEMPEST_RUN; exec {cmd}");
+    let req = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "clientInfo": { "name": "tempest", "version": "0" } }
+        }),
+        serde_json::json!({ "jsonrpc": "2.0", "method": "initialized" }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "hooks/list",
+            "params": { "cwds": [remote_cwd] }
+        }),
+    ]
+    .into_iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    (carried, req)
 }
 
 const MAX_INCLUDE_DEPTH: usize = 8;
@@ -845,7 +1268,7 @@ mod tests {
         );
         assert_eq!(
             line("claude", true, &["--model", "opus"], Some("/home/me/app")).unwrap(),
-            login_line("claude", &["--model".into(), "opus".into(), "-c".into()])
+            login_line("claude", &["-c".into(), "--model".into(), "opus".into()])
         );
         assert_eq!(
             line("codex", true, &["-m", "gpt"], Some("/home/me/app")).unwrap(),
@@ -860,9 +1283,9 @@ mod tests {
             login_line(
                 "agy",
                 &[
+                    "--continue".into(),
                     "--settings".into(),
                     r#"{"trustedWorkspaces":["/home/me/app"]}"#.into(),
-                    "--continue".into(),
                 ]
             )
         );
@@ -1136,5 +1559,224 @@ mod tests {
         let files = parse_remote_file_list(&found.stdout, 100);
         assert!(files.contains(&"Alpha.md".to_owned()), "{files:?}");
         assert!(!files.iter().any(|f| f.contains("node_modules")), "{files:?}");
+    }
+
+    #[test]
+    fn forward_keys_defaults_off_persists_and_clears_when_machine_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let mut folders = HostFolders::default();
+        assert!(!folders.forward_keys("vps"));
+        folders.set_forward_keys("vps", true);
+        assert!(folders.forward_keys("vps"));
+        assert!(!folders.forward_keys("other"));
+        folders.save(&paths).unwrap();
+        let loaded = HostFolders::load(&paths);
+        assert!(loaded.forward_keys("vps"));
+        assert!(!loaded.forward_keys("other"));
+
+        folders.remove_machine("vps");
+        assert!(!folders.forward_keys("vps"));
+        assert!(folders.host_settings.is_empty());
+
+        // Turning off removes the entry cleanly.
+        folders.set_forward_keys("box", true);
+        folders.set_forward_keys("box", false);
+        assert!(!folders.forward_keys("box"));
+        assert!(folders.host_settings.is_empty());
+    }
+
+    #[test]
+    fn host_agent_command_injects_hooks_mcp_session_and_prepends_bin_dir() {
+        let inj = HostAgentInjection {
+            bin_dir: Some("/home/me/.local/share/tempest/bin".into()),
+            claude_settings: Some("/home/me/.local/share/tempest/runtime/s.json".into()),
+            claude_mcp_config: Some("/home/me/.local/share/tempest/runtime/m.json".into()),
+            codex_hooks_toml: Some("{Stop=[]}".into()),
+            codex_mcp_toml: Some("{command=\"t\"}".into()),
+            antigravity_add_dir: Some("/tmp/tempest-agy/abc".into()),
+            pi_extension: Some("/home/me/.local/share/tempest/runtime/pi.ts".into()),
+        };
+        let claude = host_agent_command(&HostAgentSpec {
+            kind: "claude",
+            resume: true,
+            session_id: Some("11111111-2222-3333-4444-555555555555"),
+            plan_mode: true,
+            configured: &["--verbose".into()],
+            folder: Some("/home/me/app"),
+            model: Some("opus"),
+            effort: Some("high"),
+            prompt: Some("fix it"),
+            injection: Some(&inj),
+        })
+        .unwrap();
+        assert!(claude[2].contains("/home/me/.local/share/tempest/bin"));
+        assert!(claude[2].contains("--resume"));
+        assert!(claude[2].contains("--settings"));
+        assert!(claude[2].contains("--mcp-config"));
+        assert!(claude[2].contains("--permission-mode"));
+
+        // Invalid session id is dropped and falls back to -c when resuming.
+        let bad_session = host_agent_command(&HostAgentSpec {
+            kind: "claude",
+            resume: true,
+            session_id: Some("../evil"),
+            configured: &[],
+            folder: Some("/home/me/app"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!bad_session[2].contains("evil"));
+        assert!(bad_session[2].contains("-c"));
+
+        let codex = host_agent_command(&HostAgentSpec {
+            kind: "codex",
+            resume: true,
+            session_id: Some("sess-1"),
+            configured: &[],
+            injection: Some(&inj),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(codex[2].contains("resume"));
+        assert!(codex[2].contains("sess-1"));
+        assert!(codex[2].contains("mcp_servers.tempest={command=\"t\"}"));
+        assert!(codex[2].contains("hooks={Stop=[]}"));
+
+        let agy = host_agent_command(&HostAgentSpec {
+            kind: "antigravity",
+            resume: true,
+            session_id: Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            folder: Some("/home/me/app"),
+            injection: Some(&inj),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(agy[2].contains("--conversation"));
+        assert!(agy[2].contains("--add-dir"));
+
+        let pi = host_agent_command(&HostAgentSpec {
+            kind: "pi",
+            resume: true,
+            session_id: Some("/home/me/.pi/sessions/s1.jsonl"),
+            injection: Some(&inj),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(pi[2].contains("-e"));
+        assert!(pi[2].contains("--session"));
+    }
+
+    #[test]
+    fn remote_codex_probe_script_stops_once_reply_arrives() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // Fake codex app-server that emits id=1 and id=2 replies then blocks forever.
+        let fake_codex = bin.join("codex");
+        std::fs::write(
+            &fake_codex,
+            "#!/bin/sh\nread l1\nread l2\nread l3\nprintf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\\n'\nprintf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[]}}\\n'\nsleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (carried, req) = codex_probe_inputs("{Stop=[]}", &dir.path().to_string_lossy());
+        let carried = format!(
+            "PATH={}:\"$PATH\"; export PATH; {carried}",
+            shell_quote(&bin.to_string_lossy())
+        );
+        let started = std::time::Instant::now();
+        let out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                REMOTE_CODEX_PROBE_SCRIPT,
+                "_",
+                &dir.path().to_string_lossy(),
+                &carried,
+                &req,
+            ])
+            .env("SHELL", "/bin/sh")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("\"id\":2"), "{text}");
+    }
+
+    #[test]
+    fn forward_keys_is_bound_to_exact_ssh_target_and_revokes_on_change() {
+        let mut folders = HostFolders::default();
+        // Default off.
+        assert!(!folders.forward_keys_for("devbox", "me@host-a"));
+
+        // Target-bound grant matches only the approved target.
+        folders.set_forward_keys_for("devbox", Some("me@host-a"), true);
+        assert!(folders.forward_keys_for("devbox", "me@host-a"));
+        assert!(!folders.forward_keys_for("devbox", "me@host-b"));
+
+        // Rebinding machine name to a different SSH target revokes the grant.
+        assert!(!folders.revoke_forward_keys_if_target_changed("devbox", "me@host-a"));
+        assert!(folders.revoke_forward_keys_if_target_changed("devbox", "me@host-b"));
+        assert!(!folders.forward_keys("devbox"));
+        assert!(!folders.forward_keys_for("devbox", "me@host-a"));
+        assert!(!folders.forward_keys_for("devbox", "me@host-b"));
+
+        // Legacy grant without target binding fails closed and is revoked on observation.
+        folders.set_forward_keys("legacy", true);
+        assert!(!folders.forward_keys_for("legacy", "me@any-host"));
+        assert!(folders.revoke_forward_keys_if_target_changed("legacy", "me@any-host"));
+        assert!(!folders.forward_keys("legacy"));
+    }
+
+    #[test]
+    fn remote_codex_session_exists_script_distinguishes_present_missing_zst_and_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let uuid = "12345678-1234-1234-1234-123456789abc";
+        let zst_uuid = "22345678-1234-1234-1234-123456789abc";
+        let missing = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let sessions_dir = home.join(".codex/sessions/2026/12/03");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::write(
+            sessions_dir.join(format!("rollout-2026-12-03T12-00-00-{uuid}.jsonl")),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(
+            sessions_dir.join(format!("rollout-2026-12-03T12-00-01-{zst_uuid}.jsonl.zst")),
+            "zst",
+        )
+        .unwrap();
+
+        let run = |id: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", REMOTE_CODEX_SESSION_EXISTS_SCRIPT, "_", id])
+                .env("HOME", home)
+                .env_remove("CODEX_HOME")
+                .status()
+                .unwrap()
+        };
+        assert!(run(uuid).success(), "present Codex .jsonl session must exit 0");
+        assert!(run(zst_uuid).success(), "present Codex .jsonl.zst session must exit 0");
+        assert_eq!(run(missing).code(), Some(1), "confirmed missing Codex session must exit 1");
+
+        // An unreadable sessions subtree must exit 2 (probe error), NOT 1
+        // (confirmed miss), so callers do not silently start a fresh thread.
+        let blocked = home.join(".codex/sessions/2026/12/unreadable");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = run(missing);
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(
+                res.code(),
+                Some(2),
+                "unreadable sessions subtree must exit 2, not 1 (confirmed miss)"
+            );
+        }
     }
 }

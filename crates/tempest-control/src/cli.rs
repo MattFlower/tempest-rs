@@ -104,7 +104,7 @@ fn execute(
             io.show(json, &json!({ "ok": true, "manual": SKILL_MANUAL }), SKILL_MANUAL.to_owned())
         }
         Command::RepoList => {
-            let repos = connect()?.repos();
+            let repos = connect()?.repos_checked()?;
             io.show(json, &json!({ "repos": repos }), format::repos(&repos));
         }
         Command::WorktreeList { repo } => {

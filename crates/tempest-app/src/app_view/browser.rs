@@ -292,7 +292,20 @@ impl AppView {
                 }
                 _ => {
                     let url = tab.browser_url.clone().unwrap_or_default();
-                    cx.new(|cx| BrowserView::new(&url, window, cx))
+                    let remote_root = self.paths.root().join("mcp-pages").join("remote");
+                    let remote_file =
+                        tempest_core::url_utils::file_url_to_path(&url).filter(|path| {
+                            path.starts_with(&remote_root)
+                                && !path
+                                    .components()
+                                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                        });
+                    match remote_file {
+                        Some(file) => {
+                            cx.new(|cx| BrowserView::new_confined_remote(&url, file, window, cx))
+                        }
+                        None => cx.new(|cx| BrowserView::new(&url, window, cx)),
+                    }
                 }
             };
             let is_browser = tab.kind == PaneTabKind::Browser;
@@ -419,15 +432,15 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let last = view.read(cx).last_pick_target().map(str::to_owned);
-        let tree = self.trees.values().find(|tree| {
+        let tree = self.trees.iter().find(|(_, tree)| {
             tree.all_panes().iter().any(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
         });
         let mut found =
-            tree.map(|tree| pick_candidates(tree, tab_id, &self.hosted)).unwrap_or_default();
+            tree.map(|(_, tree)| pick_candidates(tree, tab_id, &self.hosted)).unwrap_or_default();
         // When running without herdr-core (TEMPEST_NO_DAEMON=1), also detect
         // live local agent tabs so Ask does not spawn a duplicate Claude.
         if self.host.is_none()
-            && let Some(tree) = tree
+            && let Some((worktree_path, tree)) = tree
         {
             let panes = tree.all_panes();
             let here = panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id));
@@ -443,7 +456,7 @@ impl AppView {
                     }
                     let alive = self
                         .terminals
-                        .get(terminal)
+                        .get(&(worktree_path.clone(), terminal.to_owned()))
                         .is_some_and(|tv| tv.read(cx).exit_code().is_none());
                     if !alive {
                         continue;
@@ -473,7 +486,7 @@ impl AppView {
         } else {
             // Prefer a live Claude tab as initial default (matching tempest2)
             // when no agent is visibly beside the viewer.
-            let first_claude = tree.and_then(|tree| {
+            let first_claude = tree.and_then(|(_, tree)| {
                 tree.all_panes()
                     .into_iter()
                     .flat_map(|pane| pane.tabs.iter())
@@ -559,8 +572,10 @@ impl AppView {
                     let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
                     tab.terminal_id = default_worktree_tab(Some(PaneTabKind::Claude)).terminal_id;
                     tab.resume = true;
-                    if let Some(terminal) = &tab.terminal_id {
-                        this.first_prompts.insert(terminal.clone(), prompt);
+                    if let (Some(worktree), Some(terminal)) =
+                        (this.selected.clone(), tab.terminal_id.clone())
+                    {
+                        this.first_prompts.insert((worktree, terminal), prompt);
                     }
                     view.update(cx, |view, cx| {
                         view.markdown_ask_sent(request_id, None, Ok(()), cx)
@@ -725,20 +740,62 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.trees.contains_key(worktree) && tempest_core::hosts::is_host_path(worktree) {
+            self.ensure_worktree_tree(worktree, cx);
+        }
         let Some(tree) = self.trees.get(worktree) else {
             return;
         };
         let panes = tree.all_panes();
-        let existing = panes
-            .iter()
-            .flat_map(|pane| &pane.tabs)
-            .find(|tab| tab.kind == PaneTabKind::Browser && tab.browser_url.as_deref() == Some(url))
-            .map(|tab| tab.id.clone());
-        if let Some(tab_id) = existing {
+        let remote_root = self.paths.root().join("mcp-pages").join("remote");
+        let remote_mirror_key = |candidate: &str| -> Option<(String, String)> {
+            let path = tempest_core::url_utils::file_url_to_path(candidate)?;
+            let rel = path.strip_prefix(&remote_root).ok()?;
+            let mut comps = rel.components();
+            let machine = comps.next()?.as_os_str().to_str()?.to_owned();
+            let file_name = comps.next()?.as_os_str().to_str()?;
+            if comps.next().is_some() {
+                return None;
+            }
+            let stem = file_name.strip_suffix(".html")?;
+            let uuid = stem.split("-g").next()?;
+            tempest_core::host_helpers::is_strict_uuid(uuid).then(|| (machine, uuid.to_owned()))
+        };
+        let incoming_remote_key = remote_mirror_key(url);
+        let existing = panes.iter().find_map(|pane| {
+            let tab = pane.tabs.iter().find(|tab| {
+                tab.kind == PaneTabKind::Browser
+                    && tab.browser_url.as_deref().is_some_and(|existing_url| {
+                        existing_url == url
+                            || (incoming_remote_key.is_some()
+                                && remote_mirror_key(existing_url) == incoming_remote_key)
+                    })
+            })?;
+            Some((pane.id.clone(), tab.id.clone()))
+        });
+        if let Some((pane_id, tab_id)) = existing {
+            if incoming_remote_key.is_some() {
+                let updated = tree.updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                        tab.browser_url = Some(url.to_owned());
+                    }
+                    pane
+                });
+                self.trees.insert(worktree.to_owned(), updated);
+                self.save_tree(worktree, cx);
+            }
             // A tab whose page has not been made yet loads the new contents when it is.
             if let Some(view) = self.browsers.get(&tab_id).cloned() {
-                view.update(cx, |view, cx| view.navigate(url, window, cx));
+                if incoming_remote_key.is_some()
+                    && let Some(file) = tempest_core::url_utils::file_url_to_path(url)
+                {
+                    view.update(cx, |view, cx| view.update_confined_remote(url, file, window, cx));
+                } else {
+                    view.update(cx, |view, cx| view.navigate(url, window, cx));
+                }
             }
+            cx.notify();
             return;
         }
         let holds_agent = |pane: &&&tempest_core::pane::Pane| {
@@ -1673,7 +1730,11 @@ mod tests {
                 if let Some(error) = app.tab_errors.get(&claude_tab_id) {
                     panic!("failed to start stand-in claude: {error}");
                 }
-                if let Some(term_view) = app.terminals.get(&claude_terminal_id)
+                if let Some(term_view) = app
+                    .terminals
+                    .iter()
+                    .find(|((_, id), _)| id == &claude_terminal_id)
+                    .map(|(_, tv)| tv)
                     && let Some(exit) = term_view.read(cx).exit_code()
                     && !args_file.is_file()
                 {
@@ -1760,7 +1821,11 @@ mod tests {
                 if let Some(error) = app.tab_errors.get(&claude_tab_id) {
                     panic!("failed to start stand-in claude: {error}");
                 }
-                if let Some(term_view) = app.terminals.get(&claude_terminal_id)
+                if let Some(term_view) = app
+                    .terminals
+                    .iter()
+                    .find(|((_, id), _)| id == &claude_terminal_id)
+                    .map(|(_, tv)| tv)
                     && let Some(exit) = term_view.read(cx).exit_code()
                     && !out_file.is_file()
                 {

@@ -16,9 +16,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempest_core::agents::{
-    AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust, terminal_context_env,
+    AgentCommand, AgentLauncher, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
+    HostAgentArgs, LaunchParams, MCP_TOOLS_ENV, probe_codex_hook_trust, terminal_context_env,
 };
-use tempest_core::config::{PathResolver, Paths};
+use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
+use tempest_core::host_helpers::format_remote_show_label;
+use tempest_core::hosts;
 use tempest_core::secrets::MacKeychain;
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::{AttachSink, HcClient, HcError, HcTerminal, RunParams, labels};
@@ -43,6 +46,16 @@ const ROWS: u16 = 36;
 /// minute before it gives its answer.
 const SEND_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Context present when `tempest` / `tempest mcp` runs inside an SSH host
+/// terminal managed by Tempest on another machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostContext {
+    /// herdr-core's name for this machine (`TEMPEST_HOST_MACHINE`).
+    pub machine: String,
+    /// Absolute folder path on this machine (`TEMPEST_HOST_FOLDER`, or `cwd`).
+    pub folder: String,
+}
+
 /// Who is asking, taken from the environment Tempest gives every terminal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Caller {
@@ -56,17 +69,35 @@ pub struct Caller {
     pub cwd: String,
     /// `HC_TERMINAL_ID`: the caller's own terminal in herdr-core.
     pub hc_terminal: Option<String>,
+    /// Set when running on an SSH host managed by Tempest.
+    pub host: Option<HostContext>,
 }
 
 impl Caller {
     pub fn from_env(env: &dyn Fn(&str) -> Option<String>, cwd: String) -> Caller {
         let var =
             |name: &str| env(name).map(|value| value.trim().to_owned()).filter(|v| !v.is_empty());
+        let worktree_path = var("TEMPEST_WORKSPACE_PATH").or_else(|| var("TEMPEST_WORKTREE_PATH"));
+        let host = var(HOST_MACHINE_ENV)
+            .filter(|machine| hosts::host_path(machine, "/").is_some())
+            .map(|machine| {
+                let folder = var(HOST_FOLDER_ENV)
+                    .filter(|p| p.starts_with('/'))
+                    .or_else(|| {
+                        worktree_path
+                            .as_deref()
+                            .and_then(hosts::parse_host_path)
+                            .and_then(|(m, path)| (m == machine).then(|| path.to_owned()))
+                    })
+                    .unwrap_or_else(|| cwd.clone());
+                HostContext { machine, folder }
+            });
         Caller {
             agent_id: var("TEMPEST_AGENT_ID"),
-            worktree_path: var("TEMPEST_WORKSPACE_PATH").or_else(|| var("TEMPEST_WORKTREE_PATH")),
+            worktree_path,
             cwd,
             hc_terminal: var("HC_TERMINAL_ID"),
+            host,
         }
     }
 
@@ -214,6 +245,13 @@ pub struct Control {
     pub wait_slice: Duration,
     /// How often to look again when herdr-core has nothing to wait on.
     pub poll: Duration,
+    /// MCP tool toggles propagated from the Mac when running on an SSH host.
+    pub mcp_tools_override: Option<McpToolConfig>,
+    /// Configured extra agent arguments propagated from the Mac when running on an SSH host.
+    pub host_agent_args: Option<HostAgentArgs>,
+    /// Optional binary resolver override for host launches (used in tests so
+    /// host launches never invoke the real system agent CLIs).
+    pub host_path_resolver: Option<PathResolver>,
     manager: Option<WorktreeManager>,
 }
 
@@ -228,8 +266,21 @@ impl Control {
             mcp_hint: false,
             wait_slice: Duration::from_secs(8),
             poll: Duration::from_millis(500),
+            mcp_tools_override: None,
+            host_agent_args: None,
+            host_path_resolver: None,
             manager: None,
         }
+    }
+
+    /// True when this control instance is running inside an SSH host terminal.
+    pub fn is_on_host(&self) -> bool {
+        self.caller.host.is_some()
+    }
+
+    /// Name of the SSH host machine when running in host mode.
+    pub fn host_machine(&self) -> Option<&str> {
+        self.caller.host.as_ref().map(|host| host.machine.as_str())
     }
 
     /// The repositories and worktrees, loaded on first use: finding them
@@ -248,12 +299,48 @@ impl Control {
 
     // --- Agents in herdr-core ---
 
-    /// Every agent terminal, live ones first where an id appears twice.
+    /// In host mode, ignore terminals federated from other machines attached
+    /// to this host's herdr-core (their addresses contain `machine/id`).
+    fn visible_in_this_core(&self, terminal: &HcTerminal) -> bool {
+        !self.is_on_host() || !terminal.address.contains('/')
+    }
+
+    fn ensure_host_agent_control_enabled(&self) -> Result<(), ControlError> {
+        if self.is_on_host()
+            && self
+                .mcp_tools_override
+                .as_ref()
+                .is_some_and(|tools| tools.agent_control == Some(false))
+        {
+            return Err(ControlError::new(
+                403,
+                "tool_disabled",
+                "Agent control is disabled in Tempest settings.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Canonical preference ordering shared by listing and ID lookup: live
+    /// terminals beat finished ones, local terminals (`!address.contains('/')`)
+    /// always beat remote duplicates so a federated host can never shadow a
+    /// local agent, and oldest wins ties consistently.
+    fn agent_priority(terminal: &HcTerminal) -> (bool, bool, u64) {
+        (!terminal.is_live(), terminal.address.contains('/'), terminal.created_ms)
+    }
+
+    /// Every agent terminal, live local ones first where an id appears twice.
     fn all_agents(&self) -> Result<Vec<Agent>, ControlError> {
         let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
-        let mut agents: Vec<Agent> =
-            self.hc.list_all(&ours).map_err(hc_error)?.into_iter().filter_map(Agent::of).collect();
-        agents.sort_by_key(|agent| (!agent.terminal.is_live(), agent.terminal.created_ms));
+        let mut agents: Vec<Agent> = self
+            .hc
+            .list_all(&ours)
+            .map_err(hc_error)?
+            .into_iter()
+            .filter(|terminal| self.visible_in_this_core(terminal))
+            .filter_map(Agent::of)
+            .collect();
+        agents.sort_by_key(|agent| Self::agent_priority(&agent.terminal));
         let mut seen = std::collections::HashSet::new();
         agents.retain(|agent| seen.insert(agent.id.clone()));
         agents.sort_by_key(|agent| agent.terminal.created_ms);
@@ -265,8 +352,34 @@ impl Control {
             (labels::OWNER.to_owned(), "1".to_owned()),
             (labels::TERMINAL.to_owned(), id.to_owned()),
         ]);
-        let mut found = self.hc.list_all(&wanted).map_err(hc_error)?;
-        found.sort_by_key(|terminal| (!terminal.is_live(), std::cmp::Reverse(terminal.created_ms)));
+        let mut found: Vec<HcTerminal> = self
+            .hc
+            .list_all(&wanted)
+            .map_err(hc_error)?
+            .into_iter()
+            .filter(|terminal| self.visible_in_this_core(terminal))
+            .collect();
+        found.sort_by_key(Self::agent_priority);
+        // If no live local terminal holds `id`, refuse if multiple live remote
+        // terminals on different machines share the same `id` so we never
+        // route a command to the wrong host.
+        let has_live_local = found.iter().any(|t| t.is_live() && !t.address.contains('/'));
+        if !has_live_local {
+            let live_machines: std::collections::HashSet<&str> = found
+                .iter()
+                .filter(|t| t.is_live())
+                .filter_map(|t| t.address.split_once('/').map(|(m, _)| m))
+                .collect();
+            if live_machines.len() > 1 {
+                return Err(ControlError::new(
+                    409,
+                    "ambiguous_agent_id",
+                    format!(
+                        "Agent id '{id}' is live on multiple remote hosts; cannot route safely without ambiguity."
+                    ),
+                ));
+            }
+        }
         let Some(terminal) = found.into_iter().next() else {
             return Ok(None);
         };
@@ -356,6 +469,22 @@ impl Control {
             .collect()
     }
 
+    /// Like [`Control::repos`], refusing with a clear error when called on an
+    /// SSH host where Tempest repositories are not managed.
+    pub fn repos_checked(&mut self) -> Result<Vec<RepoInfo>, ControlError> {
+        if let Some(host) = &self.caller.host {
+            return Err(ControlError::new(
+                400,
+                "unsupported_on_host",
+                format!(
+                    "list_repos is not supported on SSH host '{}': Tempest repositories are configured on the local Mac, not on this host.",
+                    host.machine
+                ),
+            ));
+        }
+        Ok(self.repos())
+    }
+
     fn worktree_info(repo: &SourceRepo, worktree: &Worktree, agents: &[Agent]) -> WorktreeInfo {
         let activity = agents
             .iter()
@@ -393,6 +522,16 @@ impl Control {
     }
 
     pub fn worktrees(&mut self, repo: Option<&str>) -> Result<Vec<WorktreeInfo>, ControlError> {
+        if let Some(host) = &self.caller.host {
+            return Err(ControlError::new(
+                400,
+                "unsupported_on_host",
+                format!(
+                    "list_worktrees is not supported on SSH host '{}': folders on this host are opened individually rather than as managed Tempest worktrees. Use launch_agent with your current folder or an absolute path on this host.",
+                    host.machine
+                ),
+            ));
+        }
         let (repos, all) = self.repos_and_worktrees();
         let only = match repo.map(str::trim).filter(|repo| !repo.is_empty()) {
             Some(spec) => Some(resolve::repo(&repos, &all, Some(spec), None)?.id.clone()),
@@ -415,6 +554,16 @@ impl Control {
         &mut self,
         params: CreateWorktreeParams,
     ) -> Result<CreateWorktreeResult, ControlError> {
+        if let Some(host) = &self.caller.host {
+            return Err(ControlError::new(
+                400,
+                "unsupported_on_host",
+                format!(
+                    "create_worktree is not supported on SSH host '{}': managed worktrees are not available on remote hosts yet. Create a directory or git worktree directly on this host and pass its path to launch_agent.",
+                    host.machine
+                ),
+            ));
+        }
         let name = params.name.trim().to_owned();
         if name.is_empty() {
             return Err(ControlError::bad_request("Worktree name is required"));
@@ -469,6 +618,62 @@ impl Control {
         worktree: Option<&str>,
         all: bool,
     ) -> Result<Vec<AgentInfo>, ControlError> {
+        if let Some(host) = self.caller.host.clone() {
+            self.ensure_host_agent_control_enabled()?;
+            let agents = self.all_agents()?;
+            let only = if all {
+                None
+            } else if let Some(spec) = worktree.map(str::trim).filter(|s| !s.is_empty()) {
+                let target = if let Some((machine, remote)) = hosts::parse_host_path(spec) {
+                    if machine != host.machine {
+                        return Err(ControlError::new(
+                            400,
+                            "cross_host_unsupported",
+                            format!(
+                                "Cannot list agents on host '{machine}' from SSH host '{}'",
+                                host.machine
+                            ),
+                        ));
+                    }
+                    let trimmed =
+                        if remote.len() > 1 { remote.trim_end_matches('/') } else { remote };
+                    hosts::host_path(&host.machine, trimmed)
+                } else if spec.starts_with('/') {
+                    let trimmed = if spec.len() > 1 { spec.trim_end_matches('/') } else { spec };
+                    hosts::host_path(&host.machine, trimmed)
+                } else {
+                    agents
+                        .iter()
+                        .map(Agent::worktree_path)
+                        .find(|path| worktree_name_from_path(path).as_deref() == Some(spec))
+                        .or_else(|| {
+                            (worktree_name_from_path(&host.folder).as_deref() == Some(spec))
+                                .then(|| hosts::host_path(&host.machine, &host.folder))
+                                .flatten()
+                        })
+                };
+                match target {
+                    Some(path) => Some(path),
+                    None => {
+                        return Err(ControlError::not_found(
+                            "workspace_not_found",
+                            format!("Folder not found on SSH host '{}': {spec}", host.machine),
+                        ));
+                    }
+                }
+            } else {
+                self.caller
+                    .worktree_path
+                    .clone()
+                    .filter(|path| hosts::is_host_path(path))
+                    .or_else(|| hosts::host_path(&host.machine, &host.folder))
+            };
+            return Ok(agents
+                .iter()
+                .filter(|agent| only.as_ref().is_none_or(|path| agent.worktree_path() == *path))
+                .map(|agent| self.info(agent, &[]))
+                .collect());
+        }
         let (repos, worktrees) = self.repos_and_worktrees();
         let only = if all {
             None
@@ -494,14 +699,105 @@ impl Control {
         let Some(terminal) = &self.caller.hc_terminal else {
             return false;
         };
-        // The app acts on a change of this label; the time makes showing
-        // the same page again a change.
-        let value = format!("{}:{}", crate::time::now_ms(), file.display());
+        let value = if self.is_on_host() {
+            // On an SSH host, send only the validated UUID (never a file path)
+            // so the Mac fetches the rendered page from this host safely. Fail
+            // closed if the counter lock cannot be acquired or the current
+            // label cannot be read, so concurrent updates or clock rollbacks
+            // never silently publish a regressed counter.
+            let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
+                return false;
+            };
+            let Some(pages_dir) = file.parent() else {
+                return false;
+            };
+            if std::fs::create_dir_all(pages_dir).is_err() {
+                return false;
+            }
+            let lock_path = pages_dir.join(".show.lock");
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).truncate(false).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let Ok(lock_file) = opts.open(&lock_path) else {
+                return false;
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut locked = false;
+            while Instant::now() < deadline {
+                if lock_file.try_lock().is_ok() {
+                    locked = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !locked {
+                return false;
+            }
+            let Ok(current) = self.hc.get(terminal) else {
+                return false;
+            };
+            let prev = current
+                .labels
+                .get(labels::SHOW)
+                .and_then(|raw| tempest_core::host_helpers::parse_remote_show_label(raw))
+                .map_or(0, |(counter, _)| counter);
+            let counter = crate::time::now_ms().max(prev.saturating_add(1));
+            let Some(formatted) = format_remote_show_label(counter, stem) else {
+                return false;
+            };
+            let labels = BTreeMap::from([(labels::SHOW.to_owned(), formatted)]);
+            let ok = self.hc.label(terminal, &labels).is_ok();
+            drop(lock_file);
+            return ok;
+        } else {
+            // The app acts on a change of this label; the time makes showing
+            // the same page again a change.
+            format!("{}:{}", crate::time::now_ms(), file.display())
+        };
         let labels = BTreeMap::from([(labels::SHOW.to_owned(), value)]);
         self.hc.label(terminal, &labels).is_ok()
     }
 
     pub fn whoami(&mut self) -> Result<WhoamiResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
+        if let Some(host) = self.caller.host.clone() {
+            let agent = match self.caller.agent_id.clone() {
+                Some(id) => self.find_agent(&id).ok().flatten(),
+                None => None,
+            };
+            let Some(agent) = agent else {
+                let path = self
+                    .caller
+                    .worktree_path
+                    .clone()
+                    .or_else(|| hosts::host_path(&host.machine, &host.folder));
+                let name = path.as_deref().and_then(worktree_name_from_path);
+                return Ok(WhoamiResult {
+                    agent_id: self.caller.agent_id.clone(),
+                    worktree_path: path,
+                    worktree_name: name,
+                    ..Default::default()
+                });
+            };
+            let info = self.info(&agent, &[]);
+            return Ok(WhoamiResult {
+                agent_id: Some(info.id),
+                kind: Some(info.kind),
+                label: Some(info.label),
+                worktree_path: Some(info.worktree_path),
+                worktree_id: None,
+                worktree_name: info.worktree_name,
+                repo_id: None,
+                parent_agent_id: info.parent_agent_id,
+                last_sender_agent_id: info.last_sender_agent_id,
+                activity_state: Some(info.activity_state),
+                activity_capabilities: Some(info.activity_capabilities),
+            });
+        }
         let (repos, worktrees) = self.repos_and_worktrees();
         let here = resolve::worktree_for_path(&worktrees, self.caller.context_path());
         let repo_id = |worktree: Option<&Worktree>| {
@@ -547,7 +843,7 @@ impl Control {
         params: &LaunchParams,
     ) -> Result<AgentCommand, ControlError> {
         let config = self.manager().config().clone();
-        let resolver = PathResolver::default();
+        let resolver = self.host_path_resolver.clone().unwrap_or_default();
         let keychain = MacKeychain::from_env()
             .map_err(|error| ControlError::new(500, "KEYCHAIN_CONFIG", error.to_string()))?;
         let probe = |codex: &Path, hooks: &str, cwd: &str| {
@@ -575,6 +871,219 @@ impl Control {
         })
     }
 
+    fn build_host_command(
+        &self,
+        agent: AgentKind,
+        params: &LaunchParams,
+    ) -> Result<AgentCommand, ControlError> {
+        // Never inherit `--dangerously-skip-permissions` when the Mac did not
+        // supply explicit host agent arguments.
+        let mut config = AppConfig { claude_args: Vec::new(), ..AppConfig::default() };
+        if let Some(args) = &self.host_agent_args {
+            args.apply_to(&mut config);
+        }
+        config.mcp_tools =
+            Some(self.mcp_tools_override.clone().unwrap_or_else(McpToolConfig::all_disabled));
+        let resolver = self.host_path_resolver.clone().unwrap_or_default();
+        let probe = |codex: &Path, hooks: &str, cwd: &str| {
+            probe_codex_hook_trust(codex, hooks, cwd, resolver.search_path())
+        };
+        let runtime_paths = Paths::new(self.paths.root().join("runtime"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::create_dir_all(runtime_paths.root());
+            let _ =
+                std::fs::set_permissions(self.paths.root(), std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(
+                runtime_paths.root(),
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
+        let bin_dir = self.mcp_binary.as_deref().and_then(Path::parent);
+        let launcher = AgentLauncher {
+            hook_binary: self.hook_binary.as_deref(),
+            mcp_binary: self.mcp_binary.as_deref(),
+            secrets: None,
+            codex_trust: Some(&probe),
+            use_posix_login_shell: true,
+            prepend_path: bin_dir,
+            ..AgentLauncher::new(&config, &resolver, &runtime_paths)
+        };
+        match agent {
+            AgentKind::Claude => launcher.claude(params),
+            AgentKind::Codex => launcher.codex(params),
+            AgentKind::Pi => launcher.pi(params),
+            AgentKind::Antigravity => launcher.antigravity(params),
+        }
+        .map_err(|error| {
+            ControlError::new(
+                500,
+                "command_build_failed",
+                format!("Failed to prepare {agent} command on host: {error}"),
+            )
+        })
+    }
+
+    fn launch_on_host(
+        &mut self,
+        host: HostContext,
+        agent: AgentKind,
+        params: LaunchAgentParams,
+    ) -> Result<LaunchAgentResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
+        let remote_dir = match params.worktree.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => host.folder.clone(),
+            Some(spec) => {
+                if let Some((machine, path)) = hosts::parse_host_path(spec) {
+                    if machine != host.machine {
+                        return Err(ControlError::new(
+                            400,
+                            "cross_host_unsupported",
+                            format!(
+                                "Cannot launch an agent on host '{machine}' from SSH host '{}'.",
+                                host.machine
+                            ),
+                        ));
+                    }
+                    path.to_owned()
+                } else if spec.starts_with('/') {
+                    spec.to_owned()
+                } else {
+                    return Err(ControlError::not_found(
+                        "workspace_not_found",
+                        format!(
+                            "On SSH host '{}', specify an absolute directory path on this host or omit worktree to launch in the current folder: {spec}",
+                            host.machine
+                        ),
+                    ));
+                }
+            }
+        };
+        let remote_dir = if remote_dir.len() > 1 {
+            remote_dir.trim_end_matches('/').to_owned()
+        } else {
+            remote_dir
+        };
+        if !Path::new(&remote_dir).is_dir() {
+            return Err(ControlError::not_found(
+                "workspace_not_found",
+                format!("Directory does not exist on SSH host '{}': {remote_dir}", host.machine),
+            ));
+        }
+        let worktree_path = hosts::host_path(&host.machine, &remote_dir)
+            .ok_or_else(|| ControlError::bad_request(format!("Invalid host path: {remote_dir}")))?;
+        let worktree_name = worktree_name_from_path(&remote_dir);
+
+        let sender = self.sender(params.from_agent_id.as_deref())?;
+        let prompt = params.prompt.filter(|prompt| !prompt.trim().is_empty());
+        let header = sender.as_ref().filter(|_| prompt.is_some() && !params.no_header);
+        let mcp_hint = self.mcp_hint && agent != AgentKind::Pi;
+        let prompt = match (&prompt, header) {
+            (Some(prompt), Some(sender)) => {
+                Some(launch_prompt_with_header(prompt, sender, mcp_hint))
+            }
+            _ => prompt,
+        };
+
+        let terminal_id = uuid::Uuid::new_v4().to_string();
+        let command = self.build_host_command(
+            agent,
+            &LaunchParams {
+                worktree_path: remote_dir.clone(),
+                terminal_id: Some(terminal_id.clone()),
+                plan_mode: params.plan_mode,
+                prompt,
+                model: params.model,
+                effort: params.effort,
+                ..Default::default()
+            },
+        )?;
+        let hooks_active = agent != AgentKind::Pi && command.hooks_active;
+        let label = params
+            .label
+            .map(|label| label.trim().to_owned())
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| agent.default_label().to_owned());
+        let parent = sender.as_ref().map(|sender| sender.id.clone());
+
+        let mut env =
+            terminal_context_env(&terminal_id, &worktree_path, None, None, agent.as_str());
+        if let Some(name) = &worktree_name {
+            env.insert("TEMPEST_WORKTREE_NAME".into(), name.clone());
+            env.insert("TEMPEST_WORKSPACE_NAME".into(), name.clone());
+        }
+        env.insert("TEMPEST_PARENT_AGENT_ID".into(), parent.clone().unwrap_or_default());
+        env.insert(HOST_MACHINE_ENV.into(), host.machine);
+        env.insert(HOST_FOLDER_ENV.into(), remote_dir.clone());
+        if let Some(tools) = &self.mcp_tools_override
+            && let Ok(text) = serde_json::to_string(tools)
+        {
+            env.insert(MCP_TOOLS_ENV.into(), text);
+        }
+        if let Some(args) = &self.host_agent_args
+            && let Ok(text) = serde_json::to_string(args)
+        {
+            env.insert(HOST_AGENT_ARGS_ENV.into(), text);
+        }
+        env.extend([
+            ("TERM".to_owned(), "xterm-256color".to_owned()),
+            ("COLORTERM".to_owned(), "truecolor".to_owned()),
+            ("TERM_PROGRAM".to_owned(), "tempest".to_owned()),
+            ("TERM_PROGRAM_VERSION".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
+        ]);
+        env.extend(command.env);
+
+        let mut terminal_labels = BTreeMap::from([
+            (labels::OWNER.to_owned(), "1".to_owned()),
+            (labels::TERMINAL.to_owned(), terminal_id.clone()),
+            (labels::WORKTREE.to_owned(), worktree_path.clone()),
+            (labels::KIND.to_owned(), agent.to_string()),
+            (labels::LABEL.to_owned(), label.clone()),
+            (labels::HOOKS.to_owned(), if hooks_active { "1" } else { "0" }.to_owned()),
+        ]);
+        let optional = [
+            (labels::HOOKS_REASON, command.hooks_disabled_reason.clone()),
+            (labels::PARENT, parent.clone()),
+            (labels::FOCUS, params.focus.then(|| "1".to_owned())),
+        ];
+        for (name, value) in optional {
+            if let Some(value) = value {
+                terminal_labels.insert(name.to_owned(), value);
+            }
+        }
+
+        let terminal = self
+            .hc
+            .run(RunParams {
+                argv: command.command,
+                cwd: Some(remote_dir),
+                env,
+                labels: terminal_labels,
+                cols: COLS,
+                rows: ROWS,
+                on: None,
+            })
+            .map_err(|error| ControlError::new(500, "pty_create_failed", error.to_string()))?;
+
+        Ok(LaunchAgentResult {
+            id: terminal_id,
+            kind: agent,
+            label,
+            worktree_path,
+            worktree_id: None,
+            worktree_name,
+            pid: terminal.pid,
+            parent_agent_id: parent,
+            activity_capabilities: ActivityCapabilities::of(
+                agent,
+                Some(hooks_active),
+                command.hooks_disabled_reason.as_deref(),
+            ),
+            header_attached: header.is_some(),
+        })
+    }
+
     /// Start an agent in a new terminal. The app, if it is open, gives the
     /// terminal a tab when it hears of it.
     pub fn launch(&mut self, params: LaunchAgentParams) -> Result<LaunchAgentResult, ControlError> {
@@ -591,6 +1100,9 @@ impl Control {
                 "unsupported_option",
                 format!("--plan-mode is only supported for claude (not {agent})"),
             ));
+        }
+        if let Some(host) = self.caller.host.clone() {
+            return self.launch_on_host(host, agent, params);
         }
         let (repos, worktrees) = self.repos_and_worktrees();
         let context =
@@ -709,6 +1221,7 @@ impl Control {
     /// person's unsent draft to clear first, and refuses an agent that is
     /// waiting at a prompt unless `now` is set.
     pub fn send(&mut self, params: SendMessageParams) -> Result<SendMessageResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
         let target = self.agent(&params.target_id)?;
         if !target.terminal.is_live() {
             return Err(ControlError::new(
@@ -891,6 +1404,7 @@ impl Control {
         no_header: bool,
         now: bool,
     ) -> Result<SendMessageResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
         let Some(me) = from.clone().or(self.caller.agent_id.clone()) else {
             return Err(ControlError::bad_request(
                 "tempest agent reply must be run from an agent tab (TEMPEST_AGENT_ID is not set); use tempest agent send <id> instead",
@@ -905,13 +1419,28 @@ impl Control {
             ));
         };
         self.send(SendMessageParams {
-            target_id: target,
+            target_id: target.clone(),
             message,
             from_agent_id: Some(me.id),
             no_header,
             raw: false,
             now,
             enter: None,
+        })
+        .map_err(|error| {
+            if error.code == "agent_not_found"
+                && let Some(host) = &self.caller.host
+            {
+                ControlError::not_found(
+                    "agent_not_found",
+                    format!(
+                        "Reply target {target} is not running on SSH host '{}' (cross-host replies are not supported)",
+                        host.machine
+                    ),
+                )
+            } else {
+                error
+            }
         })
     }
 
@@ -922,6 +1451,7 @@ impl Control {
         limit: Option<usize>,
         pending_only: bool,
     ) -> Result<AgentMessagesResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
         let Some(id) = target.map(str::to_owned).or(self.caller.agent_id.clone()) else {
             return Err(ControlError::bad_request(
                 "Specify an agent id (this is not an agent tab, so there is no inbox of its own)",
@@ -948,6 +1478,7 @@ impl Control {
 
     /// The last `lines` lines of an agent's terminal, as plain text.
     pub fn read(&mut self, target: &str, lines: usize) -> Result<ReadOutputResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
         let agent = self.agent(target)?;
         let lines = lines.clamp(1, 10_000);
         let text = self.hc.read(&agent.terminal.address, lines as u32).map_err(hc_error)?;
@@ -989,6 +1520,7 @@ impl Control {
         wait_for: WaitTarget,
         timeout: Option<Duration>,
     ) -> Result<WaitResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
         let mut agent = self.agent(target)?;
         if self.caller.agent_id.as_deref() == Some(agent.id.as_str()) {
             return Err(ControlError::new(
@@ -1087,19 +1619,54 @@ impl Control {
     /// Every terminal Tempest has running in herdr-core, agents and shells.
     pub fn sessions(&self) -> Result<Vec<HcTerminal>, ControlError> {
         let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
-        self.hc.list(&ours).map_err(hc_error)
+        Ok(self
+            .hc
+            .list(&ours)
+            .map_err(hc_error)?
+            .into_iter()
+            .filter(|terminal| self.visible_in_this_core(terminal))
+            .collect())
     }
 
-    /// Stop one terminal, by its Tempest id or its herdr-core address.
+    /// Stop one terminal, by its exact herdr-core address or its Tempest id.
+    /// Exact core addresses always win over label collisions; label lookups use
+    /// the same local-over-remote priority as `find_agent` and refuse ambiguous
+    /// multi-host remote duplicates.
     pub fn stop_session(&self, id: &str) -> Result<bool, ControlError> {
-        let found = self.sessions()?.into_iter().find(|terminal| {
-            terminal.address == id
-                || terminal.labels.get(labels::TERMINAL).is_some_and(|own| own == id)
-        });
-        match found {
-            Some(terminal) => self.hc.kill(&terminal.address).map(|()| true).map_err(hc_error),
-            None => Ok(false),
+        let sessions = self.sessions()?;
+        if let Some(exact) = sessions.iter().find(|terminal| terminal.address == id) {
+            return self.hc.kill(&exact.address).map(|()| true).map_err(hc_error);
         }
+        let mut by_label: Vec<HcTerminal> = sessions
+            .into_iter()
+            .filter(|terminal| terminal.labels.get(labels::TERMINAL).is_some_and(|own| own == id))
+            .collect();
+        if by_label.is_empty() {
+            return Ok(false);
+        }
+        if by_label.len() > 1 {
+            let live_local_exists =
+                by_label.iter().any(|t| t.is_live() && !t.address.contains('/'));
+            if !live_local_exists {
+                let live_remote_machines: std::collections::BTreeSet<&str> = by_label
+                    .iter()
+                    .filter(|t| t.is_live() && t.address.contains('/'))
+                    .filter_map(|t| t.address.split('/').next())
+                    .collect();
+                if live_remote_machines.len() > 1 {
+                    return Err(ControlError::new(
+                        409,
+                        "ambiguous_agent_id",
+                        format!(
+                            "Multiple live remote sessions share id {id:?} across hosts ({}); pass the exact core address (machine/tN) instead.",
+                            live_remote_machines.into_iter().collect::<Vec<_>>().join(", ")
+                        ),
+                    ));
+                }
+            }
+            by_label.sort_by_key(Self::agent_priority);
+        }
+        self.hc.kill(&by_label[0].address).map(|()| true).map_err(hc_error)
     }
 
     /// Stop every terminal of Tempest's but the caller's own, which would

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use tempest_core::config::{Paths, write_atomic};
+use tempest_core::config::Paths;
 
 use crate::old_names;
 use crate::types::InboxMessage;
@@ -33,20 +33,74 @@ pub fn read(paths: &Paths, agent_id: &str) -> Vec<InboxMessage> {
         .collect()
 }
 
+/// Tighten directory or file permissions on Unix, returning any error so
+/// sensitive contents are never written when protection fails.
+fn set_private_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+/// Write bytes atomically with mode `0600` from creation on Unix.
+pub(crate) fn write_atomic_private(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".tmp-{}-{write}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&temporary)?;
+    if let Err(err) = file.write_all(contents) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = set_private_mode(std::path::Path::new(&temporary), 0o600) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Add a message, dropping the oldest beyond [`MAX_MESSAGES`].
 pub fn append(paths: &Paths, agent_id: &str, message: &InboxMessage) -> std::io::Result<()> {
     let path = file(paths, agent_id);
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
+        // Protect only Tempest's dedicated `inbox` directory, never a caller-owned
+        // parent such as `/tmp` or a custom `TEMPEST_CONFIG_DIR`.
+        set_private_mode(folder, 0o700)?;
     }
     // Two senders at once would each write back what they read plus their
     // own message, losing the other's. A lock file beside the inbox is
     // held from the read to the write; it is let go when it is closed.
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
+    let lock_path = path.with_extension("lock");
+    let mut lock_opts = std::fs::OpenOptions::new();
+    lock_opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+    }
+    let lock = lock_opts.open(&lock_path)?;
+    set_private_mode(&lock_path, 0o600)?;
     // Not for ever: a sender stuck with the lock must not stop every
     // other. After two seconds this one gives up on the record (the
     // message itself has been typed into the terminal by then) rather
@@ -70,7 +124,7 @@ pub fn append(paths: &Paths, agent_id: &str, message: &InboxMessage) -> std::io:
         .filter_map(|message| serde_json::to_string(&old_names::add(message)).ok())
         .map(|line| line + "\n")
         .collect();
-    write_atomic(&path, text.as_bytes())
+    write_atomic_private(&path, text.as_bytes())
 }
 
 #[cfg(test)]

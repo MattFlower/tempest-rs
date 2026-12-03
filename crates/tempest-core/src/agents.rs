@@ -74,7 +74,7 @@ fn toml_string(value: &str) -> String {
     Value::from(value).to_string()
 }
 
-fn short_hash(text: &str) -> String {
+pub fn short_hash(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -476,6 +476,54 @@ pub fn antigravity_remote_trust_settings(folder: &str) -> Option<String> {
     (!folder.is_empty()).then(|| json!({ "trustedWorkspaces": [folder] }).to_string())
 }
 
+/// Atomically create a private (`0700`) directory directly inside a trusted
+/// root (e.g. sticky `/tmp` or `/var/tmp` or an explicit test root) with no
+/// shared intermediate `tempest-agy/` parent, verify that both raw-vs-raw and
+/// canonical-vs-canonical comparisons sort strictly after `worktree`, and
+/// populate `.agents/{hooks.json,mcp_config.json}`.
+fn create_private_antigravity_injection(
+    roots: &[PathBuf],
+    worktree: &Path,
+    terminal_id: Option<&str>,
+    hooks_json: Option<&str>,
+    mcp_json: Option<&str>,
+) -> std::io::Result<Option<PathBuf>> {
+    use std::os::unix::fs::DirBuilderExt;
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let parent = root.join(format!("tempest-agy-{}", uuid::Uuid::new_v4().simple()));
+        if std::fs::DirBuilder::new().mode(0o700).create(&parent).is_err() {
+            continue;
+        }
+        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700));
+        let candidate = match terminal_id.filter(|id| is_uuid(id)) {
+            Some(id) => {
+                let child = parent.join(id);
+                if std::fs::DirBuilder::new().mode(0o700).create(&child).is_err() {
+                    let _ = std::fs::remove_dir_all(&parent);
+                    continue;
+                }
+                let _ = std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700));
+                child
+            }
+            None => parent.clone(),
+        };
+        if !injection_sorts_after_worktree(&candidate, worktree) {
+            let _ = std::fs::remove_dir_all(&parent);
+            continue;
+        }
+        let canon = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if let Err(err) = write_antigravity_injection(&canon, hooks_json, mcp_json) {
+            let _ = std::fs::remove_dir_all(&parent);
+            return Err(err);
+        }
+        return Ok(Some(canon));
+    }
+    Ok(None)
+}
+
 /// Write `.agents/hooks.json` and an empty `.agents/mcp_config.json` under
 /// `injection_dir`, private to the user. A file that is not wanted is
 /// written empty, so one from an earlier launch cannot linger.
@@ -484,8 +532,11 @@ fn write_antigravity_injection(
     hooks_json: Option<&str>,
     mcp_json: Option<&str>,
 ) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     let agents = injection_dir.join(".agents");
-    std::fs::create_dir_all(&agents)?;
+    if !agents.exists() {
+        std::fs::DirBuilder::new().mode(0o700).create(&agents)?;
+    }
     for dir in [injection_dir, agents.as_path()] {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
@@ -498,6 +549,51 @@ fn write_antigravity_injection(
 /// The variable that lists the names of the keys an agent was started
 /// with, with commas between.
 pub const GIVEN_ENV_NAMES: &str = "TEMPEST_AGENT_ENV_NAMES";
+
+/// Set in remote SSH host terminals to herdr-core's name for that machine so
+/// `tempest` and `tempest mcp` running on the host know they are in host mode.
+pub const HOST_MACHINE_ENV: &str = "TEMPEST_HOST_MACHINE";
+/// The absolute folder path on the SSH host (distinct from `TEMPEST_WORKTREE_PATH`,
+/// which holds `ssh://<machine>/<folder>`).
+pub const HOST_FOLDER_ENV: &str = "TEMPEST_HOST_FOLDER";
+/// JSON-encoded [`McpToolConfig`] passed to remote host agents so `tempest mcp`
+/// honours the Mac's MCP tool settings without a remote `config.json`.
+pub const MCP_TOOLS_ENV: &str = "TEMPEST_MCP_TOOLS";
+/// JSON-encoded configured extra agent arguments passed to remote host agents so
+/// `launch_agent` on the host applies the same user args.
+pub const HOST_AGENT_ARGS_ENV: &str = "TEMPEST_HOST_AGENT_ARGS";
+
+/// Subset of `AppConfig` extra arguments propagated to SSH hosts (never secrets).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HostAgentArgs {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<Vec<String>>,
+}
+
+impl HostAgentArgs {
+    pub fn from_config(config: &AppConfig) -> Self {
+        Self {
+            claude: config.claude_args.clone(),
+            codex: config.codex_args.clone(),
+            pi: config.pi_args.clone(),
+            antigravity: config.antigravity_args.clone(),
+        }
+    }
+
+    pub fn apply_to(&self, config: &mut AppConfig) {
+        config.claude_args = self.claude.clone();
+        config.codex_args = self.codex.clone();
+        config.pi_args = self.pi.clone();
+        config.antigravity_args = self.antigravity.clone();
+    }
+}
 
 /// The name agents know Tempest's MCP server by.
 pub const MCP_SERVER_NAME: &str = "tempest";
@@ -642,6 +738,12 @@ pub struct AgentLauncher<'a> {
     /// Parent of Antigravity's injected directories; the system temporary
     /// directory unless set.
     pub antigravity_root: Option<&'a Path>,
+    /// Wrap the command via POSIX `hosts::login_line_with_path` (works with
+    /// bash, zsh, fish, and sh on Linux and macOS) instead of `/bin/zsh -lic`.
+    pub use_posix_login_shell: bool,
+    /// Directory to prepend to `PATH` inside the login shell wrapper (used on
+    /// SSH hosts so `~/.local/share/tempest/bin` is on `PATH`).
+    pub prepend_path: Option<&'a Path>,
 }
 
 impl<'a> AgentLauncher<'a> {
@@ -655,7 +757,23 @@ impl<'a> AgentLauncher<'a> {
             codex_trust: None,
             mcp_binary: None,
             antigravity_root: None,
+            use_posix_login_shell: false,
+            prepend_path: None,
         }
+    }
+
+    fn wrap_command(&self, parts: &[String]) -> Vec<String> {
+        if (self.use_posix_login_shell || cfg!(not(target_os = "macos")))
+            && let Some((program, args)) = parts.split_first()
+        {
+            let prepend = self.prepend_path.map(|p| p.to_string_lossy().into_owned());
+            return vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                crate::hosts::login_line_with_path(program, args, prepend.as_deref()),
+            ];
+        }
+        through_login_shell(parts)
     }
 
     /// The MCP server to give an agent, unless the user has switched every
@@ -733,7 +851,7 @@ impl<'a> AgentLauncher<'a> {
         }
         Self::push_prompt(&mut parts, "--", &params.prompt);
         Ok(AgentCommand {
-            command: through_login_shell(&parts),
+            command: self.wrap_command(&parts),
             hooks_active: settings.is_some(),
             mcp_active: mcp_config.is_some(),
             ..Default::default()
@@ -797,7 +915,7 @@ impl<'a> AgentLauncher<'a> {
         }
         Self::push_prompt(&mut parts, "--", &params.prompt);
         Ok(AgentCommand {
-            command: through_login_shell(&parts),
+            command: self.wrap_command(&parts),
             env: self.secret_env(&self.config.codex_env_var_names),
             hooks_active,
             hooks_disabled_reason,
@@ -821,31 +939,50 @@ impl<'a> AgentLauncher<'a> {
         let mut mcp_active = false;
         if let Some(hook) = self.hook_binary {
             // agy takes hooks from `.agents/hooks.json` in any workspace
-            // directory, including one added with `--add-dir`.
-            let root = self.antigravity_root.map(Path::to_owned).unwrap_or_else(std::env::temp_dir);
-            let mut injection = root.join("tempest-agy").join(short_hash(&params.worktree_path));
-            if let Some(terminal_id) = params.terminal_id.as_ref().filter(|id| is_uuid(id)) {
-                injection.push(terminal_id);
-            }
-            if !injection_sorts_after_worktree(&injection, Path::new(&params.worktree_path)) {
-                // agy would take the injected directory as where to work.
-                hooks_disabled_reason = Some(
-                    "Antigravity hook directory sorts before worktree path; hooks were not injected"
-                        .to_owned(),
-                );
-            } else if write_antigravity_injection(
-                &injection,
+            // directory, including one added with `--add-dir`. Allocate a
+            // private leaf directly under a sticky/private root (no shared
+            // intermediate `tempest-agy/` parent that another account on a
+            // shared host could own) and verify both raw and canonical paths
+            // sort strictly after the worktree.
+            let roots: Vec<PathBuf> = match self.antigravity_root {
+                Some(root) => {
+                    let _ = std::fs::create_dir_all(root);
+                    vec![root.to_owned()]
+                }
+                None => {
+                    let mut list = vec![std::env::temp_dir()];
+                    for fallback in [PathBuf::from("/tmp"), PathBuf::from("/var/tmp")] {
+                        if !list.contains(&fallback) {
+                            list.push(fallback);
+                        }
+                    }
+                    list
+                }
+            };
+            match create_private_antigravity_injection(
+                &roots,
+                Path::new(&params.worktree_path),
+                params.terminal_id.as_deref(),
                 Some(&antigravity_hooks_json(hook)),
                 self.mcp().map(mcp_servers_json).as_deref(),
-            )
-            .is_ok()
-            {
-                parts.extend(["--add-dir".to_owned(), injection.to_string_lossy().into_owned()]);
-                hooks_active = true;
-                mcp_active = self.mcp().is_some();
-            } else {
-                hooks_disabled_reason =
-                    Some("Failed to write Antigravity hook directory".to_owned());
+            ) {
+                Ok(Some(injection)) => {
+                    parts
+                        .extend(["--add-dir".to_owned(), injection.to_string_lossy().into_owned()]);
+                    hooks_active = true;
+                    mcp_active = self.mcp().is_some();
+                }
+                Ok(None) => {
+                    // agy would take the injected directory as where to work.
+                    hooks_disabled_reason = Some(
+                        "Antigravity hook directory sorts before worktree path; hooks were not injected"
+                            .to_owned(),
+                    );
+                }
+                Err(_) => {
+                    hooks_disabled_reason =
+                        Some("Failed to write Antigravity hook directory".to_owned());
+                }
             }
         }
 
@@ -864,7 +1001,7 @@ impl<'a> AgentLauncher<'a> {
         }
         Self::push_prompt(&mut parts, "--prompt-interactive", &params.prompt);
         Ok(AgentCommand {
-            command: through_login_shell(&parts),
+            command: self.wrap_command(&parts),
             env: self.secret_env(&self.config.antigravity_env_var_names),
             hooks_active,
             hooks_disabled_reason,
@@ -899,7 +1036,7 @@ impl<'a> AgentLauncher<'a> {
             parts.extend(["--thinking".to_owned(), effort.clone()]);
         }
         Self::push_prompt(&mut parts, "--", &params.prompt);
-        Ok(AgentCommand { command: through_login_shell(&parts), env, ..Default::default() })
+        Ok(AgentCommand { command: self.wrap_command(&parts), env, ..Default::default() })
     }
 }
 
@@ -1271,8 +1408,9 @@ mod tests {
     fn agents_are_given_tempests_mcp_server() {
         let fixture = Fixture::new();
         let trusted = |_: &Path, _: &str, _: &str| Some(full_trust());
-        let late = fixture.dir.path().join("zzz");
-        let worktree = fixture.dir.path().join("aaa");
+        let base = fixture.dir.path().canonicalize().unwrap();
+        let late = base.join("zzz");
+        let worktree = base.join("aaa");
         std::fs::create_dir_all(&worktree).unwrap();
         let launcher = AgentLauncher {
             hook_binary: Some(Path::new(HOOK)),
@@ -1416,8 +1554,9 @@ mod tests {
     fn antigravity_injects_hooks_through_a_private_directory() {
         let fixture = Fixture::new();
         // A root that sorts after the worktree, and one that does not.
-        let late = fixture.dir.path().join("zzz");
-        let worktree = fixture.dir.path().join("aaa-worktree");
+        let base = fixture.dir.path().canonicalize().unwrap();
+        let late = base.join("zzz");
+        let worktree = base.join("aaa-worktree");
         std::fs::create_dir_all(&worktree).unwrap();
         let params = LaunchParams {
             worktree_path: worktree.to_string_lossy().into_owned(),

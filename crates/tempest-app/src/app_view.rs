@@ -333,6 +333,26 @@ fn session_root(session: &SessionStateStore) -> PathBuf {
     session.file().parent().map(PathBuf::from).unwrap_or_default()
 }
 
+/// Whether an unclaimed running terminal genuinely belongs to `worktree_path`:
+/// its `worktree` label matches, remote terminals are bound to the exact SSH
+/// machine named in their core address, and local terminals never match host
+/// paths (nor remote terminals local paths).
+fn running_matches_worktree(terminal: &HcTerminal, worktree_path: &str) -> bool {
+    if !SessionHost::valid_remote_ownership(terminal) {
+        return false;
+    }
+    let remote = hosted::is_remote(&terminal.address);
+    let expect_machine = tempest_core::hosts::parse_host_path(worktree_path).map(|(m, _)| m);
+    if remote {
+        if terminal.address.split('/').next() != expect_machine {
+            return false;
+        }
+    } else if expect_machine.is_some() {
+        return false;
+    }
+    terminal.labels.get(hosted::LABEL_WORKTREE).map(String::as_str) == Some(worktree_path)
+}
+
 pub struct AppView {
     focus: FocusHandle,
     manager: Option<Arc<Mutex<WorktreeManager>>>,
@@ -346,8 +366,10 @@ pub struct AppView {
     host: Option<SessionHost>,
     /// Terminals found running at launch that no tab has claimed yet.
     running: BTreeMap<String, HcTerminal>,
-    /// Every terminal id a tab in an opened worktree refers to.
-    tab_terminals: HashSet<String>,
+    /// Every `(worktree_path, terminal_id)` a tab in an opened worktree refers
+    /// to, so closing one tab ends only the matching terminal on that worktree
+    /// and machine even if a remote host reuses a local terminal id.
+    tab_terminals: HashSet<(String, String)>,
     sessions_on_quit: SessionsOnQuit,
     /// The connection to herdr-core dropped and is being re-established.
     reconnecting: bool,
@@ -383,10 +405,14 @@ pub struct AppView {
     seen_visibility: Option<(bool, Vec<String>)>,
     /// The zero of the attention system's clock.
     started: Instant,
-    /// Terminals whose command is being worked out in the background.
-    launching: HashSet<String>,
-    /// Commands worked out and not yet started, by terminal id.
-    prepared: HashMap<String, AgentCommand>,
+    /// Terminals whose command is being worked out in the background, scoped
+    /// to `(worktree_path, terminal_id)`.
+    launching: HashSet<(String, String)>,
+    /// Commands worked out and not yet started, scoped to
+    /// `(worktree_path, terminal_id)` with the exact agent `kind` so a host
+    /// command can never be consumed by a local tab (or different agent kind)
+    /// sharing the same terminal id.
+    prepared: HashMap<(String, String), (String, AgentCommand)>,
     repos: Vec<SourceRepo>,
     worktrees: HashMap<String, Vec<Worktree>>,
     sidebar_info: HashMap<String, SidebarInfo>,
@@ -395,8 +421,8 @@ pub struct AppView {
     trees: HashMap<String, PaneNode>,
     /// The pane with keyboard focus, by worktree path.
     focused_panes: HashMap<String, String>,
-    /// Terminals by terminal id.
-    terminals: HashMap<String, Entity<TerminalView>>,
+    /// Terminals by `(worktree_path, terminal_id)`.
+    terminals: HashMap<(String, String), Entity<TerminalView>>,
     /// A session write is already on its way.
     save_scheduled: bool,
     /// How many snapshots of the session state have been taken to write,
@@ -462,6 +488,31 @@ pub struct AppView {
     /// Pages agents asked to have shown, waiting for the next paint: the
     /// worktree, the terminal that asked, and the address.
     pages_to_show: Vec<(String, String, String)>,
+    /// Serialized per-terminal state for fetching remote `tempest.show` pages.
+    remote_show: HashMap<String, agents::RemoteShowState>,
+    /// Per-host launch generation bumped whenever Keychain forwarding consent,
+    /// helper installation, or host membership/target changes so stale prepared
+    /// commands (and any secrets they captured) are discarded before dispatch.
+    host_launch_epoch: HashMap<String, u64>,
+    /// Shared atomic mirror of `host_launch_epoch` passed to `OpenSpec::launch_guard`
+    /// so revoking Keychain consent or changing SSH target after `host.open()`
+    /// still aborts the background `hc.run()` before credentials are dispatched.
+    host_launch_epoch_atoms: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
+    /// Per-host helper probe generation bumped ONLY on helper install/update,
+    /// SSH target change, or host removal (never on Keychain consent toggles)
+    /// so in-flight helper probes are not abandoned when unrelated host settings
+    /// change.
+    host_probe_gen: HashMap<String, u64>,
+    /// Hosts whose reconnect was observed without a `Window` (e.g. via
+    /// `refresh_machines`) and still owe failed remote editors a retry on the
+    /// next window-backed render pass.
+    pending_editor_retries: HashSet<String>,
+    /// `(machine, epoch)` recorded for each host entry in `self.prepared`,
+    /// keyed by `(worktree_path, terminal_id)`.
+    prepared_epochs: HashMap<(String, String), (String, u64)>,
+    /// Host `(worktree_path, terminal_id)` entries confirmed still alive on
+    /// their host and ready to reattach without re-preparing a new launch command.
+    host_reattach_ready: HashSet<(String, String)>,
     /// Browser tabs' pages, by tab id.
     browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
     /// The session's browser downloads, shared by every browser tab.
@@ -508,8 +559,8 @@ pub struct AppView {
     layout_snapshot: u64,
     layout_written: Arc<parking_lot::Mutex<u64>>,
     layout_unwritten: Option<(u64, layout::Layout, Arc<Vec<u8>>)>,
-    /// What agents about to be started are to be told first, by terminal.
-    first_prompts: HashMap<String, String>,
+    /// What agents about to be started are to be told first, scoped to `(worktree_path, terminal_id)`.
+    first_prompts: HashMap<(String, String), String>,
     /// Each repository's settings, as last read or saved.
     repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
     /// The settings are being written; and they changed again meanwhile.
@@ -521,6 +572,8 @@ pub struct AppView {
     ai_panel_ratio: Option<f32>,
     /// The other machines herdr-core has, and whether it has a line to each.
     machines: Vec<tempest_hc::Machine>,
+    /// Status of `tempest` and `tempest-hook` helper binaries on each SSH host.
+    host_helpers: HashMap<String, hosts::HostHelperUiState>,
     /// The offer to install herdr-core was turned down.
     core_install_declined: bool,
     /// Where the updater stands: what it found, downloaded or will install.
@@ -725,6 +778,13 @@ impl AppView {
             history,
             insights_service,
             pages_to_show: Vec::new(),
+            remote_show: HashMap::new(),
+            host_launch_epoch: HashMap::new(),
+            host_launch_epoch_atoms: HashMap::new(),
+            host_probe_gen: HashMap::new(),
+            pending_editor_retries: HashSet::new(),
+            prepared_epochs: HashMap::new(),
+            host_reattach_ready: HashSet::new(),
             browsers: HashMap::new(),
             browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
             history_views: HashMap::new(),
@@ -757,6 +817,7 @@ impl AppView {
             jj_list_width: None,
             ai_panel_ratio: None,
             machines: Vec::new(),
+            host_helpers: HashMap::new(),
             core_install_declined: false,
             updates: updates::Updates::default(),
             host_folders: Default::default(),
@@ -824,7 +885,11 @@ impl AppView {
                 self.hosted_snapshot_ready = true;
                 self.running = BTreeMap::new();
             }
-            (Some(_), Some(running)) => {
+            (Some(_), Some(mut running)) => {
+                // Reject any remote terminal whose `worktree` label does not
+                // belong to the SSH machine named in its core address before
+                // adopting strays or populating `hosted`.
+                running.retain(|_, terminal| SessionHost::valid_remote_ownership(terminal));
                 self.hosted_snapshot_ready = true;
                 self.apply_hosted_snapshot(running.values().cloned().collect(), cx);
                 self.running = running;
@@ -1038,11 +1103,14 @@ impl AppView {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(1500)).await;
                 let _ = this.update(cx, |this, cx| {
-                    let terminal = this
-                        .current_pane()
-                        .and_then(|pane| pane.selected_tab())
-                        .and_then(|tab| tab.terminal_id.as_ref())
-                        .and_then(|id| this.terminals.get(id))
+                    let selected = this.selected.clone();
+                    let terminal = selected
+                        .zip(
+                            this.current_pane()
+                                .and_then(|pane| pane.selected_tab())
+                                .and_then(|tab| tab.terminal_id.clone()),
+                        )
+                        .and_then(|key| this.terminals.get(&key))
                         .map(|view| view.read(cx).terminal().clone());
                     if let Some(terminal) = terminal {
                         terminal.write(text.replace("\\n", "\r").as_bytes());
@@ -1274,13 +1342,21 @@ impl AppView {
                     // again once the host answers; with a new id it
                     // would start a second copy beside the first.
                     if on_host {
-                        self.running.remove(old_id);
+                        if self
+                            .running
+                            .get(old_id)
+                            .is_some_and(|t| running_matches_worktree(t, path))
+                        {
+                            self.running.remove(old_id);
+                        }
                         tab.live = Some(true);
                         return;
                     }
                     // Still running in herdr-core: the tab keeps its
-                    // terminal and attaches to the same process.
-                    if self.running.remove(old_id).is_some() {
+                    // terminal and attaches to the same process (only if the
+                    // running record actually belongs to this local worktree).
+                    if self.running.get(old_id).is_some_and(|t| running_matches_worktree(t, path)) {
+                        self.running.remove(old_id);
                         tab.live = Some(true);
                         return;
                     }
@@ -1379,32 +1455,55 @@ impl AppView {
 
     /// Let go of terminals whose tabs are gone, which ends their processes.
     fn drop_closed_terminals(&mut self, cx: &mut Context<Self>) {
-        let open: std::collections::HashSet<&str> = self
+        let open: HashSet<(String, String)> = self
             .trees
-            .values()
-            .flat_map(PaneNode::all_panes)
-            .flat_map(|pane| pane.tabs.iter())
-            .filter_map(|tab| tab.terminal_id.as_deref())
+            .iter()
+            .flat_map(|(worktree, tree)| {
+                tree.all_panes().into_iter().flat_map(move |pane| {
+                    pane.tabs
+                        .iter()
+                        .filter_map(move |tab| Some((worktree.clone(), tab.terminal_id.clone()?)))
+                })
+            })
             .collect();
-        let open: HashSet<String> = open.into_iter().map(str::to_owned).collect();
-        let closed: Vec<String> = self.tab_terminals.difference(&open).cloned().collect();
-        self.terminals.retain(|id, _| open.contains(id));
+        let closed_entries: Vec<(String, String)> =
+            self.tab_terminals.iter().filter(|key| !open.contains(*key)).cloned().collect();
+        self.terminals.retain(|key, _| open.contains(key));
         self.tab_terminals = open;
-        if closed.is_empty() {
+        if closed_entries.is_empty() {
             return;
         }
-        self.forget_terminals(&closed, cx);
+        // Only forget attention / scrollback for terminal ids that no remaining
+        // tab on any other worktree still holds.
+        let still_open_ids: HashSet<&str> =
+            self.tab_terminals.iter().map(|(_, id)| id.as_str()).collect();
+        let closed_unique_ids: Vec<String> = closed_entries
+            .iter()
+            .map(|(_, id)| id)
+            .filter(|id| !still_open_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        if !closed_unique_ids.is_empty() {
+            self.forget_terminals(&closed_unique_ids, cx);
+        }
         // A hosted terminal outlives its view, so closing its tab has to
         // end it explicitly. Off this thread: it is a round trip to the core.
         if let Some(host) = self.host.clone() {
-            let ids = closed.clone();
+            let targets: Vec<(String, Option<String>, String)> = closed_entries
+                .into_iter()
+                .map(|(worktree, id)| {
+                    let machine =
+                        tempest_core::hosts::parse_host_path(&worktree).map(|(m, _)| m.to_owned());
+                    (id, machine, worktree)
+                })
+                .collect();
             std::thread::spawn(move || {
-                for id in ids {
-                    let _ = host.close(&id);
+                for (id, machine, worktree) in targets {
+                    let _ = host.close_on(&id, machine.as_deref(), Some(&worktree));
                 }
             });
         }
-        self.closed_terminals.extend(closed);
+        self.closed_terminals.extend(closed_unique_ids);
     }
 
     /// Remove and return every unclaimed running terminal belonging to
@@ -1413,10 +1512,7 @@ impl AppView {
         let mut ids: Vec<(u64, String)> = self
             .running
             .iter()
-            .filter(|(_, terminal)| {
-                terminal.labels.get(hosted::LABEL_WORKTREE).map(String::as_str)
-                    == Some(worktree_path)
-            })
+            .filter(|(_, terminal)| running_matches_worktree(terminal, worktree_path))
             .map(|(id, terminal)| (terminal.created_ms, id.clone()))
             .collect();
         ids.sort();
@@ -1603,27 +1699,32 @@ impl AppView {
     /// core keeps their screens and repaints on attach. Let their views go,
     /// and tell the attention system which terminals are on screen.
     fn release_hidden_terminals(&mut self, window_active: bool, cx: &mut Context<Self>) {
-        let visible: HashSet<&str> = match self.current_tree() {
+        let (selected_path, visible_ids): (Option<String>, HashSet<String>) = match self
+            .current_tree()
+        {
             // Code Review and the Worktree Manager cover every pane, the
             // Git view the worktree's.
-            _ if self.code_review_open || self.worktree_manager.is_some() => HashSet::new(),
-            Some((path, _)) if self.vcs_mode.contains(path) => HashSet::new(),
+            _ if self.code_review_open || self.worktree_manager.is_some() => (None, HashSet::new()),
+            Some((path, _)) if self.vcs_mode.contains(path) => (None, HashSet::new()),
             Some((path, tree)) => {
                 let maximized = self.maximized_panes.get(path).and_then(|id| tree.find_pane(id));
                 let panes = maximized.map(|pane| vec![pane]).unwrap_or_else(|| tree.all_panes());
-                panes
+                let ids = panes
                     .into_iter()
-                    .filter_map(|pane| pane.selected_tab()?.terminal_id.as_deref())
-                    .collect()
+                    .filter_map(|pane| pane.selected_tab()?.terminal_id.clone())
+                    .collect();
+                (Some(path.to_owned()), ids)
             }
-            None => HashSet::new(),
+            None => (None, HashSet::new()),
         };
-        let mut visible: Vec<String> = visible.into_iter().map(str::to_owned).collect();
+        let mut visible: Vec<String> = visible_ids.iter().cloned().collect();
         if let Some(run_terminal) = self.visible_run_terminal() {
             visible.push(run_terminal.to_owned());
         }
         if self.host.is_some() {
-            self.terminals.retain(|id, _| visible.contains(id));
+            self.terminals.retain(|(worktree, id), _| {
+                selected_path.as_deref() == Some(worktree.as_str()) && visible_ids.contains(id)
+            });
             if window_active {
                 self.mark_seen(&visible);
             }
@@ -1660,19 +1761,22 @@ impl AppView {
         let closed = std::mem::take(&mut self.closed_terminals);
         // A tab not yet shown has no terminal; keep what it was restored with.
         let mut pending: Vec<PendingScrollback> = Vec::new();
-        for tab in
-            self.trees.values().flat_map(PaneNode::all_panes).flat_map(|pane| pane.tabs.iter())
-        {
-            let Some(id) = &tab.terminal_id else {
-                continue;
-            };
-            let terminal = self.terminals.get(id).map(|view| view.read(cx).terminal().clone());
-            pending.push(PendingScrollback {
-                id: id.clone(),
-                terminal,
-                restored: tab.scrollback_content.clone(),
-                cwd: tab.shell_cwd.clone(),
-            });
+        for (worktree, tree) in &self.trees {
+            for tab in tree.all_panes().into_iter().flat_map(|pane| pane.tabs.iter()) {
+                let Some(id) = &tab.terminal_id else {
+                    continue;
+                };
+                let terminal = self
+                    .terminals
+                    .get(&(worktree.clone(), id.clone()))
+                    .map(|view| view.read(cx).terminal().clone());
+                pending.push(PendingScrollback {
+                    id: id.clone(),
+                    terminal,
+                    restored: tab.scrollback_content.clone(),
+                    cwd: tab.shell_cwd.clone(),
+                });
+            }
         }
         Some(move || {
             for id in closed {
@@ -1707,7 +1811,8 @@ impl AppView {
             return None;
         }
         let id = tab.terminal_id.clone()?;
-        if let Some(view) = self.terminals.get(&id) {
+        let key = (worktree_path.to_owned(), id.clone());
+        if let Some(view) = self.terminals.get(&key) {
             return Some(view.clone());
         }
         if tempest_core::hosts::is_host_path(worktree_path) {
@@ -1764,6 +1869,9 @@ impl AppView {
                     // found running: after a restart of the machine, or
                     // the first launch after an earlier Tempest.
                     restored: tab.scrollback_content.clone(),
+                    attach_only: false,
+                    expected_machine_target: None,
+                    launch_guard: None,
                 };
                 host.open(spec, size)
             }
@@ -1796,12 +1904,13 @@ impl AppView {
             }
         };
         let view = cx.new(|cx| TerminalView::new(terminal, events, cx));
+        let event_worktree = worktree_path.to_owned();
         let terminal_id = id.clone();
         cx.subscribe(&view, move |this, _, event: &TerminalViewEvent, cx| {
-            this.on_terminal_event(&terminal_id, event, cx)
+            this.on_terminal_event(&event_worktree, &terminal_id, event, cx)
         })
         .detach();
-        self.terminals.insert(id, view.clone());
+        self.terminals.insert((worktree_path.to_owned(), id), view.clone());
         Some(view)
     }
 
@@ -1816,8 +1925,23 @@ impl AppView {
         })
     }
 
-    fn on_terminal_event(
+    /// Where a terminal's tab is within a specific worktree: pane id, tab id.
+    fn locate_terminal_in(
+        &self,
+        worktree_path: &str,
+        terminal_id: &str,
+    ) -> Option<(String, String)> {
+        let tree = self.trees.get(worktree_path)?;
+        tree.all_panes().into_iter().find_map(|pane| {
+            let tab =
+                pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))?;
+            Some((pane.id.clone(), tab.id.clone()))
+        })
+    }
+
+    pub(super) fn on_terminal_event(
         &mut self,
+        worktree_path: &str,
         terminal_id: &str,
         event: &TerminalViewEvent,
         cx: &mut Context<Self>,
@@ -1825,25 +1949,27 @@ impl AppView {
         match event {
             TerminalViewEvent::SpawnFailed(_) | TerminalViewEvent::Exited(_) => {}
             TerminalViewEvent::CloseRequested => {
-                let Some((path, pane_id, tab_id)) = self.locate_terminal(terminal_id) else {
+                let Some((pane_id, tab_id)) = self.locate_terminal_in(worktree_path, terminal_id)
+                else {
                     return;
                 };
-                if let Some(tree) = self.trees.get(&path) {
+                if let Some(tree) = self.trees.get(worktree_path) {
                     let tree = tree_without_tab(tree, &pane_id, &tab_id);
-                    self.trees.insert(path.clone(), tree);
+                    self.trees.insert(worktree_path.to_owned(), tree);
                     self.progress.remove(terminal_id);
                     self.drop_closed_terminals(cx);
-                    self.save_tree(&path, cx);
+                    self.save_tree(worktree_path, cx);
                     // Focus moves on the next render, which has the window.
                     self.refocus = true;
                     cx.notify();
                 }
             }
             TerminalViewEvent::Cwd(cwd) => {
-                let Some((path, pane_id, tab_id)) = self.locate_terminal(terminal_id) else {
+                let Some((pane_id, tab_id)) = self.locate_terminal_in(worktree_path, terminal_id)
+                else {
                     return;
                 };
-                if let Some(tree) = self.trees.get(&path) {
+                if let Some(tree) = self.trees.get(worktree_path) {
                     let tree = tree.updating_pane(&pane_id, &|pane| {
                         let mut pane = pane.clone();
                         if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
@@ -1851,8 +1977,8 @@ impl AppView {
                         }
                         pane
                     });
-                    self.trees.insert(path.clone(), tree);
-                    self.save_tree(&path, cx);
+                    self.trees.insert(worktree_path.to_owned(), tree);
+                    self.save_tree(worktree_path, cx);
                 }
             }
             TerminalViewEvent::Progress { state, value } => {
@@ -1870,8 +1996,12 @@ impl AppView {
             TerminalViewEvent::OpenUrl { url, in_pane: false } => cx.open_url(url),
             TerminalViewEvent::OpenUrl { url, in_pane: true } => {
                 // Beside the terminal, as a page an agent shows is.
-                if let Some((worktree, _, _)) = self.locate_terminal(terminal_id) {
-                    self.pages_to_show.push((worktree, terminal_id.to_owned(), url.clone()));
+                if self.locate_terminal_in(worktree_path, terminal_id).is_some() {
+                    self.pages_to_show.push((
+                        worktree_path.to_owned(),
+                        terminal_id.to_owned(),
+                        url.clone(),
+                    ));
                     cx.notify();
                 }
             }
@@ -3552,6 +3682,9 @@ impl AppView {
         else {
             return;
         };
+        if tempest_core::hosts::is_host_path(&worktree) {
+            return;
+        }
         let (PaneTabKind::Claude, Some(session)) = (tab.kind, tab.session_id.clone()) else {
             self.notice = Some("Open Current Plan is for a Claude tab with a session.".to_owned());
             return cx.notify();
@@ -4373,8 +4506,9 @@ impl AppView {
                     .child(if self.reconnecting {
                         "Reconnecting to herdr-core…".to_owned()
                     } else {
-                        let launching =
-                            tab.terminal_id.as_ref().is_some_and(|id| self.launching.contains(id));
+                        let launching = tab.terminal_id.as_ref().is_some_and(|id| {
+                            self.launching.contains(&(worktree_path.to_owned(), id.clone()))
+                        });
                         match self.tab_errors.get(&tab.id) {
                             Some(error) => error.clone(),
                             None if launching => format!("Starting {}…", tab.label),
@@ -4458,6 +4592,7 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .children(self.render_worktree_toolbar(cx).or_else(|| self.render_host_toolbar(cx)))
+                .children(self.render_host_helpers_banner(cx))
                 .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(main))
                 .children(run_pane),
         )
@@ -4610,6 +4745,7 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.answer_focus_request(window, cx);
         self.sync_editors(window, cx);
+        self.drain_pending_editor_retries(window, cx);
         self.sync_browsers(window, cx);
         self.sync_history(window, cx);
         self.sync_session_panel(window, cx);

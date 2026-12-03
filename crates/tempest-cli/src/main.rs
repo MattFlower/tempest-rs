@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use tempest_control::cli::{self, Io};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::ControlError;
-use tempest_core::config::{PathResolver, Paths};
+use tempest_core::agents::{HOST_AGENT_ARGS_ENV, HOST_MACHINE_ENV, HostAgentArgs, MCP_TOOLS_ENV};
+use tempest_core::config::{McpToolConfig, PathResolver, Paths, home_dir};
+use tempest_core::host_helpers::REMOTE_DATA_REL;
+use tempest_core::hosts;
 use tempest_hc::HcClient;
 
 /// Reach the core that hosts Tempest's terminals: the one this terminal
@@ -16,7 +19,7 @@ use tempest_hc::HcClient;
 ///
 /// Returns whether the core is the caller's own, so that `HC_TERMINAL_ID`
 /// (an address in that core) is not taken to mean a terminal in another.
-fn connect_core() -> Result<(HcClient, bool), ControlError> {
+fn connect_core(on_host: bool) -> Result<(HcClient, bool), ControlError> {
     let unavailable = |error: tempest_hc::HcError| {
         ControlError::new(
             503,
@@ -27,9 +30,7 @@ fn connect_core() -> Result<(HcClient, bool), ControlError> {
     let terminal_socket = std::env::var_os("HC_TERMINAL_SOCKET")
         .filter(|socket| !socket.is_empty())
         .map(PathBuf::from);
-    let named = ["TEMPEST_HC_SESSION", "TEMPEST_CONFIG_DIR"]
-        .iter()
-        .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
+    let named = named_session_override(on_host, &|name| std::env::var(name).ok());
     let session = tempest_hc::session_name();
     if let Some(socket) = own_core(terminal_socket.as_deref(), named.then_some(session.as_str())) {
         return HcClient::connect_socket(socket).map(|hc| (hc, true)).map_err(unavailable);
@@ -42,6 +43,18 @@ fn connect_core() -> Result<(HcClient, bool), ControlError> {
         )
     })?;
     HcClient::connect(&session, &hc).map(|hc| (hc, false)).map_err(unavailable)
+}
+
+/// Whether environment overrides ask to ignore `HC_TERMINAL_SOCKET` when its
+/// session differs. In host mode, `TEMPEST_CONFIG_DIR` never diverts agent
+/// control away from the host's own terminal core (`HC_TERMINAL_SOCKET`).
+fn named_session_override(on_host: bool, env: &dyn Fn(&str) -> Option<String>) -> bool {
+    let vars: &[&str] = if on_host {
+        &["TEMPEST_HC_SESSION"]
+    } else {
+        &["TEMPEST_HC_SESSION", "TEMPEST_CONFIG_DIR"]
+    };
+    vars.iter().any(|name| env(name).is_some_and(|value| !value.trim().is_empty()))
 }
 
 /// The caller's own core, if that is the one to reach. A Tempest terminal
@@ -71,20 +84,148 @@ fn hook_binary() -> Option<PathBuf> {
     beside.is_file().then_some(beside)
 }
 
+/// Data directory for this invocation. On an SSH host (`TEMPEST_HOST_MACHINE`
+/// is set), everything always lives under the protocol-defined
+/// `~/.local/share/tempest` directory beside the helper binaries, regardless of
+/// `TEMPEST_CONFIG_DIR`, so host `tempest mcp` (`show_*`) and the Mac consumer
+/// always agree on the exact remote `mcp-pages` location.
+fn resolved_paths(on_host: bool) -> Paths {
+    if on_host {
+        return Paths::new(home_dir().join(REMOTE_DATA_REL));
+    }
+    Paths::from_env()
+}
+
+fn parse_host_mcp_tools(raw: Option<&str>) -> McpToolConfig {
+    match raw {
+        Some(text) => McpToolConfig::parse_strict_host_policy(text)
+            .unwrap_or_else(McpToolConfig::all_disabled),
+        None => McpToolConfig::all_disabled(),
+    }
+}
+
+/// Read `$HOME/.local/share/tempest/mcp-pages/<uuid>.html` using directory-relative
+/// `openat(..., O_NOFOLLOW)` on every Tempest-managed component and validating
+/// `fstat` + reading with an 8 MiB cap on the exact same open file descriptor.
+#[cfg(unix)]
+fn read_remote_page_nofollow(home: &Path, uuid: &str) -> Result<Vec<u8>, i32> {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    if !tempest_core::host_helpers::is_strict_uuid(uuid) {
+        return Err(22);
+    }
+    let c_home = CString::new(home.as_os_str().as_encoded_bytes()).map_err(|_| 22)?;
+    let map_errno = || {
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
+        if code == libc::ELOOP || code == libc::ENOTDIR {
+            18
+        } else if code == libc::ENOENT {
+            2
+        } else {
+            1
+        }
+    };
+    // SAFETY: `c_home` is NUL-terminated; returned fd is immediately wrapped in `OwnedFd`.
+    let raw_home = unsafe { libc::open(c_home.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+    if raw_home < 0 {
+        return Err(map_errno());
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(raw_home) };
+    for component in [".local", "share", "tempest", "mcp-pages"] {
+        let c_part = CString::new(component).map_err(|_| 22)?;
+        use std::os::fd::AsRawFd;
+        // SAFETY: `dir_fd` is a valid open directory descriptor and `c_part` is NUL-terminated.
+        let next = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_part.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )
+        };
+        if next < 0 {
+            return Err(map_errno());
+        }
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+    let filename = CString::new(format!("{uuid}.html")).map_err(|_| 22)?;
+    use std::os::fd::AsRawFd;
+    // SAFETY: `dir_fd` is the verified `mcp-pages` directory; `O_NOFOLLOW`
+    // rejects symlinks and `O_NONBLOCK` prevents blocking on a FIFO before `fstat`.
+    let raw_file = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            filename.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if raw_file < 0 {
+        return Err(map_errno());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(raw_file) };
+    let meta = file.metadata().map_err(|_| 1)?;
+    if !meta.file_type().is_file() {
+        return Err(18);
+    }
+    if meta.len() > MAX_BYTES as u64 {
+        return Err(27);
+    }
+    let mut buf = Vec::new();
+    let mut limited = (&mut file).take((MAX_BYTES + 1) as u64);
+    limited.read_to_end(&mut buf).map_err(|_| 1)?;
+    if buf.len() > MAX_BYTES {
+        return Err(27);
+    }
+    Ok(buf)
+}
+
+#[cfg(not(unix))]
+fn read_remote_page_nofollow(_home: &Path, _uuid: &str) -> Result<Vec<u8>, i32> {
+    Err(1)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let host_machine = std::env::var(HOST_MACHINE_ENV)
+        .ok()
+        .map(|m| m.trim().to_owned())
+        .filter(|m| hosts::host_path(m, "/").is_some());
+    let paths = resolved_paths(host_machine.is_some());
     // Which build this is and where it keeps things; nothing is contacted.
     if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
         println!("tempest {} ({})", env!("CARGO_PKG_VERSION"), tempest_core::config::CHANNEL);
-        println!("data: {}", Paths::from_env().root().display());
+        println!("data: {}", paths.root().display());
         println!("session: {}", tempest_hc::session_name());
         return;
+    }
+    // Internal helper invoked by the Mac over herdr-core to read a remote
+    // `show_*` HTML page via `openat(O_NOFOLLOW)` + `fstat` on the same fd.
+    if args.first().map(String::as_str) == Some("read-remote-page") {
+        if args.get(1).map(String::as_str) == Some("--probe") {
+            println!("TEMPEST_READ_PAGE_V1");
+            return;
+        }
+        let Some(uuid) = args.get(1).map(String::as_str) else {
+            std::process::exit(22);
+        };
+        match read_remote_page_nofollow(&home_dir(), uuid) {
+            Ok(bytes) => {
+                use std::io::Write;
+                if std::io::stdout().write_all(&bytes).is_err() {
+                    std::process::exit(1);
+                }
+                return;
+            }
+            Err(code) => std::process::exit(code),
+        }
     }
     // Run by an agent, this inherits the keys Tempest gave that agent. They
     // are the agent's alone: what this starts (a prepare script, git, jj)
     // must not see them. An agent launched from here is given its own,
     // from the Keychain.
-    let config = tempest_core::config::AppConfig::load(&Paths::from_env());
+    let config = tempest_core::config::AppConfig::load(&paths);
     let given =
         [&config.pi_env_var_names, &config.codex_env_var_names, &config.antigravity_env_var_names];
     // Those the settings name now, and those the agent was started with,
@@ -104,29 +245,45 @@ fn main() {
         // the program does, before any thread is started.
         unsafe { std::env::remove_var(name) };
     }
+    let mcp_tools_override: Option<McpToolConfig> = host_machine
+        .as_ref()
+        .map(|_| parse_host_mcp_tools(std::env::var(MCP_TOOLS_ENV).ok().as_deref()));
+    let host_agent_args: Option<HostAgentArgs> = host_machine
+        .as_ref()
+        .and_then(|_| std::env::var(HOST_AGENT_ARGS_ENV).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok());
     let cwd =
         std::env::current_dir().map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default();
+    let connect_paths = paths.clone();
+    let connect_mcp_tools = mcp_tools_override.clone();
+    let connect_host_args = host_agent_args.clone();
+    let on_host = host_machine.is_some();
     let mut connect = || {
-        let (hc, own) = connect_core()?;
+        let (hc, own) = connect_core(on_host)?;
         // The caller's own terminal is an address in its own core alone.
         let caller = Caller::from_env(
             &|name| std::env::var(name).ok().filter(|_| own || name != "HC_TERMINAL_ID"),
             cwd.clone(),
         );
-        let mut control = Control::new(hc, Paths::from_env(), caller);
+        let mut control = Control::new(hc, connect_paths.clone(), caller);
         control.hook_binary = hook_binary();
         // Agents this launches run this same program as their MCP server.
         control.mcp_binary = std::env::current_exe().ok();
         control.mcp_hint = control.mcp_binary.is_some();
+        control.mcp_tools_override = connect_mcp_tools.clone();
+        control.host_agent_args = connect_host_args.clone();
         Ok(control)
     };
     // `tempest mcp`: serve Tempest's tools to the agent that started this.
     if args.first().map(String::as_str) == Some("mcp") {
-        let paths = Paths::from_env();
-        let config = tempest_core::config::AppConfig::load(&paths).mcp_tools;
+        let mcp_config = if host_machine.is_some() { mcp_tools_override } else { config.mcp_tools };
         let pages = paths.root().join("mcp-pages");
-        let mut server =
-            tempest_control::mcp::Server { config, pages: &pages, connect: &mut connect };
+        let mut server = tempest_control::mcp::Server {
+            config: mcp_config,
+            pages: &pages,
+            host_machine,
+            connect: &mut connect,
+        };
         let served = server.serve(std::io::stdin().lock(), std::io::stdout().lock());
         std::process::exit(if served.is_ok() { 0 } else { 1 });
     }
@@ -151,5 +308,85 @@ mod tests {
         assert_eq!(own_core(Some(&own), Some("tempest3-smoke")), None);
         // Not in a terminal at all.
         assert_eq!(own_core(None, Some("tempest")), None);
+    }
+
+    #[test]
+    fn host_mode_uses_protocol_data_dir_and_fails_closed_on_missing_or_bad_mcp_policy() {
+        // Host mode always uses $HOME/.local/share/tempest regardless of TEMPEST_CONFIG_DIR.
+        let expected = home_dir().join(REMOTE_DATA_REL);
+        assert_eq!(resolved_paths(true).root(), expected.as_path());
+
+        // Host mode ignores TEMPEST_CONFIG_DIR when deciding whether to use HC_TERMINAL_SOCKET.
+        assert!(!named_session_override(true, &|name| {
+            (name == "TEMPEST_CONFIG_DIR").then(|| "/tmp/other".to_owned())
+        }));
+        assert!(named_session_override(true, &|name| {
+            (name == "TEMPEST_HC_SESSION").then(|| "other-session".to_owned())
+        }));
+        assert!(named_session_override(false, &|name| {
+            (name == "TEMPEST_CONFIG_DIR").then(|| "/tmp/other".to_owned())
+        }));
+
+        // Missing, malformed, empty, incomplete, null-valued, or misspelled
+        // TEMPEST_MCP_TOOLS all fail closed (all tools off).
+        for bad in [
+            None,
+            Some("{not json"),
+            Some("{}"),
+            Some(r#"{"showWebpage":true}"#),
+            Some(
+                r#"{"showWebpage":null,"showMermaidDiagram":true,"showMarkdown":true,"agentControl":true}"#,
+            ),
+            Some(
+                r#"{"showWebpage":true,"showMermaidDiagram":true,"showMarkdown":true,"agent_control":false}"#,
+            ),
+        ] {
+            assert_eq!(parse_host_mcp_tools(bad), McpToolConfig::all_disabled(), "input={bad:?}");
+        }
+
+        // Explicit propagated policy with all four booleans is preserved.
+        let parsed = parse_host_mcp_tools(Some(
+            r#"{"showWebpage":true,"showMermaidDiagram":false,"showMarkdown":true,"agentControl":false}"#,
+        ));
+        assert_eq!(parsed.show_webpage, Some(true));
+        assert_eq!(parsed.show_mermaid_diagram, Some(false));
+        assert_eq!(parsed.show_markdown, Some(true));
+        assert_eq!(parsed.agent_control, Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_remote_page_nofollow_rejects_symlinks_and_oversized_pages() {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("t-rrp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let pages = tmp.join(".local/share/tempest/mcp-pages");
+        std::fs::create_dir_all(&pages).unwrap();
+        let valid_id = "11111111-2222-3333-4444-555555555555";
+        std::fs::write(pages.join(format!("{valid_id}.html")), "<h1>ok</h1>").unwrap();
+        assert_eq!(read_remote_page_nofollow(&tmp, valid_id).unwrap(), b"<h1>ok</h1>");
+
+        // Symlinked file is refused with ELOOP/18.
+        let secret = tmp.join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let link_id = "22222222-3333-4444-5555-666666666666";
+        symlink(&secret, pages.join(format!("{link_id}.html"))).unwrap();
+        assert_eq!(read_remote_page_nofollow(&tmp, link_id), Err(18));
+
+        // Named FIFO is rejected immediately (non-blocking) with 18.
+        let fifo_id = "33333333-4444-5555-6666-777777777777";
+        let fifo_path = pages.join(format!("{fifo_id}.html"));
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is NUL-terminated; creates a test FIFO in our tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_remote_page_nofollow(&tmp, fifo_id), Err(18));
+
+        // Symlinked mcp-pages directory is refused with ELOOP/18.
+        let moved = tmp.join("real-pages");
+        std::fs::rename(&pages, &moved).unwrap();
+        symlink(&moved, &pages).unwrap();
+        assert_eq!(read_remote_page_nofollow(&tmp, valid_id), Err(18));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

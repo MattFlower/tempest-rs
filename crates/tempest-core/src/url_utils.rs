@@ -66,6 +66,16 @@ pub fn file_url(path: &str) -> String {
     url
 }
 
+/// Convert a local `file:///...` URL back into an absolute path, stripping any
+/// query or fragment and percent-decoding bytes. Returns `None` for non-`file:`
+/// URLs or non-absolute paths.
+pub fn file_url_to_path(url: &str) -> Option<std::path::PathBuf> {
+    let rest = url.trim().strip_prefix("file://")?;
+    let path_part = rest.split(['?', '#']).next().unwrap_or_default();
+    let decoded = percent_decode(path_part);
+    decoded.starts_with('/').then(|| std::path::PathBuf::from(decoded))
+}
+
 /// What a repository cloned from an address is called: the last part of
 /// the address, without `.git`. As tempest2 names it.
 pub fn repo_name_from_url(url: &str) -> String {

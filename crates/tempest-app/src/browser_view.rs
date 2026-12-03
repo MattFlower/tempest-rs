@@ -24,7 +24,8 @@ use tempest_core::browser::pick::{
 };
 use tempest_core::browser::{
     ContextMenuAction, DownloadEntry, DownloadHistory, DownloadPlace, DownloadPlaces,
-    DownloadStatus, PaneKind, classify_failure, failure_page, opens_in_pane, path_for_display,
+    DownloadStatus, PaneKind, classify_failure, failure_page, opens_in_pane_confined,
+    page_may_go_to_confined, path_for_display,
 };
 use tempest_core::markdown::{
     CLEAR_MARKDOWN_SELECTION_SCRIPT, MARKDOWN_SELECTION_SCRIPT, MarkdownSelection,
@@ -343,6 +344,12 @@ pub struct BrowserView {
     /// the WebKit delegate so external links open in a browser tab instead
     /// of hijacking the viewer.
     markdown_preview_url: Rc<RefCell<Option<String>>>,
+    /// When set, this tab renders HTML mirrored from an SSH host under an
+    /// opaque origin (`baseURL: nil`) and may never navigate to any other
+    /// `file://` URL (in-frame, subframe, or new window).
+    confined_file_url: Rc<RefCell<Option<String>>>,
+    /// Local mirrored HTML file backing a confined remote MCP page.
+    confined_remote_file: Option<PathBuf>,
     /// Where screenshots of picks are kept, once the app has said.
     captures_dir: Option<PathBuf>,
     /// The agent this pane last sent a pick to.
@@ -390,21 +397,28 @@ impl BrowserView {
         .detach();
         let navigation = Rc::new(Cell::new(0));
         let markdown_preview_url = Rc::new(RefCell::new(None));
-        let page = native::Page::new(navigation.clone(), markdown_preview_url.clone(), window, cx)
-            .map(|(page, mut events)| {
-                // What the page tells of is acted on as it comes.
-                cx.spawn_in(window, async move |this, cx| {
-                    while let Some(event) = events.next().await {
-                        let acted = this
-                            .update_in(cx, |this, window, cx| this.page_event(event, window, cx));
-                        if acted.is_err() {
-                            break;
-                        }
+        let confined_file_url = Rc::new(RefCell::new(None));
+        let page = native::Page::new(
+            navigation.clone(),
+            markdown_preview_url.clone(),
+            confined_file_url.clone(),
+            window,
+            cx,
+        )
+        .map(|(page, mut events)| {
+            // What the page tells of is acted on as it comes.
+            cx.spawn_in(window, async move |this, cx| {
+                while let Some(event) = events.next().await {
+                    let acted =
+                        this.update_in(cx, |this, window, cx| this.page_event(event, window, cx));
+                    if acted.is_err() {
+                        break;
                     }
-                })
-                .detach();
-                page
-            });
+                }
+            })
+            .detach();
+            page
+        });
         // TEMPEST_DOWNLOADS_DIR is for smoke runs, to keep out of ~/Downloads.
         let downloads_dir = std::env::var_os("TEMPEST_DOWNLOADS_DIR")
             .map(PathBuf::from)
@@ -435,6 +449,8 @@ impl BrowserView {
             markdown_ask: None,
             next_markdown_ask_id: 0,
             markdown_preview_url,
+            confined_file_url,
+            confined_remote_file: None,
             captures_dir: None,
             last_pick_target: None,
         };
@@ -470,6 +486,71 @@ impl BrowserView {
         view.viewer = Some(Viewer { file, markdown, preview, stamp: None, checking: false });
         view.check_viewer(window, cx);
         view
+    }
+
+    /// A browser tab rendering HTML mirrored from an SSH host: loaded under an
+    /// opaque origin (`baseURL: nil`) with all `file://` navigations disabled
+    /// so host-authored HTML cannot read or navigate to arbitrary Mac files.
+    pub fn new_confined_remote(
+        url: &str,
+        file: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new("", window, cx);
+        *view.confined_file_url.borrow_mut() = Some(url.to_owned());
+        view.confined_remote_file = Some(file);
+        view.navigate(url, window, cx);
+        view
+    }
+
+    /// Update a confined remote MCP page tab to a newer immutable mirrored HTML
+    /// snapshot while keeping opaque-origin confinement intact.
+    pub fn update_confined_remote(
+        &mut self,
+        url: &str,
+        file: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        *self.confined_file_url.borrow_mut() = Some(url.to_owned());
+        self.confined_remote_file = Some(file);
+        self.navigate(url, window, cx);
+    }
+
+    fn load_confined_remote_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.confined_remote_file.clone() else {
+            return;
+        };
+        let expected_nav = self.navigation.get();
+        cx.spawn_in(window, async move |this, cx| {
+            let html =
+                cx.background_executor().spawn(async move { std::fs::read_to_string(&file) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.navigation.get() != expected_nav {
+                    return;
+                }
+                match html {
+                    Ok(html) => {
+                        if let Some(page) = &this.page {
+                            page.show_html_opaque(&html);
+                        }
+                    }
+                    Err(error) => {
+                        this.failure = Some(Failure { url: this.state.url.clone(), shown: true });
+                        if let Some(page) = &this.page {
+                            page.show_html_opaque(&failure_page(
+                                tempest_core::browser::FailureKind::Other,
+                                &this.state.url,
+                                &error.to_string(),
+                            ));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Look at the viewer's file, off the main thread, and show it again
@@ -571,7 +652,8 @@ impl BrowserView {
             return;
         }
         // Pages and files only: never a script typed or pasted into the field.
-        if !is_navigable(url) {
+        let confined = self.confined_file_url.borrow().clone();
+        if !is_navigable(url) || !page_may_go_to_confined(url, confined.as_deref()) {
             self.refused = Some(url.to_owned());
             cx.notify();
             return;
@@ -581,10 +663,17 @@ impl BrowserView {
         self.state.url = url.to_owned();
         // Whatever an earlier navigation has yet to say is not about this one.
         self.navigation.set(self.navigation.get() + 1);
-        match (&self.page, request) {
-            (Some(page), Some(request)) => page.load_request(request),
-            (Some(page), None) => page.load(url),
-            (None, _) => {}
+        if let Some(own) = confined.as_deref()
+            && self.confined_remote_file.is_some()
+            && is_same_document_url(url, own)
+        {
+            self.load_confined_remote_html(window, cx);
+        } else {
+            match (&self.page, request) {
+                (Some(page), Some(request)) => page.load_request(request),
+                (Some(page), None) => page.load(url),
+                (None, _) => {}
+            }
         }
         self.address.update(cx, |input, cx| input.set_value(url.to_owned(), window, cx));
         cx.emit(BrowserViewEvent::Changed);
@@ -600,6 +689,17 @@ impl BrowserView {
 
     /// Load the page again; one that could not be reached is tried again.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confined_remote_file.is_some()
+            && self
+                .confined_file_url
+                .borrow()
+                .as_deref()
+                .is_some_and(|own| is_same_document_url(&self.state.url, own))
+        {
+            self.navigation.set(self.navigation.get() + 1);
+            self.load_confined_remote_html(window, cx);
+            return;
+        }
         match self.failure.as_ref().map(|failure| failure.url.clone()) {
             Some(url) => self.navigate(&url, window, cx),
             None => {
@@ -767,7 +867,8 @@ impl BrowserView {
             },
             PageEvent::NewWindow { url, from, request } => {
                 // There is no window to give it: it opens where it is.
-                if opens_in_pane(&url, &from) {
+                let confined = self.confined_file_url.borrow().clone();
+                if opens_in_pane_confined(&url, &from, confined.as_deref()) {
                     self.go(&url, request.as_ref(), window, cx);
                 }
             }
@@ -1516,7 +1617,13 @@ impl BrowserView {
         let Some(page) = &self.page else {
             return;
         };
-        let now = page.state();
+        let mut now = page.state();
+        if self.confined_remote_file.is_some()
+            && (now.url.is_empty() || now.url == "about:blank")
+            && !self.state.url.is_empty()
+        {
+            now.url = self.state.url.clone();
+        }
         if now == self.state {
             return;
         }
@@ -2598,7 +2705,8 @@ mod native {
     use tempest_core::browser::{
         ContextHit, ContextMenuAction, ContextMenuInput, ContextMenuItem, MAX_BRIDGE_MESSAGE_BYTES,
         PAGE_BRIDGE_SCRIPT, PageScriptMessage, PaneKind, WK_COPY_IMAGE, WK_OPEN_IMAGE_NEW_WINDOW,
-        WK_OPEN_LINK, WK_OPEN_LINK_NEW_WINDOW, is_download, page_may_go_to, plan_context_menu,
+        WK_OPEN_LINK, WK_OPEN_LINK_NEW_WINDOW, is_download, page_may_go_to,
+        page_may_go_to_confined, plan_context_menu,
     };
     use tempest_core::markdown::{SelectionMessage, is_same_document_url};
 
@@ -2701,6 +2809,8 @@ mod native {
         navigations: Rc<Cell<u64>>,
         /// Expected `file://` URL when this pane is a markdown viewer.
         markdown_preview_url: Rc<RefCell<Option<String>>>,
+        /// When set, restricts this pane so no `file://` navigation is allowed.
+        confined_file_url: Rc<RefCell<Option<String>>>,
         /// The navigation that began last. It is kept, so that no other
         /// can be mistaken for it by being put where it was.
         latest: RefCell<Option<Retained<AnyObject>>>,
@@ -2932,7 +3042,10 @@ mod native {
                         } else {
                             Bool::NO
                         };
-                        let policy = if !address.is_empty() && !page_may_go_to(&address) {
+                        let confined = self.ivars().confined_file_url.borrow();
+                        let policy = if !address.is_empty()
+                            && !page_may_go_to_confined(&address, confined.as_deref())
+                        {
                             CANCEL
                         } else if download.as_bool() {
                             DOWNLOAD
@@ -3306,6 +3419,7 @@ mod native {
             events: UnboundedSender<PageEvent>,
             navigations: Rc<Cell<u64>>,
             markdown_preview_url: Rc<RefCell<Option<String>>>,
+            confined_file_url: Rc<RefCell<Option<String>>>,
             main: MainThreadMarker,
         ) -> Retained<Self> {
             let latest = RefCell::new(None);
@@ -3313,6 +3427,7 @@ mod native {
                 events,
                 navigations,
                 markdown_preview_url,
+                confined_file_url,
                 latest,
                 web_view_id: Cell::new(std::ptr::null()),
                 pane_kind: Cell::new(PaneKind::Browser),
@@ -3403,12 +3518,14 @@ mod native {
         pub fn new(
             navigations: Rc<Cell<u64>>,
             markdown_preview_url: Rc<RefCell<Option<String>>>,
+            confined_file_url: Rc<RefCell<Option<String>>>,
             window: &mut Window,
             cx: &mut App,
         ) -> Option<(Self, UnboundedReceiver<PageEvent>)> {
             let main = MainThreadMarker::new()?;
             let (events, heard) = unbounded();
-            let delegate = Delegate::new(events, navigations, markdown_preview_url, main);
+            let delegate =
+                Delegate::new(events, navigations, markdown_preview_url, confined_file_url, main);
             let world_name = ns_string(CONTENT_WORLD)?;
             let handler_name = ns_string(MESSAGE_HANDLER)?;
             // SAFETY: WebKit classes from the linked framework, made on the
@@ -3527,6 +3644,21 @@ mod native {
             // is allowed.
             unsafe {
                 let base: *mut AnyObject = msg_send![class!(NSURL), URLWithString: &*url];
+                let navigation: *mut AnyObject =
+                    msg_send![&*self.web_view, loadHTMLString: &*html, baseURL: base];
+                self.delegate.began(navigation);
+            }
+        }
+
+        /// Show HTML under an opaque origin (`baseURL: nil`) so the document
+        /// receives no `file://` origin privileges or local file access.
+        pub fn show_html_opaque(&self, html: &str) {
+            let Some(html) = ns_string(html) else {
+                return;
+            };
+            // SAFETY: WebKit call on the main thread with a nil base URL.
+            unsafe {
+                let base: *mut AnyObject = std::ptr::null_mut();
                 let navigation: *mut AnyObject =
                     msg_send![&*self.web_view, loadHTMLString: &*html, baseURL: base];
                 self.delegate.began(navigation);
@@ -3708,6 +3840,7 @@ mod native {
         pub fn new(
             _: Rc<Cell<u64>>,
             _: Rc<RefCell<Option<String>>>,
+            _: Rc<RefCell<Option<String>>>,
             _: &mut Window,
             _: &mut App,
         ) -> Option<(Self, UnboundedReceiver<PageEvent>)> {
@@ -3721,6 +3854,7 @@ mod native {
         pub fn focus(&self, _: &mut Window, _: &mut App) {}
         pub fn load(&self, _: &str) {}
         pub fn show_html(&self, _: &str, _: &str) {}
+        pub fn show_html_opaque(&self, _: &str) {}
         pub fn go_back(&self) {}
         pub fn go_forward(&self) {}
         pub fn reload(&self) {}

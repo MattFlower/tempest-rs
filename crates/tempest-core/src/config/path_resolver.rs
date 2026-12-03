@@ -37,11 +37,22 @@ fn with_additional_paths(mut path: String, home: &Path) -> String {
 }
 
 fn capture_login_shell_path() -> String {
-    let fallback = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    let fallback = std::env::var("PATH")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_owned());
     // A login shell runs the user's start-up files, which can take as long
     // as they like, or wait for something. The first caller may be the
     // main thread: it is given a few seconds, then the usual places.
-    let command = ["/bin/zsh", "-l", "-c", "echo $PATH"].map(str::to_owned);
+    let shell = if cfg!(target_os = "macos") {
+        "/bin/zsh".to_owned()
+    } else {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
+            .unwrap_or_else(|| "/bin/sh".to_owned())
+    };
+    let command = [shell, "-l".to_owned(), "-c".to_owned(), "echo $PATH".to_owned()];
     let captured = crate::process::run_with_timeout(
         &command,
         None,
@@ -49,11 +60,11 @@ fn capture_login_shell_path() -> String {
         None,
         std::time::Duration::from_secs(5),
     )
-    .filter(|ran| !ran.timed_out)
+    .filter(|ran| !ran.timed_out && ran.exit_code == Some(0))
     // Start-up files may print things of their own first.
     .and_then(|ran| ran.stdout.lines().last().map(|line| line.trim().to_owned()))
     .filter(|path| !path.is_empty());
-    with_additional_paths(captured.unwrap_or_else(|| fallback.to_owned()), &home_dir())
+    with_additional_paths(captured.unwrap_or(fallback), &home_dir())
 }
 
 /// The login shell's `PATH` plus common install locations. A GUI app does not

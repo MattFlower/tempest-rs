@@ -7506,6 +7506,8 @@ dependencies = [
 name = "tempest-cli"
 version = "0.30.0"
 dependencies = [
+ "libc",
+ "serde_json",
  "tempest-control",
  "tempest-core",
  "tempest-hc",

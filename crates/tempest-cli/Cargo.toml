@@ -10,6 +10,10 @@ name = "tempest"
 path = "src/main.rs"
 
 [dependencies]
+serde_json = "1.0.154"
 tempest-control = { path = "../tempest-control" }
 tempest-core = { path = "../tempest-core" }
 tempest-hc = { path = "../tempest-hc" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

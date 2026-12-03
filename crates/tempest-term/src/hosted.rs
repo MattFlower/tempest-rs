@@ -45,6 +45,20 @@ pub struct OpenSpec {
     /// started anew. Not used when the program is found still running:
     /// the core has its history.
     pub restored: Option<String>,
+    /// When true, only attach to an already-existing terminal and never start
+    /// a new process (preventing an empty `command` from spawning a shell
+    /// labeled as an agent if the terminal vanished before attach).
+    pub attach_only: bool,
+    /// When set on a remote launch (`machine: Some(_)`), `connect_terminal`
+    /// requires the connected machine's `target` to still equal this exact
+    /// string right before calling `client.run`, aborting if the SSH alias was
+    /// reassigned while waiting or reconnecting.
+    pub expected_machine_target: Option<String>,
+    /// Optional `(generation_counter, expected_generation)` checked both while
+    /// waiting for a machine and right before calling `client.run`, so revoking
+    /// Keychain consent or changing host state after `open` aborts a
+    /// credential-bearing launch before it can dispatch.
+    pub launch_guard: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
 }
 
 #[derive(Default)]
@@ -176,19 +190,101 @@ impl SessionHost {
         self.client.is_connected()
     }
 
-    /// Tempest's live terminals, by the terminal id their tab uses.
-    pub fn hosted(&self) -> Result<BTreeMap<String, HcTerminal>, HcError> {
-        Ok(self
-            .client
-            .list(&Self::ours())?
-            .into_iter()
-            .filter_map(|terminal| Some((terminal.labels.get(LABEL_TERMINAL)?.clone(), terminal)))
-            .collect())
+    /// Whether a remote terminal's `worktree` label belongs to the exact SSH
+    /// machine named in its core address (rejecting spoofed remote labels
+    /// claiming a local path or another host).
+    pub fn valid_remote_ownership(terminal: &HcTerminal) -> bool {
+        if !is_remote(&terminal.address) {
+            return true;
+        }
+        let Some((addr_machine, _)) = terminal.address.split_once('/') else {
+            return false;
+        };
+        let Some(worktree) = terminal.labels.get(LABEL_WORKTREE) else {
+            return false;
+        };
+        let Some(rest) = worktree.strip_prefix("ssh://") else {
+            return false;
+        };
+        let Some((wt_machine, _)) = rest.split_once('/') else {
+            return false;
+        };
+        wt_machine == addr_machine
     }
 
-    fn find(&self, terminal_id: &str) -> Result<Option<HcTerminal>, HcError> {
+    /// Tempest's live terminals, by the terminal id their tab uses.
+    /// Remote terminals whose `worktree` label does not match their own SSH
+    /// machine are excluded, and local terminals always take precedence over
+    /// remote duplicates on an id collision.
+    pub fn hosted(&self) -> Result<BTreeMap<String, HcTerminal>, HcError> {
+        let mut map: BTreeMap<String, HcTerminal> = BTreeMap::new();
+        for terminal in self.client.list(&Self::ours())? {
+            if !Self::valid_remote_ownership(&terminal) {
+                continue;
+            }
+            let Some(id) = terminal.labels.get(LABEL_TERMINAL).cloned() else {
+                continue;
+            };
+            let incoming_remote = is_remote(&terminal.address);
+            if let Some(existing) = map.get(&id)
+                && !is_remote(&existing.address)
+                && incoming_remote
+            {
+                continue;
+            }
+            map.insert(id, terminal);
+        }
+        Ok(map)
+    }
+
+    /// Whether `terminal` belongs to the requested machine (local when `None`,
+    /// or `Some(machine)` on a remote host), and optionally matches the
+    /// expected worktree and agent/tab kind. A `"shell"` tab may also adopt a
+    /// stray `"editor"` terminal (since orphaned terminal editors are presented
+    /// as shell tabs on adoption).
+    fn matches_target(
+        terminal: &HcTerminal,
+        machine: Option<&str>,
+        worktree: Option<&str>,
+        kind: Option<&str>,
+    ) -> bool {
+        let on_expected_machine = match machine {
+            None => !is_remote(&terminal.address),
+            Some(name) => terminal.address.split_once('/').is_some_and(|(m, _)| m == name),
+        };
+        if !on_expected_machine {
+            return false;
+        }
+        if let Some(expected_wt) = worktree.filter(|w| !w.is_empty())
+            && terminal.labels.get(LABEL_WORKTREE).map(String::as_str) != Some(expected_wt)
+        {
+            return false;
+        }
+        if let Some(expected_kind) = kind.filter(|k| !k.is_empty()) {
+            let actual = terminal.labels.get(LABEL_KIND).map(String::as_str);
+            let kind_ok = actual == Some(expected_kind)
+                || (expected_kind == "shell" && actual == Some("editor"));
+            if !kind_ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn find(
+        &self,
+        terminal_id: &str,
+        machine: Option<&str>,
+        worktree: Option<&str>,
+        kind: Option<&str>,
+    ) -> Result<Option<HcTerminal>, HcError> {
         let labels = BTreeMap::from([(LABEL_TERMINAL.to_owned(), terminal_id.to_owned())]);
-        let mut found = self.client.list_all(&labels)?;
+        let mut found: Vec<HcTerminal> = self
+            .client
+            .list_all(&labels)?
+            .into_iter()
+            .filter(|terminal| Self::matches_target(terminal, machine, worktree, kind))
+            .collect();
         // Should an id ever have a finished terminal and a live one, the live one is it.
         found.sort_by_key(|terminal| !terminal.is_live());
         Ok(found.into_iter().next())
@@ -236,12 +332,21 @@ impl SessionHost {
         let (existing, starting) = match &spec.machine {
             None => {
                 let starting = lock.lock();
-                (self.find(&spec.terminal_id)?, starting)
+                (
+                    self.find(&spec.terminal_id, None, Some(&spec.worktree), Some(&spec.kind))?,
+                    starting,
+                )
             }
             Some(machine) => loop {
                 // Until the machine answers, nothing is known about what
                 // runs there: starting the program now could start it twice.
-                if !self.await_machine(machine, backend, feeder)? {
+                if !self.await_machine(
+                    machine,
+                    spec.expected_machine_target.as_deref(),
+                    spec.launch_guard.as_ref(),
+                    backend,
+                    feeder,
+                )? {
                     return Ok(());
                 }
                 let starting = lock.lock();
@@ -251,7 +356,27 @@ impl SessionHost {
                 let labels =
                     BTreeMap::from([(LABEL_TERMINAL.to_owned(), spec.terminal_id.clone())]);
                 let (mut found, machines) = self.client.list_with_machines(&labels)?;
-                if machines.iter().any(|known| known.name == *machine && known.is_connected()) {
+                if let Some(known) =
+                    machines.iter().find(|known| known.name == *machine && known.is_connected())
+                {
+                    if let Some(want_target) = spec.expected_machine_target.as_deref()
+                        && known.target != want_target
+                    {
+                        return Err(HcError::Refused {
+                            kind: "target_changed".to_owned(),
+                            message: format!(
+                                "SSH target for {machine} changed before launch; aborted."
+                            ),
+                        });
+                    }
+                    found.retain(|terminal| {
+                        Self::matches_target(
+                            terminal,
+                            Some(machine.as_str()),
+                            Some(&spec.worktree),
+                            Some(&spec.kind),
+                        )
+                    });
                     found.sort_by_key(|terminal| !terminal.is_live());
                     break (found.into_iter().next(), starting);
                 }
@@ -261,6 +386,21 @@ impl SessionHost {
         let terminal = match existing {
             Some(terminal) => terminal,
             None => {
+                if spec.attach_only {
+                    return Err(HcError::Refused {
+                        kind: "not_found".to_owned(),
+                        message: "terminal ended before it could be attached".to_owned(),
+                    });
+                }
+                if let Some((counter, expected)) = &spec.launch_guard
+                    && counter.load(std::sync::atomic::Ordering::SeqCst) != *expected
+                {
+                    return Err(HcError::Refused {
+                        kind: "launch_invalidated".to_owned(),
+                        message: "launch cancelled because host settings or credentials changed"
+                            .to_owned(),
+                    });
+                }
                 // The tab was hidden or closed while this was under way:
                 // nothing is started for a view that is gone.
                 if backend.0.lock().released {
@@ -325,6 +465,8 @@ impl SessionHost {
     fn await_machine(
         &self,
         machine: &str,
+        expected_target: Option<&str>,
+        launch_guard: Option<&(Arc<std::sync::atomic::AtomicU64>, u64)>,
         backend: &HcBackend,
         feeder: &Feeder,
     ) -> Result<bool, HcError> {
@@ -333,6 +475,14 @@ impl SessionHost {
             // A view gone already asks nothing more.
             if backend.0.lock().released {
                 return Ok(false);
+            }
+            if let Some((counter, expected)) = launch_guard
+                && counter.load(std::sync::atomic::Ordering::SeqCst) != *expected
+            {
+                return Err(HcError::Refused {
+                    kind: "launch_invalidated".into(),
+                    message: "launch cancelled because host settings or credentials changed".into(),
+                });
             }
             let machines = self.client.machines()?;
             let Some(found) = machines.into_iter().find(|known| known.name == machine) else {
@@ -343,6 +493,14 @@ impl SessionHost {
                     ),
                 });
             };
+            if let Some(want_target) = expected_target
+                && found.target != want_target
+            {
+                return Err(HcError::Refused {
+                    kind: "target_changed".into(),
+                    message: format!("SSH target for {machine} changed before launch; aborted."),
+                });
+            }
             if found.is_connected() {
                 if said.is_some() {
                     // Take the waiting line away again.
@@ -359,11 +517,26 @@ impl SessionHost {
         }
     }
 
-    /// End a tab's program, if it is still running.
+    /// End a local tab's program, if it is still running.
     pub fn close(&self, terminal_id: &str) -> Result<(), HcError> {
+        self.close_on(terminal_id, None, None)
+    }
+
+    /// End a tab's program strictly on `machine` (local when `None`, or a
+    /// specific SSH machine when `Some`) and `worktree` (when given) so a
+    /// colliding `tempest.terminal` label on another machine or worktree is
+    /// never killed.
+    pub fn close_on(
+        &self,
+        terminal_id: &str,
+        machine: Option<&str>,
+        worktree: Option<&str>,
+    ) -> Result<(), HcError> {
         let labels = BTreeMap::from([(LABEL_TERMINAL.to_owned(), terminal_id.to_owned())]);
         for terminal in self.client.list_all(&labels)? {
-            self.end(&terminal)?;
+            if Self::matches_target(&terminal, machine, worktree, None) {
+                self.end(&terminal)?;
+            }
         }
         Ok(())
     }
@@ -468,6 +641,9 @@ mod tests {
             labels: BTreeMap::new(),
             machine: None,
             restored: None,
+            attach_only: false,
+            expected_machine_target: None,
+            launch_guard: None,
         }
     }
 
@@ -569,6 +745,7 @@ mod tests {
 
         let mut remote = spec(ID, "echo started-there; sleep 30");
         remote.machine = Some("box".into());
+        remote.worktree = "ssh://box/tmp".into();
         let (terminal, _events) = host.open(remote.clone(), TermSize::new(100, 30));
         wait_for(&terminal, "started-there");
         let there = host.hosted().unwrap();
@@ -775,5 +952,124 @@ mod tests {
             assert!(Instant::now() < deadline, "no message appeared");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn matches_target_scopes_lookup_and_close_to_machine_worktree_and_kind() {
+        let mk = |address: &str, worktree: &str, kind: &str| {
+            serde_json::from_value::<HcTerminal>(serde_json::json!({
+                "address": address,
+                "state": "live",
+                "labels": {
+                    LABEL_WORKTREE: worktree,
+                    LABEL_KIND: kind,
+                },
+            }))
+            .unwrap()
+        };
+        let local = mk("t1", "/local/repo", "pi");
+        let remote_a = mk("box-a/t1", "ssh://box-a/repo", "pi");
+        let remote_b = mk("box-b/t1", "ssh://box-b/repo", "claude");
+
+        assert!(SessionHost::matches_target(&local, None, Some("/local/repo"), Some("pi")));
+        assert!(!SessionHost::matches_target(&remote_a, None, None, None));
+        assert!(SessionHost::matches_target(
+            &remote_a,
+            Some("box-a"),
+            Some("ssh://box-a/repo"),
+            Some("pi")
+        ));
+        assert!(!SessionHost::matches_target(&remote_a, Some("box-b"), None, None));
+        assert!(!SessionHost::matches_target(&local, Some("box-a"), None, None));
+        assert!(!SessionHost::matches_target(
+            &remote_b,
+            Some("box-b"),
+            Some("ssh://box-b/repo"),
+            Some("pi")
+        ));
+
+        // Finding 13: a stray terminal-editor (`kind == "editor"`) adopted as a
+        // `PaneTabKind::Shell` (`expected_kind == "shell"`) still attaches cleanly.
+        let editor = mk("t2", "/local/repo", "editor");
+        assert!(SessionHost::matches_target(&editor, None, Some("/local/repo"), Some("shell")));
+        let remote_editor = mk("box-a/t2", "ssh://box-a/repo", "editor");
+        assert!(SessionHost::matches_target(
+            &remote_editor,
+            Some("box-a"),
+            Some("ssh://box-a/repo"),
+            Some("shell")
+        ));
+        assert!(!SessionHost::matches_target(&editor, None, Some("/local/repo"), Some("claude")));
+
+        // Finding 1: valid_remote_ownership rejects remote terminals claiming
+        // a local worktree or a different SSH machine.
+        let spoofed_local = mk("box-a/t9", "/local/repo", "claude");
+        let spoofed_other_host = mk("box-a/t10", "ssh://box-b/repo", "claude");
+        assert!(SessionHost::valid_remote_ownership(&local));
+        assert!(SessionHost::valid_remote_ownership(&remote_a));
+        assert!(!SessionHost::valid_remote_ownership(&spoofed_local));
+        assert!(!SessionHost::valid_remote_ownership(&spoofed_other_host));
+    }
+
+    #[test]
+    fn remote_launch_aborts_before_run_on_target_change_or_revoked_guard() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let Some(scratch) = Scratch::start("guard") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let host = &scratch.host;
+        let far = Far::new("guard");
+        host.client().add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !host
+            .client()
+            .machines()
+            .unwrap()
+            .first()
+            .is_some_and(tempest_hc::Machine::is_connected)
+        {
+            assert!(Instant::now() < deadline, "machine never connected");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // 1. Wrong expected_machine_target aborts without spawning anything on the host.
+        let mut wrong_target = spec("guard-target-id", "echo SHOULD_NOT_RUN; sleep 30");
+        wrong_target.machine = Some("box".into());
+        wrong_target.worktree = "ssh://box/tmp".into();
+        wrong_target.expected_machine_target = Some("wrong@other-host".into());
+        let (t1, _e1) = host.open(wrong_target, TermSize::new(100, 30));
+        wait_for(&t1, "aborted.");
+        assert!(host.hosted().unwrap().is_empty());
+
+        // 2. Bumping launch_guard while waiting on a disconnected machine aborts
+        //    before run even after the machine comes back.
+        let actual_target = host.client().machines().unwrap()[0].target.clone();
+        far.reachable(false);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while host
+            .client()
+            .machines()
+            .unwrap()
+            .first()
+            .is_some_and(tempest_hc::Machine::is_connected)
+        {
+            assert!(Instant::now() < deadline, "machine never disconnected");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let guard = Arc::new(AtomicU64::new(7));
+        let mut guarded = spec("guard-revoke-id", "echo SHOULD_NOT_RUN_2; sleep 30");
+        guarded.machine = Some("box".into());
+        guarded.worktree = "ssh://box/tmp".into();
+        guarded.expected_machine_target = Some(actual_target);
+        guarded.launch_guard = Some((guard.clone(), 7));
+        let (t2, _e2) = host.open(guarded, TermSize::new(100, 30));
+        wait_for(&t2, "Waiting");
+        // Revoke consent while disconnected.
+        guard.store(8, Ordering::SeqCst);
+        wait_for(&t2, "cancelled");
+        far.reachable(true);
+        let _ = host.client().connect_machine("box");
+        assert!(host.hosted().unwrap().is_empty());
     }
 }

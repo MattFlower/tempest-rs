@@ -322,7 +322,7 @@ impl AppView {
             .map(|(_, view)| view.clone())
             .collect();
         for view in closed {
-            view.update(cx, |view, cx| view.cancel_active_downloads(cx));
+            view.update(cx, |view, cx| view.on_tab_closed(cx));
         }
         self.browsers.retain(|tab_id, _| open.contains(tab_id));
         let in_front: Vec<PaneTab> = match self.current_tree() {
@@ -431,6 +431,10 @@ impl AppView {
                                 EditorType::Neovim
                             };
                             this.open_file(&file.clone(), None, Some(kind), window, cx);
+                        }
+                        BrowserViewEvent::ControlStateChanged => cx.notify(),
+                        BrowserViewEvent::ForgetAgentLogins(wt) => {
+                            this.forget_agent_logins_for_worktree(wt, window, cx);
                         }
                     }
                 },
@@ -928,6 +932,771 @@ impl AppView {
             tab
         };
         self.add_tab(&pane_id, tab, window, cx);
+    }
+
+    // ---- Agent → Browser RPC dispatcher (browser.sock) ----------------------
+
+    /// Wipe isolated agent cookies/storage for `worktree_path` and reload open
+    /// agent tabs belonging to that worktree.
+    pub(super) fn forget_agent_logins_for_worktree(
+        &mut self,
+        worktree_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::browser_view::clear_worktree_agent_logins(worktree_path);
+        let tab_ids: Vec<String> = self
+            .trees
+            .get(worktree_path)
+            .map(|tree| {
+                tree.all_panes()
+                    .into_iter()
+                    .flat_map(|p| p.tabs.iter())
+                    .filter(|t| t.kind == PaneTabKind::Browser)
+                    .map(|t| t.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for tab_id in tab_ids {
+            if let Some(view) = self.browsers.get(&tab_id).cloned()
+                && view.read(cx).control_state().is_isolated_agent_tab()
+            {
+                view.update(cx, |b, cx| b.reload(window, cx));
+            }
+        }
+        self.notice = Some("Cleared agent browser logins for this worktree.".into());
+        cx.notify();
+    }
+
+    /// Dispatch one incoming `browser.sock` RPC request with strict worktree
+    /// scoping, `mcpTools` gating, and tab ownership / control-state checks.
+    pub(crate) fn handle_browser_rpc(
+        &mut self,
+        rpc: crate::browser_server::IncomingBrowserRpc,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use tempest_core::browser::control::ControlStateKind;
+        use tempest_core::browser::policy::check_agent_origin;
+        use tempest_core::browser::protocol::{
+            BrowserError, BrowserRequest, CloseResponse, OpenResponse, TabSummary, TabsResponse,
+        };
+
+        let crate::browser_server::IncomingBrowserRpc { caller, request, reply, cancelled } = rpc;
+
+        // Enforce `mcpTools.browserControl` setting for MCP and agent callers.
+        if (caller.via_mcp || caller.agent_id.is_some())
+            && self.config.mcp_tools.as_ref().and_then(|c| c.browser_control) == Some(false)
+        {
+            let _ = reply.send(Err(BrowserError::forbidden(
+                "tool_disabled",
+                "Browser driving tools are disabled in Settings (mcpTools.browserControl).",
+            )));
+            return;
+        }
+
+        let resolved = match self.resolve_browser_caller(&caller) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        };
+
+        match request {
+            BrowserRequest::Tabs {} => {
+                let mut tabs = Vec::new();
+                if let Some(tree) = self.trees.get(&resolved.worktree) {
+                    let is_selected_worktree =
+                        self.selected.as_deref() == Some(resolved.worktree.as_str());
+                    for pane in tree.all_panes() {
+                        let selected_id = pane.selected_tab().map(|t| t.id.as_str());
+                        for tab in &pane.tabs {
+                            if tab.kind != PaneTabKind::Browser {
+                                continue;
+                            }
+                            let (url, title, loading, control_state, agent_label) =
+                                match self.browsers.get(&tab.id) {
+                                    Some(view) => {
+                                        let v = view.read(cx);
+                                        (
+                                            v.current_url().to_owned(),
+                                            v.current_title().to_owned(),
+                                            v.is_loading(),
+                                            v.control_state().kind(),
+                                            v.control_state().agent_label().map(str::to_owned),
+                                        )
+                                    }
+                                    None => (
+                                        tab.browser_url.clone().unwrap_or_default(),
+                                        tab.label.clone(),
+                                        false,
+                                        ControlStateKind::UserOwned,
+                                        None,
+                                    ),
+                                };
+                            tabs.push(TabSummary {
+                                tab_id: tab.id.clone(),
+                                worktree_path: resolved.worktree.clone(),
+                                url,
+                                title,
+                                loading,
+                                control_state,
+                                visible: is_selected_worktree
+                                    && selected_id == Some(tab.id.as_str()),
+                                agent_label,
+                            });
+                        }
+                    }
+                }
+                let resp = TabsResponse { worktree_path: resolved.worktree, tabs };
+                let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
+            }
+
+            BrowserRequest::Open { url, focus, ephemeral } => {
+                let empty_grants = std::collections::BTreeSet::new();
+                if let tempest_core::browser::policy::OriginDecision::Denied { reason } =
+                    check_agent_origin(&url, &empty_grants, self.config.browser_automation.as_ref())
+                {
+                    let _ = reply.send(Err(BrowserError::forbidden("origin_not_allowed", reason)));
+                    return;
+                }
+                let opened = match self
+                    .open_agent_browser_tab(&resolved, &url, focus, ephemeral, window, cx)
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                let OpenedAgentTab { tab_id, view, load_rx } = opened;
+                let worktree_path = resolved.worktree;
+                cx.spawn_in(window, async move |_, cx| {
+                    if let Some(rx) = load_rx
+                        && let Err(err) = crate::browser_view::await_load_or_cancel(
+                            cx,
+                            std::time::Duration::from_secs(30),
+                            rx,
+                            &cancelled,
+                        )
+                        .await
+                    {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                    let resp = view.read_with(cx, |b, _| OpenResponse {
+                        tab_id: tab_id.clone(),
+                        worktree_path: worktree_path.clone(),
+                        url: b.current_url().to_owned(),
+                        title: b.current_title().to_owned(),
+                        control_state: b.control_state().kind(),
+                    });
+                    let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
+                })
+                .detach();
+            }
+
+            BrowserRequest::Navigate { tab_id, target } => {
+                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_navigate(
+                        view, tab_id, target, cancelled, cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Snapshot { tab_id, selector, max_depth, interactive_only } => {
+                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_snapshot(
+                        view,
+                        tab_id,
+                        selector,
+                        max_depth,
+                        interactive_only,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Screenshot { tab_id, element_ref, selector, rect, save_path } => {
+                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                let config_root = self.paths.root().to_path_buf();
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_screenshot(
+                        view,
+                        tab_id,
+                        crate::browser_view::AgentScreenshotOptions {
+                            element_ref,
+                            selector,
+                            rect,
+                            save_path,
+                        },
+                        config_root,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Console { tab_id, level, since, clear } => {
+                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                let resp = view.update(cx, |b, _| b.query_console(tab_id, level, since, clear));
+                let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
+            }
+
+            BrowserRequest::Click { tab_id, element_ref, selector, x, y } => {
+                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                let verb = match (&element_ref, &selector) {
+                    (Some(r), _) => format!("Clicking {r}…"),
+                    (None, Some(s)) => format!("Clicking {s}…"),
+                    _ => "Clicking page…".into(),
+                };
+                let args = serde_json::json!({
+                    "ref": element_ref,
+                    "selector": selector,
+                    "x": x,
+                    "y": y,
+                });
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_action(
+                        view, tab_id, "click", args, verb, cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Type { tab_id, element_ref, selector, text, clear, submit } => {
+                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                let verb = match (&element_ref, &selector) {
+                    (Some(r), _) => format!("Typing into {r}…"),
+                    (None, Some(s)) => format!("Typing into {s}…"),
+                    _ => "Typing…".into(),
+                };
+                let args = serde_json::json!({
+                    "ref": element_ref,
+                    "selector": selector,
+                    "text": text,
+                    "clear": clear,
+                    "submit": submit,
+                });
+                cx.spawn_in(window, async move |_, cx| {
+                    let res =
+                        crate::browser_view::run_agent_action(view, tab_id, "type", args, verb, cx)
+                            .await
+                            .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Press { tab_id, key, element_ref } => {
+                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                let verb = format!("Pressing {key}…");
+                let args = serde_json::json!({ "key": key, "ref": element_ref });
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_action(
+                        view, tab_id, "press", args, verb, cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Wait { tab_id, selector, text, load, network_idle, timeout_ms } => {
+                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_wait(
+                        view,
+                        tab_id,
+                        crate::browser_view::AgentWaitOptions {
+                            selector,
+                            text,
+                            load,
+                            network_idle,
+                            timeout_ms,
+                        },
+                        cancelled,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::RequestUser { tab_id, reason, url, timeout_secs } => {
+                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                // Surface an app notice so the user notices immediately even if on another tab.
+                let label =
+                    view.read(cx).control_state().agent_label().unwrap_or("Agent").to_owned();
+                self.notice = Some(format!("{label} needs you in the browser: {reason}"));
+                cx.notify();
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_request_user(
+                        view,
+                        tab_id,
+                        reason,
+                        url,
+                        timeout_secs,
+                        cancelled,
+                        cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Eval { tab_id, expression } => {
+                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                let mcp_config = self.config.mcp_tools.clone();
+                cx.spawn_in(window, async move |_, cx| {
+                    let res = crate::browser_view::run_agent_eval(
+                        view, tab_id, expression, mcp_config, cx,
+                    )
+                    .await
+                    .map(|r| serde_json::to_value(r).unwrap_or_default());
+                    let _ = reply.send(res);
+                })
+                .detach();
+            }
+
+            BrowserRequest::Close { tab_id } => {
+                let view = match self.authorize_agent_tab(&resolved.worktree, &tab_id, cx) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        return;
+                    }
+                };
+                let pane_id = self.trees.get(&resolved.worktree).and_then(|tree| {
+                    tree.all_panes()
+                        .into_iter()
+                        .find(|p| p.tabs.iter().any(|t| t.id == tab_id))
+                        .map(|p| p.id.clone())
+                });
+                let Some(pane_id) = pane_id else {
+                    let _ = reply.send(Err(BrowserError::not_found(
+                        "tab_not_found",
+                        format!("Browser tab '{tab_id}' not found."),
+                    )));
+                    return;
+                };
+                view.update(cx, |b, cx| b.on_tab_closed(cx));
+                if let Some(tree) = self.trees.get(&resolved.worktree).cloned() {
+                    let updated = super::tree_without_tab(&tree, &pane_id, &tab_id);
+                    self.trees.insert(resolved.worktree.clone(), updated);
+                    self.drop_closed_terminals(cx);
+                    self.save_tree(&resolved.worktree, cx);
+                    cx.notify();
+                }
+                self.browsers.remove(&tab_id);
+                let resp = CloseResponse { tab_id, closed: true };
+                let _ = reply.send(Ok(serde_json::to_value(resp).unwrap_or_default()));
+            }
+        }
+    }
+
+    fn resolve_browser_caller(
+        &self,
+        caller: &tempest_core::browser::protocol::BrowserCaller,
+    ) -> Result<ResolvedBrowserCaller, tempest_core::browser::protocol::BrowserError> {
+        use tempest_core::browser::protocol::BrowserError;
+
+        let default_label = |kind: Option<&str>| -> String {
+            match kind.map(|k| k.to_ascii_lowercase()).as_deref() {
+                Some("claude") => "Claude".into(),
+                Some("codex") => "Codex".into(),
+                Some("pi") => "Pi".into(),
+                Some("antigravity") => "Antigravity".into(),
+                _ => "Agent".into(),
+            }
+        };
+
+        // 1. If the caller supplied an agent_id or terminal_id, look it up authoritatively
+        // in AppView's own hosted map or pane trees so an agent can never spoof another worktree.
+        let id = caller.agent_id.as_deref().or(caller.terminal_id.as_deref());
+        if let Some(id) = id {
+            let found = self
+                .hosted
+                .get(id)
+                .map(|h| (h.worktree.clone(), default_label(Some(&h.kind))))
+                .or_else(|| {
+                    self.trees.iter().find_map(|(wt, tree)| {
+                        tree.all_panes().into_iter().find_map(|pane| {
+                            pane.tabs
+                                .iter()
+                                .find(|tab| tab.terminal_id.as_deref() == Some(id))
+                                .map(|tab| (wt.clone(), tab.label.clone()))
+                        })
+                    })
+                });
+
+            if let Some((worktree, tab_label)) = found {
+                if tempest_core::hosts::is_host_path(&worktree) {
+                    return Err(BrowserError::new(
+                        400,
+                        "unsupported_on_host",
+                        "Browser driving is not supported for SSH host agents yet.",
+                    ));
+                }
+                if let Some(claimed) = caller.worktree_path.as_deref()
+                    && !same_worktree_path(claimed, &worktree)
+                {
+                    return Err(BrowserError::forbidden(
+                        "cross_worktree_forbidden",
+                        "Agents may only access browser tabs in their own worktree.",
+                    ));
+                }
+                let agent_label = if tab_label.trim().is_empty() {
+                    default_label(caller.agent_kind.as_deref())
+                } else {
+                    tab_label
+                };
+                return Ok(ResolvedBrowserCaller {
+                    worktree,
+                    agent_id: caller.agent_id.clone(),
+                    terminal_id: Some(id.to_owned()),
+                    agent_label,
+                });
+            }
+
+            // In live herdr-core mode, reject unrecognized agent IDs rather than failing open.
+            if self.host.is_some() {
+                return Err(BrowserError::forbidden(
+                    "tab_not_authorized",
+                    format!("Unknown or inactive caller agent '{id}'."),
+                ));
+            }
+        }
+
+        // 2. Fallback for local scripts (no agent/terminal ID) or headless/no-daemon mode:
+        // match caller's worktree_path or cwd against a known local worktree in AppView.
+        let candidate = caller.worktree_path.as_deref().or(caller.cwd.as_deref());
+        if let Some(raw) = candidate {
+            if tempest_core::hosts::is_host_path(raw) {
+                return Err(BrowserError::new(
+                    400,
+                    "unsupported_on_host",
+                    "Browser driving is not supported for SSH host worktrees yet.",
+                ));
+            }
+            if let Some(worktree) = self.match_local_worktree(raw) {
+                return Ok(ResolvedBrowserCaller {
+                    worktree,
+                    agent_id: caller.agent_id.clone(),
+                    terminal_id: caller.terminal_id.clone(),
+                    agent_label: default_label(caller.agent_kind.as_deref()),
+                });
+            }
+        }
+
+        Err(BrowserError::forbidden(
+            "worktree_not_found",
+            "Could not match caller to an open local Tempest worktree.",
+        ))
+    }
+
+    fn match_local_worktree(&self, candidate: &str) -> Option<String> {
+        let cand_path = Path::new(candidate);
+        let cand_canon = std::fs::canonicalize(cand_path).ok();
+        let mut known: Vec<&str> = self
+            .trees
+            .keys()
+            .map(String::as_str)
+            .chain(self.worktrees.values().flatten().map(|w| w.path.as_str()))
+            .filter(|p| !tempest_core::hosts::is_host_path(p))
+            .collect();
+        known.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        known.dedup();
+        for wt in known {
+            let wt_path = Path::new(wt);
+            if cand_path == wt_path || cand_path.starts_with(wt_path) {
+                return Some(wt.to_owned());
+            }
+            if let (Some(c), Ok(w_canon)) = (&cand_canon, std::fs::canonicalize(wt_path))
+                && (c == &w_canon || c.starts_with(&w_canon))
+            {
+                return Some(wt.to_owned());
+            }
+        }
+        None
+    }
+
+    fn authorize_agent_tab(
+        &self,
+        caller_worktree: &str,
+        tab_id: &str,
+        cx: &Context<Self>,
+    ) -> Result<Entity<BrowserView>, tempest_core::browser::protocol::BrowserError> {
+        use tempest_core::browser::protocol::BrowserError;
+
+        let owner_worktree = self.trees.iter().find_map(|(wt, tree)| {
+            tree.all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .any(|t| t.id == tab_id && t.kind == PaneTabKind::Browser)
+                .then_some(wt.as_str())
+        });
+        let Some(owner_worktree) = owner_worktree else {
+            return Err(BrowserError::not_found(
+                "tab_not_found",
+                format!("No browser tab with id '{tab_id}'."),
+            ));
+        };
+        if owner_worktree != caller_worktree {
+            return Err(BrowserError::forbidden(
+                "cross_worktree_forbidden",
+                "Agents may only access browser tabs in their own worktree.",
+            ));
+        }
+        let Some(view) = self.browsers.get(tab_id).cloned() else {
+            return Err(BrowserError::forbidden(
+                "tab_not_authorized",
+                "This tab is owned by the user and is not authorized for agent access.",
+            ));
+        };
+        view.read(cx).control_state().check_agent_access(caller_worktree).map_err(|denied| {
+            BrowserError::new(denied.status(), denied.code(), denied.message())
+        })?;
+        Ok(view)
+    }
+
+    fn open_agent_browser_tab(
+        &mut self,
+        caller: &ResolvedBrowserCaller,
+        url: &str,
+        focus: bool,
+        ephemeral: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<OpenedAgentTab, tempest_core::browser::protocol::BrowserError> {
+        use tempest_core::browser::control::ControlState;
+        use tempest_core::browser::protocol::BrowserError;
+
+        let Some(tree) = self.trees.get(&caller.worktree).cloned() else {
+            return Err(BrowserError::forbidden(
+                "worktree_not_found",
+                format!("Worktree '{}' is not open in Tempest.", caller.worktree),
+            ));
+        };
+
+        let panes = tree.all_panes();
+        let beside = caller.terminal_id.as_deref().and_then(|tid| {
+            panes.iter().find(|p| !p.tabs.iter().any(|t| t.terminal_id.as_deref() == Some(tid)))
+        });
+        let Some(target_pane) = beside.or_else(|| panes.first()) else {
+            return Err(BrowserError::new(500, "no_pane", "Worktree has no panes."));
+        };
+        let pane_id = target_pane.id.clone();
+        let show_in_front = beside.is_some() || focus;
+
+        let mut tab = PaneTab::new(PaneTabKind::Browser, "Agent Browser");
+        tab.browser_url = Some(url.to_owned());
+        let tab_id = tab.id.clone();
+
+        let updated = tree.updating_pane(&pane_id, &|pane| {
+            let mut pane = pane.clone();
+            pane.tabs.push(tab.clone());
+            if show_in_front {
+                pane.selected_tab_id = Some(tab.id.clone());
+            }
+            pane
+        });
+        self.trees.insert(caller.worktree.clone(), updated);
+        self.save_tree(&caller.worktree, cx);
+
+        let control = ControlState::agent_driving(
+            caller.agent_id.clone(),
+            caller.agent_label.clone(),
+            caller.worktree.clone(),
+            ephemeral,
+        );
+        let automation = self.config.browser_automation.clone();
+        let wt_path = caller.worktree.clone();
+        let view =
+            cx.new(|cx| BrowserView::new_agent(url, control, automation, wt_path, window, cx));
+
+        let repo_path = self
+            .worktrees
+            .values()
+            .flatten()
+            .find(|w| w.path == caller.worktree)
+            .map(|w| w.repo_path.clone());
+        if let Some(repo_path) = repo_path {
+            let dir = self.paths.bookmarks_dir();
+            view.update(cx, |v, cx| v.set_bookmark_store(dir, repo_path, cx));
+        }
+        let downloads = self.browser_downloads.clone();
+        let captures_dir = self.paths.browser_captures_dir();
+        view.update(cx, |v, cx| {
+            v.set_downloads(downloads, cx);
+            v.set_captures_dir(captures_dir);
+        });
+
+        let sub_tab_id = tab_id.clone();
+        cx.subscribe_in(&view, window, move |this, view, event: &BrowserViewEvent, window, cx| {
+            match event {
+                BrowserViewEvent::Changed => {
+                    let (url, label) = {
+                        let view = view.read(cx);
+                        (view.url().to_owned(), view.label())
+                    };
+                    this.browser_moved(&sub_tab_id, url, label, cx);
+                }
+                BrowserViewEvent::Notice(text) => {
+                    this.notice = Some(text.clone());
+                    cx.notify();
+                }
+                BrowserViewEvent::OpenExternally(url) => cx.open_url(url),
+                BrowserViewEvent::OpenInTab(url) => this.open_in_browser_tab(url, window, cx),
+                BrowserViewEvent::OpenInNewTab(url) => {
+                    this.open_url_in_pane_of(&sub_tab_id, url, window, cx)
+                }
+                BrowserViewEvent::OpenDownloadedFile { root, name, reveal } => {
+                    this.open_downloaded_file(root.clone(), name.clone(), *reveal, window, cx)
+                }
+                BrowserViewEvent::PickOpened => this.offer_pick_agents(&sub_tab_id, view, cx),
+                BrowserViewEvent::SendPick(delivery) => {
+                    this.deliver_pick(view.clone(), delivery.clone(), window, cx)
+                }
+                BrowserViewEvent::MarkdownAskOpened => {
+                    this.offer_markdown_ask_agents(&sub_tab_id, view, cx)
+                }
+                BrowserViewEvent::AskAboutMarkdown(delivery) => this.deliver_markdown_ask(
+                    &sub_tab_id,
+                    view.clone(),
+                    delivery.clone(),
+                    window,
+                    cx,
+                ),
+                BrowserViewEvent::EditFile(file) => {
+                    let kind = if this.builtin_editor_is_default() {
+                        EditorType::BuiltIn
+                    } else {
+                        EditorType::Neovim
+                    };
+                    this.open_file(&file.clone(), None, Some(kind), window, cx);
+                }
+                BrowserViewEvent::ControlStateChanged => cx.notify(),
+                BrowserViewEvent::ForgetAgentLogins(wt) => {
+                    this.forget_agent_logins_for_worktree(wt, window, cx);
+                }
+            }
+        })
+        .detach();
+
+        let load_rx = if url.eq_ignore_ascii_case("about:blank") {
+            None
+        } else {
+            view.update(cx, |v, _| v.wait_for_load_receiver())
+        };
+        self.browsers.insert(tab_id.clone(), view.clone());
+        cx.notify();
+        Ok(OpenedAgentTab { tab_id, view, load_rx })
+    }
+}
+
+struct OpenedAgentTab {
+    tab_id: String,
+    view: Entity<BrowserView>,
+    load_rx: Option<futures::channel::oneshot::Receiver<Result<(), String>>>,
+}
+
+struct ResolvedBrowserCaller {
+    worktree: String,
+    agent_id: Option<String>,
+    terminal_id: Option<String>,
+    agent_label: String,
+}
+
+fn same_worktree_path(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
     }
 }
 
@@ -2272,5 +3041,554 @@ mod tests {
                     .is_some_and(|tab| tab.kind == PaneTabKind::Editor)
             })
         });
+    }
+
+    // ---- Agent → Browser harness tests -------------------------------------
+
+    struct MockDriver {
+        valid_refs: std::sync::Mutex<std::collections::HashSet<String>>,
+        actions: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MockDriver {
+        fn new() -> Self {
+            Self {
+                valid_refs: std::sync::Mutex::new(["e1".to_owned(), "e2".to_owned()].into()),
+                actions: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl crate::browser_view::AgentPageDriver for MockDriver {
+        fn snapshot(
+            &self,
+            _selector: Option<&str>,
+            _interactive_only: bool,
+        ) -> Result<
+            tempest_core::browser::snapshot::RawDomSnapshot,
+            tempest_core::browser::protocol::BrowserError,
+        > {
+            Ok(tempest_core::browser::snapshot::RawDomSnapshot {
+                tree: "- button \"Save\" [ref=e1]\n- textbox \"Name\" [ref=e2]".into(),
+                ref_count: 2,
+                truncated: false,
+                viewport_width: 1280,
+                viewport_height: 800,
+                has_visible_content: true,
+            })
+        }
+
+        fn click(
+            &self,
+            element_ref: Option<&str>,
+            selector: Option<&str>,
+            _x: Option<f64>,
+            _y: Option<f64>,
+        ) -> Result<String, tempest_core::browser::protocol::BrowserError> {
+            if let Some(r) = element_ref
+                && !self.valid_refs.lock().unwrap().contains(r)
+            {
+                return Err(tempest_core::browser::protocol::BrowserError::not_found(
+                    "stale_ref",
+                    tempest_core::browser::snapshot::stale_ref_message(r),
+                ));
+            }
+            let target = element_ref.or(selector).unwrap_or("point");
+            self.actions.lock().unwrap().push(format!("click:{target}"));
+            Ok(format!("Clicked {target}"))
+        }
+
+        fn type_text(
+            &self,
+            element_ref: Option<&str>,
+            selector: Option<&str>,
+            text: &str,
+            clear: bool,
+            submit: bool,
+        ) -> Result<String, tempest_core::browser::protocol::BrowserError> {
+            let target = element_ref.or(selector).unwrap_or("unknown");
+            self.actions
+                .lock()
+                .unwrap()
+                .push(format!("type:{target}:{text}:clear={clear}:submit={submit}"));
+            Ok(format!("Typed into {target}"))
+        }
+
+        fn press(
+            &self,
+            key: &str,
+            element_ref: Option<&str>,
+        ) -> Result<String, tempest_core::browser::protocol::BrowserError> {
+            self.actions.lock().unwrap().push(format!("press:{key}:{element_ref:?}"));
+            Ok(format!("Pressed {key}"))
+        }
+
+        fn wait(
+            &self,
+            selector: Option<&str>,
+            text: Option<&str>,
+            network_idle: bool,
+        ) -> Result<String, tempest_core::browser::protocol::BrowserError> {
+            Ok(selector
+                .map(|s| format!("selector:{s}"))
+                .or_else(|| text.map(|t| format!("text:{t}")))
+                .unwrap_or_else(|| if network_idle { "network_idle".into() } else { "ok".into() }))
+        }
+
+        fn eval(
+            &self,
+            expression: &str,
+        ) -> Result<String, tempest_core::browser::protocol::BrowserError> {
+            Ok(serde_json::json!({ "expr": expression }).to_string())
+        }
+
+        fn screenshot_png(
+            &self,
+        ) -> Result<(Vec<u8>, u32, u32), tempest_core::browser::protocol::BrowserError> {
+            // Minimal valid 2x2 non-single-color PNG encoded via `image`.
+            let mut img = image::RgbaImage::new(2, 2);
+            img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+            img.put_pixel(1, 1, image::Rgba([0, 0, 255, 255]));
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            Ok((png, 2, 2))
+        }
+    }
+
+    fn send_browser_rpc(
+        view: &Entity<AppView>,
+        cx: &mut gpui_kit::VisualTestContext,
+        caller: tempest_core::browser::protocol::BrowserCaller,
+        request: tempest_core::browser::protocol::BrowserRequest,
+    ) -> Result<serde_json::Value, tempest_core::browser::protocol::BrowserError> {
+        let (tx, mut rx) = futures::channel::oneshot::channel();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        view.update_in(cx, |app, window, cx| {
+            app.handle_browser_rpc(
+                crate::browser_server::IncomingBrowserRpc { caller, request, reply: tx, cancelled },
+                window,
+                cx,
+            );
+        });
+        let mut answer = None;
+        eventually(cx, "browser RPC replies", |_| {
+            if let Ok(Some(res)) = rx.try_recv() {
+                answer = Some(res);
+            }
+            answer.is_some()
+        });
+        answer.unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn agent_drives_browser_with_origin_policy_worktree_scoping_and_handoff(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::browser::console::ConsoleFilter;
+        use tempest_core::browser::control::ControlStateKind;
+        use tempest_core::browser::protocol::{
+            BrowserCaller, BrowserRequest, HandoffOutcome, NavigateTarget, OpenResponse,
+            RequestUserResponse, ScreenshotResponse, SnapshotResponse, TabsResponse,
+        };
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.repo.to_string_lossy().into_owned();
+        let caller = BrowserCaller {
+            agent_id: Some("agent-1".into()),
+            agent_kind: Some("claude".into()),
+            worktree_path: Some(worktree.clone()),
+            via_mcp: true,
+            ..Default::default()
+        };
+
+        // Seed a known agent in `hosted` + a normal user-owned browser tab in the same worktree.
+        let user_tab = browser_tab(&view, cx);
+        let user_tab_id = view.read_with(cx, |app, _| app.browsers.keys().next().unwrap().clone());
+        let _ = user_tab;
+        view.update(cx, |app, _| {
+            app.hosted.insert(
+                "agent-1".into(),
+                crate::app_view::agents::Hosted {
+                    address: "t1".into(),
+                    worktree: worktree.clone(),
+                    kind: "claude".into(),
+                    state: Some("working".into()),
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: None,
+                },
+            );
+        });
+
+        // 1. User-owned tab denies agent access.
+        let denied = send_browser_rpc(
+            &view,
+            cx,
+            caller.clone(),
+            BrowserRequest::Snapshot {
+                tab_id: user_tab_id.clone(),
+                selector: None,
+                max_depth: None,
+                interactive_only: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(denied.code, "tab_not_authorized");
+
+        // 2. Non-local origin is denied by default on browser_open.
+        let blocked_open = send_browser_rpc(
+            &view,
+            cx,
+            caller.clone(),
+            BrowserRequest::Open {
+                url: "https://example.com/admin".into(),
+                focus: false,
+                ephemeral: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(blocked_open.code, "origin_not_allowed");
+
+        // 3. Local dev origin opens an isolated AgentDriving tab.
+        let opened: OpenResponse = serde_json::from_value(
+            send_browser_rpc(
+                &view,
+                cx,
+                caller.clone(),
+                BrowserRequest::Open {
+                    url: "http://localhost:3000/app".into(),
+                    focus: false,
+                    ephemeral: false,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(opened.control_state, ControlStateKind::AgentDriving);
+        let tab_id = opened.tab_id.clone();
+
+        // Attach MockDriver to the newly opened agent BrowserView.
+        let driver = Arc::new(MockDriver::new());
+        let agent_browser = view.read_with(cx, |app, _| app.browsers.get(&tab_id).unwrap().clone());
+        agent_browser.update(cx, |b, _| b.test_driver = Some(driver.clone()));
+
+        // Feed a console error & failed fetch via PageEvent::ConsoleMessage.
+        agent_browser.update_in(cx, |b, w, cx| {
+            b.page_event(
+                PageEvent::ConsoleMessage(
+                    r#"{"kind":"console","level":"error","text":"boom"}"#.into(),
+                ),
+                w,
+                cx,
+            );
+            b.page_event(
+                PageEvent::ConsoleMessage(
+                    r#"{"kind":"failedRequest","method":"GET","url":"http://localhost:3000/api","status":500}"#.into(),
+                ),
+                w,
+                cx,
+            );
+        });
+
+        // 4. Snapshot, click, stale ref, type, press, wait, console, eval, screenshot.
+        let snap: SnapshotResponse = serde_json::from_value(
+            send_browser_rpc(
+                &view,
+                cx,
+                caller.clone(),
+                BrowserRequest::Snapshot {
+                    tab_id: tab_id.clone(),
+                    selector: None,
+                    max_depth: None,
+                    interactive_only: false,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(snap.ref_count, 2);
+        assert_eq!(snap.unread_console_errors, 1);
+        assert_eq!(snap.unread_failed_requests, 1);
+
+        send_browser_rpc(
+            &view,
+            cx,
+            caller.clone(),
+            BrowserRequest::Click {
+                tab_id: tab_id.clone(),
+                element_ref: Some("e1".into()),
+                selector: None,
+                x: None,
+                y: None,
+            },
+        )
+        .unwrap();
+        let stale = send_browser_rpc(
+            &view,
+            cx,
+            caller.clone(),
+            BrowserRequest::Click {
+                tab_id: tab_id.clone(),
+                element_ref: Some("e99".into()),
+                selector: None,
+                x: None,
+                y: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(stale.code, "stale_ref");
+
+        send_browser_rpc(
+            &view,
+            cx,
+            caller.clone(),
+            BrowserRequest::Type {
+                tab_id: tab_id.clone(),
+                element_ref: Some("e2".into()),
+                selector: None,
+                text: "Alice".into(),
+                clear: true,
+                submit: true,
+            },
+        )
+        .unwrap();
+
+        let shot: ScreenshotResponse = serde_json::from_value(
+            send_browser_rpc(
+                &view,
+                cx,
+                caller.clone(),
+                BrowserRequest::Screenshot {
+                    tab_id: tab_id.clone(),
+                    element_ref: None,
+                    selector: None,
+                    rect: None,
+                    save_path: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(shot.mime_type, "image/png");
+        assert!(!shot.data_base64.is_empty());
+        assert!(Path::new(&shot.path).is_file());
+
+        let console: tempest_core::browser::protocol::ConsoleResponse = serde_json::from_value(
+            send_browser_rpc(
+                &view,
+                cx,
+                caller.clone(),
+                BrowserRequest::Console {
+                    tab_id: tab_id.clone(),
+                    level: ConsoleFilter::All,
+                    since: None,
+                    clear: false,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(console.entries.len(), 1);
+        assert_eq!(console.failed_requests.len(), 1);
+
+        // Eval works on localhost by default.
+        send_browser_rpc(
+            &view,
+            cx,
+            caller.clone(),
+            BrowserRequest::Eval { tab_id: tab_id.clone(), expression: "1 + 1".into() },
+        )
+        .unwrap();
+
+        // 5. Cross-worktree agent is forbidden from listing/touching this worktree's tab.
+        view.update(cx, |app, _| {
+            app.hosted.insert(
+                "agent-other".into(),
+                crate::app_view::agents::Hosted {
+                    address: "t2".into(),
+                    worktree: "/tmp/other-worktree".into(),
+                    kind: "codex".into(),
+                    state: Some("working".into()),
+                    labelled_at: 0,
+                    turn: 0,
+                    seen_turn: 0,
+                    session: None,
+                },
+            );
+        });
+        let other_caller = BrowserCaller {
+            agent_id: Some("agent-other".into()),
+            worktree_path: Some("/tmp/other-worktree".into()),
+            via_mcp: true,
+            ..Default::default()
+        };
+        let cross = send_browser_rpc(
+            &view,
+            cx,
+            other_caller.clone(),
+            BrowserRequest::Click {
+                tab_id: tab_id.clone(),
+                element_ref: Some("e1".into()),
+                selector: None,
+                x: None,
+                y: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(cross.code, "cross_worktree_forbidden");
+        let other_tabs: TabsResponse = serde_json::from_value(
+            send_browser_rpc(&view, cx, other_caller, BrowserRequest::Tabs {}).unwrap(),
+        )
+        .unwrap();
+        assert!(other_tabs.tabs.is_empty());
+
+        // 6. Unilateral Take over locks out the agent and pauses console capture.
+        agent_browser.update_in(cx, |b, w, cx| b.take_over(w, cx));
+        let locked = send_browser_rpc(
+            &view,
+            cx,
+            caller.clone(),
+            BrowserRequest::Snapshot {
+                tab_id: tab_id.clone(),
+                selector: None,
+                max_depth: None,
+                interactive_only: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(locked.code, "user_driving");
+
+        // Console capture is paused during UserDriving.
+        agent_browser.update_in(cx, |b, w, cx| {
+            b.page_event(
+                PageEvent::ConsoleMessage(
+                    r#"{"kind":"console","level":"error","text":"oauth secret"}"#.into(),
+                ),
+                w,
+                cx,
+            );
+        });
+        // Hand back resumes AgentDriving without recording the paused console message.
+        agent_browser.update(cx, |b, cx| b.hand_back(cx));
+        let console_after: tempest_core::browser::protocol::ConsoleResponse =
+            serde_json::from_value(
+                send_browser_rpc(
+                    &view,
+                    cx,
+                    caller.clone(),
+                    BrowserRequest::Console {
+                        tab_id: tab_id.clone(),
+                        level: ConsoleFilter::All,
+                        since: None,
+                        clear: false,
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(console_after.entries.len(), 1, "secret log during UserDriving was dropped");
+
+        // 7. browser_request_user handoff promotes ONLY the landing origin (never intermediate IdP).
+        let (handoff_tx, mut handoff_rx) = futures::channel::oneshot::channel();
+        view.update_in(cx, |app, window, cx| {
+            app.handle_browser_rpc(
+                crate::browser_server::IncomingBrowserRpc {
+                    caller: caller.clone(),
+                    request: BrowserRequest::RequestUser {
+                        tab_id: tab_id.clone(),
+                        reason: "Log in to staging".into(),
+                        url: Some("https://accounts.google.com/o/oauth2".into()),
+                        timeout_secs: Some(30),
+                    },
+                    reply: handoff_tx,
+                    cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                },
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "tab enters UserDriving", |cx| {
+            agent_browser.read_with(cx, |b, _| b.control_state().is_user_driving())
+        });
+        // Simulate user landing on staging.myapp.com after OAuth and clicking Hand back.
+        agent_browser.update_in(cx, |b, w, cx| {
+            b.navigate("https://staging.myapp.com/dashboard", w, cx);
+            b.hand_back(cx);
+        });
+        let mut handoff_answer = None;
+        eventually(cx, "handoff RPC resolves", |_| {
+            if let Ok(Some(res)) = handoff_rx.try_recv() {
+                handoff_answer = Some(res);
+            }
+            handoff_answer.is_some()
+        });
+        let handoff: RequestUserResponse =
+            serde_json::from_value(handoff_answer.unwrap().unwrap()).unwrap();
+        assert_eq!(handoff.outcome, HandoffOutcome::HandedBack);
+        assert_eq!(handoff.allowed_origins_added, vec!["https://staging.myapp.com".to_owned()]);
+
+        // Navigating within staging.myapp.com now succeeds, while accounts.google.com is still denied!
+        send_browser_rpc(
+            &view,
+            cx,
+            caller.clone(),
+            BrowserRequest::Navigate {
+                tab_id: tab_id.clone(),
+                target: NavigateTarget::Url { url: "https://staging.myapp.com/settings".into() },
+            },
+        )
+        .unwrap();
+        let idp_denied = send_browser_rpc(
+            &view,
+            cx,
+            caller.clone(),
+            BrowserRequest::Navigate {
+                tab_id: tab_id.clone(),
+                target: NavigateTarget::Url { url: "https://accounts.google.com/o/oauth2".into() },
+            },
+        )
+        .unwrap_err();
+        assert_eq!(idp_denied.code, "origin_not_allowed");
+
+        // Eval on remote origin is denied by default even when the origin is allowed for navigation!
+        let remote_eval_denied = send_browser_rpc(
+            &view,
+            cx,
+            caller.clone(),
+            BrowserRequest::Eval { tab_id: tab_id.clone(), expression: "document.cookie".into() },
+        )
+        .unwrap_err();
+        assert_eq!(remote_eval_denied.code, "eval_not_allowed");
+
+        // 8. Disabling mcpTools.browserControl refuses agent browser RPCs.
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |cfg| {
+                    cfg.mcp_tools.get_or_insert_with(Default::default).browser_control =
+                        Some(false);
+                },
+                cx,
+            );
+        });
+        let disabled =
+            send_browser_rpc(&view, cx, caller.clone(), BrowserRequest::Tabs {}).unwrap_err();
+        assert_eq!(disabled.code, "tool_disabled");
+
+        // Re-enable and verify Stop permanently revokes control.
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |cfg| {
+                    cfg.mcp_tools.get_or_insert_with(Default::default).browser_control = Some(true);
+                },
+                cx,
+            );
+        });
+        agent_browser.update(cx, |b, cx| b.stop_agent(cx));
+        let revoked =
+            send_browser_rpc(&view, cx, caller, BrowserRequest::Close { tab_id }).unwrap_err();
+        assert_eq!(revoked.code, "tab_revoked");
     }
 }

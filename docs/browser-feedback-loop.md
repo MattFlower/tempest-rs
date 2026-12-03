@@ -535,6 +535,21 @@ Where the implementation differs from §3.2 and §4:
 - **Screenshot.** `takeSnapshotWithConfiguration:` gives an NSImage; its TIFF bytes are converted to PNG with the `image` crate on a background thread. CSS pixels are scaled by the pane's zoom.
 - **Left out of Phase 1:** console errors and component hints in the payload (these need the Phase 2 console shim), the "Launch Default Agent" action (Copy is offered when no agent is running), a separate Retry button (Send again is the retry, and the note is kept), and picking inside iframes.
 
+### Phases 2 & 3 as built (3 Dec 2026)
+
+Implemented the full Agent → Browser driving loop (Phases 2 and 3) across `tempest-core`, `tempest-control`, `tempest-cli`, and `tempest-app`:
+
+- **Transport & scoping:** `Tempest.app` binds `$TEMPEST_CONFIG_DIR/browser.sock` (`0600`, falling back to `/tmp/tempest-b-<uid>/<fnv1a64>.sock` under a `0700` user-owned directory when the path exceeds 96 bytes). `AppView` resolves caller identity authoritatively from its own hosted-agent map / pane trees and enforces strict single-worktree scoping (`cross_worktree_forbidden` on any cross-worktree request).
+- **Content-world & handler separation:** Privileged scripts (`PAGE_BRIDGE_SCRIPT`, `AGENT_OVERLAY_SCRIPT`) and `tempestPicker` stay strictly inside `WKContentWorld.worldWithName("tempest.client")`. The minimal `console_shim.js` runs in `WKContentWorld.pageWorld` and posts only to a separate, dedicated Objective-C `TempestConsoleDelegate` (`tempestConsole`) so untrusted page scripts can never reach the privileged delegate.
+- **Untrusted page content:** All page titles, DOM snapshots, console entries, failed requests, and `browser_eval` outputs are sanitized of ANSI/control escapes and wrapped in `<<<UNTRUSTED_PAGE_CONTENT:...>>>` markers (neutralizing embedded delimiters) with `untrustedPageContent: true` metadata.
+- **Tools & CLI:** Shipped all 13 MCP tools (`browser_tabs`, `browser_open`, `browser_navigate`, `browser_snapshot`, `browser_screenshot` with inline MCP `image` + `text` blocks, `browser_console`, `browser_click`, `browser_type`, `browser_press`, `browser_wait`, `browser_request_user`, `browser_eval`, `browser_close`) and matching `tempest browser <subcommand>` CLI commands (plus `fill` alias for `type --clear`), gated by `mcpTools.browserControl` and `mcpTools.browserEval`.
+- **Departures / notes from the proposal:**
+  - **No `Allow Agent Access` on `UserOwned` (`defaultDataStore`) tabs:** Per §5 ("Shared logins (`defaultDataStore`): not offered. Agent tabs are always isolated"), user-owned tabs remain permanently inaccessible to agents (`tab_not_authorized`). External authenticated sites are accessed solely via isolated per-worktree agent tabs + `browser_request_user` / Take over → Hand back.
+  - **Cancel handoff safety:** Clicking **Cancel** during `browser_request_user` returns to `AgentDriving` only if the tab is still on an approved origin; if the user navigated onto an external/IdP origin and cancelled, the tab transitions to `Revoked` so the agent cannot inspect the unapproved page.
+  - **`NSData::bytes` Objective-C typing:** `TIFFRepresentation` returns `OS_dispatch_data` whose `bytes` selector has ObjC return encoding `^v` (`*const c_void`), not `*` (`*const u8`); `snapshot_tiff` and `create_pdf_tiff` read `*const c_void` and cast to `*const u8`.
+  - **SSH hosts:** `browser_*` MCP tools and `tempest browser` CLI commands return `unsupported_on_host` (`ExitCode::Unsupported`) on SSH host agents.
+  - **Left for Phase 4:** multi-pin batch annotations, React/Vue component fiber hints, AppKit `NSEvent` `isTrusted: true` synthesis, and SSH host browser forwarding.
+
 ## 6. References
 
 - **Tempest 3 codebase:**

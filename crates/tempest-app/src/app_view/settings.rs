@@ -55,7 +55,14 @@ impl AppView {
         let was_light = self.config.theme == Some(tempest_core::config::Theme::Light);
         let updates_were = (self.config.check_for_updates, self.config.install_updates_on_quit);
         let perf_was = self.config.performance_logging.clone();
+        let browser_auto_was = self.config.browser_automation.clone();
         change(&mut self.config);
+        if browser_auto_was != self.config.browser_automation {
+            let next = self.config.browser_automation.clone();
+            for browser in self.browsers.values() {
+                browser.update(cx, |b, _| b.set_automation_config(next.clone()));
+            }
+        }
         if updates_were != (self.config.check_for_updates, self.config.install_updates_on_quit) {
             self.update_settings_changed(cx);
         }
@@ -869,7 +876,73 @@ fn pages(view: &WeakEntity<AppView>, app: &AppView) -> Vec<SettingPage> {
                         |config| tool_on(config, |tools| tools.agent_control),
                         |config, on| tools(config).agent_control = Some(on),
                     ),
+                ))
+                .item(SettingItem::new(
+                    "Drive browser panes",
+                    switch(
+                        view,
+                        |config| tool_on(config, |tools| tools.browser_control),
+                        |config, on| tools(config).browser_control = Some(on),
+                    ),
+                ))
+                .item(SettingItem::new(
+                    "Evaluate JavaScript in browser panes",
+                    switch(
+                        view,
+                        |config| tool_on(config, |tools| tools.browser_eval),
+                        |config, on| tools(config).browser_eval = Some(on),
+                    ),
                 )),
+        )
+        .group(
+            SettingGroup::new()
+                .title("Browser automation")
+                .description(
+                    "Agent browser tabs use an isolated per-worktree cookie store and are restricted to local development origins unless you hand back an external site.",
+                )
+                .item(SettingItem::new(
+                    "Animate agent cursor and highlights",
+                    switch(
+                        view,
+                        |config| {
+                            config
+                                .browser_automation
+                                .as_ref()
+                                .and_then(|b| b.overlay_animations)
+                                != Some(false)
+                        },
+                        |config, on| {
+                            config
+                                .browser_automation
+                                .get_or_insert_with(Default::default)
+                                .overlay_animations = Some(on);
+                        },
+                    ),
+                ))
+                .item(
+                    SettingItem::new(
+                        "Allow JavaScript evaluation on approved remote sites",
+                        switch(
+                            view,
+                            |config| {
+                                config
+                                    .browser_automation
+                                    .as_ref()
+                                    .and_then(|b| b.eval_on_remote_origins)
+                                    == Some(true)
+                            },
+                            |config, on| {
+                                config
+                                    .browser_automation
+                                    .get_or_insert_with(Default::default)
+                                    .eval_on_remote_origins = Some(on);
+                            },
+                        ),
+                    )
+                    .description(
+                        "Off by default: browser_eval only runs on localhost/loopback origins unless enabled.",
+                    ),
+                ),
         )
         .group(
             SettingGroup::new().title("Subscriptions").item(

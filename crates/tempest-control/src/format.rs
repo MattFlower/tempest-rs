@@ -255,6 +255,32 @@ pub fn messages(result: &AgentMessagesResult) -> String {
     blocks.join("\n\n---\n\n")
 }
 
+pub fn browser_tabs(resp: &tempest_core::browser::protocol::TabsResponse) -> String {
+    if resp.tabs.is_empty() {
+        return format!("No browser tabs open in {}.", resp.worktree_path);
+    }
+    let rows: Vec<Vec<String>> = resp
+        .tabs
+        .iter()
+        .map(|tab| {
+            let state = match tab.control_state {
+                tempest_core::browser::control::ControlStateKind::UserOwned => "user_owned",
+                tempest_core::browser::control::ControlStateKind::AgentDriving => "agent_driving",
+                tempest_core::browser::control::ControlStateKind::UserDriving => "user_driving",
+                tempest_core::browser::control::ControlStateKind::Revoked => "revoked",
+            };
+            vec![
+                tab.tab_id.clone(),
+                state.to_owned(),
+                if tab.visible { "yes".into() } else { "no".into() },
+                tempest_core::browser::snapshot::sanitize_untrusted_inline(&tab.url, 120),
+                tempest_core::browser::snapshot::sanitize_untrusted_inline(&tab.title, 80),
+            ]
+        })
+        .collect();
+    table(&["TAB ID", "STATE", "VISIBLE", "URL", "TITLE (untrusted)"], &rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1464,12 +1464,7 @@ mod tests {
         let codex = launcher.codex(&LaunchParams::default()).unwrap();
         assert!(!codex.mcp_active && !shell_line(&codex).contains("mcp_servers"));
 
-        fixture.config.mcp_tools = Some(McpToolConfig {
-            show_webpage: Some(false),
-            show_mermaid_diagram: Some(false),
-            show_markdown: Some(false),
-            agent_control: Some(false),
-        });
+        fixture.config.mcp_tools = Some(McpToolConfig::all_disabled());
         let launcher = AgentLauncher { mcp_binary: Some(Path::new(TEMPEST)), ..fixture.launcher() };
         let claude = launcher.claude(&LaunchParams::default()).unwrap();
         assert!(!claude.mcp_active && !shell_line(&claude).contains("--mcp-config"));

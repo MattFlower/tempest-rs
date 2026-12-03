@@ -536,6 +536,8 @@ pub struct AppView {
     browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
     /// The session's browser downloads, shared by every browser tab.
     browser_downloads: Entity<tempest_core::browser::DownloadHistory>,
+    /// Narrow local-only `browser.sock` server (`PLAN.md` Phase 4 exception), active when `live`.
+    _browser_server: Option<crate::browser_server::BrowserServer>,
     /// Chat History views, by tab id, so split panes keep their own layout state.
     history_views: HashMap<String, Entity<crate::history_view::HistoryView>>,
     /// The Code Review view, made the first time it is shown.
@@ -738,6 +740,34 @@ impl AppView {
 
         let diff_comments_path = tempest_core::diff_comments::DiffCommentStore::file(&paths);
         let perf_log_file = paths.perf_log_file();
+        let (browser_server, mut extra_tasks) = if live {
+            match crate::browser_server::BrowserServer::start(paths.browser_socket()) {
+                Ok((server, mut rx)) => {
+                    let task = cx.spawn_in(window, async move |this, cx| {
+                        use futures::StreamExt as _;
+                        while let Some(rpc) = rx.next().await {
+                            if this
+                                .update_in(cx, |app, window, cx| {
+                                    app.handle_browser_rpc(rpc, window, cx);
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    (Some(server), vec![task])
+                }
+                Err(err) => {
+                    eprintln!("tempest: browser.sock unavailable: {err}");
+                    (None, Vec::new())
+                }
+            }
+        } else {
+            (None, Vec::new())
+        };
+        extra_tasks.push(load_task);
+
         Self {
             focus,
             manager: None,
@@ -824,6 +854,7 @@ impl AppView {
             host_reattach_ready: HashSet::new(),
             browsers: HashMap::new(),
             browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
+            _browser_server: browser_server,
             history_views: HashMap::new(),
             code_review: None,
             code_review_open: false,
@@ -904,7 +935,7 @@ impl AppView {
             file_menu: None,
             focus_request: None,
             split_widths: Rc::default(),
-            _tasks: vec![load_task],
+            _tasks: extra_tasks,
         }
     }
 
@@ -4560,6 +4591,45 @@ impl AppView {
                             div().text_size(px(10.)).text_color(color).child(text)
                         },
                     ))
+                    .children(self.browsers.get(&tab.id).and_then(|view| {
+                        let view = view.read(cx);
+                        match view.control_state() {
+                            tempest_core::browser::control::ControlState::AgentDriving(_) => Some(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(theme::mauve().opacity(0.22))
+                                    .text_size(px(10.))
+                                    .text_color(theme::mauve())
+                                    .child("Agent"),
+                            ),
+                            tempest_core::browser::control::ControlState::UserDriving {
+                                pending_handoff: true,
+                                ..
+                            } => Some(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(theme::yellow().opacity(0.22))
+                                    .text_size(px(10.))
+                                    .text_color(theme::yellow())
+                                    .child("Needs you"),
+                            ),
+                            tempest_core::browser::control::ControlState::UserDriving {
+                                pending_handoff: false,
+                                ..
+                            } => Some(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(theme::surface1())
+                                    .text_size(px(10.))
+                                    .text_color(theme::subtext())
+                                    .child("You"),
+                            ),
+                            _ => None,
+                        }
+                    }))
                     .child(
                         div()
                             .id(SharedString::from(format!("close-{}", tab.id)))
@@ -4637,30 +4707,45 @@ impl AppView {
         };
 
         let shows_terminal = pane.selected_tab().is_none_or(PaneTab::needs_terminal);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme::pane_background(shows_terminal))
-            .child(tab_bar)
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .relative()
-                    .pl_2()
-                    .pt_1()
-                    .child(content)
-                    // A tab dropped on a side of the pane makes a pane of
-                    // its own there. The zones are only there during a
-                    // drag: GPUI counts any hitbox over a native view as
-                    // covering it, so at other times they would keep
-                    // clicks from a browser page's left and right quarters.
-                    .when(cx.has_active_drag(), |area| {
-                        area.child(self.split_drop_zone(&pane.id, true, cx))
-                            .child(self.split_drop_zone(&pane.id, false, cx))
-                    }),
-            )
+        // Active background `AgentDriving` tabs stay painted behind GPUI's
+        // content in their pane for a short idle window so screenshots of
+        // unselected tabs remain live without stealing focus (`docs/phase0-spikes.md`).
+        let selected_id = pane.selected_tab().map(|t| t.id.as_str());
+        let hidden_live_browsers: Vec<Entity<crate::browser_view::BrowserView>> = pane
+            .tabs
+            .iter()
+            .filter(|tab| tab.kind == PaneTabKind::Browser && Some(tab.id.as_str()) != selected_id)
+            .filter_map(|tab| self.browsers.get(&tab.id))
+            .filter(|view| view.read(cx).should_paint_behind())
+            .cloned()
+            .collect();
+        let pane_bg = theme::pane_background(shows_terminal);
+        let mut area = div().flex_1().overflow_hidden().relative();
+        if hidden_live_browsers.is_empty() {
+            area = area.pl_2().pt_1().child(content);
+        } else {
+            area = area
+                .children(
+                    hidden_live_browsers
+                        .into_iter()
+                        .map(|view| div().absolute().inset_0().child(view)),
+                )
+                .child(
+                    div().absolute().inset_0().occlude().bg(pane_bg).pl_2().pt_1().child(content),
+                );
+        }
+        div().size_full().flex().flex_col().bg(pane_bg).child(tab_bar).child(
+            area
+                // A tab dropped on a side of the pane makes a pane of
+                // its own there. The zones are only there during a
+                // drag: GPUI counts any hitbox over a native view as
+                // covering it, so at other times they would keep
+                // clicks from a browser page's left and right quarters.
+                .when(cx.has_active_drag(), |area| {
+                    area.child(self.split_drop_zone(&pane.id, true, cx))
+                        .child(self.split_drop_zone(&pane.id, false, cx))
+                }),
+        )
     }
 
     /// The window right of the activity bar when neither Code Review nor

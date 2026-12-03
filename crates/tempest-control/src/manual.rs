@@ -23,6 +23,21 @@ Usage:
   tempest agent wait <id> [--timeout <sec>] [--for <any|idle|needs-input|exit|message>] [--json]
   tempest agent whoami [--json]
 
+  tempest browser list [--json]
+  tempest browser open <url> [--focus] [--ephemeral] [--json]
+  tempest browser navigate <tab_id> <url|back|forward|reload> [--json]
+  tempest browser snapshot <tab_id> [--selector <css>] [--max-depth <n>] [--interactive-only] [--json]
+  tempest browser screenshot <tab_id> [--ref <eN> | --selector <css> | --rect x,y,w,h] [--save <path>] [--json]
+  tempest browser console <tab_id> [--level all|error|warn|log] [--since <seq>] [--clear] [--json]
+  tempest browser click <tab_id> (--ref <eN> | --selector <css> | --x <x> --y <y>) [--json]
+  tempest browser type <tab_id> (--ref <eN> | --selector <css>) <text> [--clear] [--submit] [--json]
+  tempest browser fill <tab_id> (--ref <eN> | --selector <css>) <text> [--submit] [--json]
+  tempest browser press <tab_id> <key> [--ref <eN>] [--json]
+  tempest browser wait <tab_id> [--selector <css>] [--text <str>] [--load] [--network-idle] [--timeout <ms>] [--json]
+  tempest browser ask-user <tab_id> <reason> [--url <url>] [--timeout <sec>] [--json]
+  tempest browser eval <tab_id> <expression> [--json]
+  tempest browser close <tab_id> [--json]
+
   tempest sessions [list] [--json]       Terminals and agents running in the background
   tempest sessions stop <id> | --all     Stop one, or all of them (works while Tempest is closed)
 
@@ -101,6 +116,21 @@ targets your current worktree and attaches your agent ID automatically.
   - Prints your own `agentId`, `kind`, `worktree`, `parentAgentId`, and `lastSenderAgentId`.
 - `tempest --skill` (alias: `tempest manual`)
   - Prints this manual.
+
+### Browser Driving (Own Worktree Only)
+- `tempest browser list [--json]` — Lists browser tabs in your current worktree.
+- `tempest browser open <url> [--focus] [--ephemeral] [--json]` — Opens a visible isolated browser tab beside you (local dev origins by default).
+- `tempest browser navigate <tab_id> <url|back|forward|reload> [--json]` — Navigates an agent-driven tab.
+- `tempest browser snapshot <tab_id> [--selector <css>] [--max-depth <n>] [--interactive-only] [--json]` — Returns an accessibility-style tree with element refs (`e1`, `e2`, ...), quoted as untrusted page content.
+- `tempest browser screenshot <tab_id> [--ref <eN> | --selector <css> | --rect x,y,w,h] [--save <path>] [--json]` — Captures a PNG screenshot.
+- `tempest browser console <tab_id> [--level all|error|warn|log] [--since <seq>] [--clear] [--json]` — Reads console messages and failed fetch/XHR requests (quoted as untrusted page content).
+- `tempest browser click <tab_id> (--ref <eN> | --selector <css> | --x <x> --y <y>) [--json]` — Clicks an element.
+- `tempest browser type|fill <tab_id> (--ref <eN> | --selector <css>) <text> [--clear] [--submit] [--json]` — Types or fills text into an input/textarea/select/contenteditable.
+- `tempest browser press <tab_id> <key> [--ref <eN>] [--json]` — Presses a keyboard key.
+- `tempest browser wait <tab_id> [--selector <css>] [--text <str>] [--load] [--network-idle] [--timeout <ms>] [--json]` — Waits for a DOM/text/load/network-idle condition.
+- `tempest browser ask-user <tab_id> <reason> [--url <url>] [--timeout <sec>] [--json]` — Hands the tab to the user (e.g. for login/2FA/origin approval) until they click Hand back to agent.
+- `tempest browser eval <tab_id> <expression> [--json]` — Evaluates JS (localhost/loopback by default; remote origins require Settings opt-in).
+- `tempest browser close <tab_id> [--json]` — Closes an agent-opened tab.
 
 ## `agent wait` Exit Codes
 

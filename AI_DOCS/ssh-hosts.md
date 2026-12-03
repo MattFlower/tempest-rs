@@ -209,6 +209,9 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
   - `list_repos`, `list_worktrees` (`list_workspaces`), `create_worktree`
     (`create_workspace`): host folders are opened individually and have no
     managed Tempest repository or worktree creation on the host.
+  - `browser_*` MCP tools and `tempest browser …` CLI commands: agent-driven
+    browser panes live in `Tempest.app` on the Mac over local `browser.sock`
+    and are not exposed to remote SSH hosts.
   - Cross-host targets (`ssh://<other_machine>/…` or replying to an agent on
     another machine) are refused with `cross_host_unsupported` / clear
     `agent_not_found` messages.

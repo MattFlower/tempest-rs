@@ -739,7 +739,17 @@ impl LocalDiffComments {
                     self.recipient = Some(CommentRecipient::StartNew(kind));
                 }
                 Some(CommentRecipient::Running(chosen)) => {
-                    if let Some(still) = self.agents.iter().find(|a| a.id == chosen.id).cloned() {
+                    if let Some(still) = self
+                        .agents
+                        .iter()
+                        .find(|a| {
+                            a.id == chosen.id
+                                && a.worktree == chosen.worktree
+                                && a.kind == chosen.kind
+                                && a.address == chosen.address
+                        })
+                        .cloned()
+                    {
                         self.recipient = Some(CommentRecipient::Running(still));
                     } else {
                         // The explicitly chosen running agent disappeared; never

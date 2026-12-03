@@ -116,6 +116,14 @@ fn apply_connect_result(
 struct ReconnectInfo {
     host: SessionHost,
     feeder: Feeder,
+    terminal_id: String,
+    worktree: String,
+    kind: String,
+    machine: Option<String>,
+    /// Exact SSH target bound to this hosted terminal when opened or observed,
+    /// so attach retries fail closed if the SSH alias is rebound to another host.
+    expected_machine_target: Option<String>,
+    launch_guard: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
 }
 
 #[derive(Default)]
@@ -164,18 +172,14 @@ fn spawn_connect_worker(
     }
 }
 
-fn spawn_reattach_worker(
-    host: SessionHost,
-    address: String,
-    size: TermSize,
-    backend: HcBackend,
-    feeder: Feeder,
-) {
+fn spawn_reattach_worker(info: ReconnectInfo, address: String, size: TermSize, backend: HcBackend) {
+    let fallback_feeder = info.feeder.clone();
     let spawned = std::thread::Builder::new().name("hc-reattach".into()).spawn({
-        let feeder = feeder.clone();
         let backend = backend.clone();
+        let feeder = info.feeder.clone();
         move || {
-            let result = host.attach_existing_address(&address, size, &backend, &feeder);
+            let result =
+                info.host.reattach_existing_address(&info, &address, size, &backend, &feeder);
             apply_connect_result(result, &backend, &feeder);
         }
     });
@@ -184,7 +188,7 @@ fn spawn_reattach_worker(
         link.attach_failed = true;
         link.queued.clear();
         drop(link);
-        feeder.feed(b"\x1b[31mCould not start a thread for this terminal.\x1b[0m\r\n");
+        fallback_feeder.feed(b"\x1b[31mCould not start a thread for this terminal.\x1b[0m\r\n");
     }
 }
 
@@ -238,7 +242,7 @@ impl Backend for HcBackend {
             Action::None => {}
             Action::Reconnect { info, address, size } => {
                 info.feeder.feed(b"\x1b[90mReconnecting...\x1b[0m\r\n");
-                spawn_reattach_worker(info.host, address, size, self.clone(), info.feeder);
+                spawn_reattach_worker(info, address, size, self.clone());
             }
             Action::NotifyOverflow(feeder) => {
                 feeder.feed(
@@ -472,7 +476,16 @@ impl SessionHost {
         {
             let mut link = backend.0.lock();
             link.feeder = Some(feeder.clone());
-            link.reconnect = Some(ReconnectInfo { host: self.clone(), feeder: feeder.clone() });
+            link.reconnect = Some(ReconnectInfo {
+                host: self.clone(),
+                feeder: feeder.clone(),
+                terminal_id: spec.terminal_id.clone(),
+                worktree: spec.worktree.clone(),
+                kind: spec.kind.clone(),
+                machine: spec.machine.clone(),
+                expected_machine_target: spec.expected_machine_target.clone(),
+                launch_guard: spec.launch_guard.clone(),
+            });
         }
         spawn_connect_worker(self.clone(), spec, size, backend, feeder);
         (terminal, events)
@@ -489,13 +502,14 @@ impl SessionHost {
         // and not while waiting for a machine: a view waiting behind
         // another waits only for one look and one start.
         let lock = start_lock(&spec.terminal_id);
-        let (existing, starting) = match &spec.machine {
+        let (existing, starting, observed_machine_target) = match &spec.machine {
             None => {
                 let starting = lock.lock();
                 (
                     self.find(&spec.terminal_id, None, Some(&spec.worktree), Some(&spec.kind))
                         .map_err(ConnectError::Launch)?,
                     starting,
+                    None,
                 )
             }
             Some(machine) => loop {
@@ -543,7 +557,7 @@ impl SessionHost {
                         )
                     });
                     found.sort_by_key(|terminal| !terminal.is_live());
-                    break (found.into_iter().next(), starting);
+                    break (found.into_iter().next(), starting, Some(known.target.clone()));
                 }
                 drop(starting);
             },
@@ -603,7 +617,16 @@ impl SessionHost {
             }
         };
         drop(starting);
-        backend.0.lock().attached_address = Some(terminal.address.clone());
+        {
+            let mut link = backend.0.lock();
+            link.attached_address = Some(terminal.address.clone());
+            if let (Some(target), Some(reconnect)) =
+                (observed_machine_target, link.reconnect.as_mut())
+                && reconnect.expected_machine_target.is_none()
+            {
+                reconnect.expected_machine_target = Some(target);
+            }
+        }
         let err_wrap = ConnectError::Attach;
         if !terminal.is_live() {
             // It ended while nobody was looking. Show what it left on screen.
@@ -614,6 +637,73 @@ impl SessionHost {
         }
         self.attach_existing_address(&terminal.address, size, backend, feeder)
             .map(|_| if created { ConnectOutcome::Created } else { ConnectOutcome::Reattached })
+    }
+
+    /// Re-verify host SSH target identity, launch guard, and terminal labels
+    /// before reattaching to a retained address (never calling `client.run`).
+    fn reattach_existing_address(
+        &self,
+        info: &ReconnectInfo,
+        address: &str,
+        size: TermSize,
+        backend: &HcBackend,
+        feeder: &Feeder,
+    ) -> Result<ConnectOutcome, ConnectError> {
+        if backend.0.lock().released {
+            return Ok(ConnectOutcome::Cancelled);
+        }
+        if let Some((counter, expected)) = &info.launch_guard
+            && counter.load(std::sync::atomic::Ordering::SeqCst) != *expected
+        {
+            return Err(ConnectError::Attach(HcError::Refused {
+                kind: "launch_invalidated".to_owned(),
+                message: "Reconnect cancelled because host settings or credentials changed."
+                    .to_owned(),
+            }));
+        }
+        let labels = BTreeMap::from([(LABEL_TERMINAL.to_owned(), info.terminal_id.clone())]);
+        let (found, machines) =
+            self.client.list_with_machines(&labels).map_err(ConnectError::Attach)?;
+        if let Some(machine) = info.machine.as_deref() {
+            let Some(known) =
+                machines.iter().find(|known| known.name == machine && known.is_connected())
+            else {
+                return Err(ConnectError::Attach(HcError::Unavailable(format!(
+                    "SSH host {machine} is not connected."
+                ))));
+            };
+            if info.expected_machine_target.as_deref() != Some(known.target.as_str()) {
+                return Err(ConnectError::Attach(HcError::Refused {
+                    kind: "target_changed".to_owned(),
+                    message: format!("SSH target for {machine} changed; reconnect refused."),
+                }));
+            }
+        }
+        let Some(terminal) = found.into_iter().find(|terminal| {
+            terminal.address == address
+                && Self::matches_target(
+                    terminal,
+                    info.machine.as_deref(),
+                    Some(&info.worktree),
+                    Some(&info.kind),
+                )
+        }) else {
+            return Err(ConnectError::Attach(HcError::Refused {
+                kind: "not_found".to_owned(),
+                message: "Original terminal is no longer present on the expected host; reconnect refused."
+                    .to_owned(),
+            }));
+        };
+        if !terminal.is_live() {
+            let last = self
+                .client
+                .read(&terminal.address, ATTACH_HISTORY)
+                .map_err(ConnectError::Attach)?;
+            feeder.feed(last.trim_end().replace('\n', "\r\n").as_bytes());
+            feeder.exited(terminal.exit_code.map(|code| code as u32));
+            return Ok(ConnectOutcome::Reattached);
+        }
+        self.attach_existing_address(&terminal.address, size, backend, feeder)
     }
 
     /// Attach ONLY to an already-existing hosted terminal address (never calling
@@ -1271,8 +1361,16 @@ mod tests {
         backend.0.lock().attached_address = Some(address);
         let (terminal, feeder, _events) =
             Terminal::with_backend(TermSize::new(100, 30), 0, Box::new(backend.clone()));
-        backend.0.lock().reconnect =
-            Some(ReconnectInfo { host: host.clone(), feeder: feeder.clone() });
+        backend.0.lock().reconnect = Some(ReconnectInfo {
+            host: host.clone(),
+            feeder: feeder.clone(),
+            terminal_id: ID.to_owned(),
+            worktree: "/ws/a".to_owned(),
+            kind: "shell".to_owned(),
+            machine: None,
+            expected_machine_target: None,
+            launch_guard: None,
+        });
         apply_connect_result(
             Err(ConnectError::Attach(HcError::Unavailable("temporary attach error".into()))),
             &backend,
@@ -1321,8 +1419,16 @@ mod tests {
         backend.0.lock().attached_address = Some(address);
         let (terminal, feeder, _events) =
             Terminal::with_backend(TermSize::new(80, 24), 0, Box::new(backend.clone()));
-        backend.0.lock().reconnect =
-            Some(ReconnectInfo { host: host.clone(), feeder: feeder.clone() });
+        backend.0.lock().reconnect = Some(ReconnectInfo {
+            host: host.clone(),
+            feeder: feeder.clone(),
+            terminal_id: ID.to_owned(),
+            worktree: "/ws/a".to_owned(),
+            kind: "shell".to_owned(),
+            machine: None,
+            expected_machine_target: None,
+            launch_guard: None,
+        });
         apply_connect_result(
             Err(ConnectError::Attach(HcError::Unavailable("initial attach failed".into()))),
             &backend,
@@ -1490,5 +1596,123 @@ mod tests {
         far.reachable(true);
         let _ = host.client().connect_machine("box");
         assert!(host.hosted().unwrap().is_empty());
+    }
+
+    #[test]
+    fn attach_retry_refuses_rebound_ssh_alias_with_same_short_address() {
+        let Some(scratch) = Scratch::start("rbnd") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let host = &scratch.host;
+        let far1 = Far::new("f1");
+        let far2 = Far::new("f2");
+        let wait_connected = |host: &SessionHost, want_target: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !host
+                .client()
+                .machines()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "box" && m.is_connected() && m.target == want_target)
+            {
+                assert!(Instant::now() < deadline, "machine box never connected to {want_target}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+
+        // 1. Connect alias `box` to `far1` and start the original remote terminal.
+        host.client().add_machine_via(&far1.via(), "box", Some(&far1.session)).unwrap();
+        let target1 = far1.via();
+        wait_connected(host, &target1);
+
+        let mut remote = spec(ID, "echo ORIGINAL_HOST; sleep 30");
+        remote.machine = Some("box".into());
+        remote.worktree = "ssh://box/tmp".into();
+        remote.kind = "claude".into();
+        remote.expected_machine_target = Some(target1.clone());
+        let (first, _events) = host.open(remote, TermSize::new(100, 30));
+        wait_for(&first, "ORIGINAL_HOST");
+        let original_address = host.hosted().unwrap()[ID].address.clone();
+        drop(first);
+
+        // 2. Construct a view in failed-attach state pinned to `far1`'s target.
+        let backend = HcBackend::default();
+        backend.0.lock().size = Some(TermSize::new(100, 30));
+        backend.0.lock().attached_address = Some(original_address.clone());
+        let (terminal, feeder, _events) =
+            Terminal::with_backend(TermSize::new(100, 30), 0, Box::new(backend.clone()));
+        backend.0.lock().reconnect = Some(ReconnectInfo {
+            host: host.clone(),
+            feeder: feeder.clone(),
+            terminal_id: ID.to_owned(),
+            worktree: "ssh://box/tmp".to_owned(),
+            kind: "claude".to_owned(),
+            machine: Some("box".to_owned()),
+            expected_machine_target: Some(target1),
+            launch_guard: None,
+        });
+        apply_connect_result(
+            Err(ConnectError::Attach(HcError::Unavailable("initial attach dropped".into()))),
+            &backend,
+            &feeder,
+        );
+
+        // 3. Rebind SSH alias `box` to a completely different host (`far2`) and
+        //    create a terminal on `far2` that gets the exact same short address
+        //    (`box/t1`) and even matching labels.
+        host.client().remove_machine("box").unwrap();
+        let target2 = far2.via();
+        host.client().add_machine_via(&target2, "box", Some(&far2.session)).unwrap();
+        wait_connected(host, &target2);
+
+        let mut decoy = spec(ID, "echo WRONG_HOST; read line; echo \"LEAKED-$line\"; sleep 30");
+        decoy.machine = Some("box".into());
+        decoy.worktree = "ssh://box/tmp".into();
+        decoy.kind = "claude".into();
+        decoy.expected_machine_target = Some(target2);
+        let (decoy_term, _decoy_events) = host.open(decoy, TermSize::new(100, 30));
+        wait_for(&decoy_term, "WRONG_HOST");
+        let decoy_address = host.hosted().unwrap()[ID].address.clone();
+        assert_eq!(
+            decoy_address, original_address,
+            "regression requires the replacement host to reuse the same short address"
+        );
+
+        // 4. Pressing Enter to retry attachment must FAIL CLOSED on SSH target
+        //    mismatch and must never attach or deliver subsequent input to `far2`.
+        terminal.write(b"\r");
+        wait_for(&terminal, "refused.");
+        assert!(backend.0.lock().attach_failed);
+        assert!(backend.0.lock().attachment.is_none());
+
+        terminal.write(b"secret-input\n");
+        std::thread::sleep(Duration::from_millis(150));
+        let orig_text = terminal
+            .snapshot()
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            orig_text.contains("SSH target for box changed; reconnect refused."),
+            "unexpected reconnect message: {orig_text}"
+        );
+        assert!(
+            !orig_text.contains("WRONG_HOST"),
+            "must never attach to rebound host: {orig_text}"
+        );
+        let decoy_text = decoy_term
+            .snapshot()
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !decoy_text.contains("LEAKED-secret-input"),
+            "input must never reach rebound host: {decoy_text}"
+        );
     }
 }

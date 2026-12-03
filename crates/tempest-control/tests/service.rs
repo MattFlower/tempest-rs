@@ -1065,3 +1065,157 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     let _ = scratch.client.remove_machine(far_machine);
     let _ = far_client.stop_server();
 }
+
+#[test]
+fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_local_fallback() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let hc_bin = tempest_core::config::PathResolver::default().resolve("hc", None).unwrap();
+    let far_root = tempfile::Builder::new().prefix("tcs").tempdir_in("/tmp").unwrap();
+    let far_name = format!("far-send-{}", std::process::id());
+    let started_far = std::process::Command::new(&hc_bin)
+        .args(["server", "start"])
+        .env("HC_SESSION", &far_name)
+        .env("XDG_STATE_HOME", far_root.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("HC_SOCKET")
+        .output()
+        .unwrap();
+    assert!(started_far.status.success());
+    let far_socket =
+        far_root.path().join("herdr-core").join(&far_name).join(format!("{far_name}.sock"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let far_client = loop {
+        match HcClient::connect_socket(&far_socket) {
+            Ok(client) => break client,
+            Err(error) => assert!(Instant::now() < deadline, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let link = far_root.path().join("link.sh");
+    std::fs::write(
+        &link,
+        format!(
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            far_root.path().display(),
+        ),
+    )
+    .unwrap();
+    let far_machine = "sendbox";
+    scratch
+        .client
+        .add_machine_via(&format!("sh {}", link.display()), far_machine, Some(&far_name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if scratch
+            .client
+            .machines()
+            .is_ok_and(|ms| ms.iter().any(|m| m.name == far_machine && m.is_connected()))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let dup_id = "shared-send-id";
+    let local_term = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "stty -echo; read line; echo \"LOCAL:$line\"; sleep 30".into(),
+            ],
+            cwd: Some("/tmp".into()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), dup_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), "/local/repo".to_owned()),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .unwrap();
+    let remote_worktree = format!("ssh://{far_machine}/tmp");
+    let remote_term = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "stty -echo; read line; echo \"REMOTE:$line\"; sleep 30".into(),
+            ],
+            cwd: Some("/tmp".into()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), dup_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), remote_worktree.clone()),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            on: Some(far_machine.into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut ctrl =
+        Control::new(scratch.client.clone(), Paths::new(scratch.dir.path()), Caller::default());
+    // 1. Targeted send with concrete remote identity delivers to the remote
+    //    terminal instead of the colliding local terminal.
+    ctrl.send(SendMessageParams {
+        target_id: dup_id.to_owned(),
+        message: "hello-remote".to_owned(),
+        no_header: true,
+        expected_address: Some(remote_term.address.clone()),
+        expected_worktree: Some(remote_worktree.clone()),
+        expected_kind: Some("claude".to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = scratch.client.read(&remote_term.address, 20).unwrap_or_default();
+        if out.contains("REMOTE:hello-remote") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "remote never received message: {out:?}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let local_out = scratch.client.read(&local_term.address, 20).unwrap_or_default();
+    assert!(
+        !local_out.contains("hello-remote"),
+        "colliding local terminal must never receive remote-targeted message: {local_out:?}"
+    );
+
+    // 2. Once the remote terminal exits, targeted send MUST fail closed with
+    //    `agent_not_running` instead of falling back to the still-live local terminal.
+    scratch.client.kill(&remote_term.address).unwrap();
+    let err = ctrl
+        .send(SendMessageParams {
+            target_id: dup_id.to_owned(),
+            message: "must-not-hit-local".to_owned(),
+            no_header: true,
+            expected_address: Some(remote_term.address.clone()),
+            expected_worktree: Some(remote_worktree),
+            expected_kind: Some("claude".to_owned()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "agent_not_running", "unexpected error: {err:?}");
+    std::thread::sleep(Duration::from_millis(100));
+    let local_out = scratch.client.read(&local_term.address, 20).unwrap_or_default();
+    assert!(
+        !local_out.contains("must-not-hit-local"),
+        "fallback to colliding local terminal must never happen: {local_out:?}"
+    );
+
+    let _ = scratch.client.kill(&local_term.address);
+    let _ = scratch.client.remove_machine(far_machine);
+    let _ = far_client.stop_server();
+}

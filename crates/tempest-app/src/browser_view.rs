@@ -206,12 +206,18 @@ pub enum BrowserViewEvent {
 }
 
 /// An agent the Send bar offers, as the app lists them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PickAgent {
     pub id: String,
     pub label: String,
     /// It runs on another machine, where this machine's files are not.
     pub remote: bool,
+    /// Expected worktree path, agent kind, and concrete hosted terminal address
+    /// (`tN` or `machine/tN`) captured at selection time so asynchronous sends
+    /// validate exact target identity instead of routing by terminal ID alone.
+    pub worktree: Option<String>,
+    pub kind: Option<String>,
+    pub address: Option<String>,
 }
 
 /// What the Send bar asks the app to send.

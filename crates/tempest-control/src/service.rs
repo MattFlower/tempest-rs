@@ -395,6 +395,68 @@ impl Control {
         }
     }
 
+    /// Resolve an agent requiring exact match on any supplied concrete
+    /// identity (`address`, `worktree`, `kind`). Unlike [`find_agent`], this
+    /// never falls back to a colliding local/other-host terminal when the
+    /// expected live instance has disappeared or been replaced.
+    fn find_agent_exact(
+        &self,
+        id: &str,
+        expected_address: Option<&str>,
+        expected_worktree: Option<&str>,
+        expected_kind: Option<&str>,
+    ) -> Result<Agent, ControlError> {
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(ControlError::bad_request("Agent id is required"));
+        }
+        let wanted = BTreeMap::from([
+            (labels::OWNER.to_owned(), "1".to_owned()),
+            (labels::TERMINAL.to_owned(), id.to_owned()),
+        ]);
+        let mut live: Vec<HcTerminal> = self
+            .hc
+            .list_all(&wanted)
+            .map_err(hc_error)?
+            .into_iter()
+            .filter(|terminal| self.visible_in_this_core(terminal) && terminal.is_live())
+            .filter(|terminal| {
+                expected_address.is_none_or(|addr| terminal.address == addr)
+                    && expected_worktree.is_none_or(|wt| {
+                        terminal.labels.get(labels::WORKTREE).map(String::as_str) == Some(wt)
+                    })
+                    && expected_kind.is_none_or(|kind| {
+                        terminal.labels.get(labels::KIND).map(String::as_str) == Some(kind)
+                    })
+            })
+            .collect();
+        if live.len() > 1 {
+            return Err(ControlError::new(
+                409,
+                "ambiguous_agent_id",
+                format!(
+                    "Agent id '{id}' matches multiple live terminals; cannot route safely without ambiguity."
+                ),
+            ));
+        }
+        let Some(terminal) = live.pop() else {
+            return Err(ControlError::new(
+                409,
+                "agent_not_running",
+                format!("Agent {id} is not running"),
+            ));
+        };
+        Agent::of(terminal).ok_or_else(|| {
+            ControlError::new(
+                403,
+                "not_an_agent",
+                format!(
+                    "Terminal {id} is not a coding-agent tab (only claude, codex, pi and antigravity tabs can be controlled)"
+                ),
+            )
+        })
+    }
+
     /// The agent a command targets, or why it cannot be one.
     fn agent(&self, id: &str) -> Result<Agent, ControlError> {
         let id = id.trim();
@@ -1222,7 +1284,19 @@ impl Control {
     /// waiting at a prompt unless `now` is set.
     pub fn send(&mut self, params: SendMessageParams) -> Result<SendMessageResult, ControlError> {
         self.ensure_host_agent_control_enabled()?;
-        let target = self.agent(&params.target_id)?;
+        let target = if params.expected_address.is_some()
+            || params.expected_worktree.is_some()
+            || params.expected_kind.is_some()
+        {
+            self.find_agent_exact(
+                &params.target_id,
+                params.expected_address.as_deref(),
+                params.expected_worktree.as_deref(),
+                params.expected_kind.as_deref(),
+            )?
+        } else {
+            self.agent(&params.target_id)?
+        };
         if !target.terminal.is_live() {
             return Err(ControlError::new(
                 409,
@@ -1426,6 +1500,7 @@ impl Control {
             raw: false,
             now,
             enter: None,
+            ..Default::default()
         })
         .map_err(|error| {
             if error.code == "agent_not_found"

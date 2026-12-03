@@ -325,6 +325,17 @@ pub struct SendMessageParams {
     pub now: bool,
     /// Press Enter after the text. `None` means yes.
     pub enter: Option<bool>,
+    /// Optional concrete herdr-core terminal address (`tN` or `machine/tN`).
+    /// When set, `send` verifies the live terminal matches this exact address
+    /// instead of falling back to another terminal with the same ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_address: Option<String>,
+    /// Optional expected worktree path label on the target terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_worktree: Option<String>,
+    /// Optional expected agent kind label (`claude`, `codex`, `pi`, `antigravity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_kind: Option<String>,
 }
 
 /// How a message reached, or will reach, its target.

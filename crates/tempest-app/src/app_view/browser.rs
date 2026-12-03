@@ -56,6 +56,12 @@ pub(crate) trait AgentPost: Send + Sync {
     /// Type `text` into agent `id`'s prompt and press Enter (`submit`), or
     /// paste it there without sending it. The error is for the user.
     fn post(&self, id: &str, label: &str, text: &str, submit: bool) -> Result<(), String>;
+
+    /// Same as [`AgentPost::post`], additionally enforcing any concrete
+    /// hosted identity (`worktree`, `kind`, `address`) captured on `agent`.
+    fn post_agent(&self, agent: &PickAgent, text: &str, submit: bool) -> Result<(), String> {
+        self.post(&agent.id, &agent.label, text, submit)
+    }
 }
 
 /// Through herdr-core, as `send_agent_message` does: `terminal.send`
@@ -65,6 +71,21 @@ pub(crate) trait AgentPost: Send + Sync {
 struct HerdrPost {
     host: SessionHost,
     paths: Paths,
+}
+
+impl HerdrPost {
+    fn map_error(label: &str, error: tempest_control::types::ControlError) -> String {
+        match error.code.as_str() {
+            "agent_needs_input" => format!(
+                "{label} is waiting at a prompt, so nothing was typed into it. Answer it, then send again, or Copy."
+            ),
+            "agent_not_running" | "agent_not_found" => format!("{label} is no longer running."),
+            "paste_unsupported" => {
+                format!("{label} does not take pastes, so the pick could only be sent (Enter).")
+            }
+            _ => error.message,
+        }
+    }
 }
 
 impl AgentPost for HerdrPost {
@@ -83,16 +104,28 @@ impl AgentPost for HerdrPost {
         } else {
             control.paste(id, text)
         };
-        done.map_err(|error| match error.code.as_str() {
-            "agent_needs_input" => format!(
-                "{label} is waiting at a prompt, so nothing was typed into it. Answer it, then send again, or Copy."
-            ),
-            "agent_not_running" | "agent_not_found" => format!("{label} is no longer running."),
-            "paste_unsupported" => {
-                format!("{label} does not take pastes, so the pick could only be sent (Enter).")
-            }
-            _ => error.message,
-        })
+        done.map_err(|error| Self::map_error(label, error))
+    }
+
+    fn post_agent(&self, agent: &PickAgent, text: &str, submit: bool) -> Result<(), String> {
+        let mut control =
+            Control::new(self.host.client().clone(), self.paths.clone(), Caller::default());
+        let done = if submit {
+            control
+                .send(SendMessageParams {
+                    target_id: agent.id.clone(),
+                    message: text.to_owned(),
+                    no_header: true,
+                    expected_address: agent.address.clone(),
+                    expected_worktree: agent.worktree.clone(),
+                    expected_kind: agent.kind.clone(),
+                    ..Default::default()
+                })
+                .map(drop)
+        } else {
+            control.paste(&agent.id, text)
+        };
+        done.map_err(|error| Self::map_error(&agent.label, error))
     }
 }
 
@@ -131,7 +164,14 @@ pub(super) fn pick_candidates(
             }
             let remote = tempest_term::hosted::is_remote(&running.address);
             found.push((
-                PickAgent { id: terminal.to_owned(), label, remote },
+                PickAgent {
+                    id: terminal.to_owned(),
+                    label,
+                    remote,
+                    worktree: Some(running.worktree.clone()),
+                    kind: Some(running.kind.clone()),
+                    address: Some(running.address.clone()),
+                },
                 Candidate { id: terminal.to_owned(), beside },
             ));
         }
@@ -481,7 +521,14 @@ impl AppView {
                         label = format!("{:?}", tab.kind);
                     }
                     found.push((
-                        PickAgent { id: terminal.to_owned(), label, remote: false },
+                        PickAgent {
+                            id: terminal.to_owned(),
+                            label,
+                            remote: false,
+                            worktree: Some(worktree_path.clone()),
+                            kind: None,
+                            address: None,
+                        },
                         Candidate { id: terminal.to_owned(), beside },
                     ));
                 }

@@ -609,10 +609,49 @@ fn reconcile_pending_batch(
     Ok(all_updates)
 }
 
+fn agent_kind_id(kind: PaneTabKind) -> Option<&'static str> {
+    match kind {
+        PaneTabKind::Claude => Some("claude"),
+        PaneTabKind::Codex => Some("codex"),
+        PaneTabKind::Pi => Some("pi"),
+        PaneTabKind::Antigravity => Some("antigravity"),
+        _ => None,
+    }
+}
+
+fn hosted_matches_worktree_agent(
+    running: &super::agents::Hosted,
+    worktree: &str,
+    expected_kind: Option<&str>,
+    expected_address: Option<&str>,
+) -> bool {
+    if running.worktree != worktree {
+        return false;
+    }
+    if expected_kind.is_some_and(|kind| running.kind != kind) {
+        return false;
+    }
+    if expected_address.is_some_and(|addr| running.address != addr) {
+        return false;
+    }
+    let expected_remote = hosts::is_host_path(worktree);
+    if tempest_term::hosted::is_remote(&running.address) != expected_remote {
+        return false;
+    }
+    if let Some((machine, _)) = hosts::parse_host_path(worktree) {
+        let prefix = format!("{machine}/");
+        if !running.address.starts_with(&prefix) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Live coding agents in a worktree's pane tree, ranked so an agent visible
 /// in the focused or adjacent pane is preferred, then `last_agent_id`, then
 /// any other running agent in the worktree.
 pub(super) fn worktree_agent_candidates(
+    worktree: &str,
     tree: &PaneNode,
     focused_pane: Option<&str>,
     hosted: &std::collections::HashMap<String, super::agents::Hosted>,
@@ -629,10 +668,16 @@ pub(super) fn worktree_agent_candidates(
             let Some(terminal) = tab.terminal_id.as_deref() else {
                 continue;
             };
+            let Some(expected_kind) = agent_kind_id(tab.kind) else {
+                continue;
+            };
             if !seen.insert(terminal.to_owned()) {
                 continue;
             }
-            let (label, remote) = if let Some(running) = hosted.get(terminal) {
+            let (label, remote, address) = if let Some(running) =
+                hosted.get(terminal).filter(|running| {
+                    hosted_matches_worktree_agent(running, worktree, Some(expected_kind), None)
+                }) {
                 let mut label = tab.label.trim().to_owned();
                 if label.is_empty() {
                     label = running.kind.clone();
@@ -641,19 +686,26 @@ pub(super) fn worktree_agent_candidates(
                     label.push_str(" (waiting at a prompt)");
                 }
                 let remote = tempest_term::hosted::is_remote(&running.address);
-                (label, remote)
-            } else if local_alive.contains(terminal) {
+                (label, remote, Some(running.address.clone()))
+            } else if !hosts::is_host_path(worktree) && local_alive.contains(terminal) {
                 let mut label = tab.label.trim().to_owned();
                 if label.is_empty() {
                     label = agent_kind_label(tab.kind).to_owned();
                 }
-                (label, false)
+                (label, false, None)
             } else {
                 continue;
             };
             let beside = (shown == Some(tab.id.as_str())).then(|| here.abs_diff(index));
             found.push((
-                PickAgent { id: terminal.to_owned(), label, remote },
+                PickAgent {
+                    id: terminal.to_owned(),
+                    label,
+                    remote,
+                    worktree: Some(worktree.to_owned()),
+                    kind: Some(expected_kind.to_owned()),
+                    address,
+                },
                 Candidate { id: terminal.to_owned(), beside },
             ));
         }
@@ -686,7 +738,7 @@ impl AppView {
             }
         }
         let focused = self.focused_panes.get(worktree).map(String::as_str);
-        let found = worktree_agent_candidates(tree, focused, &self.hosted, &local_alive);
+        let found = worktree_agent_candidates(worktree, tree, focused, &self.hosted, &local_alive);
         let candidates: Vec<Candidate> = found.iter().map(|(_, c)| c.clone()).collect();
         let last = self.diff_comments.last_agent_id(worktree);
         let default_id = default_target(&candidates, last).map(str::to_owned);
@@ -1287,7 +1339,23 @@ impl AppView {
                         this.add_tab(&pane_id, tab, window, cx);
                         cx.notify();
                     }
-                    CommentRecipient::Running(agent) => {
+                    CommentRecipient::Running(mut agent) => {
+                        let fail_running = |this: &mut Self, err: String, cx: &mut Context<Self>| {
+                            this.diff_comments_sending.remove(&worktree);
+                            this.diff_comments_in_flight.remove(&worktree);
+                            this.set_vcs_sending(&worktree, false, Some(err.clone()), cx);
+                            this.sync_vcs_comments(&worktree, cx);
+                            this.notice = Some(err);
+                            cx.notify();
+                        };
+                        if agent.worktree.as_deref().is_some_and(|wt| wt != worktree) {
+                            fail_running(
+                                this,
+                                format!("{} belongs to another worktree.", agent.label),
+                                cx,
+                            );
+                            return;
+                        }
                         let Some(post) = this.agent_post() else {
                             // Unhosted local terminals cannot confirm delivery:
                             // copy to clipboard and leave the comments Pending.
@@ -1302,13 +1370,33 @@ impl AppView {
                             cx.notify();
                             return;
                         };
+                        // Re-validate the target's exact hosted identity after
+                        // async reconciliation so an agent that disappeared or
+                        // was replaced (or collided across worktrees) can never
+                        // receive another worktree's diff comments.
+                        let Some(running) = this.hosted.get(&agent.id).filter(|running| {
+                            hosted_matches_worktree_agent(
+                                running,
+                                &worktree,
+                                agent.kind.as_deref(),
+                                agent.address.as_deref(),
+                            )
+                        }) else {
+                            fail_running(
+                                this,
+                                format!("{} is no longer running.", agent.label),
+                                cx,
+                            );
+                            return;
+                        };
+                        agent.worktree = Some(running.worktree.clone());
+                        agent.kind = Some(running.kind.clone());
+                        agent.address = Some(running.address.clone());
                         cx.spawn_in(window, async move |this, cx| {
                             let (id, label) = (agent.id.clone(), agent.label.clone());
                             let posted = cx
                                 .background_executor()
-                                .spawn(async move {
-                                    post.post(&agent.id, &agent.label, &prompt, true)
-                                })
+                                .spawn(async move { post.post_agent(&agent, &prompt, true) })
                                 .await;
                             let _ = this.update_in(cx, |this, window, cx| {
                                 this.diff_comments_sending.remove(&worktree);
@@ -1536,12 +1624,15 @@ mod tests {
                 }
                 pane
             });
-            app.trees.insert(path, tree);
+            app.trees.insert(path.clone(), tree);
             for (kind, id, _) in &agents {
-                app.hosted.insert(
-                    id.clone(),
-                    hosted_agent(&format!("t-{id}"), agent_kind_label(*kind), "idle"),
+                let mut h = hosted_agent(
+                    &format!("t-{id}"),
+                    agent_kind_id(*kind).unwrap_or("claude"),
+                    "idle",
                 );
+                h.worktree = path.clone();
+                app.hosted.insert(id.clone(), h);
             }
         });
     }
@@ -2482,6 +2573,9 @@ mod tests {
                 id: "agent-codex".into(),
                 label: "Codex".into(),
                 remote: false,
+                worktree: Some(scratch.worktree.clone()),
+                kind: Some("codex".into()),
+                address: Some("t-agent-codex".into()),
             }));
             cx.notify();
         });
@@ -3114,6 +3208,9 @@ mod tests {
                     id: "agent-claude".into(),
                     label: "Claude".into(),
                     remote: true,
+                    worktree: Some(remote.clone()),
+                    kind: Some("claude".into()),
+                    address: Some("devbox/t-agent-claude".into()),
                 }),
                 window,
                 cx,
@@ -4190,9 +4287,11 @@ mod tests {
                 }
                 pane
             });
-            app.trees.insert(path, tree);
+            app.trees.insert(path.clone(), tree);
             for tid in ["agent-a", "agent-b"] {
-                app.hosted.insert(tid.to_owned(), hosted_agent(tid, "claude", "idle"));
+                let mut h = hosted_agent(tid, "claude", "idle");
+                h.worktree = path.clone();
+                app.hosted.insert(tid.to_owned(), h);
             }
             app.diff_comments
                 .add_comment(
@@ -4459,5 +4558,94 @@ mod tests {
                 "stale validation for draft A must not discard replacement draft B"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn colliding_local_and_remote_agent_ids_and_replacement_between_selection_and_send_fail_closed(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let rec = install_recorder(&view, cx);
+        std::fs::write(scratch.repo.join("notes.txt"), "one\nTWO\nthree\n").unwrap();
+
+        let shared_id = "shared-agent-id";
+        let remote_worktree = "ssh://devbox/srv/app".to_owned();
+
+        // 1. Both the local worktree and a remote worktree have a Claude tab
+        //    with the same terminal ID; `app.hosted` holds the local entry.
+        add_hosted_agents(&view, cx, &[(PaneTabKind::Claude, shared_id, "Claude")]);
+        view.update(cx, |app, _| {
+            let mut remote_tab = PaneTab::new(PaneTabKind::Claude, "Remote Claude");
+            remote_tab.terminal_id = Some(shared_id.to_owned());
+            app.trees.insert(
+                remote_worktree.clone(),
+                PaneNode::Leaf(tempest_core::pane::Pane::new(Some(remote_tab))),
+            );
+        });
+
+        // Remote worktree must NOT offer the colliding local hosted agent!
+        let (remote_agents, _, _) =
+            view.read_with(cx, |app, cx| app.resolve_worktree_agents(&remote_worktree, cx));
+        assert!(
+            remote_agents.is_empty(),
+            "remote worktree must not offer a local hosted agent with a colliding id: {remote_agents:?}"
+        );
+
+        // Local worktree offers its own agent with concrete worktree, kind, and address.
+        let (local_agents, _, _) =
+            view.read_with(cx, |app, cx| app.resolve_worktree_agents(&scratch.worktree, cx));
+        assert_eq!(local_agents.len(), 1);
+        let picked = local_agents[0].clone();
+        assert_eq!(picked.id, shared_id);
+        assert_eq!(picked.worktree.as_deref(), Some(scratch.worktree.as_str()));
+        assert_eq!(picked.kind.as_deref(), Some("claude"));
+        assert_eq!(picked.address.as_deref(), Some("t-shared-agent-id"));
+
+        // 2. Add a pending comment on the local worktree, then replace the hosted
+        //    terminal behind `shared_id` with a DIFFERENT address/instance before
+        //    sending the previously selected `picked` recipient.
+        view.update(cx, |app, _| {
+            app.diff_comments.add_comment(
+                &scratch.worktree,
+                tempest_core::diff_comments::NewDiffComment {
+                    file_path: "notes.txt".to_owned(),
+                    side: DiffSide::Right,
+                    start_line: 2,
+                    end_line: 2,
+                    quoted_lines: Vec::new(),
+                    anchor_lines: vec!["TWO".to_owned()],
+                    context_before: vec!["one".to_owned()],
+                    context_after: vec!["three".to_owned()],
+                    body: "Must not go to replacement".to_owned(),
+                    scope: Some("working".to_owned()),
+                },
+                1,
+            );
+            let mut replacement = hosted_agent("t-replacement-99", "claude", "idle");
+            replacement.worktree = scratch.worktree.clone();
+            app.hosted.insert(shared_id.to_owned(), replacement);
+        });
+
+        view.update_in(cx, |app, window, cx| {
+            app.send_diff_comments(
+                scratch.worktree.clone(),
+                CommentRecipient::Running(picked.clone()),
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "replacement-target send settles with refusal", |cx| {
+            view.read_with(cx, |app, _| {
+                !app.diff_comments_sending.contains(&scratch.worktree) && app.notice.is_some()
+            })
+        });
+
+        assert!(rec.posted.lock().is_empty(), "must never deliver to a replaced hosted instance");
+        assert_eq!(
+            view.read_with(cx, |app, _| app.diff_comments.pending_count(&scratch.worktree)),
+            1,
+            "comments must stay Pending when selected agent was replaced"
+        );
+        assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 0);
     }
 }

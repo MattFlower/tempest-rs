@@ -13,7 +13,7 @@ use gpui_kit::{AnyElement, Context, EventEmitter, Hsla, SharedString, Window, di
 use parking_lot::Mutex;
 use tempest_core::attention::elapsed;
 use tempest_core::config::home_dir;
-use tempest_core::pr::review::{CheckState, Detail, DetailState};
+use tempest_core::pr::review::{CheckState, Detail, DetailState, Mergeable};
 use tempest_core::pr::watch::Watch;
 use tempest_core::time::{now_ms, parse_iso8601};
 use tempest_history::insights::service::{AgentKind, Insights, Request, Service};
@@ -557,6 +557,9 @@ impl SessionPanel {
                 _ => {}
             }
             if matches!(state, Some(DetailState::Open | DetailState::Draft)) {
+                if detail.mergeable == Mergeable::Conflicting {
+                    facts.push(("conflicts".into(), theme::red()));
+                }
                 let (failed, pending) = (count(CheckState::Failure), count(CheckState::Pending));
                 if failed > 0 {
                     facts.push((format!("{failed} failing"), theme::red()));

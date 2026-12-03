@@ -36,7 +36,14 @@ const MERGE_TRIES: u32 = 3;
 /// comes round again meanwhile does not start it twice.
 #[derive(Default)]
 pub(super) struct PrWork {
-    telling: HashSet<String>,
+    /// Current auto-fix activation id per pull request, bumped whenever
+    /// auto-fix is turned on/off or dismissed so an in-flight delivery from
+    /// an earlier activation cannot block or record on the current one.
+    fix_generation: HashMap<String, u64>,
+    next_fix_generation: u64,
+    /// Pull requests with a tell currently in flight, mapped to the
+    /// auto-fix activation id that initiated it.
+    telling: HashMap<String, u64>,
     archiving: HashSet<String>,
     /// The head a merge failed at, and how many times.
     merge_failures: HashMap<String, (String, u32)>,
@@ -46,10 +53,74 @@ pub(super) struct PrWork {
     fix_trouble: HashMap<String, String>,
     /// `gh` could not read these at the last ask.
     unreadable: HashSet<String>,
+    /// Pull requests with a poll currently in flight, mapped to the latest
+    /// poll's sequence number. Periodic polls coalesce while an entry is
+    /// present; superseding polls replace the sequence number so earlier
+    /// in-flight responses (e.g. without feedback) are discarded.
+    polling: HashMap<String, u64>,
+    next_poll_seq: u64,
     /// `pr-watch.json` has been read: until then nothing is written.
     loaded: bool,
     saving: bool,
     save_again: bool,
+}
+
+impl PrWork {
+    fn is_polling(&self, url: &str) -> bool {
+        self.polling.contains_key(url)
+    }
+
+    fn start_poll(&mut self, url: &str) -> u64 {
+        self.next_poll_seq += 1;
+        let seq = self.next_poll_seq;
+        self.polling.insert(url.to_owned(), seq);
+        seq
+    }
+
+    /// Finish a poll if it is still the latest one for `url`. Returns `false`
+    /// when a newer superseding poll has invalidated it.
+    fn finish_poll(&mut self, url: &str, seq: u64) -> bool {
+        if self.polling.get(url) != Some(&seq) {
+            return false;
+        }
+        self.polling.remove(url);
+        true
+    }
+
+    fn current_fix_generation(&self, url: &str) -> u64 {
+        self.fix_generation.get(url).copied().unwrap_or(0)
+    }
+
+    fn bump_fix_generation(&mut self, url: &str) -> u64 {
+        self.next_fix_generation += 1;
+        let generation = self.next_fix_generation;
+        self.fix_generation.insert(url.to_owned(), generation);
+        // Any in-flight tell belongs to the previous activation; clear it so
+        // the new activation can deliver immediately.
+        self.telling.remove(url);
+        generation
+    }
+
+    /// Claim the in-flight tell slot for `url` under its current auto-fix
+    /// activation. Returns `None` if a tell for the same activation is
+    /// already in flight.
+    fn start_tell(&mut self, url: &str) -> Option<u64> {
+        let generation = self.current_fix_generation(url);
+        if self.telling.get(url) == Some(&generation) {
+            return None;
+        }
+        self.telling.insert(url.to_owned(), generation);
+        Some(generation)
+    }
+
+    /// Complete an in-flight tell for `url`. Returns `true` only if `url` is
+    /// still on the same auto-fix activation that initiated the send.
+    fn finish_tell(&mut self, url: &str, generation: u64) -> bool {
+        if self.telling.get(url) == Some(&generation) {
+            self.telling.remove(url);
+        }
+        self.current_fix_generation(url) == generation
+    }
 }
 
 /// The address a pull request is kept under, however it was written.
@@ -69,11 +140,17 @@ impl AppView {
                 // read is kept besides (what was told, who to tell).
                 for (url, chosen) in std::mem::take(&mut this.pr_watch.prs) {
                     let watch = store.entry(&url);
+                    let turned_fix_on = chosen.auto_fix && !watch.auto_fix;
                     watch.auto_fix = chosen.auto_fix;
                     watch.merge_when_ready = chosen.merge_when_ready;
                     watch.auto_archive = chosen.auto_archive;
                     watch.dismissed = chosen.dismissed;
                     watch.finished = chosen.finished;
+                    if turned_fix_on || chosen.fix_since.is_some() {
+                        watch.reported_failures = chosen.reported_failures;
+                        watch.reported_conflict = chosen.reported_conflict;
+                        watch.handled = chosen.handled;
+                    }
                     for (to, from) in [
                         (&mut watch.agent_id, chosen.agent_id),
                         (&mut watch.worktree_path, chosen.worktree_path),
@@ -138,7 +215,9 @@ impl AppView {
             .collect();
         let mut due: Vec<String> = Vec::new();
         for url in shown.iter().chain(&rest).chain(&watched) {
-            if due.contains(url) {
+            // Coalesce periodic polls while one is already in flight so a slow
+            // fetch finishes instead of being repeatedly superseded.
+            if due.contains(url) || self.pr_work.is_polling(url) {
                 continue;
             }
             let on_show = shown.contains(url);
@@ -175,6 +254,7 @@ impl AppView {
         // Marked as asked, so that the next tick does not ask again meanwhile.
         let known = self.pr_statuses.get(&url).and_then(|(_, detail)| detail.clone());
         self.pr_statuses.insert(url.clone(), (Instant::now(), known));
+        let seq = self.pr_work.start_poll(&url);
         let with_feedback = self.pr_watch.get(&url).auto_fix;
         let viewer = self.pr_viewer.clone();
         let tools = self.pr_tools();
@@ -193,6 +273,9 @@ impl AppView {
                 if viewer.is_some() {
                     this.pr_viewer = viewer;
                 }
+                if !this.pr_work.finish_poll(&url, seq) {
+                    return;
+                }
                 // On a failure what was known stays shown, and it is asked
                 // about less often.
                 match fetched {
@@ -204,6 +287,9 @@ impl AppView {
                     }
                     Err(_) => {
                         this.pr_work.unreadable.insert(url.clone());
+                        let known =
+                            this.pr_statuses.get(&url).and_then(|(_, detail)| detail.clone());
+                        this.pr_statuses.insert(url.clone(), (Instant::now(), known));
                     }
                 }
                 cx.notify();
@@ -245,9 +331,12 @@ impl AppView {
                 }
             }
         }
-        // While a message is on its way, the same news is not sent again.
-        if !tells.is_empty() && self.pr_work.telling.insert(url.to_owned()) {
-            self.tell_agent(url, &watch, tells, cx);
+        // While a message for this auto-fix activation is on its way, the same
+        // news is not sent again.
+        if !tells.is_empty()
+            && let Some(generation) = self.pr_work.start_tell(url)
+        {
+            self.tell_agent(url, &watch, generation, tells, cx);
         }
     }
 
@@ -282,6 +371,7 @@ impl AppView {
         &mut self,
         url: &str,
         watch: &Watch,
+        generation: u64,
         tells: Vec<(String, Delivery)>,
         cx: &mut Context<Self>,
     ) {
@@ -296,11 +386,12 @@ impl AppView {
             _ => None,
         };
         if let Some(trouble) = trouble {
-            self.pr_work.telling.remove(&url);
+            self.pr_work.finish_tell(&url, generation);
             self.fix_trouble(&url, trouble.to_owned());
             return;
         }
         let (Some(agent), Some(host)) = (watch.agent_id.clone(), self.host.as_ref()) else {
+            self.pr_work.finish_tell(&url, generation);
             return;
         };
         let (client, paths) = (host.client().clone(), self.paths.clone());
@@ -329,7 +420,13 @@ impl AppView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.pr_work.telling.remove(&url);
+                // Ignore completions from a superseded or disabled auto-fix
+                // activation so a previous agent's send cannot record delivery
+                // on the current watch or surface stale trouble.
+                if !this.pr_work.finish_tell(&url, generation) || !this.pr_watch.get(&url).auto_fix
+                {
+                    return;
+                }
                 if !delivered.is_empty() {
                     let watch = this.pr_watch.entry(&url);
                     for delivery in &delivered {
@@ -555,12 +652,12 @@ impl AppView {
         let watch = self.pr_watch.entry(url);
         match option {
             WatchOption::AutoFix => {
-                watch.auto_fix = on;
+                self.pr_work.bump_fix_generation(url);
                 if on {
-                    watch.agent_id = agent.or(watch.agent_id.take());
-                    watch.fix_since = Some(iso8601(now_ms()));
-                    // Failures already seen are news to the agent.
-                    watch.reported_failures = None;
+                    watch.enable_auto_fix(agent, iso8601(now_ms()));
+                    self.pr_work.fix_trouble.remove(url);
+                } else {
+                    watch.auto_fix = false;
                 }
             }
             WatchOption::MergeWhenReady => {
@@ -585,7 +682,9 @@ impl AppView {
     }
 
     pub(super) fn dismiss_pr(&mut self, url: &str, cx: &mut Context<Self>) {
-        let watch = self.pr_watch.entry(&pr_key(url));
+        let url = pr_key(url);
+        self.pr_work.bump_fix_generation(&url);
+        let watch = self.pr_watch.entry(&url);
         watch.dismissed = true;
         // A dismissed pull request is no longer acted on either.
         watch.auto_fix = false;
@@ -651,5 +750,67 @@ impl AppView {
             .get(&pr_key(url))
             .and_then(|(_, detail)| detail.as_ref())
             .is_some_and(|detail| matches!(detail.state, DetailState::Merged | DetailState::Closed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PrWork;
+
+    #[test]
+    fn slow_polls_coalesce_while_superseding_polls_invalidate_older_ones() {
+        let mut work = PrWork::default();
+        let url = "https://github.com/o/r/pull/12";
+
+        // Periodic poll starts: subsequent ticks see it in flight and coalesce.
+        let slow = work.start_poll(url);
+        assert!(work.is_polling(url));
+        // When the slow poll eventually finishes, it is accepted and clears in-flight state.
+        assert!(work.finish_poll(url, slow));
+        assert!(!work.is_polling(url));
+
+        // A background poll without feedback is superseded when auto-fix is enabled.
+        let earlier = work.start_poll(url);
+        let superseding = work.start_poll(url);
+        assert!(work.is_polling(url));
+        // Earlier response arriving first is discarded and keeps the newer poll active.
+        assert!(!work.finish_poll(url, earlier));
+        assert!(work.is_polling(url));
+        // Superseding response is accepted.
+        assert!(work.finish_poll(url, superseding));
+        assert!(!work.is_polling(url));
+
+        // Out-of-order completion: superseding finishes first, earlier arrives later.
+        let earlier = work.start_poll(url);
+        let superseding = work.start_poll(url);
+        assert!(work.finish_poll(url, superseding));
+        assert!(!work.is_polling(url));
+        assert!(!work.finish_poll(url, earlier));
+    }
+
+    #[test]
+    fn tells_are_scoped_to_the_auto_fix_activation_that_started_them() {
+        let mut work = PrWork::default();
+        let url = "https://github.com/o/r/pull/12";
+
+        // Agent A starts a tell; a duplicate send in the same activation is suppressed.
+        let gen_a = work.start_tell(url).unwrap();
+        assert_eq!(work.start_tell(url), None);
+
+        // User turns auto-fix off and back on for agent B while A's send is still in flight.
+        work.bump_fix_generation(url);
+        work.bump_fix_generation(url);
+
+        // Agent B can start sending right away without being blocked by A's in-flight tell.
+        let gen_b = work.start_tell(url).unwrap();
+        assert_ne!(gen_a, gen_b);
+
+        // A's late completion is ignored and does not clear B's in-flight slot.
+        assert!(!work.finish_tell(url, gen_a));
+        assert_eq!(work.start_tell(url), None);
+
+        // B's completion is accepted and releases the slot.
+        assert!(work.finish_tell(url, gen_b));
+        assert!(work.start_tell(url).is_some());
     }
 }

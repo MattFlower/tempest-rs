@@ -1,7 +1,7 @@
 //! Watching a pull request on someone's behalf: telling the agent that
-//! opened it about failing checks and new review feedback (auto-fix),
-//! merging it once it is ready, and archiving its worktree once it is
-//! merged or closed.
+//! opened it about merge conflicts, failing checks, and review feedback
+//! that needs addressing (auto-fix), merging it once it is ready, and
+//! archiving its worktree once it is merged or closed.
 //!
 //! What each pull request is watched for is kept in `pr-watch.json`.
 //! [`decide`] turns what GitHub says into what to do, and remembers what
@@ -17,6 +17,7 @@ use serde_json::Value;
 use super::Tools;
 use super::review::{self, CheckState, Detail, DetailState, MergeMethod, Mergeable};
 use crate::config::{Paths, read_json, to_pretty_json, write_atomic};
+use crate::time::parse_iso8601;
 use crate::types::VcsType;
 
 /// How long a head must go without any checks before it is taken to have
@@ -30,7 +31,8 @@ const BODY_LIMIT: usize = 1200;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Watch {
-    /// Tell the agent about failing checks and new review feedback.
+    /// Tell the agent about merge conflicts, failing checks, and review
+    /// feedback that needs addressing.
     pub auto_fix: bool,
     /// Merge once the checks pass and GitHub says it can be merged.
     pub merge_when_ready: bool,
@@ -44,8 +46,7 @@ pub struct Watch {
     /// The worktree the pull request was opened from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
-    /// When auto-fix was turned on (ISO 8601). Plain comments from before
-    /// then are not sent; open review threads are, whenever they began.
+    /// When auto-fix was turned on (ISO 8601).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_since: Option<String>,
     /// Comments and reviews already sent, or passed over, by id.
@@ -54,6 +55,9 @@ pub struct Watch {
     /// The failures last reported: the head commit and the failing checks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reported_failures: Option<String>,
+    /// The merge conflict last reported: the head commit and base branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_conflict: Option<String>,
     /// The head commit a merge was last tried at.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_tried: Option<String>,
@@ -75,11 +79,27 @@ impl Watch {
         !self.finished && (self.auto_fix || self.merge_when_ready || self.auto_archive)
     }
 
+    /// Turn auto-fix on and clear what was previously reported so that any
+    /// conflicts, failing checks, or unaddressed comments/reviews on the
+    /// pull request are checked at once.
+    pub fn enable_auto_fix(&mut self, agent_id: Option<String>, now_iso: String) {
+        self.auto_fix = true;
+        self.finished = false;
+        self.agent_id = agent_id.or_else(|| self.agent_id.take());
+        self.fix_since = Some(now_iso);
+        self.reported_failures = None;
+        self.reported_conflict = None;
+        self.handled.clear();
+    }
+
     /// Record that a [`Action::Tell`] reached the agent.
     pub fn delivered(&mut self, delivery: &Delivery) {
         self.handled.extend(delivery.handled.iter().cloned());
         if let Some(failures) = &delivery.failures {
             self.reported_failures = Some(failures.clone());
+        }
+        if let Some(conflict) = &delivery.conflict {
+            self.reported_conflict = Some(conflict.clone());
         }
     }
 
@@ -178,6 +198,9 @@ pub struct Remark {
 pub struct Feedback {
     pub threads: Vec<Thread>,
     pub remarks: Vec<Remark>,
+    /// Latest `APPROVED` review timestamp (`submittedAt`) per reviewer login
+    /// (lowercased), used to tell when an earlier review was superseded.
+    pub approved_at: BTreeMap<String, String>,
 }
 
 /// The GraphQL query for a pull request's threads, comments and reviews.
@@ -240,16 +263,30 @@ pub fn parse_feedback(response: &str) -> Option<Feedback> {
         .iter()
         .map(|node| remark(node, RemarkKind::Comment, "createdAt"))
         .collect();
+    let mut approved_at: BTreeMap<String, String> = BTreeMap::new();
     for node in nodes(&pr["reviews"]) {
         let kind = match node["state"].as_str() {
             Some("CHANGES_REQUESTED") => RemarkKind::ChangesRequested,
-            // An approval asks for nothing, and a dismissed review no longer counts.
-            Some("PENDING" | "APPROVED" | "DISMISSED") => continue,
+            Some("APPROVED") => {
+                // An approval asks for nothing, and supersedes earlier reviews
+                // from the same reviewer.
+                let author = text(&node["author"]["login"]).to_ascii_lowercase();
+                let at = text(&node["submittedAt"]);
+                if !author.is_empty() && !at.is_empty() {
+                    let entry = approved_at.entry(author).or_default();
+                    if entry.is_empty() || is_before(entry, &at) {
+                        *entry = at;
+                    }
+                }
+                continue;
+            }
+            // A pending or dismissed review no longer counts.
+            Some("PENDING" | "DISMISSED") => continue,
             _ => RemarkKind::Review,
         };
         remarks.push(remark(&node, kind, "submittedAt"));
     }
-    Some(Feedback { threads, remarks })
+    Some(Feedback { threads, remarks, approved_at })
 }
 
 pub fn fetch_feedback(
@@ -313,6 +350,15 @@ pub struct Delivery {
     pub handled: Vec<String>,
     /// The failures key, for [`Watch::reported_failures`].
     pub failures: Option<String>,
+    /// The conflict key, for [`Watch::reported_conflict`].
+    pub conflict: Option<String>,
+}
+
+fn is_before(a: &str, b: &str) -> bool {
+    match (parse_iso8601(a), parse_iso8601(b)) {
+        (Some(a), Some(b)) => a < b,
+        _ => a < b,
+    }
 }
 
 fn short(oid: &str) -> &str {
@@ -359,49 +405,126 @@ pub fn decide(
     let number = detail.number;
 
     if watch.auto_fix {
+        let conflict = match detail.mergeable {
+            Mergeable::Conflicting => {
+                let key = format!("{} {}", detail.head_ref_oid, detail.base_ref_name);
+                (watch.reported_conflict.as_deref() != Some(key.as_str())).then_some(key)
+            }
+            Mergeable::Mergeable => {
+                watch.reported_conflict = None;
+                None
+            }
+            Mergeable::Unknown => None,
+        };
         // Failures are told once the checks have all finished, so that
         // one message covers the commit.
-        if !failing.is_empty() && !pending {
+        let failures = if failing.is_empty() && !pending {
+            watch.reported_failures = None;
+            None
+        } else if !failing.is_empty() && !pending {
             let mut names: Vec<&str> = failing.iter().map(|check| check.name.as_str()).collect();
             names.sort_unstable();
             let key = format!("{} {}", detail.head_ref_oid, names.join(","));
-            if watch.reported_failures.as_deref() != Some(key.as_str()) {
+            (watch.reported_failures.as_deref() != Some(key.as_str())).then_some(key)
+        } else {
+            None
+        };
+        let (feedback_items, handled) = match (feedback, viewer) {
+            (Some(feedback), Some(viewer)) => new_feedback(watch, feedback, viewer),
+            _ => (Vec::new(), Vec::new()),
+        };
+
+        let has_conflict = conflict.is_some();
+        let has_failures = failures.is_some();
+        let has_feedback = !feedback_items.is_empty();
+        let sections =
+            usize::from(has_conflict) + usize::from(has_failures) + usize::from(has_feedback);
+        if sections > 0 {
+            let base = if detail.base_ref_name.is_empty() {
+                "the base branch".to_owned()
+            } else {
+                format!("`{}`", detail.base_ref_name)
+            };
+            let message = if sections == 1 {
+                if has_conflict {
+                    format!(
+                        "[Tempest auto-fix] Pull request #{number} ({}) at {} has merge conflicts with {base}.\n\
+                         Update this branch from {base}, resolve the conflicts, and push.",
+                        detail.url,
+                        short(&detail.head_ref_oid),
+                    )
+                } else if has_failures {
+                    let mut message = format!(
+                        "[Tempest auto-fix] {} check{} failed on pull request #{number} ({}) at {}:\n",
+                        failing.len(),
+                        if failing.len() == 1 { "" } else { "s" },
+                        detail.url,
+                        short(&detail.head_ref_oid),
+                    );
+                    for check in &failing {
+                        match &check.url {
+                            Some(url) => message.push_str(&format!("- {} ({url})\n", check.name)),
+                            None => message.push_str(&format!("- {}\n", check.name)),
+                        }
+                    }
+                    message.push_str(&format!(
+                        "Find out why (`gh pr checks {number} --repo {slug}`, `gh run view <run-id> --repo {slug} --log-failed`), fix it, and push."
+                    ));
+                    message
+                } else {
+                    let mut message = format!(
+                        "[Tempest auto-fix] New review feedback on pull request #{number} ({}):\n",
+                        detail.url
+                    );
+                    for item in &feedback_items {
+                        message.push_str(&format!("\n- {item}"));
+                    }
+                    message.push_str(
+                        "\n\nMake the changes that should be made and push. Reply on a thread (`gh api`) where a change is not the answer.",
+                    );
+                    message
+                }
+            } else {
                 let mut message = format!(
-                    "[Tempest auto-fix] {} check{} failed on pull request #{number} ({}) at {}:\n",
-                    failing.len(),
-                    if failing.len() == 1 { "" } else { "s" },
+                    "[Tempest auto-fix] Pull request #{number} ({}) at {} needs attention:\n",
                     detail.url,
                     short(&detail.head_ref_oid),
                 );
-                for check in &failing {
-                    match &check.url {
-                        Some(url) => message.push_str(&format!("- {} ({url})\n", check.name)),
-                        None => message.push_str(&format!("- {}\n", check.name)),
+                if has_conflict {
+                    message.push_str(&format!(
+                        "\nMerge conflicts:\n- This branch has merge conflicts with {base}. Update from {base} and resolve the conflicts.\n"
+                    ));
+                }
+                if has_failures {
+                    message.push_str(&format!(
+                        "\nFailed check{} ({}):\n",
+                        if failing.len() == 1 { "" } else { "s" },
+                        failing.len(),
+                    ));
+                    for check in &failing {
+                        match &check.url {
+                            Some(url) => message.push_str(&format!("- {} ({url})\n", check.name)),
+                            None => message.push_str(&format!("- {}\n", check.name)),
+                        }
                     }
+                    message.push_str(&format!(
+                        "Find out why (`gh pr checks {number} --repo {slug}`, `gh run view <run-id> --repo {slug} --log-failed`) and fix it.\n"
+                    ));
                 }
-                message.push_str(&format!(
-                    "Find out why (`gh pr checks {number} --repo {slug}`, `gh run view <run-id> --repo {slug} --log-failed`), fix it, and push."
-                ));
-                let delivery = Delivery { handled: Vec::new(), failures: Some(key) };
-                actions.push(Action::Tell { message, delivery });
-            }
-        }
-        if let (Some(feedback), Some(viewer)) = (feedback, viewer) {
-            let (items, handled) = new_feedback(watch, feedback, viewer);
-            if !items.is_empty() {
-                let mut message = format!(
-                    "[Tempest auto-fix] New review feedback on pull request #{number} ({}):\n",
-                    detail.url
-                );
-                for item in items {
-                    message.push_str(&format!("\n- {item}"));
+                if has_feedback {
+                    message.push_str("\nReview feedback:\n");
+                    for item in &feedback_items {
+                        message.push_str(&format!("- {item}\n"));
+                    }
+                    message.push_str(
+                        "Reply on a thread (`gh api`) where a change is not the answer.\n",
+                    );
                 }
-                message.push_str(
-                    "\n\nMake the changes that should be made and push. Reply on a thread (`gh api`) where a change is not the answer.",
-                );
-                let delivery = Delivery { handled, failures: None };
-                actions.push(Action::Tell { message, delivery });
-            }
+                message.push_str("\nAddress the above and push.");
+                message
+            };
+            let delivery = Delivery { handled, failures, conflict };
+            actions.push(Action::Tell { message, delivery });
         }
     }
 
@@ -479,13 +602,16 @@ fn new_feedback(
         if watch.handled.contains(&remark.id) {
             continue;
         }
-        let before =
-            watch.fix_since.as_deref().is_some_and(|since| remark.created_at.as_str() < since);
+        let superseded = matches!(remark.kind, RemarkKind::Review | RemarkKind::ChangesRequested)
+            && feedback
+                .approved_at
+                .get(&remark.author.to_ascii_lowercase())
+                .is_some_and(|at| is_before(&remark.created_at, at));
         // Plain comments from bots are mostly reports (coverage, previews);
         // reviews from them are reviews.
         let skip = remark.body.trim().is_empty()
             || mine(&remark.author)
-            || before
+            || superseded
             || (remark.author_is_bot && remark.kind == RemarkKind::Comment)
             || !remark.trusted;
         if skip {
@@ -752,10 +878,14 @@ mod tests {
             ],
             remarks: vec![
                 remark("r1", "bob", "2026-01-02T00:00:00Z", RemarkKind::ChangesRequested, false),
+                // Comment from before auto-fix remains eligible even if the author
+                // later posted an unrelated conversation comment before auto-fix.
                 remark("r2", "bob", "2025-12-01T00:00:00Z", RemarkKind::Comment, false),
+                remark("r2_note", "me", "2025-12-02T00:00:00Z", RemarkKind::Comment, false),
                 remark("r3", "codecov", "2026-01-02T00:00:00Z", RemarkKind::Comment, true),
                 remark("r4", "me", "2026-01-02T00:00:00Z", RemarkKind::Comment, false),
             ],
+            approved_at: BTreeMap::new(),
         };
         let mut watch = Watch {
             auto_fix: true,
@@ -769,7 +899,8 @@ mod tests {
         let message = message[0];
         assert!(message.contains("- src/a.rs:42, ann: body t1"), "{message}");
         assert!(message.contains("- bob (review, changes requested): remark r1"), "{message}");
-        for absent in ["t2b", "t3", "t4", "r2", "r3", "r4"] {
+        assert!(message.contains("- bob (comment): remark r2"), "{message}");
+        for absent in ["t2b", "t3", "t4", "r2_note", "r3", "r4"] {
             assert!(!message.contains(absent), "{absent} in {message}");
         }
         // Heard once.
@@ -804,6 +935,202 @@ mod tests {
         assert_eq!(told(&decide(&mut watch, &failed, None, None, 0)).len(), 1);
         assert_eq!(told(&poll(&mut watch, &failed, None, None)).len(), 1);
         assert!(decide(&mut watch, &failed, None, None, 0).is_empty());
+    }
+
+    #[test]
+    fn merge_conflicts_are_told_immediately_and_retold_if_they_return() {
+        let mut watch = Watch { auto_fix: true, ..Watch::default() };
+        // Conflicts are told even while checks are still pending.
+        let mut conflicting = detail(DetailState::Open, &[("build", CheckState::Pending)]);
+        conflicting.mergeable = Mergeable::Conflicting;
+        let actions = poll(&mut watch, &conflicting, None, Some("me"));
+        let message = told(&actions);
+        assert_eq!(message.len(), 1);
+        assert!(message[0].contains("merge conflicts with `main`"), "{}", message[0]);
+        assert!(message[0].contains("at abcdef1"), "{}", message[0]);
+        // Told once while the same commit stays conflicting.
+        assert!(poll(&mut watch, &conflicting, None, Some("me")).is_empty());
+
+        // A new commit that still conflicts is news.
+        let mut next_commit = conflicting.clone();
+        next_commit.head_ref_oid = "1234567abcdef".into();
+        assert_eq!(told(&poll(&mut watch, &next_commit, None, Some("me"))).len(), 1);
+        assert!(poll(&mut watch, &next_commit, None, Some("me")).is_empty());
+
+        // Becoming mergeable and later conflicting again on the same commit is news.
+        let mut clean = next_commit.clone();
+        clean.mergeable = Mergeable::Mergeable;
+        assert!(poll(&mut watch, &clean, None, Some("me")).is_empty());
+        assert_eq!(told(&poll(&mut watch, &next_commit, None, Some("me"))).len(), 1);
+
+        // Unknown mergeability does not report a conflict or clear what was reported.
+        let mut unknown = next_commit.clone();
+        unknown.mergeable = Mergeable::Unknown;
+        assert!(poll(&mut watch, &unknown, None, Some("me")).is_empty());
+        assert!(poll(&mut watch, &next_commit, None, Some("me")).is_empty());
+
+        // Without auto-fix nothing is said.
+        let mut off = Watch::default();
+        assert!(poll(&mut off, &conflicting, None, Some("me")).is_empty());
+    }
+
+    #[test]
+    fn enabling_auto_fix_immediately_checks_conflicts_feedback_and_failed_checks() {
+        let mut pr = detail(
+            DetailState::Open,
+            &[("build", CheckState::Failure), ("lint", CheckState::Success)],
+        );
+        pr.mergeable = Mergeable::Conflicting;
+        let feedback = Feedback {
+            threads: vec![Thread {
+                resolved: false,
+                outdated: false,
+                path: Some("src/lib.rs".into()),
+                line: Some(10),
+                comments: vec![ThreadComment {
+                    id: "t1".into(),
+                    author: "ann".into(),
+                    trusted: true,
+                    body: "Please handle None".into(),
+                }],
+            }],
+            remarks: vec![
+                // Pre-existing changes-requested review before auto-fix was enabled.
+                Remark {
+                    id: "rev1".into(),
+                    author: "bob".into(),
+                    author_is_bot: false,
+                    trusted: true,
+                    body: "Needs a test".into(),
+                    created_at: "2026-01-01T09:00:00Z".into(),
+                    kind: RemarkKind::ChangesRequested,
+                },
+                // Pre-existing unaddressed conversation comment before auto-fix was enabled.
+                Remark {
+                    id: "c1".into(),
+                    author: "carol".into(),
+                    author_is_bot: false,
+                    trusted: true,
+                    body: "Can we rename foo?".into(),
+                    created_at: "2026-01-01T09:30:00Z".into(),
+                    kind: RemarkKind::Comment,
+                },
+            ],
+            approved_at: BTreeMap::new(),
+        };
+
+        let mut watch = Watch::default();
+        watch.enable_auto_fix(Some("agent-1".into()), "2026-01-01T10:00:00.000Z".into());
+
+        // All three categories arrive in a single combined message.
+        let actions = poll(&mut watch, &pr, Some(&feedback), Some("me"));
+        let messages = told(&actions);
+        assert_eq!(messages.len(), 1);
+        let msg = messages[0];
+        assert!(msg.contains("Merge conflicts:"), "{msg}");
+        assert!(msg.contains("`main`"), "{msg}");
+        assert!(msg.contains("Failed check (1):"), "{msg}");
+        assert!(msg.contains("- build (https://ci/build)"), "{msg}");
+        assert!(msg.contains("Review feedback:"), "{msg}");
+        assert!(msg.contains("src/lib.rs:10, ann: Please handle None"), "{msg}");
+        assert!(msg.contains("bob (review, changes requested): Needs a test"), "{msg}");
+        assert!(msg.contains("carol (comment): Can we rename foo?"), "{msg}");
+
+        // Not repeated on the next poll once delivered.
+        assert!(poll(&mut watch, &pr, Some(&feedback), Some("me")).is_empty());
+
+        // Toggling auto-fix off and back on re-checks everything still needing attention.
+        watch.auto_fix = false;
+        watch.enable_auto_fix(Some("agent-2".into()), "2026-01-01T11:00:00.000Z".into());
+        assert_eq!(watch.agent_id.as_deref(), Some("agent-2"));
+        let actions = poll(&mut watch, &pr, Some(&feedback), Some("me"));
+        assert_eq!(told(&actions).len(), 1);
+    }
+
+    #[test]
+    fn approved_reviews_supersede_earlier_ones_and_post_enable_comments_are_not_masked() {
+        let mut feedback = Feedback {
+            threads: vec![],
+            remarks: vec![
+                // Superseded by Bob's later approval.
+                Remark {
+                    id: "rev_old".into(),
+                    author: "Bob".into(),
+                    author_is_bot: false,
+                    trusted: true,
+                    body: "Old changes requested".into(),
+                    created_at: "2026-01-01T08:00:00Z".into(),
+                    kind: RemarkKind::ChangesRequested,
+                },
+                // Submitted AFTER Ann's approval: still needs addressing.
+                Remark {
+                    id: "rev_new".into(),
+                    author: "ann".into(),
+                    author_is_bot: false,
+                    trusted: true,
+                    body: "Actually, one more thing".into(),
+                    created_at: "2026-01-01T09:30:00Z".into(),
+                    kind: RemarkKind::Review,
+                },
+                // Changes requested before auto-fix, even though viewer commented later: still active.
+                Remark {
+                    id: "rev_active".into(),
+                    author: "dan".into(),
+                    author_is_bot: false,
+                    trusted: true,
+                    body: "Please fix edge case".into(),
+                    created_at: "2026-01-01T08:30:00Z".into(),
+                    kind: RemarkKind::ChangesRequested,
+                },
+                Remark {
+                    id: "my_reply".into(),
+                    author: "me".into(),
+                    author_is_bot: false,
+                    trusted: true,
+                    body: "Working on it".into(),
+                    created_at: "2026-01-01T09:00:00Z".into(),
+                    kind: RemarkKind::Comment,
+                },
+            ],
+            approved_at: BTreeMap::from([
+                ("bob".into(), "2026-01-01T09:00:00Z".into()),
+                ("ann".into(), "2026-01-01T08:00:00Z".into()),
+            ]),
+        };
+
+        let pr = detail(DetailState::Open, &[("build", CheckState::Success)]);
+        let mut watch = Watch::default();
+        watch.enable_auto_fix(Some("agent-1".into()), "2026-01-01T10:00:00.000Z".into());
+
+        let actions = poll(&mut watch, &pr, Some(&feedback), Some("me"));
+        let msg = told(&actions)[0];
+        assert!(msg.contains("ann (review): Actually, one more thing"), "{msg}");
+        assert!(msg.contains("dan (review, changes requested): Please fix edge case"), "{msg}");
+        assert!(!msg.contains("Old changes requested"), "{msg}");
+
+        // After auto-fix is on, a new comment from another reviewer is still reported
+        // even if the agent posted a comment right after it before the next poll.
+        feedback.remarks.push(Remark {
+            id: "post_fix_comment".into(),
+            author: "carol".into(),
+            author_is_bot: false,
+            trusted: true,
+            body: "New feedback after enable".into(),
+            created_at: "2026-01-01T10:01:00Z".into(),
+            kind: RemarkKind::Comment,
+        });
+        feedback.remarks.push(Remark {
+            id: "agent_post_reply".into(),
+            author: "me".into(),
+            author_is_bot: false,
+            trusted: true,
+            body: "Done with earlier item".into(),
+            created_at: "2026-01-01T10:02:00Z".into(),
+            kind: RemarkKind::Comment,
+        });
+        let actions = poll(&mut watch, &pr, Some(&feedback), Some("me"));
+        let msg = told(&actions)[0];
+        assert!(msg.contains("carol (comment): New feedback after enable"), "{msg}");
     }
 
     #[test]
@@ -887,6 +1214,7 @@ mod tests {
         assert_eq!(feedback.remarks.len(), 2);
         assert!(feedback.remarks[0].author_is_bot);
         assert_eq!(feedback.remarks[1].kind, RemarkKind::ChangesRequested);
+        assert_eq!(feedback.approved_at.get("bob").map(String::as_str), Some("2026"));
         assert!(parse_feedback("{}").is_none());
 
         let query = feedback_query("o\"wner", "r", 7);

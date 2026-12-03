@@ -116,12 +116,25 @@ pub fn build_job_spec(
     }
 }
 
-/// Low-level `launchctl` operations, replaceable in tests to inject failures
-/// at `bootout`, `write`, or `bootstrap` and verify rollback behavior.
+/// Low-level `launchctl` and plist file operations, replaceable in tests to
+/// inject failures at `read`, `bootout`, `write`, `unlink`, or `bootstrap`
+/// (including rollback bootstrap) and verify full rollback behavior.
 pub trait LaunchctlOps: Send + Sync {
     fn bootstrap(&self, plist_path: &Path) -> Result<(), String>;
     fn bootout(&self, label: &str, plist_path: Option<&Path>) -> Result<(), String>;
     fn job(&self, label: &str) -> Option<LaunchdJob>;
+
+    fn read_plist(&self, plist_path: &Path) -> std::io::Result<Vec<u8>> {
+        std::fs::read(plist_path)
+    }
+
+    fn write_plist(&self, plist_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        launchd::write_plist_bytes(plist_path, bytes)
+    }
+
+    fn remove_plist(&self, plist_path: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(plist_path)
+    }
 }
 
 struct RealLaunchctl;
@@ -247,8 +260,23 @@ impl SchedulerBackend for LaunchdScheduler {
             let _ = std::fs::create_dir_all(log_parent);
         }
 
-        // Snapshot prior plist so we can roll back if write or bootstrap fails.
-        let prior_plist = std::fs::read_to_string(&plist_path).ok();
+        // Strictly snapshot any prior plist bytes: distinguish NotFound (new
+        // add) from real read errors so an unreadable plist is never deleted or
+        // overwritten as if it did not exist.
+        let read_result = match &self.ops {
+            Some(ops) => ops.read_plist(&plist_path),
+            None => std::fs::read(&plist_path),
+        };
+        let prior_plist: Option<Vec<u8>> = match read_result {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(format!(
+                    "Could not read existing LaunchAgent plist {}: {err}",
+                    plist_path.display()
+                ));
+            }
+        };
         let was_loaded = self.ops.as_ref().is_some_and(|ops| ops.job(&spec.label).is_some());
 
         // Boot out any existing job first, propagating real errors (not-loaded is Ok).
@@ -256,36 +284,52 @@ impl SchedulerBackend for LaunchdScheduler {
             ops.bootout(&spec.label, Some(&plist_path))?;
         }
 
-        if let Err(err) = launchd::write_plist(&plist_path, &xml) {
+        let write_result = match &self.ops {
+            Some(ops) => ops.write_plist(&plist_path, xml.as_bytes()),
+            None => launchd::write_plist_bytes(&plist_path, xml.as_bytes()),
+        };
+        if let Err(err) = write_result {
+            let primary =
+                format!("Could not write LaunchAgent plist {}: {err}", plist_path.display());
             // Re-bootstrap the old service if we had booted it out before writing.
             if was_loaded
+                && prior_plist.is_some()
                 && let Some(ops) = &self.ops
-                && plist_path.is_file()
+                && let Err(rb_err) = ops.bootstrap(&plist_path)
             {
-                let _ = ops.bootstrap(&plist_path);
+                return Err(format!("{primary}; rollback bootstrap also failed: {rb_err}"));
             }
-            return Err(format!(
-                "Could not write LaunchAgent plist {}: {err}",
-                plist_path.display()
-            ));
+            return Err(primary);
         }
 
         if let Some(ops) = &self.ops
-            && let Err(err) = ops.bootstrap(&plist_path)
+            && let Err(primary) = ops.bootstrap(&plist_path)
         {
-            // Roll back plist & registration so a failed edit restores the prior
-            // working job and a failed add leaves no stray plist for next login.
+            // Roll back exact prior bytes & registration so a failed edit
+            // restores the prior working job and a failed add leaves no stray
+            // plist for next login; surface any rollback failures alongside the
+            // primary bootstrap error.
+            let mut rollback_errs = Vec::new();
             match prior_plist {
-                Some(old_xml) => {
-                    if launchd::write_plist(&plist_path, &old_xml).is_ok() && was_loaded {
-                        let _ = ops.bootstrap(&plist_path);
+                Some(old_bytes) => {
+                    if let Err(write_err) = ops.write_plist(&plist_path, &old_bytes) {
+                        rollback_errs.push(format!("restore prior plist failed: {write_err}"));
+                    } else if was_loaded && let Err(rb_boot) = ops.bootstrap(&plist_path) {
+                        rollback_errs.push(format!("re-bootstrap prior service failed: {rb_boot}"));
                     }
                 }
                 None => {
-                    let _ = std::fs::remove_file(&plist_path);
+                    if let Err(rm_err) = ops.remove_plist(&plist_path)
+                        && rm_err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        rollback_errs.push(format!("remove new plist failed: {rm_err}"));
+                    }
                 }
             }
-            return Err(err);
+            if rollback_errs.is_empty() {
+                return Err(primary);
+            }
+            return Err(format!("{primary}; rollback also failed: {}", rollback_errs.join("; ")));
         }
         Ok(())
     }
@@ -294,13 +338,45 @@ impl SchedulerBackend for LaunchdScheduler {
         let label = self.label_for(schedule_id);
         self.ensure_owned_label(&label)?;
         let plist_path = self.plist_path(&label);
+
+        let read_result = match &self.ops {
+            Some(ops) => ops.read_plist(&plist_path),
+            None => std::fs::read(&plist_path),
+        };
+        let prior_exists = match read_result {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(format!(
+                    "Could not read existing LaunchAgent plist {}: {err}",
+                    plist_path.display()
+                ));
+            }
+        };
+        let was_loaded = self.ops.as_ref().is_some_and(|ops| ops.job(&label).is_some());
+
         if let Some(ops) = &self.ops {
             ops.bootout(&label, Some(&plist_path))?;
         }
-        if plist_path.exists() {
-            std::fs::remove_file(&plist_path).map_err(|err| {
-                format!("Could not remove LaunchAgent plist {}: {err}", plist_path.display())
-            })?;
+        if prior_exists {
+            let remove_result = match &self.ops {
+                Some(ops) => ops.remove_plist(&plist_path),
+                None => std::fs::remove_file(&plist_path),
+            };
+            if let Err(err) = remove_result
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                let primary =
+                    format!("Could not remove LaunchAgent plist {}: {err}", plist_path.display());
+                // Restore the service we just booted out so JSON and launchd stay consistent.
+                if was_loaded
+                    && let Some(ops) = &self.ops
+                    && let Err(rb_err) = ops.bootstrap(&plist_path)
+                {
+                    return Err(format!("{primary}; rollback bootstrap also failed: {rb_err}"));
+                }
+                return Err(primary);
+            }
         }
         Ok(())
     }
@@ -399,7 +475,10 @@ mod tests {
     struct FakeOps {
         loaded: Mutex<bool>,
         fail_bootout: Mutex<bool>,
-        fail_next_bootstrap: Mutex<bool>,
+        /// Number of upcoming `bootstrap` calls to fail (`0` = succeed).
+        fail_bootstrap_remaining: Mutex<usize>,
+        fail_read: Mutex<bool>,
+        fail_remove: Mutex<bool>,
         bootstrap_calls: Mutex<usize>,
     }
 
@@ -408,7 +487,9 @@ mod tests {
             Arc::new(Self {
                 loaded: Mutex::new(false),
                 fail_bootout: Mutex::new(false),
-                fail_next_bootstrap: Mutex::new(false),
+                fail_bootstrap_remaining: Mutex::new(0),
+                fail_read: Mutex::new(false),
+                fail_remove: Mutex::new(false),
                 bootstrap_calls: Mutex::new(0),
             })
         }
@@ -417,9 +498,9 @@ mod tests {
     impl LaunchctlOps for FakeOps {
         fn bootstrap(&self, _plist_path: &Path) -> Result<(), String> {
             *self.bootstrap_calls.lock().unwrap() += 1;
-            let mut fail = self.fail_next_bootstrap.lock().unwrap();
-            if *fail {
-                *fail = false;
+            let mut rem = self.fail_bootstrap_remaining.lock().unwrap();
+            if *rem > 0 {
+                *rem -= 1;
                 return Err("injected bootstrap error".into());
             }
             *self.loaded.lock().unwrap() = true;
@@ -437,6 +518,26 @@ mod tests {
         fn job(&self, _label: &str) -> Option<LaunchdJob> {
             (*self.loaded.lock().unwrap())
                 .then(|| LaunchdJob { state: Some("running".into()), ..Default::default() })
+        }
+
+        fn read_plist(&self, plist_path: &Path) -> std::io::Result<Vec<u8>> {
+            if *self.fail_read.lock().unwrap() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected read error",
+                ));
+            }
+            std::fs::read(plist_path)
+        }
+
+        fn remove_plist(&self, plist_path: &Path) -> std::io::Result<()> {
+            if *self.fail_remove.lock().unwrap() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected unlink error",
+                ));
+            }
+            std::fs::remove_file(plist_path)
         }
     }
 
@@ -519,7 +620,7 @@ mod tests {
         let plist_path = backend.plist_path(&spec1.label);
 
         // 1. Failed add removes the newly written plist so nothing lingers for next login.
-        *ops.fail_next_bootstrap.lock().unwrap() = true;
+        *ops.fail_bootstrap_remaining.lock().unwrap() = 1;
         assert!(backend.install(&spec1).is_err());
         assert!(!plist_path.exists(), "failed add must remove newly written plist");
         assert!(!*ops.loaded.lock().unwrap());
@@ -530,7 +631,7 @@ mod tests {
         assert!(original_xml.contains("<integer>9</integer>"));
         assert!(*ops.loaded.lock().unwrap());
 
-        // 3. Bootout error is propagated without clobbering the plist.
+        // 3. Unreadable prior plist aborts without modifying or removing it.
         let spec2 = build_job_spec(
             &backend,
             "s-rollback",
@@ -539,15 +640,47 @@ mod tests {
             vec![CalendarDict { hour: Some(15), minute: Some(30), ..Default::default() }],
             None,
         );
+        *ops.fail_read.lock().unwrap() = true;
+        let read_err = backend.install(&spec2).unwrap_err();
+        assert!(read_err.contains("injected read error"), "{read_err}");
+        assert_eq!(std::fs::read_to_string(&plist_path).unwrap(), original_xml);
+        assert!(*ops.loaded.lock().unwrap());
+        *ops.fail_read.lock().unwrap() = false;
+
+        // 4. Bootout error is propagated without clobbering the plist.
         *ops.fail_bootout.lock().unwrap() = true;
         assert!(backend.install(&spec2).is_err());
         assert_eq!(std::fs::read_to_string(&plist_path).unwrap(), original_xml);
         *ops.fail_bootout.lock().unwrap() = false;
 
-        // 4. Failed bootstrap during edit restores the previous plist AND re-bootstraps it!
-        *ops.fail_next_bootstrap.lock().unwrap() = true;
+        // 5. Failed bootstrap during edit restores the previous plist AND re-bootstraps it!
+        *ops.fail_bootstrap_remaining.lock().unwrap() = 1;
         assert!(backend.install(&spec2).is_err());
         assert_eq!(std::fs::read_to_string(&plist_path).unwrap(), original_xml);
         assert!(*ops.loaded.lock().unwrap(), "prior service must be re-bootstrapped on rollback");
+
+        // 6. When BOTH primary bootstrap AND rollback bootstrap fail, BOTH errors are reported.
+        *ops.fail_bootstrap_remaining.lock().unwrap() = 2;
+        let both_err = backend.install(&spec2).unwrap_err();
+        assert!(both_err.contains("injected bootstrap error"), "{both_err}");
+        assert!(both_err.contains("rollback also failed"), "{both_err}");
+        assert_eq!(std::fs::read_to_string(&plist_path).unwrap(), original_xml);
+        // Re-load for uninstall test.
+        backend.install(&spec1).unwrap();
+        assert!(*ops.loaded.lock().unwrap());
+
+        // 7. Partial uninstall (unlink fails) restores the prior service via rollback bootstrap.
+        *ops.fail_remove.lock().unwrap() = true;
+        let unlink_err = backend.uninstall("s-rollback").unwrap_err();
+        assert!(unlink_err.contains("injected unlink error"), "{unlink_err}");
+        assert!(plist_path.is_file());
+        assert!(*ops.loaded.lock().unwrap(), "failed unlink must re-bootstrap service");
+
+        // 8. When unlink AND rollback bootstrap both fail, BOTH errors are reported.
+        *ops.fail_bootstrap_remaining.lock().unwrap() = 1;
+        let unlink_and_rb = backend.uninstall("s-rollback").unwrap_err();
+        assert!(unlink_and_rb.contains("injected unlink error"), "{unlink_and_rb}");
+        assert!(unlink_and_rb.contains("rollback bootstrap also failed"), "{unlink_and_rb}");
+        *ops.fail_remove.lock().unwrap() = false;
     }
 }

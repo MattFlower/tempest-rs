@@ -7,11 +7,13 @@ use std::path::Path;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, WeakEntity, Window};
-use tempest_control::schedule::{NoopNotifier, RunScheduleOptions, ScheduleEnv, run_schedule};
+use tempest_control::schedule::{
+    NoopNotifier, RunScheduleOptions, RunScheduleResult, ScheduleEnv, run_schedule,
+};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::ControlError;
 use tempest_core::config::PathResolver;
-use tempest_core::schedule::{default_scheduler, hc_session_override_from_env};
+use tempest_core::schedule::{ScheduleStore, default_scheduler, hc_session_override_from_env};
 use tempest_hc::HcClient;
 
 use super::AppView;
@@ -35,6 +37,24 @@ pub(super) fn keeps_scheduled_work(command_id: &str) -> bool {
             | "install-herdr-core"
             | "check-for-updates"
     )
+}
+
+fn format_run_feedback(
+    outcome: Result<RunScheduleResult, ControlError>,
+) -> (Option<String>, Option<String>) {
+    match outcome {
+        Ok(res) => {
+            let status = format!("{}: {}", res.record.schedule_name, res.record.outcome.label());
+            let issue = match (res.record.error, res.record.warning) {
+                (Some(err), Some(warn)) => Some(format!("{err} (Warning: {warn})")),
+                (Some(err), None) => Some(err),
+                (None, Some(warn)) => Some(format!("Warning: {warn}")),
+                (None, None) => None,
+            };
+            (Some(status), issue)
+        }
+        Err(err) => (None, Some(err.message)),
+    }
 }
 
 impl AppView {
@@ -141,7 +161,14 @@ impl AppView {
                 .background_executor()
                 .spawn(async move {
                     // `session_name()` may canonicalize paths; compute off the main thread.
-                    let session = tempest_hc::session_name();
+                    // Respect any persisted per-schedule `hc_session_override` so Run Now
+                    // and launchd always target the exact same herdr-core session.
+                    let persisted_session = ScheduleStore::of(&paths)
+                        .load()
+                        .find(&schedule_id)
+                        .ok()
+                        .and_then(|s| s.hc_session_override.clone());
+                    let session = persisted_session.unwrap_or_else(tempest_hc::session_name);
                     let hc_override = hc_session_override_from_env();
                     let backend = default_scheduler();
                     let notifier = NoopNotifier;
@@ -187,25 +214,28 @@ impl AppView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                // Only refresh worktrees when an agent actually launched, and do so
-                // asynchronously on the background executor via `AppView::refresh_worktrees`.
-                if outcome.as_ref().is_ok_and(|res| res.agent.is_some()) {
-                    this.refresh_worktrees(cx);
-                }
-                let _ = originating.update(cx, |view, cx| match outcome {
-                    Ok(res) => {
-                        let msg =
-                            format!("{}: {}", res.record.schedule_name, res.record.outcome.label());
-                        view.set_run_feedback(Some(msg), res.record.error, cx);
-                    }
-                    Err(err) => {
-                        view.set_run_feedback(None, Some(err.message), cx);
-                    }
-                });
-                cx.notify();
+                this.deliver_run_outcome(originating, outcome, cx);
             });
         })
         .detach();
+    }
+
+    fn deliver_run_outcome(
+        &mut self,
+        originating: WeakEntity<ScheduledWorkView>,
+        outcome: Result<RunScheduleResult, ControlError>,
+        cx: &mut Context<Self>,
+    ) {
+        // Only refresh worktrees when an agent actually launched, and do so
+        // asynchronously on the background executor via `AppView::refresh_worktrees`.
+        if outcome.as_ref().is_ok_and(|res| res.agent.is_some()) {
+            self.refresh_worktrees(cx);
+        }
+        let (status, issue) = format_run_feedback(outcome);
+        let _ = originating.update(cx, |view, cx| {
+            view.set_run_feedback(status, issue, cx);
+        });
+        cx.notify();
     }
 }
 
@@ -355,8 +385,12 @@ mod tests {
         assert!(xml.contains("TEMPEST_HC_SESSION"), "{xml}");
         assert!(xml.contains("custom-hc-session"), "{xml}");
 
-        // Disable then re-enable via UI -> plist still preserves TEMPEST_HC_SESSION!
-        sw.update(cx, |sw, cx| sw.toggle_enabled(id.clone(), false, cx));
+        // Disable then re-enable from a GUI with NO TEMPEST_HC_SESSION override ->
+        // the persisted schedule routing MUST still preserve `custom-hc-session`!
+        sw.update(cx, |sw, cx| {
+            sw.set_test_scheduler(backend.clone(), None);
+            sw.toggle_enabled(id.clone(), false, cx);
+        });
         eventually(cx, "paused", |cx| {
             sw.read_with(cx, |sw, _| sw.schedule_enabled(&id) == Some(false))
         });
@@ -390,5 +424,138 @@ mod tests {
             sw_new.read_with(cx, |sw, _| sw.is_busy()),
             "feedback from a closed overlay must not clear busy on a newer overlay"
         );
+    }
+
+    #[gpui_kit::test]
+    fn stale_ui_editor_preserves_concurrent_cli_pause_and_permission_downgrade(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use tempest_control::schedule::{
+            EditScheduleParams, NoopNotifier, ScheduleEnv, edit_schedule,
+        };
+        use tempest_core::schedule::{LaunchdScheduler, channel_schedule_prefix};
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let agents_dir = tempfile::tempdir().unwrap();
+        let backend =
+            Arc::new(LaunchdScheduler::custom(agents_dir.path(), channel_schedule_prefix(), false));
+
+        view.update_in(cx, |app, window, cx| app.run_command("scheduled-work", window, cx));
+        let sw = view.read_with(cx, |app, _| app.scheduled_work.clone().unwrap());
+        sw.update_in(cx, |sw, window, cx| {
+            sw.set_test_scheduler(backend.clone(), None);
+            sw.open_new_editor(window, cx);
+            sw.set_editor_test_fields("Risky Job", "do work", PermissionMode::Bypass, window, cx);
+            sw.save_editor(cx);
+        });
+        eventually(cx, "bypass schedule created", |cx| {
+            sw.read_with(cx, |sw, _| sw.schedule_count() == 1 && !sw.has_editor())
+        });
+        let paths = view.read_with(cx, |app, _| app.paths.clone());
+        let initial = ScheduleStore::of(&paths).load().schedules.remove(0);
+        let plist =
+            agents_dir.path().join(format!("com.tempest.app.dev.schedule.{}.plist", initial.id));
+        assert!(initial.enabled);
+        assert_eq!(initial.permission_mode, PermissionMode::Bypass);
+        assert!(plist.is_file());
+
+        // Open the UI editor capturing enabled=true, permission_mode=Bypass.
+        sw.update_in(cx, |sw, window, cx| {
+            sw.open_edit_editor(&initial, window, cx);
+        });
+
+        // Concurrently pause AND downgrade permissions to Default from the CLI.
+        let notifier = NoopNotifier;
+        let cli_env = ScheduleEnv {
+            paths: &paths,
+            backend: backend.as_ref(),
+            tempest_binary: Some(std::path::Path::new("/usr/local/bin/tempest")),
+            hc_session_override: None,
+            notifier: &notifier,
+            on_host: false,
+            cwd: "",
+        };
+        edit_schedule(
+            &cli_env,
+            &initial.id,
+            EditScheduleParams {
+                enabled: Some(false),
+                permission_mode: Some(PermissionMode::Default),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!plist.exists(), "CLI pause uninstalled the plist");
+
+        // Now make a name-only edit in the already-open UI editor and save.
+        sw.update_in(cx, |sw, window, cx| {
+            sw.set_editor_name_for_test("Renamed Safely", window, cx);
+            sw.save_editor(cx);
+        });
+        eventually(cx, "name-only edit saved", |cx| {
+            sw.read_with(cx, |sw, _| !sw.has_editor() && !sw.is_busy())
+        });
+
+        // Concurrent CLI pause & permission downgrade MUST NOT be clobbered!
+        let after = ScheduleStore::of(&paths).load().schedules.remove(0);
+        assert_eq!(after.name, "Renamed Safely");
+        assert!(!after.enabled, "UI name-only edit must not re-enable paused schedule");
+        assert_eq!(
+            after.permission_mode,
+            PermissionMode::Default,
+            "UI name-only edit must not restore Bypass permission mode"
+        );
+        assert!(!plist.exists(), "UI name-only edit must not reinstall LaunchAgent");
+    }
+
+    #[gpui_kit::test]
+    fn ui_run_now_surfaces_record_warning_when_history_append_fails(cx: &mut TestAppContext) {
+        use tempest_control::schedule::RunScheduleResult;
+
+        let (_scratch, view, cx) = app_on_repo(cx);
+        let paths = view.read_with(cx, |app, _| app.paths.clone());
+
+        // Force a real HistoryStore::append failure by replacing history.jsonl with a directory.
+        let history = HistoryStore::of(&paths);
+        std::fs::create_dir_all(history.path()).unwrap();
+        let mut record = RunRecord {
+            id: "run-warn-1".into(),
+            schedule_id: "s-warn".into(),
+            schedule_name: "Nightly".into(),
+            started_at: "2026-12-03T09:00:00.000Z".into(),
+            scheduled_for: None,
+            trigger: RunTrigger::Manual,
+            outcome: RunOutcome::Launched,
+            worktree_path: None,
+            agent_id: Some("agent-1".into()),
+            error: None,
+            warning: None,
+            unknown: Map::new(),
+        };
+        let append_err = history.append(&record).unwrap_err();
+        record.warning = Some(format!("Failed to persist run history: {append_err}"));
+
+        view.update_in(cx, |app, window, cx| app.run_command("scheduled-work", window, cx));
+        let sw = view.read_with(cx, |app, _| app.scheduled_work.clone().unwrap());
+        let weak = sw.downgrade();
+
+        view.update(cx, |app, cx| {
+            app.deliver_run_outcome(
+                weak,
+                Ok(RunScheduleResult { record, agent: None, prepare_script_error: None }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        sw.read_with(cx, |sw, _| {
+            let (status, issue) = sw.feedback_state();
+            assert_eq!(status, Some("Nightly: Launched"));
+            assert!(
+                issue.is_some_and(|w| w.contains("Failed to persist run history")),
+                "Run Now warning must be surfaced in UI feedback, got: {issue:?}"
+            );
+        });
     }
 }

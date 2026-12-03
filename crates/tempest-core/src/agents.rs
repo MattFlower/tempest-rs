@@ -811,12 +811,24 @@ fn strip_claude_permission_args(args: &[String]) -> (Vec<String>, Vec<String>) {
 }
 
 fn is_codex_permission_config_override(value: &str) -> bool {
-    let key = value.split_once('=').map_or(value, |(k, _)| k).trim();
-    matches!(key, "approval_policy" | "sandbox_mode")
+    let raw_key = value.split_once('=').map_or(value, |(k, _)| k).trim();
+    let key = raw_key.trim_matches(['"', '\'']);
+    matches!(
+        key,
+        "approval_policy"
+            | "sandbox_mode"
+            | "approvals_reviewer"
+            | "sandbox_permissions"
+            | "permissions"
+    ) || key.starts_with("approval_policy.")
+        || key.starts_with("sandbox_workspace_write.")
+        || key.starts_with("permissions.")
 }
 
-/// Remove approval/sandbox bypass flags from Codex extra args (before `--`),
-/// including attached short spellings like `-a=never`, `-anever`,
+/// Remove approval/sandbox bypass flags and their upstream aliases from Codex
+/// extra args (before `--`), including `--yolo`, `--approve-for-me`,
+/// `--not-so-yolo`, `--full-auto`, `--dangerously-bypass-hook-trust`, and
+/// attached short spellings like `-a=never`, `-anever`,
 /// `-s=danger-full-access`, `-sdanger-full-access`, `-c=approval_policy=never`,
 /// and `-capproval_policy=never`.
 fn strip_codex_permission_args(args: &[String]) -> (Vec<String>, Vec<String>) {
@@ -824,9 +836,15 @@ fn strip_codex_permission_args(args: &[String]) -> (Vec<String>, Vec<String>) {
     let mut out = Vec::with_capacity(head.len());
     let mut iter = head.iter().peekable();
     while let Some(arg) = iter.next() {
-        if arg == "--dangerously-bypass-approvals-and-sandbox"
-            || arg == "--full-auto"
-            || arg.starts_with("--ask-for-approval=")
+        if matches!(
+            arg.as_str(),
+            "--dangerously-bypass-approvals-and-sandbox"
+                | "--yolo"
+                | "--approve-for-me"
+                | "--not-so-yolo"
+                | "--full-auto"
+                | "--dangerously-bypass-hook-trust"
+        ) || arg.starts_with("--ask-for-approval=")
             || arg.starts_with("--sandbox=")
         {
             continue;
@@ -1122,8 +1140,19 @@ impl<'a> AgentLauncher<'a> {
             parts.extend(head);
             trailing_user_args = tail;
             match mode {
-                PermissionMode::Default | PermissionMode::Plan => {}
-                PermissionMode::AutoEdit => parts.push("--full-auto".to_owned()),
+                PermissionMode::Default => {}
+                PermissionMode::Plan => parts.extend([
+                    "--sandbox".to_owned(),
+                    "read-only".to_owned(),
+                    "--ask-for-approval".to_owned(),
+                    "on-request".to_owned(),
+                ]),
+                PermissionMode::AutoEdit => parts.extend([
+                    "--sandbox".to_owned(),
+                    "workspace-write".to_owned(),
+                    "--ask-for-approval".to_owned(),
+                    "on-request".to_owned(),
+                ]),
                 PermissionMode::Bypass => {
                     parts.push("--dangerously-bypass-approvals-and-sandbox".to_owned())
                 }
@@ -2029,7 +2058,8 @@ mod tests {
             .unwrap();
         assert!(shell_line(&claude_bypass).contains("'--dangerously-skip-permissions'"));
 
-        // Codex strips bypass/full-auto/approval_policy in Default, emits --full-auto in AutoEdit.
+        // Codex strips bypass/aliases/approval_policy in Default, and emits explicit
+        // supported sandbox + approval options in AutoEdit (never obsolete --full-auto).
         let codex_default = fixture
             .launcher()
             .codex(&LaunchParams {
@@ -2050,7 +2080,12 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert!(shell_line(&codex_auto).contains("'--full-auto'"));
+        let auto_line = shell_line(&codex_auto);
+        assert!(!auto_line.contains("--full-auto"), "{auto_line}");
+        assert!(
+            auto_line.contains("'--sandbox' 'workspace-write' '--ask-for-approval' 'on-request'"),
+            "{auto_line}"
+        );
 
         // Antigravity strips bypass in Default and re-adds it only in Bypass.
         let agy_default = fixture
@@ -2073,15 +2108,22 @@ mod tests {
             .unwrap();
         assert!(shell_line(&agy_bypass).contains("'--dangerously-skip-permissions'"));
 
-        // Attached short forms in Codex (`-a=never`, `-anever`, `-s=danger-full-access`,
-        // `-capproval_policy=never`, `-c=sandbox_mode=danger-full-access`) are all stripped.
+        // Attached short forms and upstream aliases (`--yolo`, `--approve-for-me`,
+        // `--not-so-yolo`, `--dangerously-bypass-hook-trust`, `-c approvals_reviewer=...`)
+        // are all stripped in Scheduled Codex Default.
         fixture.config.codex_args = Some(vec![
+            "--yolo".into(),
+            "--approve-for-me".into(),
+            "--not-so-yolo".into(),
+            "--dangerously-bypass-hook-trust".into(),
             "-s=danger-full-access".into(),
             "-a=never".into(),
             "-anever".into(),
             "-sworkspace-write".into(),
             "-capproval_policy=never".into(),
             "-c=sandbox_mode=danger-full-access".into(),
+            "-c".into(),
+            "approvals_reviewer=auto_review".into(),
             "--search".into(),
         ]);
         let codex_attached = fixture
@@ -2092,12 +2134,34 @@ mod tests {
             })
             .unwrap();
         let line = shell_line(&codex_attached);
+        assert!(!line.contains("--yolo"), "{line}");
+        assert!(!line.contains("--approve-for-me"), "{line}");
+        assert!(!line.contains("--not-so-yolo"), "{line}");
+        assert!(!line.contains("--dangerously-bypass-hook-trust"), "{line}");
         assert!(!line.contains("danger-full-access"), "{line}");
         assert!(!line.contains("never"), "{line}");
         assert!(!line.contains("workspace-write"), "{line}");
         assert!(!line.contains("approval_policy"), "{line}");
+        assert!(!line.contains("approvals_reviewer"), "{line}");
         assert!(!line.contains("sandbox_mode"), "{line}");
         assert!(line.contains("'--search'"), "{line}");
+
+        // If `codex` is installed locally, verify our emitted AutoEdit flags parse cleanly.
+        if let Ok(codex_bin) = PathResolver::default().resolve("codex", None) {
+            let status = std::process::Command::new(&codex_bin)
+                .args([
+                    "--sandbox",
+                    "workspace-write",
+                    "--ask-for-approval",
+                    "on-request",
+                    "--help",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run codex --help");
+            assert!(status.success(), "installed codex must accept emitted AutoEdit flags");
+        }
 
         // A configured `--` separator must stay AFTER generated permission/model options
         // so `--permission-mode plan` is not turned into positional text.

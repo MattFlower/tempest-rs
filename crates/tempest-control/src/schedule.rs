@@ -27,8 +27,8 @@ use tempest_core::schedule::{
     CatchUpDecision, ConcurrencyGateLock, HistoryStore, LocalDateTime, RunOutcome, RunRecord,
     RunTrigger, Schedule, ScheduleCadence, ScheduleLock, ScheduleStore, ScheduleTarget,
     ScheduledAgent, SchedulerBackend, SlotReservation, build_job_spec, concurrency_cap_reached,
-    decide_catch_up, expand_worktree_pattern, new_schedule_id, resolve_tempest_binary,
-    terminal_counts_as_active, validate_schedule, validate_schedule_id,
+    count_unique_active_runs, decide_catch_up, expand_worktree_pattern, new_schedule_id,
+    resolve_tempest_binary, terminal_counts_as_active, validate_schedule, validate_schedule_id,
 };
 use tempest_core::worktree::WorktreeManager;
 use tempest_hc::labels;
@@ -36,7 +36,9 @@ use tempest_hc::labels;
 use crate::resolve;
 use crate::service::Control;
 use crate::time::{iso8601, now_ms};
-use crate::types::{AgentKind, ControlError, LaunchAgentParams, LaunchAgentResult};
+use crate::types::{
+    ActivityCapabilities, AgentKind, ControlError, LaunchAgentParams, LaunchAgentResult,
+};
 
 /// How long `tempest schedule run` waits for the short-lived concurrency gate
 /// lock when multiple schedules fire at the exact same minute.
@@ -147,7 +149,7 @@ impl ScheduleEnv<'_> {
             &binary,
             self.paths,
             schedule.cadence.to_launchd_intervals(),
-            self.hc_session_override,
+            schedule.hc_session_override.as_deref(),
         );
         self.backend.install(&spec).map_err(|err| ControlError::new(500, "scheduler_error", err))
     }
@@ -410,6 +412,11 @@ pub fn add_schedule(
         created_at: now.clone(),
         updated_at: now.clone(),
         enabled_at: params.enabled.then_some(now),
+        hc_session_override: env
+            .hc_session_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         unknown: Map::new(),
     };
     validate_schedule(&schedule).map_err(ControlError::bad_request)?;
@@ -424,9 +431,7 @@ pub fn add_schedule(
         |err| ControlError::new(500, "schedule_save_failed", err),
         |created| {
             // Writing schedules.json failed after launchd install: roll back launchd.
-            if created.enabled {
-                let _ = env.backend.uninstall(&created.id);
-            }
+            if created.enabled { env.backend.uninstall(&created.id) } else { Ok(()) }
         },
     )?;
 
@@ -543,7 +548,7 @@ pub fn edit_schedule(
         |err| ControlError::new(500, "schedule_save_failed", err),
         |(_updated, previous)| {
             // Saving schedules.json failed after launchd sync: restore prior job state.
-            let _ = env.sync_backend(previous);
+            env.sync_backend(previous).map_err(|e| e.message)
         },
     )?;
 
@@ -589,9 +594,7 @@ pub fn remove_schedule(
         },
         |err| ControlError::new(500, "schedule_save_failed", err),
         |target| {
-            if target.enabled {
-                let _ = env.sync_backend(target);
-            }
+            if target.enabled { env.sync_backend(target).map_err(|e| e.message) } else { Ok(()) }
         },
     )?;
     HistoryStore::of(env.paths).remove_schedule_state(&removed.id);
@@ -625,12 +628,49 @@ pub fn schedule_history(
     Ok(history.list(schedule_id.as_deref(), Some(limit.unwrap_or(50).clamp(1, 500))))
 }
 
+#[doc(hidden)]
+pub type AfterReservationsHook<'a> = &'a dyn Fn(&[String]);
+#[doc(hidden)]
+pub type CrashAfterLaunchHook<'a> = &'a dyn Fn(&LaunchAgentResult) -> bool;
+#[doc(hidden)]
+pub type AmbiguousLaunchErrHook<'a> = &'a dyn Fn(&LaunchAgentResult) -> Option<ControlError>;
+
+/// Deterministic fault/interleaving hooks used by integration tests to exercise
+/// reservation-to-terminal handoff and crash-after-launch recovery.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RunHooks<'a> {
+    /// Invoked under [`ConcurrencyGateLock`] immediately after snapshotting
+    /// live reservations and BEFORE querying `herdr-core` sessions.
+    pub after_reservations_snapshot: Option<AfterReservationsHook<'a>>,
+    /// Invoked immediately after `control.launch` succeeds, BEFORE confirming
+    /// the durable slot marker or writing history. Returning `true` simulates
+    /// an abrupt process exit right after `herdr-core` accepted the launch.
+    pub simulate_crash_after_launch: Option<CrashAfterLaunchHook<'a>>,
+    /// Invoked immediately after `control.launch` succeeds; returning `Some(err)`
+    /// simulates a client-side error on an ambiguous launch that `herdr-core`
+    /// actually accepted, exercising run-label reconciliation.
+    pub simulate_ambiguous_launch_err: Option<AmbiguousLaunchErrHook<'a>>,
+}
+
 /// Execute a schedule (`tempest schedule run <id>`).
 pub fn run_schedule(
     env: &ScheduleEnv<'_>,
     id_or_name: &str,
     opts: RunScheduleOptions,
     connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+) -> Result<RunScheduleResult, ControlError> {
+    run_schedule_with_hooks(env, id_or_name, opts, connect, &RunHooks::default())
+}
+
+/// Execute a schedule with deterministic integration-test hooks.
+#[doc(hidden)]
+pub fn run_schedule_with_hooks(
+    env: &ScheduleEnv<'_>,
+    id_or_name: &str,
+    opts: RunScheduleOptions,
+    connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+    hooks: &RunHooks<'_>,
 ) -> Result<RunScheduleResult, ControlError> {
     env.ensure_local("run")?;
     let store = ScheduleStore::of(env.paths);
@@ -713,9 +753,82 @@ pub fn run_schedule(
         return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
     };
 
-    // 2. Catch-up decision for scheduled triggers (at most one catch-up run on wake).
+    // 2. Catch-up decision & interrupted-claim reconciliation for scheduled triggers.
     let (trigger, scheduled_slot_ms, scheduled_for) = if opts.scheduled {
+        // Read durable per-schedule slot state strictly (fail closed on I/O or corruption).
+        let state = match history.read_schedule_state(&schedule.id) {
+            Ok(state) => state,
+            Err(err) => {
+                let error = ControlError::new(
+                    500,
+                    "schedule_state_error",
+                    format!("Could not read durable schedule state for '{}': {err}", schedule.id),
+                );
+                let record = make_record(
+                    RunTrigger::Scheduled,
+                    None,
+                    RunOutcome::Failed,
+                    None,
+                    None,
+                    Some(error.message.clone()),
+                    None,
+                );
+                let _ = history.append(&record);
+                env.notifier
+                    .notify(&format!("Tempest schedule failed: {}", schedule.name), &error.message);
+                return Err(error);
+            }
+        };
+
         let prev_slot = schedule.cadence.prev_run_ms(now);
+        // If a prior attempt crashed after claiming `prev_slot` right before launch,
+        // reconcile against herdr-core (promoting the slot if the run label is present)
+        // and refuse a duplicate launch for that slot (at-most-once semantics).
+        if let Some(claim) = state.pending_claim.as_ref()
+            && prev_slot == Some(claim.slot_ms)
+        {
+            let mut reconciled_agent = None;
+            if let Ok(ctrl) = connect()
+                && let Ok(sessions) = ctrl.sessions()
+                && let Some(found) = sessions.iter().find(|t| {
+                    t.labels.get(labels::SCHEDULE_RUN).map(String::as_str)
+                        == Some(claim.run_id.as_str())
+                })
+            {
+                reconciled_agent = Some(
+                    found
+                        .labels
+                        .get(labels::TERMINAL)
+                        .cloned()
+                        .unwrap_or_else(|| found.address.clone()),
+                );
+                let _ = history.confirm_scheduled_slot(&schedule.id, claim.slot_ms);
+            }
+            let reason = match reconciled_agent {
+                Some(agent_id) => format!(
+                    "Skipped: interrupted prior attempt ({}) for this slot already launched agent {agent_id}.",
+                    claim.run_id
+                ),
+                None => format!(
+                    "Skipped: a prior attempt ({}) for this slot was interrupted during launch; refusing duplicate run.",
+                    claim.run_id
+                ),
+            };
+            let mut record = make_record(
+                RunTrigger::Scheduled,
+                prev_slot.map(iso8601),
+                RunOutcome::SkippedDuplicate,
+                None,
+                None,
+                Some(reason),
+                None,
+            );
+            if let Some(warn) = append_history(&record) {
+                record.warning = Some(warn);
+            }
+            return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
+        }
+
         let last_slot = history.last_scheduled_slot_ms(&schedule.id);
         match decide_catch_up(prev_slot, now, schedule.enabled_at_ms(), last_slot) {
             CatchUpDecision::OnTime { scheduled_for_ms } => {
@@ -768,9 +881,11 @@ pub fn run_schedule(
         Err(error) => return fail(None, error),
     };
 
-    // 4. Short-lived concurrency gate: check active terminals + in-flight
-    //    reservations and claim a `SlotReservation`, then release the gate
-    //    BEFORE slow worktree creation / prepare scripts / agent launch.
+    // 4. Short-lived concurrency gate: snapshot live reservations BEFORE querying
+    //    herdr-core terminals and union both sets by `SCHEDULE_RUN` identity so
+    //    a reservation-to-terminal handoff can neither under-count nor double-count,
+    //    then claim our `SlotReservation` and release the gate BEFORE slow worktree
+    //    creation / prepare scripts / agent launch.
     let _reservation = {
         let Some(_gate_lock) = ConcurrencyGateLock::acquire(env.paths, CONCURRENCY_GATE_WAIT)
             .map_err(|err| {
@@ -796,6 +911,27 @@ pub fn run_schedule(
             return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
         };
 
+        // Step A: Snapshot reservations FIRST and fail closed on enumeration errors.
+        let reserved_run_ids = match SlotReservation::active_run_ids(env.paths) {
+            Ok(ids) => ids,
+            Err(err) => {
+                return fail(
+                    None,
+                    ControlError::new(
+                        500,
+                        "reservation_read_failed",
+                        format!("Could not read active schedule reservations: {err}"),
+                    ),
+                );
+            }
+        };
+        if let Some(hook) = hooks.after_reservations_snapshot {
+            hook(&reserved_run_ids);
+        }
+
+        // Step B: Snapshot terminals SECOND so any run that dropped its reservation
+        // after Step A is already in `reserved_run_ids`, and any run already visible
+        // in both is deduplicated by `SCHEDULE_RUN`.
         let sessions = match control.sessions() {
             Ok(sessions) => sessions,
             Err(error) => return fail(None, error),
@@ -821,15 +957,24 @@ pub fn run_schedule(
         }
 
         if !opts.force {
-            let active_terminals = sessions
+            let active_terminal_runs: Vec<(Option<String>, String)> = sessions
                 .iter()
                 .filter(|terminal| {
                     terminal.labels.contains_key(labels::SCHEDULE)
                         && terminal_counts_as_active(terminal.is_live(), terminal.reported_state())
                 })
-                .count();
-            let active_reservations = SlotReservation::count_active(env.paths);
-            let total_active = active_terminals + active_reservations;
+                .map(|terminal| {
+                    (
+                        terminal.labels.get(labels::SCHEDULE_RUN).cloned(),
+                        terminal
+                            .labels
+                            .get(labels::TERMINAL)
+                            .cloned()
+                            .unwrap_or_else(|| terminal.address.clone()),
+                    )
+                })
+                .collect();
+            let total_active = count_unique_active_runs(&reserved_run_ids, &active_terminal_runs);
             if concurrency_cap_reached(total_active, max_concurrent) {
                 let mut record = make_record(
                     trigger,
@@ -920,7 +1065,22 @@ pub fn run_schedule(
         }
     };
 
-    // 6. Launch the agent through the same path as `tempest agent launch`.
+    // 6. Persist a pre-launch durable slot claim BEFORE contacting herdr-core to
+    //    launch the agent (fail closed if the claim cannot be written).
+    if let Some(slot_ms) = scheduled_slot_ms
+        && let Err(err) = history.claim_scheduled_slot(&schedule.id, slot_ms, &run_id, now)
+    {
+        return fail(
+            Some(worktree_path),
+            ControlError::new(
+                500,
+                "schedule_claim_failed",
+                format!("Could not persist pre-launch slot claim: {err}"),
+            ),
+        );
+    }
+
+    // 7. Launch the agent through the same path as `tempest agent launch`.
     let launch_params = LaunchAgentParams {
         agent: Some(AgentKind::from(schedule.agent)),
         prompt: Some(schedule.prompt.clone()),
@@ -937,19 +1097,101 @@ pub fn run_schedule(
         schedule_id: Some(schedule.id.clone()),
         schedule_run_id: Some(run_id.clone()),
     };
-    let launched = match control.launch(launch_params) {
-        Ok(agent) => agent,
-        Err(error) => return fail(Some(worktree_path), error),
+    let launch_outcome = match control.launch(launch_params) {
+        Ok(agent) => {
+            if let Some(sim) = hooks.simulate_ambiguous_launch_err
+                && let Some(err) = sim(&agent)
+            {
+                Err(err)
+            } else {
+                Ok(agent)
+            }
+        }
+        Err(error) => Err(error),
     };
 
-    // 7. Persist durable catch-up slot marker (independent of bounded history)
-    //    and publish history record atomically, surfacing any write warnings.
     let mut warnings = Vec::new();
     if let Some(prep) = &prepare_script_error {
         warnings.push(prep.clone());
     }
+
+    let launched = match launch_outcome {
+        Ok(agent) => {
+            if let Some(crash_hook) = hooks.simulate_crash_after_launch
+                && crash_hook(&agent)
+            {
+                return Err(ControlError::new(
+                    500,
+                    "simulated_crash_after_launch",
+                    "Simulated interruption immediately after herdr-core accepted launch.",
+                ));
+            }
+            agent
+        }
+        Err(error) => {
+            // Reconcile ambiguous launch result using the `SCHEDULE_RUN` label.
+            match control.sessions() {
+                Ok(sessions) => {
+                    if let Some(found) = sessions.iter().find(|t| {
+                        t.labels.get(labels::SCHEDULE_RUN).map(String::as_str)
+                            == Some(run_id.as_str())
+                    }) {
+                        let agent_id = found
+                            .labels
+                            .get(labels::TERMINAL)
+                            .cloned()
+                            .unwrap_or_else(|| found.address.clone());
+                        warnings.push(format!(
+                            "Launch returned an error ({}), but herdr-core started agent {agent_id} for this run.",
+                            error.message
+                        ));
+                        let kind = AgentKind::from(schedule.agent);
+                        LaunchAgentResult {
+                            id: agent_id,
+                            kind,
+                            label: schedule.name.clone(),
+                            worktree_path: worktree_path.clone(),
+                            worktree_id: None,
+                            worktree_name: None,
+                            pid: found.pid,
+                            parent_agent_id: None,
+                            activity_capabilities: ActivityCapabilities::of(kind, None, None),
+                            header_attached: false,
+                        }
+                    } else {
+                        // Confirmed absent in herdr-core: safe to clear the pre-launch claim.
+                        if scheduled_slot_ms.is_some()
+                            && let Err(clear_err) =
+                                history.clear_pending_claim(&schedule.id, &run_id)
+                        {
+                            return fail(
+                                Some(worktree_path),
+                                ControlError::new(
+                                    error.status,
+                                    &error.code,
+                                    format!(
+                                        "{}; also failed to clear pending slot claim: {clear_err}",
+                                        error.message
+                                    ),
+                                ),
+                            );
+                        }
+                        return fail(Some(worktree_path), error);
+                    }
+                }
+                Err(_) => {
+                    // Could not query herdr-core to confirm: keep `pending_claim` on disk
+                    // (fail closed against duplicate launch on replay).
+                    return fail(Some(worktree_path), error);
+                }
+            }
+        }
+    };
+
+    // 8. Promote durable slot marker (clearing pending claim) and publish history
+    //    record atomically, surfacing any write warnings.
     if let Some(slot_ms) = scheduled_slot_ms
-        && let Err(err) = history.record_scheduled_slot(&schedule.id, slot_ms)
+        && let Err(err) = history.confirm_scheduled_slot(&schedule.id, slot_ms)
     {
         warnings.push(format!("Failed to persist schedule slot state: {err}"));
     }

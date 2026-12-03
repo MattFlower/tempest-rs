@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tempest_control::cli::{self, Io};
 use tempest_control::schedule::{
-    AddScheduleParams, FailureNotifier, NoopNotifier, RunScheduleOptions, ScheduleEnv, TargetSpec,
-    add_schedule, run_schedule, schedule_history,
+    AddScheduleParams, EditScheduleParams, FailureNotifier, NoopNotifier, RunHooks,
+    RunScheduleOptions, ScheduleEnv, TargetSpec, add_schedule, edit_schedule, run_schedule,
+    run_schedule_with_hooks, schedule_history, set_schedule_enabled,
 };
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::{ControlError, SendMessageParams};
@@ -19,7 +20,7 @@ use tempest_core::agents::PermissionMode;
 use tempest_core::config::{Paths, RepoSettings};
 use tempest_core::schedule::{
     HistoryStore, LaunchdScheduler, RunOutcome, RunTrigger, ScheduleCadence, ScheduleStore,
-    ScheduledAgent, channel_schedule_prefix,
+    ScheduledAgent, SlotReservation, channel_schedule_prefix,
 };
 use tempest_hc::{HcClient, find_hc, labels};
 
@@ -924,11 +925,12 @@ fn slow_prepare_script_does_not_block_second_schedule_under_cap_of_two() {
         cwd: &cwd,
     };
 
-    // Prepare script signals readiness and waits until release file exists.
+    // Prepare script signals readiness and waits (with a strict upper bound so
+    // a crashed test can never strand a polling shell) until release file exists.
     let started_marker = scratch.dir.path().join("prep-started");
     let release_marker = scratch.dir.path().join("prep-release");
     let script = format!(
-        "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+        "touch '{}' && i=0; while [ ! -f '{}' ] && [ \"$i\" -lt 300 ]; do sleep 0.05; i=$((i+1)); done",
         started_marker.display(),
         release_marker.display()
     );
@@ -937,6 +939,19 @@ fn slow_prepare_script_does_not_block_second_schedule_under_cap_of_two() {
         .manager()
         .save_repo_settings(&cwd, &RepoSettings { prepare_script: script, ..Default::default() })
         .unwrap();
+
+    struct ReleaseGuard<T> {
+        release_marker: PathBuf,
+        worker: Option<std::thread::JoinHandle<T>>,
+    }
+    impl<T> Drop for ReleaseGuard<T> {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.release_marker, "go");
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 
     let s1 = add_schedule(
         &env,
@@ -1020,6 +1035,8 @@ fn slow_prepare_script_does_not_block_second_schedule_under_cap_of_two() {
         run_schedule(&env, &s1_id, RunScheduleOptions::default(), &mut connect).unwrap()
     });
 
+    let mut t1_guard = ReleaseGuard { release_marker: release_marker.clone(), worker: Some(t1) };
+
     assert!(
         wait_until(Duration::from_secs(5), || started_marker.is_file()),
         "s1 prepare script should have started"
@@ -1037,8 +1054,415 @@ fn slow_prepare_script_does_not_block_second_schedule_under_cap_of_two() {
 
     // Release s1's prepare script and confirm s1 finishes launching cleanly.
     std::fs::write(&release_marker, "go").unwrap();
-    let r1 = t1.join().unwrap();
+    let r1 = t1_guard.worker.take().unwrap().join().unwrap();
     assert_eq!(r1.record.outcome, RunOutcome::Launched);
+}
+
+#[test]
+fn handoff_deduplicates_both_sides_of_publication_and_propagates_reservation_errors() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+
+    let paths = scratch.paths();
+    let backend = scratch.backend();
+    let notifier = NoopNotifier;
+    let fake_bin = scratch.dir.path().join("tempest");
+    let cwd = scratch.repo_str();
+    let env = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+
+    let make_sched = |name: &str| {
+        add_schedule(
+            &env,
+            AddScheduleParams {
+                name: name.into(),
+                repo: Some(cwd.clone()),
+                target: TargetSpec::ExistingWorktree { worktree: None },
+                agent: ScheduledAgent::Claude,
+                model: None,
+                effort: None,
+                permission_mode: PermissionMode::Default,
+                prompt: "work".into(),
+                cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+                enabled: true,
+            },
+        )
+        .unwrap()
+        .schedule
+    };
+
+    let sa = make_sched("Handoff A");
+    let sb = make_sched("Handoff B");
+    let sc = make_sched("Handoff C");
+    let mut connect = || Ok(scratch.control());
+
+    // Side 1 (visible terminal + still-held reservation for the SAME run_id must count ONCE):
+    // Cap defaults to 2. Launch A so its terminal is live & working, then also hold a
+    // SlotReservation with A's exact run_id simulating A right before dropping its reservation.
+    let ra = run_schedule(&env, &sa.id, RunScheduleOptions::default(), &mut connect).unwrap();
+    assert_eq!(ra.record.outcome, RunOutcome::Launched);
+    let agent_a = ra.agent.unwrap().id;
+    let _dup_res = SlotReservation::acquire(&paths, &ra.record.id).unwrap();
+
+    // Under cap 2, A (visible terminal + still-held reservation with same run_id) counts as 1,
+    // NOT 2, so B MUST be admitted!
+    let rb = run_schedule(&env, &sb.id, RunScheduleOptions::default(), &mut connect).unwrap();
+    assert_eq!(
+        rb.record.outcome,
+        RunOutcome::Launched,
+        "a visible terminal plus its own still-held reservation must not double-count"
+    );
+    let agent_b = rb.agent.unwrap().id;
+    drop(_dup_res);
+
+    // Finish A and B so active count returns to 0.
+    for aid in [&agent_a, &agent_b] {
+        scratch
+            .control()
+            .send(SendMessageParams {
+                target_id: aid.clone(),
+                message: "done".into(),
+                raw: true,
+                now: true,
+                enter: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    assert!(wait_until(Duration::from_secs(5), || {
+        let sessions = scratch.control().sessions().unwrap();
+        [&agent_a, &agent_b].iter().all(|id| {
+            sessions
+                .iter()
+                .find(|s| s.labels.get(labels::TERMINAL).map(String::as_str) == Some(id.as_str()))
+                .is_some_and(|s| s.reported_state() == Some("idle"))
+        })
+    }));
+
+    // Side 2 (cap = 1, under-count interleaving):
+    // Hold reservation for an in-flight run A, start C, and in `after_reservations_snapshot`
+    // (between C snapshotting reservations and C querying terminals) drop A's reservation
+    // WITHOUT A's terminal yet being visible. Because reservations were snapshotted FIRST,
+    // C MUST still see A's reservation and skip under cap 1!
+    ScheduleStore::of(&paths)
+        .mutate(|file| {
+            file.max_concurrent_runs = 1;
+            Ok(())
+        })
+        .unwrap();
+    let res_a = Arc::new(Mutex::new(Some(
+        SlotReservation::acquire(&paths, "run-handoff-in-flight").unwrap(),
+    )));
+    let res_a_hook = Arc::clone(&res_a);
+    let after_snap = move |snapped: &[String]| {
+        assert!(snapped.iter().any(|id| id == "run-handoff-in-flight"));
+        // Drop A's reservation right before C snapshots herdr-core terminals!
+        let _ = res_a_hook.lock().unwrap().take();
+    };
+    let hooks = RunHooks { after_reservations_snapshot: Some(&after_snap), ..Default::default() };
+    let rc =
+        run_schedule_with_hooks(&env, &sc.id, RunScheduleOptions::default(), &mut connect, &hooks)
+            .unwrap();
+    assert_eq!(
+        rc.record.outcome,
+        RunOutcome::SkippedConcurrencyCap,
+        "dropping reservation after snapshot must not admit a second run under cap 1"
+    );
+
+    // Reservation enumeration error propagates (fails closed instead of counting 0).
+    let res_dir = paths.schedules_dir().join("reservations");
+    if res_dir.exists() {
+        std::fs::remove_dir_all(&res_dir).unwrap();
+    }
+    std::fs::write(&res_dir, "corrupted non-dir").unwrap();
+    let err = run_schedule(&env, &sc.id, RunScheduleOptions::default(), &mut connect).unwrap_err();
+    assert_eq!(err.code, "reservation_read_failed");
+}
+
+#[test]
+fn prelaunch_claim_prevents_duplicate_on_crash_reconciles_ambiguous_launch_and_fails_closed() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+
+    let paths = scratch.paths();
+    let backend = scratch.backend();
+    let notifier = NoopNotifier;
+    let fake_bin = scratch.dir.path().join("tempest");
+    let cwd = scratch.repo_str();
+    let env = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+
+    let s_crash = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Crash Recovery".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "once".into(),
+            cadence: ScheduleCadence::Hourly { minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap()
+    .schedule;
+    let s_ambig = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Ambiguous Launch".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "reconcile".into(),
+            cadence: ScheduleCadence::Hourly { minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap()
+    .schedule;
+
+    // Pick a deterministic slot strictly AFTER created_at / enabled_at.
+    let base_ms = s_crash.enabled_at_ms().unwrap();
+    let next_slot = s_crash.cadence.next_run_ms(base_ms + 60_000).unwrap();
+    let fire_at = next_slot + 15_000;
+
+    let mut connect = || Ok(scratch.control());
+
+    // 1. Simulate crash immediately after herdr-core accepts launch (before confirm/history write).
+    let launched_agent_id = Arc::new(Mutex::new(None::<String>));
+    let id_capture = Arc::clone(&launched_agent_id);
+    let crash_hook = move |agent: &tempest_control::types::LaunchAgentResult| {
+        *id_capture.lock().unwrap() = Some(agent.id.clone());
+        true
+    };
+    let hooks = RunHooks { simulate_crash_after_launch: Some(&crash_hook), ..Default::default() };
+    let crash_err = run_schedule_with_hooks(
+        &env,
+        &s_crash.id,
+        RunScheduleOptions { scheduled: true, force: false, now_ms: Some(fire_at) },
+        &mut connect,
+        &hooks,
+    )
+    .unwrap_err();
+    assert_eq!(crash_err.code, "simulated_crash_after_launch");
+    let first_agent = launched_agent_id.lock().unwrap().clone().expect("hc launched agent");
+
+    // Let that agent finish and become idle (so overlap check alone would NOT block a replay!).
+    scratch
+        .control()
+        .send(SendMessageParams {
+            target_id: first_agent.clone(),
+            message: "done".into(),
+            raw: true,
+            now: true,
+            enter: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        scratch
+            .control()
+            .sessions()
+            .unwrap()
+            .iter()
+            .find(|s| {
+                s.labels.get(labels::TERMINAL).map(String::as_str) == Some(first_agent.as_str())
+            })
+            .is_some_and(|s| s.reported_state() == Some("idle"))
+    }));
+
+    // Replay the EXACT SAME slot: the durable pre-launch claim MUST reconcile via
+    // SCHEDULE_RUN, promote the slot, and skip with SkippedDuplicate (zero second launch!).
+    let replay = run_schedule(
+        &env,
+        &s_crash.id,
+        RunScheduleOptions { scheduled: true, force: false, now_ms: Some(fire_at + 10_000) },
+        &mut connect,
+    )
+    .unwrap();
+    assert_eq!(replay.record.outcome, RunOutcome::SkippedDuplicate);
+    let crash_sessions: Vec<_> = scratch
+        .control()
+        .sessions()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.labels.get(labels::SCHEDULE).map(String::as_str) == Some(s_crash.id.as_str()))
+        .collect();
+    assert_eq!(crash_sessions.len(), 1, "replay after crash must not launch a second agent");
+
+    // 2. Ambiguous launch error reconciliation: hc accepted launch, client returns error ->
+    //    runner reconciles by SCHEDULE_RUN label and reports Launched with a warning!
+    let ambig_hook = |_agent: &tempest_control::types::LaunchAgentResult| {
+        Some(ControlError::new(503, "client_timeout", "simulated broken pipe after launch"))
+    };
+    let ambig_hooks =
+        RunHooks { simulate_ambiguous_launch_err: Some(&ambig_hook), ..Default::default() };
+    let reconciled = run_schedule_with_hooks(
+        &env,
+        &s_ambig.id,
+        RunScheduleOptions { scheduled: true, force: false, now_ms: Some(fire_at) },
+        &mut connect,
+        &ambig_hooks,
+    )
+    .unwrap();
+    assert_eq!(reconciled.record.outcome, RunOutcome::Launched);
+    assert!(reconciled.agent.is_some());
+    assert!(
+        reconciled.record.warning.as_deref().is_some_and(|w| w.contains("simulated broken pipe")),
+        "{:?}",
+        reconciled.record.warning
+    );
+
+    // 3. Fail closed on claim-write error: replace `schedules/state` with a regular file
+    //    so claim_scheduled_slot fails -> must NOT call herdr-core to launch an agent!
+    let s_fail_claim = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Claim Fail".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "must not launch".into(),
+            cadence: ScheduleCadence::Hourly { minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap()
+    .schedule;
+    let state_dir = paths.schedules_dir().join("state");
+    if state_dir.exists() {
+        std::fs::remove_dir_all(&state_dir).unwrap();
+    }
+    std::fs::write(&state_dir, "not a directory").unwrap();
+    let before_count = scratch.control().sessions().unwrap().len();
+    let claim_err = run_schedule(
+        &env,
+        &s_fail_claim.id,
+        RunScheduleOptions { scheduled: true, force: false, now_ms: Some(fire_at + 3_600_000) },
+        &mut connect,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(claim_err.code.as_str(), "schedule_state_error" | "schedule_claim_failed"),
+        "{claim_err:?}"
+    );
+    assert_eq!(
+        scratch.control().sessions().unwrap().len(),
+        before_count,
+        "claim/state write error must fail closed without launching an agent"
+    );
+}
+
+#[test]
+fn persisted_hc_session_override_survives_edits_from_different_environments() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let data = dir.path().join("data");
+    let agents = dir.path().join("LaunchAgents");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&agents).unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(init.success());
+
+    let paths = Paths::new(&data);
+    let mut mgr = tempest_core::worktree::WorktreeManager::load(
+        paths.clone(),
+        tempest_core::config::PathResolver::default(),
+        &|_| false,
+    );
+    mgr.add_repo(&repo.to_string_lossy()).unwrap();
+
+    let backend = LaunchdScheduler::custom(&agents, channel_schedule_prefix(), false);
+    let notifier = NoopNotifier;
+    let fake_bin = dir.path().join("tempest");
+    let cwd = repo.to_string_lossy().into_owned();
+
+    // Creator env has an explicit TEMPEST_HC_SESSION.
+    let creator_env = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: Some("creator-named-session"),
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+    let created = add_schedule(
+        &creator_env,
+        AddScheduleParams {
+            name: "Session Routed".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "check".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(created.schedule.hc_session_override.as_deref(), Some("creator-named-session"));
+    let plist = agents.join(format!("{}.plist", created.launchd_label));
+    assert!(std::fs::read_to_string(&plist).unwrap().contains("creator-named-session"));
+
+    // Later editor (normal GUI with NO TEMPEST_HC_SESSION) renames, pauses, and re-enables.
+    let gui_env = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+    edit_schedule(
+        &gui_env,
+        &created.schedule.id,
+        EditScheduleParams { name: Some("Renamed By GUI".into()), ..Default::default() },
+    )
+    .unwrap();
+    set_schedule_enabled(&gui_env, &created.schedule.id, false).unwrap();
+    set_schedule_enabled(&gui_env, &created.schedule.id, true).unwrap();
+
+    let xml_after = std::fs::read_to_string(&plist).unwrap();
+    assert!(
+        xml_after.contains("creator-named-session"),
+        "editing/re-enabling from a different environment must preserve persisted session routing: {xml_after}"
+    );
 }
 
 #[test]

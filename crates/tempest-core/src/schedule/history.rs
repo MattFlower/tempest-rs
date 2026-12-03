@@ -9,14 +9,13 @@
 //!   schedules can never evict another schedule's catch-up marker.
 
 use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::Paths;
-use crate::schedule::validate_schedule_id;
+use crate::schedule::{validate_schedule_id, write_private_atomic};
 
 /// Maximum number of run records retained in `schedules/history.jsonl`.
 pub const MAX_HISTORY_RECORDS: usize = 500;
@@ -107,37 +106,25 @@ pub struct RunRecord {
     pub unknown: Map<String, Value>,
 }
 
+/// Pre-launch durable claim persisted before `control.launch` so a crash
+/// between `herdr-core` accepting a launch and writing the final history record
+/// can never allow a replay of the same scheduled slot to launch a second agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSlotClaim {
+    pub slot_ms: u64,
+    pub run_id: String,
+    pub claimed_at_ms: u64,
+}
+
 /// Durable per-schedule catch-up state stored in `schedules/state/<id>.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ScheduleRunState {
+pub struct ScheduleRunState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_scheduled_slot_ms: Option<u64>,
-}
-
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let partial = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&partial)?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&partial);
-        return Err(err);
-    }
-    drop(file);
-    std::fs::rename(&partial, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&partial);
-    })
+    pub last_scheduled_slot_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_claim: Option<PendingSlotClaim>,
 }
 
 /// Persistent run history + durable per-schedule slot state store.
@@ -175,23 +162,79 @@ impl HistoryStore {
         Ok(self.paths.schedules_dir().join("state").join(format!("{schedule_id}.json")))
     }
 
-    /// Record the consumed scheduled calendar slot durably under
-    /// `schedules/state/<schedule_id>.json` (independent of bounded history).
-    /// Must be called while holding the per-schedule [`ScheduleLock`].
-    pub fn record_scheduled_slot(&self, schedule_id: &str, slot_ms: u64) -> std::io::Result<()> {
+    /// Read durable per-schedule slot/claim state strictly: returns default
+    /// only when the file does not yet exist, and propagates I/O or corruption
+    /// errors so callers can fail closed rather than double-launching.
+    pub fn read_schedule_state(&self, schedule_id: &str) -> std::io::Result<ScheduleRunState> {
         let path = self.state_path(schedule_id)?;
-        let current = self.read_state_slot(&path).unwrap_or(0);
-        let next = current.max(slot_ms);
-        let state = ScheduleRunState { last_scheduled_slot_ms: Some(next) };
-        let mut bytes = serde_json::to_vec_pretty(&state).map_err(std::io::Error::other)?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ScheduleRunState::default());
+            }
+            Err(err) => return Err(err),
+        };
+        serde_json::from_slice(&bytes).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Corrupted schedule state {}: {err}", path.display()),
+            )
+        })
+    }
+
+    fn write_schedule_state(
+        &self,
+        schedule_id: &str,
+        state: &ScheduleRunState,
+    ) -> std::io::Result<()> {
+        let path = self.state_path(schedule_id)?;
+        let mut bytes = serde_json::to_vec_pretty(state).map_err(std::io::Error::other)?;
         bytes.push(b'\n');
         write_private_atomic(&path, &bytes)
     }
 
-    fn read_state_slot(&self, path: &Path) -> Option<u64> {
-        let bytes = std::fs::read(path).ok()?;
-        let state: ScheduleRunState = serde_json::from_slice(&bytes).ok()?;
-        state.last_scheduled_slot_ms
+    /// Persist a pre-launch claim for `slot_ms` + `run_id` BEFORE calling
+    /// `herdr-core` so a crash immediately after launch still prevents a
+    /// duplicate run of the same slot. Must be called under [`ScheduleLock`].
+    pub fn claim_scheduled_slot(
+        &self,
+        schedule_id: &str,
+        slot_ms: u64,
+        run_id: &str,
+        claimed_at_ms: u64,
+    ) -> std::io::Result<()> {
+        let mut state = self.read_schedule_state(schedule_id)?;
+        state.pending_claim =
+            Some(PendingSlotClaim { slot_ms, run_id: run_id.to_owned(), claimed_at_ms });
+        self.write_schedule_state(schedule_id, &state)
+    }
+
+    /// Clear a matching pre-launch claim after confirming that `herdr-core`
+    /// did not start an agent for `run_id`. Must be called under [`ScheduleLock`].
+    pub fn clear_pending_claim(&self, schedule_id: &str, run_id: &str) -> std::io::Result<()> {
+        let mut state = self.read_schedule_state(schedule_id)?;
+        if state.pending_claim.as_ref().is_some_and(|c| c.run_id == run_id) {
+            state.pending_claim = None;
+            self.write_schedule_state(schedule_id, &state)?;
+        }
+        Ok(())
+    }
+
+    /// Promote `slot_ms` to the durable consumed slot marker and clear any
+    /// pending claim. Must be called under [`ScheduleLock`].
+    pub fn confirm_scheduled_slot(&self, schedule_id: &str, slot_ms: u64) -> std::io::Result<()> {
+        let mut state = self.read_schedule_state(schedule_id)?;
+        let next = state.last_scheduled_slot_ms.unwrap_or(0).max(slot_ms);
+        state.last_scheduled_slot_ms = Some(next);
+        state.pending_claim = None;
+        self.write_schedule_state(schedule_id, &state)
+    }
+
+    /// Record the consumed scheduled calendar slot durably under
+    /// `schedules/state/<schedule_id>.json` (independent of bounded history).
+    /// Must be called while holding the per-schedule [`ScheduleLock`].
+    pub fn record_scheduled_slot(&self, schedule_id: &str, slot_ms: u64) -> std::io::Result<()> {
+        self.confirm_scheduled_slot(schedule_id, slot_ms)
     }
 
     /// Remove durable slot state when a schedule is deleted.
@@ -204,6 +247,10 @@ impl HistoryStore {
     /// Append one record atomically under `schedules/locks/history.lock`,
     /// publishing the updated file via temp-file + fsync + rename so concurrent
     /// readers never observe a truncated file.
+    ///
+    /// Returns an error on unreadable existing history (defaulting to empty
+    /// ONLY on `NotFound`) and recovers intact UTF-8 lines bytewise so a
+    /// single malformed byte never wipes older records.
     pub fn append(&self, record: &RunRecord) -> std::io::Result<()> {
         let lock_path = self.paths.schedule_locks_dir().join("history.lock");
         if let Some(parent) = lock_path.parent() {
@@ -219,9 +266,14 @@ impl HistoryStore {
         let lock_file = opts.open(&lock_path)?;
         lock_file.lock()?;
 
-        let existing = std::fs::read_to_string(&self.file).unwrap_or_default();
-        let mut lines: Vec<String> = existing
-            .lines()
+        let existing_bytes = match std::fs::read(&self.file) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        let mut lines: Vec<String> = existing_bytes
+            .split(|&b| b == b'\n')
+            .filter_map(|raw| std::str::from_utf8(raw).ok())
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
@@ -241,14 +293,16 @@ impl HistoryStore {
     }
 
     /// Read all parseable run records, newest first. Unknown fields are
-    /// tolerated and corrupted lines are skipped.
+    /// tolerated and corrupted / invalid-UTF-8 lines are skipped bytewise
+    /// without discarding intact records.
     pub fn list(&self, schedule_id: Option<&str>, limit: Option<usize>) -> Vec<RunRecord> {
-        let Ok(text) = std::fs::read_to_string(&self.file) else {
+        let Ok(bytes) = std::fs::read(&self.file) else {
             return Vec::new();
         };
-        let mut records: Vec<RunRecord> = text
-            .lines()
-            .filter_map(|line| serde_json::from_str::<RunRecord>(line).ok())
+        let mut records: Vec<RunRecord> = bytes
+            .split(|&b| b == b'\n')
+            .filter(|raw| !raw.is_empty())
+            .filter_map(|raw| serde_json::from_slice::<RunRecord>(raw).ok())
             .filter(|record| schedule_id.is_none_or(|id| record.schedule_id == id))
             .collect();
         records.reverse();
@@ -263,7 +317,7 @@ impl HistoryStore {
     /// history for backwards compatibility.
     pub fn last_scheduled_slot_ms(&self, schedule_id: &str) -> Option<u64> {
         let from_state =
-            self.state_path(schedule_id).ok().and_then(|path| self.read_state_slot(&path));
+            self.read_schedule_state(schedule_id).ok().and_then(|s| s.last_scheduled_slot_ms);
         let from_history = self
             .list(Some(schedule_id), None)
             .into_iter()
@@ -293,6 +347,8 @@ impl HistoryStore {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     fn sample(id: &str, schedule_id: &str, outcome: RunOutcome) -> RunRecord {
@@ -375,5 +431,59 @@ mod tests {
             assert_eq!(snap.len(), 5, "atomic rename should never expose empty/partial history");
         }
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn history_recovers_valid_records_around_invalid_utf8_and_propagates_read_errors() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let store = HistoryStore::with_max_records(&paths, 10);
+
+        let r1 = serde_json::to_vec(&sample("run-1", "s1", RunOutcome::Launched)).unwrap();
+        let r2 = serde_json::to_vec(&sample("run-2", "s1", RunOutcome::Launched)).unwrap();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&r1);
+        raw.push(b'\n');
+        raw.extend_from_slice(&[0xff, 0xfe, b'b', b'a', b'd', b'\n']);
+        raw.extend_from_slice(&r2);
+        raw.push(b'\n');
+        std::fs::write(store.path(), &raw).unwrap();
+
+        // list() recovers both valid records around the invalid-UTF-8 line.
+        let listed = store.list(None, None);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "run-2");
+        assert_eq!(listed[1].id, "run-1");
+
+        // append() preserves both valid records + appends run-3 cleanly.
+        store.append(&sample("run-3", "s1", RunOutcome::Launched)).unwrap();
+        let after = store.list(None, None);
+        assert_eq!(
+            after.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["run-3", "run-2", "run-1"]
+        );
+
+        // Pre-launch claim lifecycle works durably.
+        store
+            .claim_scheduled_slot("s1", 1_796_288_400_000, "run-claim-1", 1_796_288_401_000)
+            .unwrap();
+        let state = store.read_schedule_state("s1").unwrap();
+        assert_eq!(state.pending_claim.as_ref().unwrap().run_id, "run-claim-1");
+        store.confirm_scheduled_slot("s1", 1_796_288_400_000).unwrap();
+        let state2 = store.read_schedule_state("s1").unwrap();
+        assert!(state2.pending_claim.is_none());
+        assert_eq!(state2.last_scheduled_slot_ms, Some(1_796_288_400_000));
+
+        // Non-NotFound read error on append (e.g., history path is a directory) propagates.
+        let dir2 = tempfile::tempdir().unwrap();
+        let paths2 = Paths::new(dir2.path());
+        let store2 = HistoryStore::of(&paths2);
+        std::fs::create_dir_all(store2.path()).unwrap();
+        let mut _dummy = Vec::new();
+        let _ = writeln!(&mut _dummy, "x");
+        assert!(store2.append(&sample("run-x", "s1", RunOutcome::Failed)).is_err());
     }
 }

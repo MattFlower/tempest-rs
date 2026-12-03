@@ -69,6 +69,10 @@ enum CadenceKind {
 struct ScheduleEditor {
     /// `None` for creating a new schedule, `Some(id)` for editing an existing one.
     editing_id: Option<String>,
+    /// Original persisted schedule captured when the editor opened so Save sends
+    /// a field-level diff and never overwrites concurrent CLI changes (such as
+    /// pausing or downgrading permissions).
+    baseline: Option<Schedule>,
     name: Entity<InputState>,
     repo_path: String,
     target_mode: TargetMode,
@@ -92,6 +96,9 @@ struct ScheduleEditor {
 pub struct ScheduledWorkView {
     paths: Paths,
     backend: Arc<dyn SchedulerBackend>,
+    /// Explicit CLI binary override for non-live tests (`None` in live mode so
+    /// `resolve_tempest_binary` validates the sibling/PATH CLI channel).
+    tempest_binary_override: Option<PathBuf>,
     hc_session_override: Option<String>,
     repos: Vec<SourceRepo>,
     worktrees: HashMap<String, Vec<Worktree>>,
@@ -115,22 +122,17 @@ fn scheduler_for(live: bool) -> Arc<dyn SchedulerBackend> {
     if live { Arc::from(default_scheduler()) } else { Arc::new(NoopScheduler::default()) }
 }
 
-fn tempest_binary_beside_app() -> Option<PathBuf> {
-    let beside = std::env::current_exe().ok()?.parent()?.join("tempest");
-    beside.is_file().then_some(beside)
-}
-
 fn load_snapshot(
     paths: Paths,
     backend: Arc<dyn SchedulerBackend>,
+    tempest_binary_override: Option<PathBuf>,
     hc_session_override: Option<String>,
 ) -> Result<(Vec<ScheduleSummary>, Vec<RunRecord>), String> {
     let notifier = NoopNotifier;
-    let bin = tempest_binary_beside_app();
     let env = ScheduleEnv {
         paths: &paths,
         backend: backend.as_ref(),
-        tempest_binary: bin.as_deref(),
+        tempest_binary: tempest_binary_override.as_deref(),
         hc_session_override: hc_session_override.as_deref(),
         notifier: &notifier,
         on_host: false,
@@ -141,6 +143,20 @@ fn load_snapshot(
     Ok((schedules, history))
 }
 
+fn target_matches_baseline(baseline: &ScheduleTarget, target: &TargetSpec) -> bool {
+    match (baseline, target) {
+        (
+            ScheduleTarget::ExistingWorktree { worktree_path },
+            TargetSpec::ExistingWorktree { worktree },
+        ) => worktree.as_deref().unwrap_or("") == worktree_path,
+        (
+            ScheduleTarget::NewWorktree { name_pattern: a, base_branch: ab },
+            TargetSpec::NewWorktree { name_pattern: b, base_branch: bb },
+        ) => a == b && ab == bb,
+        _ => false,
+    }
+}
+
 impl ScheduledWorkView {
     pub fn new(
         paths: Paths,
@@ -149,9 +165,11 @@ impl ScheduledWorkView {
         worktrees: &HashMap<String, Vec<Worktree>>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let tempest_binary_override = (!live).then(|| PathBuf::from("/usr/local/bin/tempest"));
         Self::with_scheduler(
             paths,
             scheduler_for(live),
+            tempest_binary_override,
             hc_session_override_from_env(),
             repos,
             worktrees,
@@ -162,6 +180,7 @@ impl ScheduledWorkView {
     pub fn with_scheduler(
         paths: Paths,
         backend: Arc<dyn SchedulerBackend>,
+        tempest_binary_override: Option<PathBuf>,
         hc_session_override: Option<String>,
         repos: &[SourceRepo],
         worktrees: &HashMap<String, Vec<Worktree>>,
@@ -170,6 +189,7 @@ impl ScheduledWorkView {
         let mut view = Self {
             paths,
             backend,
+            tempest_binary_override,
             hc_session_override,
             repos: local_repos(repos),
             worktrees: worktrees.clone(),
@@ -234,11 +254,12 @@ impl ScheduledWorkView {
         let generation = self.refresh_gen;
         let paths = self.paths.clone();
         let backend = Arc::clone(&self.backend);
+        let tempest_bin = self.tempest_binary_override.clone();
         let hc_override = self.hc_session_override.clone();
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
-                .spawn(async move { load_snapshot(paths, backend, hc_override) })
+                .spawn(async move { load_snapshot(paths, backend, tempest_bin, hc_override) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.apply_refresh_result(generation, loaded, cx);
@@ -281,6 +302,7 @@ impl ScheduledWorkView {
         self.error = None;
         self.editor = Some(ScheduleEditor {
             editing_id: None,
+            baseline: None,
             name: cx
                 .new(|cx| InputState::new(window, cx).placeholder("e.g. Morning Dependency Audit")),
             repo_path: default_repo,
@@ -385,6 +407,7 @@ impl ScheduledWorkView {
         self.error = None;
         self.editor = Some(ScheduleEditor {
             editing_id: Some(schedule.id.clone()),
+            baseline: Some(schedule.clone()),
             name: cx.new(|cx| InputState::new(window, cx).default_value(name_val)),
             repo_path: schedule.repo_path.clone(),
             target_mode,
@@ -521,11 +544,13 @@ impl ScheduledWorkView {
             (!v.is_empty()).then_some(v)
         };
         let editing_id = editor.editing_id.clone();
+        let baseline = editor.baseline.clone();
         let agent = editor.agent;
         let permission_mode = editor.permission_mode;
         let enabled = editor.enabled;
         let paths = self.paths.clone();
         let backend = Arc::clone(&self.backend);
+        let tempest_bin = self.tempest_binary_override.clone();
         let hc_override = self.hc_session_override.clone();
 
         self.busy = true;
@@ -536,11 +561,10 @@ impl ScheduledWorkView {
                 .background_executor()
                 .spawn(async move {
                     let notifier = NoopNotifier;
-                    let bin = tempest_binary_beside_app();
                     let env = ScheduleEnv {
                         paths: &paths,
                         backend: backend.as_ref(),
-                        tempest_binary: bin.as_deref(),
+                        tempest_binary: tempest_bin.as_deref(),
                         hc_session_override: hc_override.as_deref(),
                         notifier: &notifier,
                         on_host: false,
@@ -564,25 +588,46 @@ impl ScheduledWorkView {
                         )
                         .map(|r| format!("Saved schedule '{}'", r.schedule.name))
                         .map_err(|e| e.message),
-                        Some(id) => edit_schedule(
-                            &env,
-                            &id,
-                            EditScheduleParams {
-                                name: Some(name),
-                                repo: Some(repo_path.clone()),
-                                target: Some(target),
-                                base_branch: None,
-                                agent: Some(agent),
-                                model: Some(model),
-                                effort: Some(effort),
-                                permission_mode: Some(permission_mode),
-                                prompt: Some(prompt),
-                                cadence: Some(cadence),
-                                enabled: Some(enabled),
-                            },
-                        )
-                        .map(|r| format!("Updated schedule '{}'", r.schedule.name))
-                        .map_err(|e| e.message),
+                        Some(id) => {
+                            // Diff against the editor's baseline snapshot so unchanged
+                            // fields (such as enabled or permission_mode) never clobber
+                            // concurrent CLI pauses or permission downgrades.
+                            let patch = match baseline.as_ref() {
+                                Some(base) => EditScheduleParams {
+                                    name: (name != base.name).then_some(name),
+                                    repo: (repo_path != base.repo_path)
+                                        .then_some(repo_path.clone()),
+                                    target: (!target_matches_baseline(&base.target, &target))
+                                        .then_some(target),
+                                    base_branch: None,
+                                    agent: (agent != base.agent).then_some(agent),
+                                    model: (model != base.model).then_some(model),
+                                    effort: (effort != base.effort).then_some(effort),
+                                    permission_mode: (permission_mode != base.permission_mode)
+                                        .then_some(permission_mode),
+                                    prompt: (prompt != base.prompt).then_some(prompt),
+                                    cadence: (cadence.normalized() != base.cadence.normalized())
+                                        .then_some(cadence),
+                                    enabled: (enabled != base.enabled).then_some(enabled),
+                                },
+                                None => EditScheduleParams {
+                                    name: Some(name),
+                                    repo: Some(repo_path.clone()),
+                                    target: Some(target),
+                                    base_branch: None,
+                                    agent: Some(agent),
+                                    model: Some(model),
+                                    effort: Some(effort),
+                                    permission_mode: Some(permission_mode),
+                                    prompt: Some(prompt),
+                                    cadence: Some(cadence),
+                                    enabled: Some(enabled),
+                                },
+                            };
+                            edit_schedule(&env, &id, patch)
+                                .map(|r| format!("Updated schedule '{}'", r.schedule.name))
+                                .map_err(|e| e.message)
+                        }
                     }
                 })
                 .await;
@@ -619,17 +664,17 @@ impl ScheduledWorkView {
         cx.notify();
         let paths = self.paths.clone();
         let backend = Arc::clone(&self.backend);
+        let tempest_bin = self.tempest_binary_override.clone();
         let hc_override = self.hc_session_override.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let notifier = NoopNotifier;
-                    let bin = tempest_binary_beside_app();
                     let env = ScheduleEnv {
                         paths: &paths,
                         backend: backend.as_ref(),
-                        tempest_binary: bin.as_deref(),
+                        tempest_binary: tempest_bin.as_deref(),
                         hc_session_override: hc_override.as_deref(),
                         notifier: &notifier,
                         on_host: false,
@@ -799,6 +844,24 @@ impl ScheduledWorkView {
             editor.permission_mode = permission_mode;
             cx.notify();
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_editor_name_for_test(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = &mut self.editor {
+            editor.name.update(cx, |s, cx| s.set_value(name.to_owned(), window, cx));
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn feedback_state(&self) -> (Option<&str>, Option<&str>) {
+        (self.status_message.as_deref(), self.error.as_deref())
     }
 
     #[cfg(test)]

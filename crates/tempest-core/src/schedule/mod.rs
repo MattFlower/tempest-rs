@@ -12,13 +12,14 @@ pub mod platform;
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub use crate::agents::PermissionMode;
-use crate::config::{Paths, write_atomic};
+use crate::config::Paths;
 use crate::hosts;
 pub use calendar::{
     CATCH_UP_THRESHOLD_MS, CalendarInterval, CatchUpDecision, LocalClock, LocalDateTime,
@@ -26,8 +27,11 @@ pub use calendar::{
     parse_calendar_interval, parse_hhmm, parse_weekday, parse_weekly_spec, weekday_name,
     weekday_short,
 };
-pub use history::{HistoryStore, MAX_HISTORY_RECORDS, RunOutcome, RunRecord, RunTrigger};
-pub use locks::{ConcurrencyGateLock, ScheduleLock, SlotReservation};
+pub use history::{
+    HistoryStore, MAX_HISTORY_RECORDS, PendingSlotClaim, RunOutcome, RunRecord, RunTrigger,
+    ScheduleRunState,
+};
+pub use locks::{ConcurrencyGateLock, ScheduleLock, SlotReservation, count_unique_active_runs};
 pub use platform::{
     LaunchctlOps, LaunchdScheduler, NoopScheduler, ScheduledJobSpec, ScheduledJobStatus,
     SchedulerBackend, build_job_spec, channel_schedule_prefix, default_scheduler,
@@ -153,6 +157,10 @@ pub struct Schedule {
     /// wake catch-up never fires for slots that occurred before enabling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled_at: Option<String>,
+    /// Explicit `TEMPEST_HC_SESSION` captured when the schedule was created so
+    /// later edits/enables from another environment never silently reroute it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hc_session_override: Option<String>,
     /// Unknown fields from future versions are preserved across load/save.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -327,11 +335,89 @@ pub struct ScheduleStore {
     paths: Paths,
 }
 
+fn ensure_private_parent_dir(parent: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if !parent.exists() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        }
+        let meta = std::fs::symlink_metadata(parent)?;
+        if !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Parent path {} must be a real directory (not a symlink)",
+                    parent.display()
+                ),
+            ));
+        }
+        // SAFETY: `geteuid` has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Parent directory {} is not owned by the current user", parent.display()),
+            ));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(parent)
+    }
+}
+
+/// Atomically publish a private (`0600`) file using a specific exclusive temp
+/// path inside a verified private (`0700`) parent directory.
+pub(crate) fn write_private_atomic_via_temp(
+    target: &Path,
+    temp: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    if let Some(parent) = target.parent() {
+        ensure_private_parent_dir(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(temp)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(temp);
+        return Err(err);
+    }
+    drop(file);
+    std::fs::rename(temp, target).inspect_err(|_| {
+        let _ = std::fs::remove_file(temp);
+    })
+}
+
+/// Atomically write a private (`0600`) schedule file via a fresh unique
+/// exclusive temporary file inside a verified private (`0700`) parent directory.
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let temp = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    write_private_atomic_via_temp(path, &temp, bytes)
+}
+
 /// One element of `schedules.json`'s `"schedules"` array during mutation:
-/// either a schedule this build understands or an opaque JSON entry from a
-/// newer version preserved verbatim on write.
+/// either a schedule this build understands (together with its original raw
+/// JSON so unchanged records and unchanged nested sub-objects retain unknown
+/// keys verbatim) or an opaque JSON entry from a newer version preserved verbatim.
 enum RawScheduleEntry {
-    Known(Box<Schedule>),
+    Known { schedule: Box<Schedule>, raw: Value },
     Opaque(Value),
 }
 
@@ -427,7 +513,8 @@ impl ScheduleStore {
             match serde_json::from_value::<Schedule>(item.clone()) {
                 Ok(schedule) => {
                     known.push(schedule.clone());
-                    entries.push(RawScheduleEntry::Known(Box::new(schedule)));
+                    entries
+                        .push(RawScheduleEntry::Known { schedule: Box::new(schedule), raw: item });
                 }
                 Err(_) => entries.push(RawScheduleEntry::Opaque(item)),
             }
@@ -435,11 +522,11 @@ impl ScheduleStore {
         Ok((ScheduleFile { version, max_concurrent_runs, schedules: known, unknown: obj }, entries))
     }
 
-    /// Write `schedules.json` atomically.
+    /// Write `schedules.json` atomically with `0600` permissions.
     pub fn save(&self, file: &ScheduleFile) -> std::io::Result<()> {
         let mut text = serde_json::to_string_pretty(file).map_err(std::io::Error::other)?;
         text.push('\n');
-        write_atomic(&self.path(), text.as_bytes())
+        write_private_atomic(&self.path(), text.as_bytes())
     }
 
     fn save_preserving_opaque(
@@ -454,10 +541,31 @@ impl ScheduleStore {
 
         for entry in original_entries {
             match entry {
-                RawScheduleEntry::Known(old) => {
+                RawScheduleEntry::Known { schedule: old, raw } => {
                     if let Some(updated) = remaining.remove(&old.id) {
-                        serialized_items
-                            .push(serde_json::to_value(updated).map_err(std::io::Error::other)?);
+                        if updated == *old {
+                            // Unchanged schedule: keep exact original JSON so
+                            // any unknown nested keys survive verbatim.
+                            serialized_items.push(raw);
+                        } else {
+                            let mut val =
+                                serde_json::to_value(&updated).map_err(std::io::Error::other)?;
+                            if let (Some(new_obj), Some(old_obj)) =
+                                (val.as_object_mut(), raw.as_object())
+                            {
+                                if updated.target == old.target
+                                    && let Some(old_target) = old_obj.get("target")
+                                {
+                                    new_obj.insert("target".into(), old_target.clone());
+                                }
+                                if updated.cadence == old.cadence
+                                    && let Some(old_cadence) = old_obj.get("cadence")
+                                {
+                                    new_obj.insert("cadence".into(), old_cadence.clone());
+                                }
+                            }
+                            serialized_items.push(val);
+                        }
                     }
                 }
                 RawScheduleEntry::Opaque(raw) => serialized_items.push(raw),
@@ -479,25 +587,26 @@ impl ScheduleStore {
         let mut text =
             serde_json::to_string_pretty(&Value::Object(doc)).map_err(std::io::Error::other)?;
         text.push('\n');
-        write_atomic(&self.path(), text.as_bytes())
+        write_private_atomic(&self.path(), text.as_bytes())
     }
 
     /// Lock `schedules/locks/store.lock`, load strictly (preserving opaque
     /// entries from newer versions and refusing malformed JSON), apply `f`,
-    /// and save atomically if `f` succeeds.
+    /// and save atomically (`0600`) if `f` succeeds.
     ///
     /// `on_save_error` is invoked if writing `schedules.json` fails AFTER `f`
     /// succeeded, allowing callers to roll back external side effects (such as
-    /// launchd changes) before releasing the store lock.
+    /// launchd changes) before releasing the store lock. Both the save failure
+    /// and any rollback failure are surfaced in the returned error.
     pub fn transact<T, E>(
         &self,
         f: impl FnOnce(&mut ScheduleFile) -> Result<T, E>,
         map_store_err: impl Fn(String) -> E,
-        on_save_error: impl FnOnce(&T),
+        on_save_error: impl FnOnce(&T) -> Result<(), String>,
     ) -> Result<T, E> {
         let lock_path = self.paths.schedule_locks_dir().join("store.lock");
         if let Some(parent) = lock_path.parent() {
-            std::fs::create_dir_all(parent)
+            ensure_private_parent_dir(parent)
                 .map_err(|e| map_store_err(format!("Could not create lock dir: {e}")))?;
         }
         let mut opts = OpenOptions::new();
@@ -517,9 +626,15 @@ impl ScheduleStore {
         let (mut file, entries) = self.load_for_mutation().map_err(&map_store_err)?;
         let result = f(&mut file)?;
         if let Err(err) = self.save_preserving_opaque(&file, entries) {
-            on_save_error(&result);
+            let rollback_err = on_save_error(&result).err();
             drop(lock_file);
-            return Err(map_store_err(format!("Could not save schedules.json: {err}")));
+            let msg = match rollback_err {
+                Some(rb) => {
+                    format!("Could not save schedules.json: {err}; rollback also failed: {rb}")
+                }
+                None => format!("Could not save schedules.json: {err}"),
+            };
+            return Err(map_store_err(msg));
         }
         drop(lock_file);
         Ok(result)
@@ -530,7 +645,7 @@ impl ScheduleStore {
         &self,
         f: impl FnOnce(&mut ScheduleFile) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.transact(f, |msg| msg, |_| {})
+        self.transact(f, |msg| msg, |_| Ok(()))
     }
 }
 
@@ -626,26 +741,90 @@ fn sanitize_worktree_name(raw: &str) -> String {
     trimmed.replace("..", "-")
 }
 
-/// Resolve the `tempest` CLI binary to embed in a LaunchAgent plist.
-/// Prefers a `tempest` sibling next to the current executable (works for both
-/// `tempest` itself and `Tempest.app/Contents/MacOS/tempest-app`), falling back
-/// to `PATH`.
-pub fn resolve_tempest_binary() -> Result<PathBuf, String> {
-    if let Ok(exe) = std::env::current_exe() {
+/// Parse the release channel (`dev` or `stable`) from the first line of
+/// `tempest --version` (format: `tempest <version> (<channel>)`).
+pub fn parse_tempest_cli_channel(version_output: &str) -> Option<String> {
+    let first = version_output.lines().next()?.trim();
+    let rest = first.strip_prefix("tempest ")?;
+    let start = rest.rfind('(')?;
+    let end = rest.rfind(')')?;
+    if end <= start + 1 {
+        return None;
+    }
+    let ch = rest[start + 1..end].trim();
+    (!ch.is_empty()).then(|| ch.to_owned())
+}
+
+fn probe_tempest_cli_channel(candidate: &Path) -> Result<String, String> {
+    let output = std::process::Command::new(candidate)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("Could not run {} --version: {err}", candidate.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} --version exited with status {}",
+            candidate.display(),
+            output.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_tempest_cli_channel(&stdout).ok_or_else(|| {
+        format!("Could not determine build channel from `{} --version`.", candidate.display())
+    })
+}
+
+fn resolve_tempest_binary_with(
+    current_exe: Option<&Path>,
+    path_candidate: Option<&Path>,
+    expected_channel: &str,
+    probe: &dyn Fn(&Path) -> Result<String, String>,
+) -> Result<PathBuf, String> {
+    if let Some(exe) = current_exe {
         if exe.file_name().and_then(|n| n.to_str()) == Some("tempest") && exe.is_file() {
-            return Ok(exe);
+            return Ok(exe.to_path_buf());
         }
         if let Some(sibling) = exe.parent().map(|dir| dir.join("tempest"))
             && sibling.is_file()
         {
-            return Ok(sibling);
+            let found = probe(&sibling)?;
+            if found == expected_channel {
+                return Ok(sibling);
+            }
+            return Err(format!(
+                "Sibling `tempest` CLI at {} is channel '{found}', expected '{expected_channel}'. Build or install a matching-channel `tempest` CLI before enabling schedules.",
+                sibling.display()
+            ));
         }
     }
-    crate::config::PathResolver::default()
-        .resolve("tempest", None)
-        .map_err(|_| {
-            "Could not find the `tempest` CLI binary (install Tempest or build the workspace with `cargo build`).".into()
-        })
+    if let Some(candidate) = path_candidate {
+        let found = probe(candidate)?;
+        if found == expected_channel {
+            return Ok(candidate.to_path_buf());
+        }
+        return Err(format!(
+            "Found `tempest` CLI at {} (channel '{found}'), but this build uses channel '{expected_channel}'. Refusing to register a cross-channel CLI; build `tempest` beside Tempest (`cargo build -p tempest-cli`) or install a matching '{expected_channel}' CLI.",
+            candidate.display()
+        ));
+    }
+    Err(format!(
+        "Could not find a '{expected_channel}' channel `tempest` CLI binary beside Tempest or on PATH (build with `cargo build -p tempest-cli` or install Tempest)."
+    ))
+}
+
+/// Resolve the `tempest` CLI binary to embed in a LaunchAgent plist.
+/// Prefers a `tempest` sibling next to the current executable and verifies
+/// that any candidate (sibling or PATH fallback) matches this build's channel
+/// (`dev` vs `stable`) so a dev LaunchAgent can never invoke a stable CLI.
+pub fn resolve_tempest_binary() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().ok();
+    let path_candidate = crate::config::PathResolver::default().resolve("tempest", None).ok();
+    resolve_tempest_binary_with(
+        exe.as_deref(),
+        path_candidate.as_deref(),
+        crate::config::CHANNEL,
+        &probe_tempest_cli_channel,
+    )
 }
 
 /// Determine whether a scheduled agent terminal should count as actively running
@@ -687,17 +866,18 @@ mod tests {
             created_at: "2026-12-03T10:00:00.000Z".into(),
             updated_at: "2026-12-03T10:00:00.000Z".into(),
             enabled_at: Some("2026-12-03T10:00:00.000Z".into()),
+            hc_session_override: None,
             unknown: Map::new(),
         }
     }
 
     #[test]
-    fn store_round_trips_and_preserves_unknown_fields() {
+    fn store_round_trips_preserves_nested_unknown_fields_and_private_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path());
         let store = ScheduleStore::of(&paths);
 
-        // Write JSON containing unknown top-level and per-schedule fields plus one broken entry.
+        // Write JSON containing unknown top-level, per-schedule, AND nested cadence/target fields plus one opaque entry.
         let raw = serde_json::json!({
             "version": 1,
             "maxConcurrentRuns": 3,
@@ -707,15 +887,41 @@ mod tests {
                     "id": "s-aaa111",
                     "name": "Morning Audit",
                     "repoPath": "/tmp/repo",
-                    "target": { "type": "existingWorktree", "worktreePath": "/tmp/repo" },
+                    "target": {
+                        "type": "existingWorktree",
+                        "worktreePath": "/tmp/repo",
+                        "futureTargetFlag": true
+                    },
                     "agent": "claude",
                     "permissionMode": "default",
                     "prompt": "Check CI",
-                    "cadence": { "type": "daily", "hour": 8, "minute": 30 },
+                    "cadence": {
+                        "type": "daily",
+                        "hour": 8,
+                        "minute": 30,
+                        "futureJitterSecs": 45
+                    },
                     "enabled": true,
                     "createdAt": "2026-12-03T00:00:00.000Z",
                     "updatedAt": "2026-12-03T00:00:00.000Z",
                     "futureScheduleField": { "nested": true }
+                },
+                {
+                    "id": "s-bbb222",
+                    "name": "Unchanged Sibling",
+                    "repoPath": "/tmp/repo",
+                    "target": { "type": "existingWorktree", "worktreePath": "/tmp/repo" },
+                    "agent": "claude",
+                    "permissionMode": "default",
+                    "prompt": "Check docs",
+                    "cadence": {
+                        "type": "hourly",
+                        "minute": 15,
+                        "futureCadenceHint": "keep-unchanged"
+                    },
+                    "enabled": true,
+                    "createdAt": "2026-12-03T00:00:00.000Z",
+                    "updatedAt": "2026-12-03T00:00:00.000Z"
                 },
                 {
                     "corrupt": true
@@ -727,37 +933,132 @@ mod tests {
         let loaded = store.load();
         assert_eq!(loaded.max_concurrent_runs, 3);
         assert_eq!(loaded.unknown.get("futureTopLevel"), Some(&Value::from("keep-me")));
-        assert_eq!(loaded.schedules.len(), 1);
+        assert_eq!(loaded.schedules.len(), 2);
         assert_eq!(
             loaded.schedules[0].unknown.get("futureScheduleField"),
             Some(&serde_json::json!({ "nested": true }))
         );
 
-        // Save back via mutate and confirm unknown fields survived.
+        // Mutate s-aaa111 (toggle enabled) without touching cadence/target or s-bbb222.
         store
             .mutate(|file| {
                 file.schedules[0].enabled = false;
                 Ok(())
             })
             .unwrap();
-        let reloaded = store.load();
-        assert!(!reloaded.schedules[0].enabled);
-        assert_eq!(reloaded.unknown.get("futureTopLevel"), Some(&Value::from("keep-me")));
-        assert_eq!(
-            reloaded.schedules[0].unknown.get("futureScheduleField"),
-            Some(&serde_json::json!({ "nested": true }))
-        );
-        // The opaque/newer-version schedule entry was preserved verbatim on disk!
         let on_disk: Value =
             serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
-        assert_eq!(on_disk["schedules"].as_array().unwrap().len(), 2);
-        assert_eq!(on_disk["schedules"][1], serde_json::json!({ "corrupt": true }));
+        assert_eq!(on_disk["schedules"].as_array().unwrap().len(), 3);
+        // Nested unknown fields on BOTH the edited record (unchanged cadence/target)
+        // and the untouched sibling record survived verbatim!
+        assert_eq!(on_disk["schedules"][0]["cadence"]["futureJitterSecs"], serde_json::json!(45));
+        assert_eq!(on_disk["schedules"][0]["target"]["futureTargetFlag"], serde_json::json!(true));
+        assert_eq!(
+            on_disk["schedules"][1]["cadence"]["futureCadenceHint"],
+            serde_json::json!("keep-unchanged")
+        );
+        assert_eq!(on_disk["schedules"][2], serde_json::json!({ "corrupt": true }));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "schedules.json must be written 0600");
+            // Replacement write keeps 0600 (never downgrades to 0644).
+            store
+                .mutate(|file| {
+                    file.schedules[0].name = "Renamed".into();
+                    Ok(())
+                })
+                .unwrap();
+            let mode2 = std::fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode2, 0o600, "replacement write must keep 0600");
+        }
+
+        // Pre-existing temp path is refused with AlreadyExists without clobbering either file.
+        let existing_temp = dir.path().join(".preexisting.tmp");
+        std::fs::write(&existing_temp, "sentinel").unwrap();
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, "original").unwrap();
+        let err = write_private_atomic_via_temp(&target, &existing_temp, b"new").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&existing_temp).unwrap(), "sentinel");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
 
         // Malformed JSON refuses mutation and never overwrites the file.
         std::fs::write(store.path(), "{not valid json").unwrap();
         let err = store.mutate(|_| Ok(())).unwrap_err();
         assert!(err.contains("malformed"), "{err}");
         assert_eq!(std::fs::read_to_string(store.path()).unwrap(), "{not valid json");
+    }
+
+    #[test]
+    fn transact_reports_both_save_and_rollback_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let store = ScheduleStore::of(&paths);
+        // Make schedules.json a directory so atomic rename fails on save.
+        std::fs::create_dir_all(store.path()).unwrap();
+        // Wait: load_for_mutation reads schedules.json first; instead create a file,
+        // let load succeed, and fail save by making the file unwritable? On macOS root/owner
+        // can rename over read-only file, so replace target with a directory inside `f`!
+        std::fs::remove_dir(store.path()).unwrap();
+        let err = store
+            .transact(
+                |_file| {
+                    std::fs::create_dir(store.path()).unwrap();
+                    Ok::<_, String>(())
+                },
+                |msg| msg,
+                |()| Err("injected launchd rollback failure".into()),
+            )
+            .unwrap_err();
+        assert!(err.contains("Could not save schedules.json"), "{err}");
+        assert!(err.contains("injected launchd rollback failure"), "{err}");
+    }
+
+    #[test]
+    fn resolve_tempest_binary_refuses_opposite_channel_path_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("app");
+        let path_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let fake_app = app_dir.join("tempest-app");
+        std::fs::write(&fake_app, "").unwrap();
+        let path_cli = path_dir.join("tempest");
+        std::fs::write(&path_cli, "").unwrap();
+
+        assert_eq!(
+            parse_tempest_cli_channel("tempest 0.30.0 (stable)\ndata: /tmp\n"),
+            Some("stable".into())
+        );
+        assert_eq!(parse_tempest_cli_channel("tempest 0.30.0 (dev)\n"), Some("dev".into()));
+
+        // Missing sibling + opposite-channel PATH candidate (`stable` when app is `dev`) -> refused!
+        let err = resolve_tempest_binary_with(Some(&fake_app), Some(&path_cli), "dev", &|_| {
+            Ok("stable".into())
+        })
+        .unwrap_err();
+        assert!(err.contains("channel 'stable'"), "{err}");
+        assert!(err.contains("channel 'dev'"), "{err}");
+
+        // Matching-channel PATH candidate -> accepted!
+        let ok = resolve_tempest_binary_with(Some(&fake_app), Some(&path_cli), "dev", &|_| {
+            Ok("dev".into())
+        })
+        .unwrap();
+        assert_eq!(ok, path_cli);
+
+        // Matching sibling takes priority over PATH.
+        let sibling_cli = app_dir.join("tempest");
+        std::fs::write(&sibling_cli, "").unwrap();
+        let ok_sib = resolve_tempest_binary_with(Some(&fake_app), Some(&path_cli), "dev", &|p| {
+            Ok(if p == sibling_cli { "dev" } else { "stable" }.into())
+        })
+        .unwrap();
+        assert_eq!(ok_sib, sibling_cli);
     }
 
     #[test]

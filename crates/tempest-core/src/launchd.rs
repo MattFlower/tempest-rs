@@ -287,6 +287,11 @@ pub fn render_plist(spec: &PlistSpec) -> String {
 
 /// Atomically write a plist file with owner-only permissions (`0600`).
 pub fn write_plist(path: &Path, xml: &str) -> std::io::Result<()> {
+    write_plist_bytes(path, xml.as_bytes())
+}
+
+/// Atomically write exact plist bytes with owner-only permissions (`0600`).
+pub fn write_plist_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -297,7 +302,7 @@ pub fn write_plist(path: &Path, xml: &str) -> std::io::Result<()> {
     let partial = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut file =
         std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&partial)?;
-    if let Err(err) = file.write_all(xml.as_bytes()).and_then(|()| file.sync_all()) {
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = std::fs::remove_file(&partial);
         return Err(err);

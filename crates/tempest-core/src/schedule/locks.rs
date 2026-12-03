@@ -10,6 +10,7 @@
 //!   is preparing its worktree and launching its agent, automatically released
 //!   when the run launches, fails, or crashes.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -117,22 +118,36 @@ impl SlotReservation {
         Ok(Self { _file: file, path })
     }
 
-    /// Count active reservations held by live processes, cleaning up stale
-    /// unlocked reservation files from crashed processes. Must be called while
-    /// holding [`ConcurrencyGateLock`].
-    pub fn count_active(paths: &Paths) -> usize {
+    /// Snapshot run IDs of active reservations held by live processes, cleaning
+    /// up stale unlocked reservation files from crashed processes. Propagates
+    /// real filesystem/enumeration errors so admission fails closed instead of
+    /// silently treating an unreadable reservations directory as zero.
+    ///
+    /// Must be called while holding [`ConcurrencyGateLock`] and BEFORE querying
+    /// `herdr-core` terminals so a reservation-to-terminal handoff can never
+    /// fall through a gap.
+    pub fn active_run_ids(paths: &Paths) -> std::io::Result<Vec<String>> {
         let dir = reservations_dir(paths);
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return 0;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
         };
-        let mut active = 0;
-        for entry in entries.flatten() {
+        let mut active = Vec::new();
+        for entry in entries {
+            let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("lock") {
                 continue;
             }
-            let Ok(file) = OpenOptions::new().write(true).open(&path) else {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
+            };
+            let file = match OpenOptions::new().write(true).open(&path) {
+                Ok(file) => file,
+                // A concurrent runner may have just unlinked its reservation after launching.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
             };
             match file.try_lock() {
                 Ok(()) => {
@@ -141,13 +156,39 @@ impl SlotReservation {
                     let _ = std::fs::remove_file(&path);
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    active += 1;
+                    active.push(stem.to_owned());
                 }
-                Err(std::fs::TryLockError::Error(_)) => {}
+                Err(std::fs::TryLockError::Error(err)) => return Err(err),
             }
         }
-        active
+        Ok(active)
     }
+}
+
+/// Union active in-flight reservation run IDs with active scheduled terminals
+/// (by `SCHEDULE_RUN` label, falling back to terminal ID when unlabeled) so a
+/// run that has already launched its terminal while still releasing its
+/// reservation is counted exactly once, and snapshotting reservations before
+/// terminals never under-counts a handoff.
+pub fn count_unique_active_runs(
+    reserved_run_ids: &[String],
+    active_terminal_runs: &[(Option<String>, String)],
+) -> usize {
+    let mut unique = HashSet::with_capacity(reserved_run_ids.len() + active_terminal_runs.len());
+    for run_id in reserved_run_ids {
+        unique.insert(format!("run:{run_id}"));
+    }
+    for (run_id, terminal_id) in active_terminal_runs {
+        match run_id {
+            Some(rid) if !rid.is_empty() => {
+                unique.insert(format!("run:{rid}"));
+            }
+            _ => {
+                unique.insert(format!("terminal:{terminal_id}"));
+            }
+        }
+    }
+    unique.len()
 }
 
 impl Drop for SlotReservation {
@@ -194,12 +235,30 @@ mod tests {
 
         let r1 = SlotReservation::acquire(&paths, "run-1").unwrap();
         let r2 = SlotReservation::acquire(&paths, "run-2").unwrap();
-        assert_eq!(SlotReservation::count_active(&paths), 2);
+        let mut active = SlotReservation::active_run_ids(&paths).unwrap();
+        active.sort();
+        assert_eq!(active, vec!["run-1", "run-2"]);
         assert!(!stale.exists(), "stale reservation cleaned up");
 
+        // Union deduplicates a run that appears in BOTH reservations and live terminals.
+        assert_eq!(
+            count_unique_active_runs(
+                &active,
+                &[(Some("run-1".into()), "term-1".into()), (Some("run-3".into()), "term-3".into()),]
+            ),
+            3
+        );
+        // Unlabeled terminal falls back to terminal ID.
+        assert_eq!(count_unique_active_runs(&active, &[(None, "term-legacy".into())]), 3);
+
         drop(r1);
-        assert_eq!(SlotReservation::count_active(&paths), 1);
+        assert_eq!(SlotReservation::active_run_ids(&paths).unwrap(), vec!["run-2"]);
         drop(r2);
-        assert_eq!(SlotReservation::count_active(&paths), 0);
+        assert!(SlotReservation::active_run_ids(&paths).unwrap().is_empty());
+
+        // Enumeration error propagates instead of silently returning empty.
+        std::fs::remove_dir_all(reservations_dir(&paths)).unwrap();
+        std::fs::write(reservations_dir(&paths), "not a directory").unwrap();
+        assert!(SlotReservation::active_run_ids(&paths).is_err());
     }
 }

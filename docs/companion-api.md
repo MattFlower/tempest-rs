@@ -53,37 +53,277 @@ come first.
    - Live terminals (later) are the one place raw bytes cross, as VT
      output.
 
-## Transport and authentication
+## Security: TLS, pairing and sessions
 
-Until pairing exists (mobile plan, session 4):
+Designed in session 4 of the mobile plan, before the code. This is what
+lets the daemon leave loopback, so every choice here puts refusing ahead
+of convenience. The building blocks are rustls and ring on the Mac, and
+CryptoKit, the Secure Enclave and `URLSession` on the phone. No
+cryptography is invented here: TLS 1.3, ECDSA P-256 with SHA-256, SHA-256
+and the system's random numbers.
 
-- **Plain HTTP on `127.0.0.1` only.** The daemon refuses any other
-  address.
-- **The development token** goes in `Authorization: Bearer <token>` on
-  every request but `hello`, the WebSocket included. It comes from
-  `--token`, or `TEMPEST_COMPANION_TOKEN`, or else is made on first run
-  and kept in `<data dir>/companion/dev-token` (mode `0600`, in a `0700`
-  folder). Settings → Phone shows it, marked as temporary.
+### Encodings
 
-Session 4 replaces both with TLS, a pinned certificate and paired keys,
-which is a change of transport, not of the API.
+| Thing | Form |
+|---|---|
+| Certificate fingerprint | SHA-256 of the certificate's DER, 64 lowercase hex characters |
+| Phone's public key | The P-256 point, uncompressed (X9.63: `04‖X‖Y`, 65 bytes), in standard base64 with padding. CryptoKit's `x963Representation` |
+| Signature | ECDSA P-256 over SHA-256 of the message, ASN.1 DER (X9.62), in standard base64. CryptoKit's `derRepresentation`; `SecKeyCreateSignature` with `ecdsaSignatureMessageX962SHA256` |
+| Pairing code | 16 random bytes as 32 lowercase hex characters (128 bits) |
+| Phone id | The first 16 bytes of SHA-256 of the public key's 65 bytes, as 32 lowercase hex characters. Both sides can work it out |
+| Challenge | 32 random bytes in standard base64 |
+| Session token | An opaque string of URL-safe characters |
+| Signed messages | UTF-8 text, lines joined by one `\n`, no final newline, built from the strings exactly as they travel |
+
+### TLS
+
+- **Only TLS, only 1.3, only HTTP/1.1.** There is no plain-HTTP port, on
+  loopback or anywhere else.
+- **A self-signed certificate made on first run**: ECDSA P-256, with the
+  fixed name `tempest-companion` and nothing about the Mac or its user in
+  it. It is never renewed, because renewing it would unpair every phone.
+  Deleting `tls-key.der` and `tls-cert.der` makes a new one, and every
+  phone must then pair again.
+- **The phone pins the certificate.** It accepts a connection only if
+  the SHA-256 of the server's leaf certificate equals the fingerprint it
+  took from the QR code. It does not evaluate the chain, the name or the
+  dates (a system trust evaluation would refuse the certificate, and must
+  not be what decides).
+- **Where the private key is kept: a `0600` file**,
+  `<data dir>/companion/tls-key.der` (PKCS#8), in the `0700` companion
+  folder, kept out of Time Machine. Not the login Keychain. Tried on
+  macOS 27.2.1 (2026-12-03):
+  - A launchd agent in the user's session *can* read a login-Keychain
+    item with no prompt, as long as it is the very binary that made it.
+  - The item's access list names the binary by its code signature. An ad
+    hoc signed build has no stable identity, so a rebuilt daemon was
+    refused (`errSecAuthFailed`, −25293, with prompting turned off; with
+    it on, macOS would have put a password dialog in front of the user
+    from a background program).
+  - A Developer ID build keeps its identity across updates and would
+    probably be allowed, but that could not be tried here, and the way
+    it fails is the worst one: the daemon either prompts from the
+    background or loses its key, and losing the key silently unpairs
+    every phone.
+  - The Keychain would add little. Its access list keeps *other
+    programs of the same user* from the key, and such a program can
+    already drive herdr-core directly, which is more than the key gives
+    (see the threat model).
+  - The daemon refuses to start if the key file is readable or writable
+    by anyone but its owner.
+
+### What is kept where
+
+Everything is in `<data dir>/companion/` (mode `0700`); every file is
+`0600`. The app and the daemon have no channel to each other
+(`docs/companion-exception.md`), so they meet only in these files. Each
+file has one writer, except `phones.json`, whose two writers take a lock.
+
+| File | Written by | Holds |
+|---|---|---|
+| `tls-key.der`, `tls-cert.der` | daemon | The TLS private key (PKCS#8) and certificate |
+| `settings.json` | app | `port`, `localNetwork`, `tailscale`. Missing or unreadable means loopback only, on the channel's port |
+| `pairing.json` | app makes it; the daemon deletes it | The open pairing code: its `id`, the SHA-256 of the code, `createdAt`, `expiresAt`. Never the code itself |
+| `pairing-decision.json` | app; the daemon deletes it | Allow or deny for one waiting phone, by code id and phone id |
+| `phones.json` | daemon adds, app removes, both holding `flock` on `phones.lock` | Paired phones: `id`, `name`, `publicKey`, `pairedAt` |
+| `state.json` | daemon | pid, version, port, what it listens on and what it could not, the fingerprint, the pairing in progress (wrong codes so far, who waits for approval), when each phone was last seen |
+| `companion.log` | daemon | |
+
+Only in the daemon's memory, and gone when it restarts: outstanding
+challenges and sessions. Only in the app's memory: the pairing code
+itself, while its QR code is on screen. Only on the phone: its private
+key, which never leaves the Secure Enclave.
+
+### Pairing, step by step
+
+1. **Settings → Phone → Pair a phone.** The app makes a 128-bit random
+   code, writes its hash to `pairing.json` with an expiry five minutes on,
+   and shows a QR code holding this JSON (`PairingCode` in the schema):
+
+   ```json
+   { "tempest": 1, "name": "Studio Mac", "addresses": ["192.168.1.20", "100.101.102.103"],
+     "port": 7419, "fingerprint": "9f2c…", "code": "3b1e…" }
+   ```
+
+   It is JSON, not a link, so that only Tempest's own scanner acts on
+   it: a `tempest://` link could be claimed by another app on the phone,
+   which would then hold the code.
+2. **The phone scans it**, makes a P-256 key in its Secure Enclave, and
+   connects to the first address that answers, pinning `fingerprint`.
+3. **`POST /v1/pair`** with `PairRequest`:
+
+   ```json
+   { "code": "3b1e…", "publicKey": "BK3t…", "name": "Sam's iPhone", "signature": "MEUC…" }
+   ```
+
+   `signature` is the phone's key over
+
+   ```
+   tempest-companion pair v1
+   <fingerprint>
+   <code>
+   <publicKey>
+   ```
+
+   It proves the phone holds the key it is registering, and that it
+   means this Mac.
+4. **The daemon checks, in this order:** a code is open and not expired;
+   the code matches (in constant time, against the stored hash); the key
+   is a valid P-256 point and the signature verifies. A wrong code or a
+   bad signature counts against the code.
+5. **The Mac asks its user.** The request waits. Settings → Phone shows
+   the phone's name, where it connects from, and six **check digits**
+   worked out from its public key. The phone shows the same digits. The
+   user presses Allow only if they match. The digits are
+
+   ```
+   SHA-256("tempest-companion check v1\n" + publicKey)   →  first 4 bytes, big-endian, mod 1 000 000, six digits
+   ```
+
+6. **Allow** adds the phone to `phones.json` and answers `PairReply`
+   (`{ "phoneId": "…", "pairedAt": … }`). **Deny**, or no answer in two
+   minutes, answers `approval_denied` or `approval_timeout`. Either way
+   the code is spent and `pairing.json` is deleted.
+
+Rules:
+
+- **One code at a time, one use, five minutes.** The daemon caps the
+  lifetime itself (`createdAt` + 5 min), whatever the file says.
+- **Five wrong tries cancel the code**, and Settings → Phone shows the
+  count ("2 of 5 wrong codes") and where the last came from. With
+  128-bit codes that leaves a guesser a chance of 5 in 2¹²⁸ per code a
+  person chooses to show.
+- **While a phone waits for approval, the code is taken.** The same key
+  asking again joins the wait (a retry after a dropped connection).
+  Any other key is refused with `pairing_closed`.
+- **A phone that pairs again with the same key** replaces its own entry.
+- **The phone should allow 130 seconds** for this one request.
+- **The place for the notification key (session 11).** The phone and
+  the daemon will agree a key for end-to-end encrypted notifications. It
+  will travel as an optional field in `PairRequest` and one in
+  `PairReply`, both inside this exchange and under the pinned
+  certificate. That is growth only: the daemon ignores request fields it
+  does not know (tested), and phones ignore reply fields they do not
+  know. Phones paired before then get an authenticated endpoint for it
+  instead of having to pair again.
+
+### Sessions: proving the key on every connection
+
+`URLSession` shares and reopens TLS connections as it sees fit, and gives
+an app no handle on the connection (nor an exported key to bind to). So
+the proof is bound to a short-lived nonce, not to the TLS connection:
+
+1. **`POST /v1/auth/challenge`** (no body) → `{ "challenge": "…", "expiresIn": 60 }`.
+   32 random bytes, good for 60 seconds and for one use.
+2. The phone signs
+
+   ```
+   tempest-companion auth v1
+   <fingerprint>
+   <phoneId>
+   <challenge>
+   ```
+
+3. **`POST /v1/auth/session`** with `{ "phoneId", "challenge", "signature" }`
+   → `{ "token": "…", "expiresIn": 900 }`. The challenge is spent whether
+   or not the signature was good.
+4. **Every other request**, the WebSockets included, carries
+   `Authorization: Bearer <token>`.
+
+Rules:
+
+- **A signature can never be replayed**: its challenge is the daemon's,
+  random, and deleted on first use. The first line of the message keeps
+  a pairing signature from being used as a session signature, or the
+  other way round. The fingerprint keeps it from meaning another Mac.
+- **A session lasts 15 minutes** and is not extended. The phone signs a
+  new challenge for the next one. A WebSocket opened under a session is
+  closed (code 4401) when the session ends, and the phone resumes the
+  event stream under a new one.
+- **Sessions live in memory only.** Restarting the daemon ends them all.
+- **Removing a phone** in Settings deletes it from `phones.json`. The
+  daemon notices within half a second, and at once on that phone's next
+  request: its sessions are dropped, its WebSockets are closed, and
+  `auth/session` then answers `not_paired`.
+- **Loopback gets nothing extra.** A program on the Mac itself is asked
+  for a session like any phone.
+- **Without a session, only these answer:** `hello`, `pair`,
+  `auth/challenge` and `auth/session`. Anything else, unknown paths
+  included, is `401 unauthorized` before it is even routed.
+
+### Where it listens
+
+- **`127.0.0.1` always**, for the app's own `hello`.
+- **Local network**, when chosen: each IPv4 address on a private range
+  (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`) of an interface that
+  is up and is not a tunnel.
+- **Tailscale**, when chosen: each address in `100.64.0.0/10` on a
+  `utun` interface.
+- **Nothing else, ever.** It binds each address by itself and never
+  `0.0.0.0`, so an interface that is not chosen has no listener on it.
+  A public address is never bound, nor is IPv6, whatever is chosen. It
+  looks again every few seconds and follows addresses that come and go.
+  Turning a network off closes its listeners and every connection that
+  came in through them.
+- **Nothing but loopback is chosen at first.** The port is the
+  channel's, and can be changed in Settings.
+- **Limits before authentication:** 64 connections at once, 10 seconds
+  to finish the TLS handshake and to send request headers, 16 KiB of
+  request body, 256 outstanding challenges.
+- **Bonjour.** While it listens on the local network it registers
+  `_tempest._tcp` on those interfaces, through macOS's own DNS-SD
+  (`DNSServiceRegister`, so mDNSResponder does the answering and the
+  daemon opens no socket for it). The service's name is left to macOS,
+  which uses the computer's name. Its TXT record holds `v=1` and
+  `id=<the first 16 characters of the fingerprint>`, so a phone can tell
+  which of its Macs it found. It is not advertised on Tailscale, which
+  carries no multicast. What Bonjour says is a hint for finding an
+  address; the pin still decides whom the phone talks to.
+
+### Threat model
+
+What a phone can do once in is the companion API and nothing more
+(`docs/companion-exception.md`).
+
+| Threat | What happens |
+|---|---|
+| **Someone on the same Wi-Fi** | They can connect, and get `hello` and refusals. They cannot read or change a phone's traffic (TLS 1.3 to a pinned certificate), cannot open a session (no paired key), and cannot pair (no code; five tries at a 128-bit one). They can use up the 64 connections or cancel a code by guessing at it, which stops a phone connecting or pairing until they stop. That is all, and Settings shows the wrong codes |
+| **A stolen QR code or screenshot** | Useless after five minutes or after one use. Used in time, the thief's phone still has to be allowed on the Mac, where the real owner's phone shows other check digits, or an error because the code was taken. A stolen code never lets anyone impersonate the Mac or read another phone's traffic. An old QR code holds only addresses and the fingerprint, which anyone on the network can learn anyway |
+| **A stolen phone** | The key cannot be copied off it (Secure Enclave), and the app can require Face ID to use it. Remove the phone in Settings → Phone: its sessions and sockets end within half a second and it can never open another. Until then the thief can do what the app can, for an unlocked phone |
+| **Replay** | A recorded request is inside TLS, so there is nothing to record. Beyond that, each signature covers a challenge that works once, for 60 seconds, for one named phone and one named Mac; pairing signatures cover a code that works once |
+| **A removed phone** | Its key is gone from `phones.json`. Open sessions and sockets are cut, and new sessions are refused with `not_paired` |
+| **Someone guessing codes** | 128 bits; five wrong tries cancel the code; a new one needs a person at the Mac. Shown in Settings |
+| **A malicious process on the Mac, as another user** | The companion folder is `0700`, so it cannot read the TLS key or add itself to `phones.json`. Over loopback it is a stranger like any other |
+| **A malicious process on the Mac, as the same user** | Not defended against, and not made worse. Such a process can already run anything as the user and drive herdr-core directly (`machine.exec`), which is more than the companion API offers. It could also read the TLS key or add a phone. The daemon gives it nothing it lacked: loopback has no bypass, and no fixed token exists |
+| **Someone who gets the TLS key file** (a backup, a disk image) | They could pose as the Mac to its phones, on a network they control, and so ride a phone's session. They still could not pair or open a session of their own. The file is `0600`, in a `0700` folder, and kept out of Time Machine. If it may have leaked, delete it and pair again |
+| **A router port opened to the internet** | The daemon never asks for one and never binds a public address. If someone forwards a port by hand, a stranger gets what "someone on the same Wi-Fi" gets. Settings says not to; use Tailscale |
+
+Left out on purpose: binding the session to the TLS connection itself
+(the phone's `URLSession` cannot), and hiding that a Mac runs Tempest
+from its own network (`hello` answers anyone).
 
 ## Endpoints
 
 All replies are JSON. Times are milliseconds since 1970.
 
-| Request | Token | Reply | Schema |
+| Request | Session | Reply | Schema |
 |---|---|---|---|
 | `GET /v1/hello` | no | The daemon and what it can do | `Hello` |
+| `POST /v1/pair` | no (a pairing code) | Takes `PairRequest`; the phone's id once the Mac's user allows it | `PairReply` |
+| `POST /v1/auth/challenge` | no | A nonce to sign | `ChallengeReply` |
+| `POST /v1/auth/session` | no (a signature) | Takes `SessionRequest`; a session token | `SessionReply` |
 | `GET /v1/worktrees` | yes | `{ "worktrees": [Worktree] }` | `WorktreeList` |
 | `GET /v1/agents` | yes | `{ "agents": [Agent] }` | `AgentList` |
 | `GET /v1/events` | yes | WebSocket of `Event` messages | `Event` |
+
+Request bodies are JSON (`Content-Type: application/json`), at most
+16 KiB. The daemon ignores request fields it does not know.
 
 `hello`:
 
 ```json
 { "name": "tempest-companion", "version": "0.29.0",
-  "apiVersions": ["v1"], "features": ["worktrees", "agents", "events"] }
+  "apiVersions": ["v1"], "features": ["worktrees", "agents", "events", "pairing"] }
 ```
 
 An **agent** is a coding-agent terminal of Tempest's (Claude, Codex, Pi,
@@ -150,26 +390,36 @@ Rules:
   `snapshot`.
 - **Messages from the client** are ignored on this stream for now, apart
   from closing it.
+- **The daemon closes the stream with code 4401** when the session it
+  was opened under ends: it ran out, the phone was removed, or the
+  network it came in through was turned off. Open a new session and
+  resume.
 
 ## Errors
 
 Every error reply has the same shape, with an HTTP status to match:
 
 ```json
-{ "error": { "kind": "unauthorized", "message": "Send the development token as …" } }
+{ "error": { "kind": "unauthorized", "message": "Open a session first: …" } }
 ```
 
 Clients act on `kind`, which is stable. `message` is for people and may
 change. Kinds so far:
 
-| Kind | Status | When |
-|---|---|---|
-| `unauthorized` | 401 | Missing or wrong token |
-| `not_found` | 404 | No such endpoint |
-| `bad_request` | 400 | A malformed request |
-| `herdr_core_unavailable` | 503 | herdr-core is not running |
-| `internal` | 500 | Anything else |
-| `shell_input_off` | 403 | (with input, later) typing into a shell while that is turned off |
+| Kind | Status | When | What the phone does |
+|---|---|---|---|
+| `unauthorized` | 401 | No session, or one that has ended; a challenge that is unknown, used or too old; a signature that does not verify | Open a new session, once |
+| `not_paired` | 401 | `auth/session` from a phone this Mac does not know: never paired, or removed | Say so; offer to pair again |
+| `pairing_closed` | 403 | `pair` with no code open: none shown, expired, used, cancelled, or another phone is waiting on it | Ask for a new QR code |
+| `wrong_code` | 403 | `pair` with a code that is not the open one. Counts toward the five | Ask for a new QR code |
+| `approval_denied` | 403 | The Mac's user pressed Deny | Say so |
+| `approval_timeout` | 408 | Nobody answered on the Mac within two minutes | Ask for a new QR code |
+| `too_busy` | 503 | Too many challenges or connections outstanding | Try again shortly |
+| `not_found` | 404 | No such endpoint (with a session) | |
+| `bad_request` | 400 | A malformed request | |
+| `herdr_core_unavailable` | 503 | herdr-core is not running | Show "Tempest's terminals are not running" |
+| `internal` | 500 | Anything else | |
+| `shell_input_off` | 403 | (with input, later) typing into a shell while that is turned off | |
 
 More kinds may be added. Treat an unknown kind as `internal`.
 

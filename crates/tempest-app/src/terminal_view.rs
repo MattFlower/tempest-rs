@@ -89,6 +89,8 @@ pub fn shell_quoted(path: &str) -> String {
 /// What a terminal view tells whoever hosts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalViewEvent {
+    /// The underlying PTY or hosted terminal started successfully.
+    Started,
     /// Starting the program failed before a child process could run.
     SpawnFailed(String),
     /// The process has exited.
@@ -193,6 +195,9 @@ impl TerminalView {
                             this.last_reported_cell = None;
                         }
                         TerminalEvent::Bell | TerminalEvent::Title(_) => {}
+                        TerminalEvent::Started => {
+                            cx.emit(TerminalViewEvent::Started);
+                        }
                         TerminalEvent::SpawnFailed(message) => {
                             cx.emit(TerminalViewEvent::SpawnFailed(message));
                         }

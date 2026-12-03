@@ -40,6 +40,10 @@ use tempest_core::pr::understanding::{CommandRunner, ProcessRunner};
 
 use crate::ai_context_view::{self, AiContext, History};
 use crate::code_review_guide::NoteCallbacks;
+use crate::diff_comments_ui::{
+    comment_card_frame, gutter_add_button, gutter_spacer, inline_composer_inner,
+    inline_composer_outer, unplaced_banner,
+};
 use crate::theme;
 use crate::vcs_view::{
     DiffScroll, PreparedDiff, PreparedRow, button, file_row, prepare_patch_diff, section,
@@ -4757,10 +4761,6 @@ struct DiffRenderContext {
     can_ask: bool,
 }
 
-fn gutter_spacer(gap: bool) -> gpui_kit::Div {
-    div().w(px(22.)).h(px(18.)).flex_none().when(gap, |spacer| spacer.bg(theme::surface0()))
-}
-
 fn comment_gutter_button(
     id: String,
     target: InlineComposer,
@@ -4768,26 +4768,10 @@ fn comment_gutter_button(
     active: bool,
     view: WeakEntity<CodeReviewView>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let selector = id.clone();
-    div()
-        .id(SharedString::from(id))
-        .debug_selector(move || selector.clone())
-        .w(px(22.))
-        .h(px(18.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.))
-        .text_color(if active { theme::blue() } else { theme::overlay() })
-        .when(active, |btn| btn.bg(theme::surface0()))
-        .hover(|style| style.bg(theme::surface0()).text_color(theme::blue()))
-        .on_click(move |_, window, cx| {
-            let target = target.clone();
-            let _ = view.update(cx, |this, cx| this.open_composer(target, item_index, window, cx));
-        })
-        .child("+")
+    gutter_add_button(id, active, false).on_click(move |_, window, cx| {
+        let target = target.clone();
+        let _ = view.update(cx, |this, cx| this.open_composer(target, item_index, window, cx));
+    })
 }
 
 fn ask_spacer() -> gpui_kit::Div {
@@ -4859,22 +4843,12 @@ fn render_unplaced_threads(ctx: &DiffRenderContext) -> AnyElement {
     if ctx.placed.unplaced.is_empty() && ctx.unplaced_notes.is_empty() {
         return div().into_any_element();
     }
-    let mut box_div = div()
-        .w_full()
-        .px_3()
-        .py_2()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .border_b_1()
-        .border_color(theme::surface0())
-        .child(div().text_size(px(11.)).text_color(theme::overlay()).child(
-            if ctx.placed.unplaced.is_empty() {
-                "Guide notes on lines outside the diff"
-            } else {
-                "Comments outside current diff hunks"
-            },
-        ));
+    let heading = if ctx.placed.unplaced.is_empty() {
+        "Guide notes on lines outside the diff"
+    } else {
+        "Comments outside current diff hunks"
+    };
+    let mut box_div = unplaced_banner(heading);
     for (id, note) in ctx.unplaced_notes.iter() {
         box_div = box_div.child(crate::code_review_guide::render_anchored_note_card(
             id.clone(),
@@ -5114,20 +5088,7 @@ fn render_thread_card(
             .into_any_element();
     }
 
-    let card_selector = format!("review-thread-{thread_index}");
-    let mut card = div()
-        .id(SharedString::from(card_selector.clone()))
-        .debug_selector(move || card_selector.clone())
-        .ml(px(26.))
-        .mr_4()
-        .my_1()
-        .rounded_md()
-        .border_1()
-        .border_color(theme::surface1())
-        .bg(theme::mantle())
-        .flex()
-        .flex_col()
-        .overflow_hidden();
+    let mut card = comment_card_frame(format!("review-thread-{thread_index}"), theme::surface1());
 
     let show_header = show_location
         || show_path
@@ -5271,17 +5232,7 @@ fn render_inline_composer(
     submit_label: &'static str,
     ctx: &DiffRenderContext,
 ) -> AnyElement {
-    div()
-        .ml(px(26.))
-        .mr_4()
-        .my_1()
-        .p_3()
-        .rounded_md()
-        .border_1()
-        .border_color(theme::blue())
-        .bg(theme::mantle())
-        .child(render_inline_composer_inner(id, heading, submit_label, ctx))
-        .into_any_element()
+    inline_composer_outer(render_inline_composer_inner(id, heading, submit_label, ctx))
 }
 
 fn render_inline_composer_inner(
@@ -5290,65 +5241,22 @@ fn render_inline_composer_inner(
     submit_label: &'static str,
     ctx: &DiffRenderContext,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let view_keys = ctx.view.clone();
     let view_cancel = ctx.view.clone();
     let view_submit = ctx.view.clone();
-    let submit_id = format!("{id}-submit");
-    let submit_selector = submit_id.clone();
-    let cancel_id = format!("{id}-cancel");
-    let cancel_selector = cancel_id.clone();
-    let composer_selector = id.clone();
-    div()
-        .id(SharedString::from(id))
-        .debug_selector(move || composer_selector.clone())
-        .flex()
-        .flex_col()
-        .gap_2()
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
-            if event.keystroke.key == "escape" {
-                let _ = view_keys.update(cx, |this, cx| this.close_composer(cx));
-                cx.stop_propagation();
-            } else if event.keystroke.key == "enter"
-                && (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
-            {
-                let _ = view_keys.update(cx, |this, cx| this.submit_inline_comment(cx));
-                cx.stop_propagation();
-            }
-        })
-        .child(div().text_size(px(11.)).text_color(theme::subtext()).child(heading))
-        .child(
-            div()
-                .h(px(72.))
-                .rounded_md()
-                .border_1()
-                .border_color(theme::surface1())
-                .bg(theme::base())
-                .overflow_hidden()
-                .child(Textarea::new(&ctx.inline_comment).appearance(false).h(px(72.))),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(
-                    button(cancel_id, "Cancel")
-                        .debug_selector(move || cancel_selector.clone())
-                        .on_click(move |_, _, cx| {
-                            let _ = view_cancel.update(cx, |this, cx| this.close_composer(cx));
-                        }),
-                )
-                .child(
-                    button(submit_id, if ctx.busy { "Posting…" } else { submit_label })
-                        .debug_selector(move || submit_selector.clone())
-                        .when(!ctx.busy, |btn| btn.bg(theme::surface1()).text_color(theme::text()))
-                        .on_click(move |_, _, cx| {
-                            let _ =
-                                view_submit.update(cx, |this, cx| this.submit_inline_comment(cx));
-                        }),
-                ),
-        )
+    inline_composer_inner(
+        id,
+        heading,
+        None,
+        &ctx.inline_comment,
+        if ctx.busy { "Posting…".to_owned() } else { submit_label.to_owned() },
+        ctx.busy,
+        move |_, cx| {
+            let _ = view_cancel.update(cx, |this, cx| this.close_composer(cx));
+        },
+        move |_, cx| {
+            let _ = view_submit.update(cx, |this, cx| this.submit_inline_comment(cx));
+        },
+    )
 }
 
 #[cfg(test)]

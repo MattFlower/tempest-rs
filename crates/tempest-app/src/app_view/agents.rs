@@ -268,6 +268,28 @@ impl AppView {
         for (id, worktree, kind, session) in sessions {
             self.remember_session(&id, &worktree, &kind, &session, cx);
         }
+        let started_ids: Vec<(String, String)> = self
+            .hosted
+            .iter()
+            .filter(|(id, hosted)| {
+                self.pending_launch_comments
+                    .get(*id)
+                    .is_some_and(|p| !p.started && p.worktree == hosted.worktree)
+            })
+            .map(|(id, hosted)| (hosted.worktree.clone(), id.clone()))
+            .collect();
+        for (worktree, id) in started_ids {
+            self.on_launch_terminal_started(&worktree, &id, cx);
+        }
+        let ready_ids: Vec<(String, String)> = self
+            .hosted
+            .iter()
+            .filter(|(_, h)| h.state.is_some() || h.turn > 0 || h.session.is_some())
+            .map(|(id, h)| (h.worktree.clone(), id.clone()))
+            .collect();
+        for (worktree, id) in ready_ids {
+            self.confirm_hosted_agent_ready(&worktree, &id, cx);
+        }
         // Reconcile any remote `tempest.show` pages present in the snapshot or
         // awaiting retry after a transient disconnect.
         let mut to_enqueue: Vec<(String, RemoteShowRequest)> = Vec::new();
@@ -348,6 +370,15 @@ impl AppView {
                     self.remote_show.remove(&id);
                 }
                 self.hosted_addresses.insert(address, id.clone());
+                let created_worktree =
+                    self.hosted.get(&id).map(|h| h.worktree.clone()).unwrap_or_default();
+                if self
+                    .pending_launch_comments
+                    .get(&id)
+                    .is_some_and(|p| !p.started && p.worktree == created_worktree)
+                {
+                    self.on_launch_terminal_started(&created_worktree, &id, cx);
+                }
                 if let Some(terminal) = record {
                     self.adopt_created(&id, terminal, cx);
                 }
@@ -368,18 +399,37 @@ impl AppView {
         }
         match event.kind.as_str() {
             "finished" | "removed" => {
-                self.hosted.remove(&id);
+                let removed = self.hosted.remove(&id);
                 self.hosted_addresses.remove(&address);
                 self.remote_show.remove(&id);
+                if removed.is_some_and(|h| {
+                    self.pending_launch_comments.get(&id).is_some_and(|p| p.worktree == h.worktree)
+                }) {
+                    let exit_code =
+                        event.data.get("exit_code").and_then(|v| v.as_u64()).map(|c| c as u32);
+                    self.on_launch_terminal_exited(&id, exit_code, cx);
+                }
             }
             "status" => {
-                if let Some(hosted) = self.hosted.get_mut(&id) {
+                let worktree = if let Some(hosted) = self.hosted.get_mut(&id) {
                     hosted.state = event.data["status"]["state"].as_str().map(str::to_owned);
+                    Some(hosted.worktree.clone())
+                } else {
+                    None
+                };
+                if let Some(worktree) = worktree {
+                    self.confirm_hosted_agent_ready(&worktree, &id, cx);
                 }
             }
             "turn" => {
-                if let Some(hosted) = self.hosted.get_mut(&id) {
+                let worktree = if let Some(hosted) = self.hosted.get_mut(&id) {
                     hosted.turn = event.data["turn"].as_u64().unwrap_or(hosted.turn);
+                    Some(hosted.worktree.clone())
+                } else {
+                    None
+                };
+                if let Some(worktree) = worktree {
+                    self.confirm_hosted_agent_ready(&worktree, &id, cx);
                 }
             }
             "labels" => {
@@ -432,6 +482,13 @@ impl AppView {
                     .and_then(tempest_core::host_helpers::parse_remote_show_label);
                 if let Some(session) = session {
                     self.remember_session(&id, &worktree, &kind, &session, cx);
+                }
+                if self
+                    .hosted
+                    .get(&id)
+                    .is_some_and(|h| h.state.is_some() || h.turn > 0 || h.session.is_some())
+                {
+                    self.confirm_hosted_agent_ready(&worktree, &id, cx);
                 }
                 if let Some(page) = local_page {
                     self.pages_to_show.push(page);
@@ -1448,7 +1505,7 @@ impl AppView {
     /// Store an agent's session id on its tab, bound strictly to the terminal's
     /// expected worktree and agent kind so a remote terminal can never overwrite
     /// a local tab (or a tab of a different kind/host) on an id collision.
-    fn remember_session(
+    pub(super) fn remember_session(
         &mut self,
         terminal_id: &str,
         expected_worktree: &str,
@@ -1487,6 +1544,7 @@ impl AppView {
         });
         self.trees.insert(expected_worktree.to_owned(), tree);
         self.save_tree(expected_worktree, cx);
+        self.sync_vcs_session(expected_worktree, cx);
     }
 
     pub(super) fn tab_activity(&self, tab: &PaneTab) -> Option<Activity> {
@@ -1606,8 +1664,10 @@ impl AppView {
             // A tab that had a session picks it up again.
             resume: tab.resume || tab.session_id.is_some(),
             session_id: tab.session_id.clone(),
-            // What the agent was started to do, if anything.
-            prompt: self.first_prompts.remove(&launch_key),
+            // What the agent was started to do, if anything. Kept until creation
+            // is confirmed so hiding/reopening a hosted tab before creation
+            // completes does not lose the prompt.
+            prompt: self.first_prompts.get(&launch_key).cloned(),
             ..Default::default()
         };
         let tab_id = tab.id.clone();
@@ -1629,7 +1689,14 @@ impl AppView {
                     }
                     Err(error) => {
                         eprintln!("tempest: could not start {kind}: {error}");
-                        this.tab_errors.insert(tab_id, error);
+                        this.tab_errors.insert(tab_id, error.clone());
+                        if this
+                            .pending_launch_comments
+                            .get(&launch_key.1)
+                            .is_some_and(|p| p.worktree == launch_key.0)
+                        {
+                            this.fail_pending_launch_comments(&launch_key.1, error, cx);
+                        }
                     }
                 }
                 cx.notify();

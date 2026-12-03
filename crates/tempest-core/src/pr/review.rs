@@ -1272,7 +1272,8 @@ pub fn add_reviewer(
 // --- Review comments on diff lines ---
 
 /// Which side of a diff a review comment sits on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DiffSide {
     Left,
     Right,

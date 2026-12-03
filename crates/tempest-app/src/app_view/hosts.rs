@@ -810,10 +810,13 @@ impl AppView {
     ) -> Option<Entity<TerminalView>> {
         let (machine, there) = hosts::parse_host_path(worktree_path)?;
         let Some(host) = self.host.clone() else {
-            self.tab_errors.entry(tab.id.clone()).or_insert_with(|| {
+            let message =
                 "A terminal on another machine needs herdr-core (hc), which is not running here."
-                    .to_owned()
-            });
+                    .to_owned();
+            self.tab_errors.entry(tab.id.clone()).or_insert_with(|| message.clone());
+            if self.pending_launch_comments.get(id).is_some_and(|p| p.worktree == worktree_path) {
+                self.fail_pending_launch_comments(id, message, cx);
+            }
             return None;
         };
         // Where the shell last was, if it said; else the folder.
@@ -856,6 +859,7 @@ impl AppView {
                 // only, never spawning a fresh empty-argv shell if it vanishes.
                 if self.host_reattach_ready.remove(&launch_key) {
                     attach_only = true;
+                    self.on_launch_terminal_started(worktree_path, id, cx);
                     (kind, Vec::new(), BTreeMap::new(), BTreeMap::new())
                 } else if let Some((prepared_kind, mut launch)) = self.prepared.remove(&launch_key)
                 {
@@ -886,7 +890,9 @@ impl AppView {
                     // `hc.run()` dispatches credentials.
                     expected_machine_target = self.machine_target(machine).map(str::to_owned);
                     launch_guard = Some((self.host_launch_epoch_atom(machine), current_epoch));
-                    self.first_prompts.remove(&launch_key);
+                    // Keep `first_prompts` until creation is confirmed via
+                    // `on_launch_terminal_started` so hiding/cancelling while
+                    // connecting never drops the prompt.
                     let labels = agents::launch_labels(tab, kind, &launch);
                     (kind, launch.command, launch.env, labels)
                 } else {
@@ -1079,7 +1085,18 @@ impl AppView {
                                 }
                                 Err(error) => {
                                     eprintln!("tempest: could not start host {kind}: {error}");
-                                    this.tab_errors.insert(tab_id, error);
+                                    this.tab_errors.insert(tab_id, error.clone());
+                                    if this
+                                        .pending_launch_comments
+                                        .get(&terminal_id)
+                                        .is_some_and(|p| p.worktree == worktree_owned)
+                                    {
+                                        this.fail_pending_launch_comments(
+                                            &terminal_id,
+                                            error,
+                                            cx,
+                                        );
+                                    }
                                 }
                             }
                             cx.notify();

@@ -140,6 +140,15 @@ pub(super) fn pick_candidates(
 }
 
 impl AppView {
+    /// Build the [`AgentPost`] transport for sending text into a live agent's
+    /// terminal: a test stand-in if configured, else `tempest-control` over herdr-core.
+    pub(super) fn agent_post(&self) -> Option<Arc<dyn AgentPost>> {
+        self.pick_post.clone().or_else(|| {
+            let host = self.host.clone()?;
+            Some(Arc::new(HerdrPost { host, paths: self.paths.clone() }) as Arc<dyn AgentPost>)
+        })
+    }
+
     /// Open an address in a new browser tab of the pane in front. An
     /// empty address opens a tab waiting for one.
     pub(super) fn open_in_browser_tab(
@@ -502,7 +511,12 @@ impl AppView {
     }
 
     /// Bring a live agent's tab forward in the current worktree.
-    fn select_agent_tab(&mut self, terminal_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_agent_tab(
+        &mut self,
+        terminal_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let found = self.current_tree().and_then(|(_, tree)| {
             tree.all_panes().into_iter().find_map(|pane| {
                 let tab =

@@ -150,6 +150,8 @@ jobs:
             -C "$APP/Contents/MacOS" tempest tempest-hook
 
       - name: Build Intel macOS host helpers (x86_64)
+        env:
+          TEMPEST_CHANNEL: stable
         run: |
           rustup target add x86_64-apple-darwin
           cargo build --release --target x86_64-apple-darwin -p tempest-cli -p tempest-hook

@@ -690,6 +690,43 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
         "explicit empty claude_args must not inherit --dangerously-skip-permissions: {seen_args:?}"
     );
 
+    // Host-mode Antigravity launch allocates a private leaf dir directly under
+    // /tmp or /var/tmp (no shared `/tempest-agy/` parent).
+    let fake_agy_bin = fake_bin_dir.path().join("agy");
+    std::fs::write(
+        &fake_agy_bin,
+        "#!/bin/sh\nprintf 'AGY_ARGS:%s\\n' \"$*\"\nwhile IFS= read -r line; do printf 'got: %s\\n' \"$line\"; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_hook = fake_bin_dir.path().join("tempest-hook");
+    std::fs::write(&fake_hook, "#!/bin/sh\necho 'tempest-hook 0.30.0'\n").unwrap();
+    std::fs::set_permissions(&fake_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    launcher_ctrl.hook_binary = Some(fake_hook);
+    let agy_launched = launcher_ctrl
+        .launch(LaunchAgentParams {
+            agent: Some(AgentKind::Antigravity),
+            label: Some("Host Agy".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let agy_deadline = Instant::now() + Duration::from_secs(5);
+    let mut agy_args = String::new();
+    while Instant::now() < agy_deadline {
+        if let Ok(read) = launcher_ctrl.read(&agy_launched.id, 50)
+            && read.text.contains("AGY_ARGS:")
+        {
+            agy_args = read.text;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(agy_args.contains("AGY_ARGS:"), "fake agy never printed args: {agy_args:?}");
+    assert!(
+        !agy_args.contains("/tempest-agy/"),
+        "host Antigravity launch must not use shared /tempest-agy/ parent: {agy_args:?}"
+    );
+
     // A second federated machine attached to this host's core is invisible to
     // host-mode `agents --all`, `send`, `read`, `sessions`, and `stop_session`.
     let far_root = tempfile::Builder::new().prefix("tc3").tempdir_in("/tmp").unwrap();

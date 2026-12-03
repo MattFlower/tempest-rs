@@ -73,6 +73,28 @@ impl McpToolConfig {
             agent_control: Some(config.and_then(|c| c.agent_control) != Some(false)),
         }
     }
+
+    /// Strictly parse a host-propagated `TEMPEST_MCP_TOOLS` JSON object.
+    /// Requires all four boolean fields to be present and non-null with no
+    /// unknown keys so structurally incomplete or misspelled policies never
+    /// fail open.
+    pub fn parse_strict_host_policy(raw: &str) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct StrictHostMcpPolicy {
+            show_webpage: bool,
+            show_mermaid_diagram: bool,
+            show_markdown: bool,
+            agent_control: bool,
+        }
+        let parsed: StrictHostMcpPolicy = serde_json::from_str(raw).ok()?;
+        Some(Self {
+            show_webpage: Some(parsed.show_webpage),
+            show_mermaid_diagram: Some(parsed.show_mermaid_diagram),
+            show_markdown: Some(parsed.show_markdown),
+            agent_control: Some(parsed.agent_control),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]

@@ -740,6 +740,7 @@ pub fn install_host_helpers(
     // locally derived path before dispatching any append or cleanup command.
     verify_stage_init_reply(machine, &expected_stage, &init.text())?;
 
+    let mut preserve_stage_for_recovery = false;
     let upload_result = (|| -> Result<(), String> {
         for (name, bytes) in [("tempest", &tempest_bytes), ("tempest-hook", &hook_bytes)] {
             for chunk in bytes.chunks(UPLOAD_CHUNK_BYTES) {
@@ -786,6 +787,9 @@ pub fn install_host_helpers(
             )
             .map_err(|error| hc_error(machine, error))?;
         if !committed.succeeded() {
+            if committed.code == Some(44) {
+                preserve_stage_for_recovery = true;
+            }
             let reason = String::from_utf8_lossy(&committed.stderr).trim().to_owned();
             return Err(if reason.is_empty() {
                 format!("Failed verifying or installing helpers on {machine}.")
@@ -797,14 +801,16 @@ pub fn install_host_helpers(
     })();
 
     if let Err(error) = upload_result {
-        let _ = client.exec_argv(
-            Some(machine),
-            &["/bin/sh", "-c", HELPER_STAGE_CLEANUP_SCRIPT, "_", &bin_dir, &token],
-            None,
-            &BTreeMap::new(),
-            None,
-            FS_TIMEOUT,
-        );
+        if !preserve_stage_for_recovery {
+            let _ = client.exec_argv(
+                Some(machine),
+                &["/bin/sh", "-c", HELPER_STAGE_CLEANUP_SCRIPT, "_", &bin_dir, &token],
+                None,
+                &BTreeMap::new(),
+                None,
+                FS_TIMEOUT,
+            );
+        }
         return Err(error);
     }
 

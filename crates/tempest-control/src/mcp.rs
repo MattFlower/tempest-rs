@@ -334,6 +334,18 @@ struct Shown<'a> {
     html: String,
 }
 
+/// Create `pages` with mode `0700` on Unix (never touching `pages.parent()`)
+/// and atomically write `contents` to `file` with mode `0600` from creation.
+fn write_private_page(pages: &Path, file: &Path, contents: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(pages)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(pages, std::fs::Permissions::from_mode(0o700))?;
+    }
+    crate::inbox::write_atomic_private(file, contents)
+}
+
 /// Write a page to the data directory and show it: `show` asks the app
 /// for a browser tab beside the agent and says whether it could. If it
 /// could not (the agent is not running under Tempest's session host), a
@@ -353,25 +365,7 @@ fn show_page(
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let file = pages.join(format!("{id}.html"));
     let existed = file.is_file();
-    std::fs::create_dir_all(pages)
-        .and_then(|()| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Some(parent) = pages.parent() {
-                    let _ =
-                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-                }
-                let _ = std::fs::set_permissions(pages, std::fs::Permissions::from_mode(0o700));
-            }
-            tempest_core::config::write_atomic(&file, html.as_bytes())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
-            }
-            Ok(())
-        })
+    write_private_page(pages, &file, html.as_bytes())
         .map_err(|error| ControlError::new(500, "page_write_failed", error.to_string()))?;
     // `None` from `show` means: show nothing at all (tests).
     let verb = match (show(&file), existed) {
@@ -882,5 +876,27 @@ mod tests {
         let args = json!({ "html": "<p>remote</p>", "title": "R" }).as_object().unwrap().clone();
         let err = show_webpage(dir.path(), &Args(&args), true, &mut |_| Some(false)).unwrap_err();
         assert_eq!(err.code, "tempest_not_running");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn show_page_protects_pages_dir_and_files_without_changing_parent_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pages = parent.path().join("mcp-pages");
+        let args = json!({ "html": "<p>private</p>", "title": "P" }).as_object().unwrap().clone();
+        let mut written = None;
+        show_webpage(&pages, &Args(&args), false, &mut |path| {
+            written = Some(path.to_path_buf());
+            None
+        })
+        .unwrap();
+        let parent_mode = std::fs::metadata(parent.path()).unwrap().permissions().mode() & 0o777;
+        let pages_mode = std::fs::metadata(&pages).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(written.unwrap()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o755, "parent directory mode must not be altered");
+        assert_eq!(pages_mode, 0o700, "pages directory must be 0700");
+        assert_eq!(file_mode, 0o600, "rendered page file must be 0600");
     }
 }

@@ -3841,21 +3841,6 @@ mod native {
         pub fn load(&self, _: &str) {}
         pub fn show_html(&self, _: &str, _: &str) {}
         pub fn show_html_opaque(&self, _: &str) {}
-        /// Show HTML under an opaque origin (`baseURL: nil`) so the document
-        /// receives no `file://` origin privileges or local file access.
-        pub fn show_html_opaque(&self, html: &str) {
-            let Some(html) = ns_string(html) else {
-                return;
-            };
-            // SAFETY: WebKit call on the main thread with a nil base URL.
-            unsafe {
-                let base: *mut AnyObject = std::ptr::null_mut();
-                let navigation: *mut AnyObject =
-                    msg_send![&*self.web_view, loadHTMLString: &*html, baseURL: base];
-                self.delegate.began(navigation);
-            }
-        }
-
         pub fn go_back(&self) {}
         pub fn go_forward(&self) {}
         pub fn reload(&self) {}

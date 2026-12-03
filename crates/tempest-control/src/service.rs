@@ -673,12 +673,33 @@ impl Control {
         };
         let value = if self.is_on_host() {
             // On an SSH host, send only the validated UUID (never a file path)
-            // so the Mac fetches the rendered page from this host safely. Use a
-            // strictly monotonic counter over any previous label value so rapid
-            // same-millisecond calls or backward clock steps are never dropped.
+            // so the Mac fetches the rendered page from this host safely. Hold
+            // a short advisory lock around reading the previous counter and
+            // publishing the new label so concurrent producers never emit equal
+            // counters.
             let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
                 return false;
             };
+            let _lock = file.parent().and_then(|pages_dir| {
+                let _ = std::fs::create_dir_all(pages_dir);
+                let lock_path = pages_dir.join(".show.lock");
+                let mut opts = std::fs::OpenOptions::new();
+                opts.create(true).truncate(false).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let f = opts.open(&lock_path).ok()?;
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while f.try_lock().is_err() {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Some(f)
+            });
             let prev = self
                 .hc
                 .get(terminal)
@@ -690,7 +711,8 @@ impl Control {
             let Some(formatted) = format_remote_show_label(counter, stem) else {
                 return false;
             };
-            formatted
+            let labels = BTreeMap::from([(labels::SHOW.to_owned(), formatted)]);
+            return self.hc.label(terminal, &labels).is_ok();
         } else {
             // The app acts on a change of this label; the time makes showing
             // the same page again a change.

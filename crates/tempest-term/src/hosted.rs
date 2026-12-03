@@ -190,9 +190,49 @@ impl SessionHost {
             .collect())
     }
 
-    fn find(&self, terminal_id: &str) -> Result<Option<HcTerminal>, HcError> {
+    /// Whether `terminal` belongs to the requested machine (local when `None`,
+    /// or `Some(machine)` on a remote host), and optionally matches the
+    /// expected worktree and agent/tab kind.
+    fn matches_target(
+        terminal: &HcTerminal,
+        machine: Option<&str>,
+        worktree: Option<&str>,
+        kind: Option<&str>,
+    ) -> bool {
+        let on_expected_machine = match machine {
+            None => !is_remote(&terminal.address),
+            Some(name) => terminal.address.split_once('/').is_some_and(|(m, _)| m == name),
+        };
+        if !on_expected_machine {
+            return false;
+        }
+        if let Some(expected_wt) = worktree.filter(|w| !w.is_empty())
+            && terminal.labels.get(LABEL_WORKTREE).map(String::as_str) != Some(expected_wt)
+        {
+            return false;
+        }
+        if let Some(expected_kind) = kind.filter(|k| !k.is_empty())
+            && terminal.labels.get(LABEL_KIND).map(String::as_str) != Some(expected_kind)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn find(
+        &self,
+        terminal_id: &str,
+        machine: Option<&str>,
+        worktree: Option<&str>,
+        kind: Option<&str>,
+    ) -> Result<Option<HcTerminal>, HcError> {
         let labels = BTreeMap::from([(LABEL_TERMINAL.to_owned(), terminal_id.to_owned())]);
-        let mut found = self.client.list_all(&labels)?;
+        let mut found: Vec<HcTerminal> = self
+            .client
+            .list_all(&labels)?
+            .into_iter()
+            .filter(|terminal| Self::matches_target(terminal, machine, worktree, kind))
+            .collect();
         // Should an id ever have a finished terminal and a live one, the live one is it.
         found.sort_by_key(|terminal| !terminal.is_live());
         Ok(found.into_iter().next())
@@ -240,7 +280,10 @@ impl SessionHost {
         let (existing, starting) = match &spec.machine {
             None => {
                 let starting = lock.lock();
-                (self.find(&spec.terminal_id)?, starting)
+                (
+                    self.find(&spec.terminal_id, None, Some(&spec.worktree), Some(&spec.kind))?,
+                    starting,
+                )
             }
             Some(machine) => loop {
                 // Until the machine answers, nothing is known about what
@@ -256,6 +299,14 @@ impl SessionHost {
                     BTreeMap::from([(LABEL_TERMINAL.to_owned(), spec.terminal_id.clone())]);
                 let (mut found, machines) = self.client.list_with_machines(&labels)?;
                 if machines.iter().any(|known| known.name == *machine && known.is_connected()) {
+                    found.retain(|terminal| {
+                        Self::matches_target(
+                            terminal,
+                            Some(machine.as_str()),
+                            Some(&spec.worktree),
+                            Some(&spec.kind),
+                        )
+                    });
                     found.sort_by_key(|terminal| !terminal.is_live());
                     break (found.into_iter().next(), starting);
                 }
@@ -369,11 +420,20 @@ impl SessionHost {
         }
     }
 
-    /// End a tab's program, if it is still running.
+    /// End a local tab's program, if it is still running.
     pub fn close(&self, terminal_id: &str) -> Result<(), HcError> {
+        self.close_on(terminal_id, None)
+    }
+
+    /// End a tab's program strictly on `machine` (local when `None`, or a
+    /// specific SSH machine when `Some`) so a colliding `tempest.terminal`
+    /// label on another machine is never killed.
+    pub fn close_on(&self, terminal_id: &str, machine: Option<&str>) -> Result<(), HcError> {
         let labels = BTreeMap::from([(LABEL_TERMINAL.to_owned(), terminal_id.to_owned())]);
         for terminal in self.client.list_all(&labels)? {
-            self.end(&terminal)?;
+            if Self::matches_target(&terminal, machine, None, None) {
+                self.end(&terminal)?;
+            }
         }
         Ok(())
     }
@@ -786,5 +846,40 @@ mod tests {
             assert!(Instant::now() < deadline, "no message appeared");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn matches_target_scopes_lookup_and_close_to_machine_worktree_and_kind() {
+        let mk = |address: &str, worktree: &str, kind: &str| {
+            serde_json::from_value::<HcTerminal>(serde_json::json!({
+                "address": address,
+                "state": "live",
+                "labels": {
+                    LABEL_WORKTREE: worktree,
+                    LABEL_KIND: kind,
+                },
+            }))
+            .unwrap()
+        };
+        let local = mk("t1", "/local/repo", "pi");
+        let remote_a = mk("box-a/t1", "ssh://box-a/repo", "pi");
+        let remote_b = mk("box-b/t1", "ssh://box-b/repo", "claude");
+
+        assert!(SessionHost::matches_target(&local, None, Some("/local/repo"), Some("pi")));
+        assert!(!SessionHost::matches_target(&remote_a, None, None, None));
+        assert!(SessionHost::matches_target(
+            &remote_a,
+            Some("box-a"),
+            Some("ssh://box-a/repo"),
+            Some("pi")
+        ));
+        assert!(!SessionHost::matches_target(&remote_a, Some("box-b"), None, None));
+        assert!(!SessionHost::matches_target(&local, Some("box-a"), None, None));
+        assert!(!SessionHost::matches_target(
+            &remote_b,
+            Some("box-b"),
+            Some("ssh://box-b/repo"),
+            Some("pi")
+        ));
     }
 }

@@ -346,8 +346,10 @@ pub struct AppView {
     host: Option<SessionHost>,
     /// Terminals found running at launch that no tab has claimed yet.
     running: BTreeMap<String, HcTerminal>,
-    /// Every terminal id a tab in an opened worktree refers to.
-    tab_terminals: HashSet<String>,
+    /// Every terminal id a tab in an opened worktree refers to, mapped to the
+    /// SSH machine it runs on (`None` for local tabs) so closing a tab ends
+    /// only the matching terminal on that machine.
+    tab_terminals: HashMap<String, Option<String>>,
     sessions_on_quit: SessionsOnQuit,
     /// The connection to herdr-core dropped and is being re-established.
     reconnecting: bool,
@@ -671,7 +673,7 @@ impl AppView {
             saved_scrollback: HashMap::new(),
             host: None,
             running: BTreeMap::new(),
-            tab_terminals: HashSet::new(),
+            tab_terminals: HashMap::new(),
             sessions_on_quit: SessionsOnQuit::Keep,
             reconnecting: false,
             hosted: HashMap::new(),
@@ -1397,16 +1399,28 @@ impl AppView {
 
     /// Let go of terminals whose tabs are gone, which ends their processes.
     fn drop_closed_terminals(&mut self, cx: &mut Context<Self>) {
-        let open: std::collections::HashSet<&str> = self
+        let open: HashMap<String, Option<String>> = self
             .trees
-            .values()
-            .flat_map(PaneNode::all_panes)
-            .flat_map(|pane| pane.tabs.iter())
-            .filter_map(|tab| tab.terminal_id.as_deref())
+            .iter()
+            .flat_map(|(worktree, tree)| {
+                let machine =
+                    tempest_core::hosts::parse_host_path(worktree).map(|(m, _)| m.to_owned());
+                tree.all_panes().into_iter().flat_map(move |pane| {
+                    let machine = machine.clone();
+                    pane.tabs
+                        .iter()
+                        .filter_map(move |tab| Some((tab.terminal_id.clone()?, machine.clone())))
+                })
+            })
             .collect();
-        let open: HashSet<String> = open.into_iter().map(str::to_owned).collect();
-        let closed: Vec<String> = self.tab_terminals.difference(&open).cloned().collect();
-        self.terminals.retain(|id, _| open.contains(id));
+        let closed_with_machine: Vec<(String, Option<String>)> = self
+            .tab_terminals
+            .iter()
+            .filter(|(id, _)| !open.contains_key(*id))
+            .map(|(id, machine)| (id.clone(), machine.clone()))
+            .collect();
+        let closed: Vec<String> = closed_with_machine.iter().map(|(id, _)| id.clone()).collect();
+        self.terminals.retain(|id, _| open.contains_key(id));
         self.tab_terminals = open;
         if closed.is_empty() {
             return;
@@ -1415,10 +1429,9 @@ impl AppView {
         // A hosted terminal outlives its view, so closing its tab has to
         // end it explicitly. Off this thread: it is a round trip to the core.
         if let Some(host) = self.host.clone() {
-            let ids = closed.clone();
             std::thread::spawn(move || {
-                for id in ids {
-                    let _ = host.close(&id);
+                for (id, machine) in closed_with_machine {
+                    let _ = host.close_on(&id, machine.as_deref());
                 }
             });
         }

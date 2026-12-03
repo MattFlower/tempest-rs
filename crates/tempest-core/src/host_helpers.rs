@@ -412,12 +412,16 @@ if [ -d "$bin/tempest" ]; then
   exit 1
 fi
 if [ -e "$bin/tempest" ] || [ -L "$bin/tempest" ]; then
-  cp -pP "$bin/tempest" "$stage/prev-tempest" && had_tempest=1
+  cp -pP "$bin/tempest" "$stage/prev-tempest"
+  had_tempest=1
 fi
 mv -f -- "$stage/tempest" "$bin/tempest"
 if [ -d "$bin/tempest-hook" ] || ! mv -f -- "$stage/tempest-hook" "$bin/tempest-hook"; then
   if [ "$had_tempest" -eq 1 ]; then
-    mv -f -- "$stage/prev-tempest" "$bin/tempest" 2>/dev/null || true
+    if ! mv -f -- "$stage/prev-tempest" "$bin/tempest"; then
+      echo "failed installing tempest-hook and rollback failed; backup preserved at $stage/prev-tempest" >&2
+      exit 44
+    fi
   else
     rm -f -- "$bin/tempest" 2>/dev/null || true
   fi
@@ -440,9 +444,11 @@ stage=\"${bin%/}/.staging-$token\"
 rm -rf -- \"$stage\"";
 
 /// POSIX `/bin/sh` script (`$1` = home, `$2` = strict uuid) that reads
-/// `$1/.local/share/tempest/mcp-pages/$2.html` only after verifying that no
-/// Tempest-managed directory or the target file itself is a symlink, and that
-/// the file is a regular file within the 8 MiB page limit.
+/// `$1/.local/share/tempest/mcp-pages/$2.html` without following symlinks or
+/// suffering check/open races: prefers the installed `tempest read-remote-page`
+/// helper (`openat(O_NOFOLLOW)` + `fstat` + bounded read on the same fd),
+/// falling back to Python 3 `openat(O_NOFOLLOW)` when running against stub
+/// helpers, and finally POSIX symlink checks only if neither is present.
 pub const REMOTE_READ_MCP_PAGE_SCRIPT: &str = r#"set -eu
 home=$1 id=$2
 case "$home" in /*) ;; *) exit 22;; esac
@@ -452,6 +458,56 @@ case "$id" in
 esac
 case "$id" in *[!0-9a-fA-F-]*) exit 22;; esac
 base="${home%/}"
+helper="$base/.local/share/tempest/bin/tempest"
+if [ -x "$helper" ] && [ ! -L "$helper" ]; then
+  if [ "$("$helper" read-remote-page --probe 2>/dev/null || true)" = "TEMPEST_READ_PAGE_V1" ]; then
+    exec "$helper" read-remote-page "$id"
+  fi
+fi
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '
+import errno, os, stat, sys
+home, uuid = sys.argv[1], sys.argv[2]
+limit = 8 * 1024 * 1024
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+fd = None
+try:
+    cur = os.open(home, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    for part in (".local", "share", "tempest", "mcp-pages"):
+        nxt = os.open(part, dir_flags, dir_fd=cur)
+        os.close(cur)
+        cur = nxt
+    fd = os.open(f"{uuid}.html", file_flags, dir_fd=cur)
+    os.close(cur)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(18)
+    if st.st_size > limit:
+        sys.stderr.write("remote page exceeds 8 MiB limit\n")
+        sys.exit(27)
+    data = bytearray()
+    while len(data) <= limit:
+        chunk = os.read(fd, min(65536, limit + 1 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+    if len(data) > limit:
+        sys.stderr.write("remote page exceeds 8 MiB limit\n")
+        sys.exit(27)
+    sys.stdout.buffer.write(data)
+except OSError as e:
+    if e.errno in (errno.ELOOP, errno.ENOTDIR):
+        sys.exit(18)
+    if e.errno == errno.ENOENT:
+        sys.exit(2)
+    sys.stderr.write(f"{e}\n")
+    sys.exit(1)
+finally:
+    if fd is not None:
+        os.close(fd)
+' "$base" "$id"
+fi
 [ ! -L "$base/.local" ] || exit 18
 [ ! -L "$base/.local/share" ] || exit 18
 data="$base/.local/share/tempest"
@@ -584,7 +640,11 @@ pub fn resolve_helper_binaries(
         }
         let tarball = base.join(target.asset_name());
         if tarball.is_file() {
-            let dest = cache_dir.join(format!("{version}-override")).join(target.id());
+            let digest = sha256_file(&tarball).map_err(|e| {
+                format!("could not hash override archive {}: {e}", tarball.display())
+            })?;
+            let dest =
+                cache_dir.join(format!("{version}-override-{}", &digest[..16])).join(target.id());
             let (tempest, tempest_hook) = unpack_helpers_tarball(&tarball, &dest)?;
             return Ok(ResolvedHelpers {
                 tempest,
@@ -1177,5 +1237,40 @@ mod tests {
         let out = run(PROBE_HOST_HELPERS_SCRIPT, &[], None);
         let status = parse_probe_output(&String::from_utf8_lossy(&out.stdout), "0.30.0").unwrap();
         assert!(status.is_ready(), "{status:?}");
+    }
+
+    #[test]
+    fn replacing_override_tarball_unpacks_new_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let make_tar = |name: &str, marker: &str| {
+            let src = dir.path().join(format!("src-{name}"));
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("tempest"), format!("#!/bin/sh\n# {marker}\n")).unwrap();
+            std::fs::write(src.join("tempest-hook"), format!("#!/bin/sh\n# {marker}\n")).unwrap();
+            let tar = dir.path().join(format!("{name}.tar.gz"));
+            let out = std::process::Command::new("/usr/bin/tar")
+                .args([
+                    "-czf",
+                    tar.to_str().unwrap(),
+                    "-C",
+                    src.to_str().unwrap(),
+                    "tempest",
+                    "tempest-hook",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            tar
+        };
+        let t1 = make_tar("v1", "first-build");
+        let t2 = make_tar("v2", "second-build");
+        let d1 = cache.join(format!("0.30.0-override-{}", &sha256_file(&t1).unwrap()[..16]));
+        let d2 = cache.join(format!("0.30.0-override-{}", &sha256_file(&t2).unwrap()[..16]));
+        assert_ne!(d1, d2);
+        let (bin1, _) = unpack_helpers_tarball(&t1, &d1).unwrap();
+        let (bin2, _) = unpack_helpers_tarball(&t2, &d2).unwrap();
+        assert!(std::fs::read_to_string(bin1).unwrap().contains("first-build"));
+        assert!(std::fs::read_to_string(bin2).unwrap().contains("second-build"));
     }
 }

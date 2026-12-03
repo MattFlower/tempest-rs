@@ -476,6 +476,69 @@ pub fn antigravity_remote_trust_settings(folder: &str) -> Option<String> {
     (!folder.is_empty()).then(|| json!({ "trustedWorkspaces": [folder] }).to_string())
 }
 
+/// Atomically create a private (`0700`) directory directly inside a trusted
+/// root (e.g. sticky `/tmp` or `/var/tmp` or an explicit test root) with no
+/// shared intermediate `tempest-agy/` parent, verify that both raw-vs-raw and
+/// canonical-vs-canonical comparisons sort strictly after `worktree`, and
+/// populate `.agents/{hooks.json,mcp_config.json}`.
+fn create_private_antigravity_injection(
+    roots: &[PathBuf],
+    worktree: &Path,
+    terminal_id: Option<&str>,
+    hooks_json: Option<&str>,
+    mcp_json: Option<&str>,
+) -> std::io::Result<Option<PathBuf>> {
+    use std::os::unix::fs::DirBuilderExt;
+    let canon_wt = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let parent = root.join(format!("tempest-agy-{}", uuid::Uuid::new_v4().simple()));
+        if std::fs::DirBuilder::new().mode(0o700).create(&parent).is_err() {
+            continue;
+        }
+        let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700));
+        let candidate = match terminal_id.filter(|id| is_uuid(id)) {
+            Some(id) => {
+                let child = parent.join(id);
+                if std::fs::DirBuilder::new().mode(0o700).create(&child).is_err() {
+                    let _ = std::fs::remove_dir_all(&parent);
+                    continue;
+                }
+                let _ = std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700));
+                child
+            }
+            None => parent.clone(),
+        };
+        let canon = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        let raw_ok =
+            candidate.as_os_str().as_encoded_bytes() > worktree.as_os_str().as_encoded_bytes();
+        let canon_ok =
+            canon.as_os_str().as_encoded_bytes() > canon_wt.as_os_str().as_encoded_bytes();
+        // When the worktree itself is already canonical, also ensure the
+        // canonical injection path sorts after it (e.g. macOS /tmp -> /private/tmp).
+        let cross_ok = worktree != canon_wt
+            || canon.as_os_str().as_encoded_bytes() > worktree.as_os_str().as_encoded_bytes();
+        if !raw_ok || !canon_ok || !cross_ok {
+            let _ = std::fs::remove_dir_all(&parent);
+            continue;
+        }
+        let chosen =
+            if canon.as_os_str().as_encoded_bytes() > worktree.as_os_str().as_encoded_bytes() {
+                canon
+            } else {
+                candidate
+            };
+        if let Err(err) = write_antigravity_injection(&chosen, hooks_json, mcp_json) {
+            let _ = std::fs::remove_dir_all(&parent);
+            return Err(err);
+        }
+        return Ok(Some(chosen));
+    }
+    Ok(None)
+}
+
 /// Write `.agents/hooks.json` and an empty `.agents/mcp_config.json` under
 /// `injection_dir`, private to the user. A file that is not wanted is
 /// written empty, so one from an earlier launch cannot linger.
@@ -484,8 +547,11 @@ fn write_antigravity_injection(
     hooks_json: Option<&str>,
     mcp_json: Option<&str>,
 ) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     let agents = injection_dir.join(".agents");
-    std::fs::create_dir_all(&agents)?;
+    if !agents.exists() {
+        std::fs::DirBuilder::new().mode(0o700).create(&agents)?;
+    }
     for dir in [injection_dir, agents.as_path()] {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
@@ -888,31 +954,50 @@ impl<'a> AgentLauncher<'a> {
         let mut mcp_active = false;
         if let Some(hook) = self.hook_binary {
             // agy takes hooks from `.agents/hooks.json` in any workspace
-            // directory, including one added with `--add-dir`.
-            let root = self.antigravity_root.map(Path::to_owned).unwrap_or_else(std::env::temp_dir);
-            let mut injection = root.join("tempest-agy").join(short_hash(&params.worktree_path));
-            if let Some(terminal_id) = params.terminal_id.as_ref().filter(|id| is_uuid(id)) {
-                injection.push(terminal_id);
-            }
-            if !injection_sorts_after_worktree(&injection, Path::new(&params.worktree_path)) {
-                // agy would take the injected directory as where to work.
-                hooks_disabled_reason = Some(
-                    "Antigravity hook directory sorts before worktree path; hooks were not injected"
-                        .to_owned(),
-                );
-            } else if write_antigravity_injection(
-                &injection,
+            // directory, including one added with `--add-dir`. Allocate a
+            // private leaf directly under a sticky/private root (no shared
+            // intermediate `tempest-agy/` parent that another account on a
+            // shared host could own) and verify both raw and canonical paths
+            // sort strictly after the worktree.
+            let roots: Vec<PathBuf> = match self.antigravity_root {
+                Some(root) => {
+                    let _ = std::fs::create_dir_all(root);
+                    vec![root.to_owned()]
+                }
+                None => {
+                    let mut list = vec![std::env::temp_dir()];
+                    for fallback in [PathBuf::from("/tmp"), PathBuf::from("/var/tmp")] {
+                        if !list.contains(&fallback) {
+                            list.push(fallback);
+                        }
+                    }
+                    list
+                }
+            };
+            match create_private_antigravity_injection(
+                &roots,
+                Path::new(&params.worktree_path),
+                params.terminal_id.as_deref(),
                 Some(&antigravity_hooks_json(hook)),
                 self.mcp().map(mcp_servers_json).as_deref(),
-            )
-            .is_ok()
-            {
-                parts.extend(["--add-dir".to_owned(), injection.to_string_lossy().into_owned()]);
-                hooks_active = true;
-                mcp_active = self.mcp().is_some();
-            } else {
-                hooks_disabled_reason =
-                    Some("Failed to write Antigravity hook directory".to_owned());
+            ) {
+                Ok(Some(injection)) => {
+                    parts
+                        .extend(["--add-dir".to_owned(), injection.to_string_lossy().into_owned()]);
+                    hooks_active = true;
+                    mcp_active = self.mcp().is_some();
+                }
+                Ok(None) => {
+                    // agy would take the injected directory as where to work.
+                    hooks_disabled_reason = Some(
+                        "Antigravity hook directory sorts before worktree path; hooks were not injected"
+                            .to_owned(),
+                    );
+                }
+                Err(_) => {
+                    hooks_disabled_reason =
+                        Some("Failed to write Antigravity hook directory".to_owned());
+                }
             }
         }
 

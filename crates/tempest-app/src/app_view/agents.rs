@@ -105,17 +105,33 @@ pub(super) struct Hosted {
     pub session: Option<String>,
 }
 
+/// A queued remote `tempest.show` fetch request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RemoteShowRequest {
+    pub(super) counter: u64,
+    pub(super) uuid: String,
+    pub(super) machine: String,
+    pub(super) worktree: String,
+}
+
 /// Serialized per-terminal state for fetching remote `tempest.show` pages.
+/// Distinct page UUIDs are queued in FIFO order so rapid multi-page requests
+/// are never dropped, while repeated updates to the same UUID coalesce to the
+/// latest counter and transient failures are retained for automatic retry.
 #[derive(Clone, Debug, Default)]
 pub(super) struct RemoteShowState {
-    /// Highest counter successfully mirrored and queued to show.
-    pub(super) applied_counter: u64,
+    /// Highest counter successfully mirrored and queued to show per page UUID.
+    pub(super) applied_by_uuid: HashMap<String, u64>,
     /// Currently fetching `(counter, uuid)` for this terminal, if any.
     pub(super) in_flight: Option<(u64, String)>,
-    /// Latest queued `(counter, uuid, machine, worktree)` waiting to run after
-    /// `in_flight` completes.
-    pub(super) pending: Option<(u64, String, String, String)>,
+    /// Queued distinct pages waiting to run after `in_flight` completes.
+    pub(super) pending: std::collections::VecDeque<RemoteShowRequest>,
+    /// Requests that failed transiently and will be retried on reconnect or
+    /// snapshot reconciliation.
+    pub(super) failed_retry: Vec<RemoteShowRequest>,
 }
+
+const MAX_PENDING_REMOTE_SHOWS: usize = 16;
 
 fn tab_matches_agent_kind(tab_kind: PaneTabKind, kind: &str) -> bool {
     matches!(
@@ -220,6 +236,42 @@ impl AppView {
         for (id, worktree, kind, session) in sessions {
             self.remember_session(&id, &worktree, &kind, &session, cx);
         }
+        // Reconcile any remote `tempest.show` pages present in the snapshot or
+        // awaiting retry after a transient disconnect.
+        let mut to_enqueue: Vec<(String, RemoteShowRequest)> = Vec::new();
+        for terminal in &terminals {
+            if !tempest_term::hosted::is_remote(&terminal.address) {
+                continue;
+            }
+            let Some(id) = terminal.labels.get(LABEL_TERMINAL) else {
+                continue;
+            };
+            let Some(hosted) = self.hosted.get(id) else {
+                continue;
+            };
+            if hosted.address != terminal.address {
+                continue;
+            }
+            if let Some(raw) = terminal.labels.get(labels::SHOW)
+                && let Some((counter, uuid)) =
+                    tempest_core::host_helpers::parse_remote_show_label(raw)
+                && let Some(machine) = hosted.address.split('/').next()
+            {
+                to_enqueue.push((
+                    id.clone(),
+                    RemoteShowRequest {
+                        counter,
+                        uuid,
+                        machine: machine.to_owned(),
+                        worktree: hosted.worktree.clone(),
+                    },
+                ));
+            }
+        }
+        for (id, req) in to_enqueue {
+            self.enqueue_remote_show(req.machine, req.worktree, id, req.counter, req.uuid, cx);
+        }
+        self.retry_failed_remote_shows(None, cx);
         self.hosted_snapshot_ready = true;
         self.sync_attention(cx);
         if let Some(pending) = self.pending_delivered_reconcile.take() {
@@ -253,8 +305,15 @@ impl AppView {
                 {
                     return;
                 }
+                // Remove any displaced reverse mapping so late events from an
+                // older remote address can never route to a newly winning local
+                // Hosted entry with the same terminal ID.
+                if let Some(previous) = self.hosted.insert(id.clone(), hosted)
+                    && previous.address != address
+                {
+                    self.hosted_addresses.remove(&previous.address);
+                }
                 self.hosted_addresses.insert(address, id.clone());
-                self.hosted.insert(id.clone(), hosted);
                 if let Some(terminal) = record {
                     self.adopt_created(&id, terminal, cx);
                 }
@@ -266,6 +325,13 @@ impl AppView {
         let Some(id) = self.hosted_addresses.get(&address).cloned() else {
             return;
         };
+        // Every non-created event must match the current Hosted entry's exact
+        // core address so a displaced remote address can never mutate or close
+        // a local entry (or vice versa).
+        if !self.hosted.get(&id).is_some_and(|hosted| hosted.address == address) {
+            self.hosted_addresses.remove(&address);
+            return;
+        }
         match event.kind.as_str() {
             "finished" | "removed" => {
                 self.hosted.remove(&id);
@@ -356,8 +422,9 @@ impl AppView {
     }
 
     /// Queue a remote `tempest.show` fetch, serialized per terminal so rapid
-    /// updates never race or overwrite newer renderings, failed fetches can
-    /// retry, and completions for closed terminals are dropped.
+    /// updates never race or overwrite newer renderings, distinct page UUIDs
+    /// are preserved in FIFO order, failed fetches retry on reconnect, and
+    /// completions for closed terminals are dropped.
     pub(super) fn enqueue_remote_show(
         &mut self,
         machine: String,
@@ -368,20 +435,64 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let state = self.remote_show.entry(terminal_id.clone()).or_default();
-        if counter <= state.applied_counter {
+        if state.applied_by_uuid.get(&uuid).copied().is_some_and(|applied| counter <= applied) {
             return;
         }
-        if state.in_flight.as_ref().is_some_and(|(c, _)| counter <= *c) {
+        if state.in_flight.as_ref().is_some_and(|(c, u)| *u == uuid && counter <= *c) {
             return;
         }
+        state.failed_retry.retain(|req| req.uuid != uuid || req.counter > counter);
         if state.in_flight.is_some() {
-            if state.pending.as_ref().is_none_or(|(c, _, _, _)| counter > *c) {
-                state.pending = Some((counter, uuid, machine, worktree));
+            if let Some(existing) = state.pending.iter_mut().find(|req| req.uuid == uuid) {
+                if counter > existing.counter {
+                    existing.counter = counter;
+                    existing.machine = machine;
+                    existing.worktree = worktree;
+                }
+            } else {
+                if state.pending.len() >= MAX_PENDING_REMOTE_SHOWS {
+                    state.pending.pop_front();
+                }
+                state.pending.push_back(RemoteShowRequest { counter, uuid, machine, worktree });
             }
             return;
         }
         state.in_flight = Some((counter, uuid.clone()));
         self.fetch_and_show_remote_page(machine, worktree, terminal_id, counter, uuid, cx);
+    }
+
+    /// Retry transiently failed remote `show_*` page fetches (for a specific
+    /// `machine` on reconnect, or across all connected machines on snapshot).
+    pub(super) fn retry_failed_remote_shows(
+        &mut self,
+        only_machine: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut retries: Vec<(String, RemoteShowRequest)> = Vec::new();
+        for (terminal_id, state) in &mut self.remote_show {
+            if !self.hosted.contains_key(terminal_id) {
+                continue;
+            }
+            let mut remaining = Vec::new();
+            for req in std::mem::take(&mut state.failed_retry) {
+                if only_machine.is_none_or(|m| m == req.machine) {
+                    retries.push((terminal_id.clone(), req));
+                } else {
+                    remaining.push(req);
+                }
+            }
+            state.failed_retry = remaining;
+        }
+        for (terminal_id, req) in retries {
+            self.enqueue_remote_show(
+                req.machine,
+                req.worktree,
+                terminal_id,
+                req.counter,
+                req.uuid,
+                cx,
+            );
+        }
     }
 
     /// Fetch an HTML page written by `tempest mcp` on `machine` and open (or
@@ -398,6 +509,7 @@ impl AppView {
         let Some(host) = self.host.clone() else {
             if let Some(state) = self.remote_show.get_mut(&terminal_id) {
                 state.in_flight = None;
+                state.failed_retry.push(RemoteShowRequest { counter, uuid, machine, worktree });
             }
             return;
         };
@@ -405,15 +517,17 @@ impl AppView {
             self.host_helpers.get(&machine).and_then(|h| h.remote_home()).map(str::to_owned);
         let local_dir = self.paths.root().join("mcp-pages").join("remote").join(&machine);
         let local_file = local_dir.join(format!("{uuid}.html"));
+        let fetch_machine = machine.clone();
+        let fetch_uuid = uuid.clone();
         cx.spawn(async move |this, cx| {
             let fetched = cx
                 .background_executor()
                 .spawn(async move {
                     let html = crate::host_fs::fetch_remote_mcp_page(
                         host.client(),
-                        &machine,
+                        &fetch_machine,
                         known_home.as_deref(),
-                        &uuid,
+                        &fetch_uuid,
                     )?;
                     tempest_core::config::write_atomic(&local_file, html.as_bytes())
                         .map_err(|error| format!("Could not save remote page: {error}"))?;
@@ -434,37 +548,51 @@ impl AppView {
                         this.remote_show.remove(&terminal_id);
                         return;
                     }
-                    let pending = state.pending.take();
                     match fetched {
                         Ok(url) => {
-                            if counter > state.applied_counter {
-                                state.applied_counter = counter;
-                                // Only queue this rendering if no newer request for the same
-                                // terminal is already pending to supersede it.
-                                let superseded = pending
-                                    .as_ref()
-                                    .is_some_and(|(next_c, _, _, _)| *next_c > counter);
-                                if !superseded {
+                            let prev = state.applied_by_uuid.get(&uuid).copied().unwrap_or(0);
+                            if counter > prev {
+                                state.applied_by_uuid.insert(uuid.clone(), counter);
+                                // Only skip displaying if a newer update for the *same* UUID
+                                // is already queued; distinct UUIDs always open their own tabs.
+                                let superseded_same_uuid = state
+                                    .pending
+                                    .iter()
+                                    .any(|req| req.uuid == uuid && req.counter > counter);
+                                if !superseded_same_uuid {
                                     this.pages_to_show.push((worktree, terminal_id.clone(), url));
                                 }
                             }
                         }
                         Err(error) => {
-                            // Do NOT advance `applied_counter` on failure so a retry can succeed.
+                            // Do NOT advance `applied_by_uuid` on failure, and retain for
+                            // automatic retry on reconnect / snapshot reconciliation.
+                            if !state
+                                .failed_retry
+                                .iter()
+                                .any(|r| r.uuid == uuid && r.counter >= counter)
+                            {
+                                state.failed_retry.push(RemoteShowRequest {
+                                    counter,
+                                    uuid,
+                                    machine,
+                                    worktree,
+                                });
+                            }
                             eprintln!("tempest: could not show remote page: {error}");
                             this.notice =
                                 Some(format!("Could not load page from remote host: {error}"));
                         }
                     }
-                    pending
+                    state.pending.pop_front()
                 };
-                if let Some((next_counter, next_uuid, next_machine, next_worktree)) = next {
+                if let Some(req) = next {
                     this.enqueue_remote_show(
-                        next_machine,
-                        next_worktree,
+                        req.machine,
+                        req.worktree,
                         terminal_id,
-                        next_counter,
-                        next_uuid,
+                        req.counter,
+                        req.uuid,
                         cx,
                     );
                 }

@@ -248,10 +248,25 @@ impl AppView {
         .detach();
     }
 
-    /// Refresh open remote file trees, Git views, failed remote editors, and
-    /// helper status when a machine connects or reconnects.
+    /// Refresh open remote file trees, Git views, failed remote editors,
+    /// transient agent launch errors, failed remote page fetches, and helper
+    /// status when a machine connects or reconnects.
     fn on_machine_connected(&mut self, machine: &str, window: &mut Window, cx: &mut Context<Self>) {
         host_fs::clear_codex_host_trust_cache(machine);
+        // Clear any tab errors on this host so tabs that hit a transient
+        // disconnect retry cleanly now that the host is reachable again.
+        let host_tab_ids: Vec<String> = self
+            .trees
+            .iter()
+            .filter(|(path, _)| hosts::parse_host_path(path).is_some_and(|(m, _)| m == machine))
+            .flat_map(|(_, tree)| tree.all_panes())
+            .flat_map(|pane| pane.tabs.iter())
+            .map(|tab| tab.id.clone())
+            .collect();
+        for tab_id in host_tab_ids {
+            self.tab_errors.remove(&tab_id);
+        }
+        self.retry_failed_remote_shows(Some(machine), cx);
         self.probe_host_helpers(machine, cx);
         let host_trees: Vec<String> = self
             .file_trees
@@ -322,6 +337,9 @@ impl AppView {
             return;
         }
         let machine = machine.to_owned();
+        let probe_epoch = self.host_launch_epoch.get(&machine).copied().unwrap_or(0);
+        let prev_status =
+            self.host_helpers.get(&machine).and_then(HostHelperUiState::status).cloned();
         self.host_helpers.insert(machine.clone(), HostHelperUiState::Checking);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -336,9 +354,19 @@ impl AppView {
                 if matches!(this.host_helpers.get(&machine), Some(HostHelperUiState::Installing)) {
                     return;
                 }
+                let now_epoch = this.host_launch_epoch.get(&machine).copied().unwrap_or(0);
+                if now_epoch != probe_epoch {
+                    // A helper install/update or consent change superseded this probe.
+                    return;
+                }
                 match probed {
                     Ok(status) => {
-                        this.host_helpers.insert(machine, HostHelperUiState::Status(status));
+                        let changed = prev_status.as_ref() != Some(&status);
+                        this.host_helpers
+                            .insert(machine.clone(), HostHelperUiState::Status(status));
+                        if changed {
+                            this.bump_host_launch_epoch(&machine);
+                        }
                     }
                     Err(error) => {
                         this.host_helpers.insert(machine, HostHelperUiState::Error(error));
@@ -725,6 +753,7 @@ impl AppView {
                     let keychain_service = self.keychain_service.clone();
                     enum PrepOutcome {
                         Reattach,
+                        Disconnected,
                         Launch(host_fs::PreparedHostAgent),
                     }
                     cx.spawn(async move |this, cx| {
@@ -740,18 +769,38 @@ impl AppView {
                                     tempest_hc::labels::TERMINAL.to_owned(),
                                     prep_id.clone(),
                                 )]);
-                                let (found, machines) =
-                                    host.client().list_with_machines(&wanted).map_err(|error| {
-                                        format!("Could not check terminals on {prep_machine}: {error}")
-                                    })?;
+                                let (found, machines) = match host.client().list_with_machines(&wanted)
+                                {
+                                    Ok(pair) => pair,
+                                    Err(
+                                        tempest_hc::HcError::Disconnected
+                                        | tempest_hc::HcError::Timeout(_)
+                                        | tempest_hc::HcError::Unavailable(_),
+                                    ) => return Ok(PrepOutcome::Disconnected),
+                                    Err(error) => {
+                                        return Err(format!(
+                                            "Could not check terminals on {prep_machine}: {error}"
+                                        ));
+                                    }
+                                };
                                 if !machines
                                     .iter()
                                     .any(|m| m.name == prep_machine && m.is_connected())
                                 {
-                                    return Err(format!("{prep_machine} disconnected before launch"));
+                                    return Ok(PrepOutcome::Disconnected);
                                 }
                                 let prefix = format!("{prep_machine}/");
-                                if found.iter().any(|t| t.address.starts_with(&prefix)) {
+                                if found.iter().any(|t| {
+                                    t.address.starts_with(&prefix)
+                                        && t.labels
+                                            .get(tempest_hc::labels::WORKTREE)
+                                            .map(String::as_str)
+                                            == Some(worktree_owned.as_str())
+                                        && t.labels
+                                            .get(tempest_hc::labels::KIND)
+                                            .map(String::as_str)
+                                            == Some(kind)
+                                }) {
                                     return Ok(PrepOutcome::Reattach);
                                 }
                                 let keychain = if forward_keys {
@@ -796,18 +845,15 @@ impl AppView {
                                 Ok(PrepOutcome::Reattach) => {
                                     this.host_reattach_ready.insert(terminal_id);
                                 }
+                                Ok(PrepOutcome::Disconnected) => {
+                                    // Transient disconnect between poll and lookup: leave
+                                    // `tab_errors` empty and `first_prompts` intact so the
+                                    // tab retries automatically when the host reconnects.
+                                }
                                 Ok(PrepOutcome::Launch(prepared)) => {
-                                    if let Some(status) = prepared.probed_helpers
-                                        && !matches!(
-                                            this.host_helpers.get(&machine_owned),
-                                            Some(HostHelperUiState::Installing)
-                                        )
-                                    {
-                                        this.host_helpers.insert(
-                                            machine_owned.clone(),
-                                            HostHelperUiState::Status(status),
-                                        );
-                                    }
+                                    // Validate epoch BEFORE updating `host_helpers` or
+                                    // `prepared` so a stale preparation can never overwrite
+                                    // a newer install/probe or dispatch revoked secrets.
                                     let now_epoch = this
                                         .host_launch_epoch
                                         .get(&machine_owned)
@@ -819,10 +865,19 @@ impl AppView {
                                         || (has_secrets
                                             && !this.host_folders.forward_keys(&machine_owned))
                                     {
-                                        // Consent or helpers changed while preparing:
-                                        // discard stale result and let next paint re-prepare.
                                         cx.notify();
                                         return;
+                                    }
+                                    if let Some(status) = prepared.probed_helpers
+                                        && !matches!(
+                                            this.host_helpers.get(&machine_owned),
+                                            Some(HostHelperUiState::Installing)
+                                        )
+                                    {
+                                        this.host_helpers.insert(
+                                            machine_owned.clone(),
+                                            HostHelperUiState::Status(status),
+                                        );
                                     }
                                     if let Some(reason) = &prepared.command.hooks_disabled_reason {
                                         eprintln!(
@@ -2726,7 +2781,81 @@ mod tests {
             assert!(app.host_launch_epoch[&host.machine] > epoch);
         });
 
-        // 8. Remote page fetch failure does not permanently block retry once the page exists.
+        // 8. Remote-first then local-second ID collision: displacing the remote
+        //    address removes its reverse mapping so late remote labels/finished
+        //    events never mutate or remove the winning local Hosted record.
+        let displaced_id = "displaced-remote-then-local".to_owned();
+        let old_remote_addr = format!("{}/t-displaced", host.machine);
+        let winning_local_addr = "t-local-winner".to_owned();
+        view.update(cx, |app, cx| {
+            app.apply_hosted_event(
+                HcEvent {
+                    seq: 25,
+                    kind: "created".into(),
+                    terminal: Some(old_remote_addr.clone()),
+                    data: json!({
+                        "address": old_remote_addr,
+                        "state": "live",
+                        "labels": {
+                            labels::OWNER: "1",
+                            labels::TERMINAL: displaced_id,
+                            labels::WORKTREE: worktree,
+                            labels::KIND: "claude",
+                            labels::LABEL: "Remote First",
+                        },
+                    }),
+                },
+                cx,
+            );
+            app.apply_hosted_event(
+                HcEvent {
+                    seq: 26,
+                    kind: "created".into(),
+                    terminal: Some(winning_local_addr.clone()),
+                    data: json!({
+                        "address": winning_local_addr,
+                        "state": "live",
+                        "labels": {
+                            labels::OWNER: "1",
+                            labels::TERMINAL: displaced_id,
+                            labels::WORKTREE: local_wt,
+                            labels::KIND: "claude",
+                            labels::LABEL: "Local Winner",
+                        },
+                    }),
+                },
+                cx,
+            );
+            // Late remote labels (attempting local file show) and finished from old_remote_addr
+            // are ignored completely.
+            app.apply_hosted_event(
+                HcEvent {
+                    seq: 27,
+                    kind: "labels".into(),
+                    terminal: Some(old_remote_addr.clone()),
+                    data: json!({ "labels": { labels::SHOW: "99:/etc/passwd" } }),
+                },
+                cx,
+            );
+            app.apply_hosted_event(
+                HcEvent {
+                    seq: 28,
+                    kind: "finished".into(),
+                    terminal: Some(old_remote_addr.clone()),
+                    data: json!({}),
+                },
+                cx,
+            );
+            assert_eq!(
+                app.hosted.get(&displaced_id).map(|h| h.address.as_str()),
+                Some(winning_local_addr.as_str())
+            );
+            assert!(app.pages_to_show.is_empty());
+        });
+
+        // 9. Remote page fetch failure retries automatically on machine reconnect
+        //    (without manually replaying the label event), and distinct rapid
+        //    UUIDs both open their own browser tabs.
         let retry_uuid = "fedcba98-7654-3210-fedc-ba9876543210";
         view.update(cx, |app, cx| {
             let show_val = format_remote_show_label(200, retry_uuid).unwrap();
@@ -2740,37 +2869,67 @@ mod tests {
                 cx,
             );
         });
-        eventually(
-            cx,
-            "failed remote page fetch settles without advancing applied_counter",
-            |cx| {
-                view.read_with(cx, |app, _| {
-                    app.remote_show
-                        .get(&agent_term_id)
-                        .is_some_and(|s| s.in_flight.is_none() && s.applied_counter < 200)
+        eventually(cx, "failed remote page fetch settles and queues for automatic retry", |cx| {
+            view.read_with(cx, |app, _| {
+                app.remote_show.get(&agent_term_id).is_some_and(|s| {
+                    s.in_flight.is_none()
+                        && !s.applied_by_uuid.contains_key(retry_uuid)
+                        && s.failed_retry.iter().any(|r| r.uuid == retry_uuid)
                 })
-            },
-        );
+            })
+        });
         std::fs::write(remote_pages.join(format!("{retry_uuid}.html")), "<h1>Retried OK</h1>")
             .unwrap();
-        view.update(cx, |app, cx| {
-            let show_val = format_remote_show_label(200, retry_uuid).unwrap();
-            app.apply_hosted_event(
-                HcEvent {
-                    seq: 31,
-                    kind: "labels".into(),
-                    terminal: Some(remote_addr.clone()),
-                    data: json!({ "labels": { labels::SHOW: show_val } }),
-                },
-                cx,
-            );
+        view.update_in(cx, |app, window, cx| {
+            app.on_machine_connected(&host.machine, window, cx);
         });
-        eventually(cx, "retried remote page opens after becoming available", |cx| {
+        eventually(cx, "retried remote page opens automatically on reconnect", |cx| {
             view.read_with(cx, |app, _| {
                 app.trees.get(&worktree).is_some_and(|tree| {
                     tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()).any(|tab| {
                         tab.browser_url.as_deref().is_some_and(|url| url.contains(retry_uuid))
                     })
+                })
+            })
+        });
+
+        let page_a = "11111111-aaaa-bbbb-cccc-000000000001";
+        let page_b = "11111111-aaaa-bbbb-cccc-000000000002";
+        std::fs::write(remote_pages.join(format!("{page_a}.html")), "<h1>Page A</h1>").unwrap();
+        std::fs::write(remote_pages.join(format!("{page_b}.html")), "<h1>Page B</h1>").unwrap();
+        view.update(cx, |app, cx| {
+            app.apply_hosted_event(
+                HcEvent {
+                    seq: 32,
+                    kind: "labels".into(),
+                    terminal: Some(remote_addr.clone()),
+                    data: json!({
+                        "labels": { labels::SHOW: format_remote_show_label(301, page_a).unwrap() }
+                    }),
+                },
+                cx,
+            );
+            app.apply_hosted_event(
+                HcEvent {
+                    seq: 33,
+                    kind: "labels".into(),
+                    terminal: Some(remote_addr.clone()),
+                    data: json!({
+                        "labels": { labels::SHOW: format_remote_show_label(302, page_b).unwrap() }
+                    }),
+                },
+                cx,
+            );
+        });
+        eventually(cx, "both distinct rapid remote pages open", |cx| {
+            view.read_with(cx, |app, _| {
+                app.trees.get(&worktree).is_some_and(|tree| {
+                    let has = |id: &str| {
+                        tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()).any(|tab| {
+                            tab.browser_url.as_deref().is_some_and(|url| url.contains(id))
+                        })
+                    };
+                    has(page_a) && has(page_b)
                 })
             })
         });

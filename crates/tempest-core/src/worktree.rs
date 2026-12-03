@@ -72,6 +72,12 @@ impl SidebarTarget {
         self.provider.bookmark_name(Path::new(&self.worktree_path)).ok()?
     }
 
+    /// When the worktree's latest commit was made, in seconds since the
+    /// epoch. `None` when there is none or it cannot be read.
+    pub fn last_commit_time(&self) -> Option<i64> {
+        self.provider.last_commit_time(Path::new(&self.worktree_path))
+    }
+
     /// Ask the VCS. `None` if the branch or the diff could not be read, in
     /// which case whatever was shown before should stay.
     pub fn info(&self) -> Option<SidebarInfo> {

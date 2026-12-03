@@ -1604,7 +1604,7 @@ impl AppView {
     /// and tell the attention system which terminals are on screen.
     fn release_hidden_terminals(&mut self, window_active: bool, cx: &mut Context<Self>) {
         let visible: HashSet<&str> = match self.current_tree() {
-            // Code Review covers every pane, the Worktree Manager and the
+            // Code Review and the Worktree Manager cover every pane, the
             // Git view the worktree's.
             _ if self.code_review_open || self.worktree_manager.is_some() => HashSet::new(),
             Some((path, _)) if self.vcs_mode.contains(path) => HashSet::new(),
@@ -2234,6 +2234,13 @@ impl AppView {
             "pr.create" => self.open_pr_dialog(false, window, cx),
             "pr.link" => self.open_link_pr(window, cx),
             "pr.review" => self.open_review_pr(window, cx),
+            // Out of Code Review or the Worktree Manager into a panel it was
+            // hiding: that is the panel asked for, so it stays.
+            "session-panel.toggle"
+                if (was_managing || was_reviewing) && self.session_panel_visible =>
+            {
+                cx.notify()
+            }
             "session-panel.toggle" => {
                 self.session_panel_visible = !self.session_panel_visible;
                 self.save_layout(cx);
@@ -2274,6 +2281,12 @@ impl AppView {
                     self.env_inputs = Some(settings::EnvInputs::new(window, cx));
                 }
                 cx.notify();
+            }
+            "run-pane.toggle"
+                if (was_managing || was_reviewing)
+                    && self.selected.as_ref().is_some_and(|path| self.run_pane_visible(path)) =>
+            {
+                cx.notify()
             }
             "run-pane.toggle" => self.toggle_run_pane(cx),
             "find-in-files" => self.toggle_find(window, cx),
@@ -2344,7 +2357,8 @@ impl AppView {
                 // The same command again goes back to the worktrees.
                 let showing = self.sidebar_visible
                     && self.sidebar_mode == SidebarMode::Attention
-                    && !self.code_review_open;
+                    && !self.code_review_open
+                    && !was_managing;
                 self.set_code_review_open(false, window, cx);
                 self.sidebar_mode =
                     if showing { SidebarMode::Worktrees } else { SidebarMode::Attention };
@@ -2357,6 +2371,7 @@ impl AppView {
                 self.sidebar_visible = true;
                 self.show_files(cx);
             }
+            "toggle-sidebar" if was_managing && self.sidebar_visible => cx.notify(),
             "toggle-sidebar" => {
                 self.sidebar_visible = !self.sidebar_visible;
                 cx.notify();
@@ -4400,9 +4415,10 @@ impl AppView {
             )
     }
 
-    /// The window right of the activity bar when Code Review is not
-    /// covering it: the sidebar, the worktree's panes (or its Git view)
-    /// with its toolbar and Run pane, and the Session panel.
+    /// The window right of the activity bar when neither Code Review nor
+    /// the Worktree Manager is covering it: the sidebar, the worktree's
+    /// panes (or its Git view) with its toolbar and Run pane, and the
+    /// Session panel.
     fn render_worktree_body(
         &mut self,
         body: gpui_kit::Div,
@@ -4411,11 +4427,6 @@ impl AppView {
         let current = self.current_tree().map(|(path, tree)| (path.to_owned(), tree.clone()));
         let vcs = self.selected.clone().filter(|path| self.vcs_mode.contains(path));
         let main: AnyElement = match current {
-            _ if self.worktree_manager.is_some() => self
-                .worktree_manager
-                .clone()
-                .map(IntoElement::into_any_element)
-                .unwrap_or_else(|| div().into_any_element()),
             Some(_) if vcs.is_some() => self.render_vcs_view(&vcs.unwrap_or_default()),
             Some((path, tree)) => {
                 let maximized =
@@ -4657,11 +4668,14 @@ impl Render for AppView {
         });
 
         let review = self.code_review.clone().filter(|_| self.code_review_open);
+        let covering = review
+            .map(IntoElement::into_any_element)
+            .or_else(|| self.worktree_manager.clone().map(IntoElement::into_any_element));
         let body = div().flex_1().min_h_0().w_full().flex().child(self.render_activity_bar(cx));
-        let body = match review {
-            // Code Review covers all but the activity bar, which still
-            // leads back out of it.
-            Some(review) => body.child(div().flex_1().h_full().overflow_hidden().child(review)),
+        let body = match covering {
+            // Code Review and the Worktree Manager cover all but the
+            // activity bar, which still leads back out of them.
+            Some(cover) => body.child(div().flex_1().h_full().overflow_hidden().child(cover)),
             None => self.render_worktree_body(body, cx),
         };
         div()

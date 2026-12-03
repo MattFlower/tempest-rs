@@ -127,6 +127,12 @@ pub trait VcsProvider: Send + Sync {
     /// its worktree has been removed.
     fn delete_branch(&self, branch: &str) -> Result<(), VcsError>;
 
+    /// When the worktree's latest commit was made, in seconds since the
+    /// epoch (committer time). For Jujutsu, the newest non-empty change
+    /// below the working copy: `@` itself is rewritten with every edit.
+    /// `None` when there is no commit or it cannot be read.
+    fn last_commit_time(&self, worktree_path: &Path) -> Option<i64>;
+
     /// Changes relative to the trunk.
     fn diff_stats(&self, worktree_path: &Path) -> Result<DiffStats, VcsError>;
 

@@ -253,19 +253,25 @@ impl AppView {
             !tempest_term::hosted::is_remote(&entry.address)
                 || !self.has_local_tab_with_terminal(id)
         });
+        // Detect terminal replacement (same terminal_id under a different core
+        // address) and revoke its old capability grants before swapping `self.hosted`.
+        let replaced_ids: Vec<String> = self
+            .hosted
+            .iter()
+            .filter_map(|(id, prev)| {
+                let next = hosted.get(id)?;
+                (prev.address != next.address).then(|| id.clone())
+            })
+            .collect();
+        for id in &replaced_ids {
+            self.revoke_terminal_browser_grant(id);
+        }
+
         self.hosted = hosted;
         self.hosted_addresses =
             self.hosted.iter().map(|(id, hosted)| (hosted.address.clone(), id.clone())).collect();
-        // Pin each newly seen local terminal's initial worktree once; never overwrite
-        // an existing pin if herdr-core labels were later mutated.
-        for (id, entry) in &self.hosted {
-            if !tempest_term::hosted::is_remote(&entry.address) && !entry.worktree.is_empty() {
-                self.trusted_terminal_worktrees
-                    .entry(id.clone())
-                    .or_insert_with(|| entry.worktree.clone());
-            }
-        }
-        // Revoke capability grants and worktree pins for terminals no longer alive.
+        // Never seed `trusted_terminal_worktrees` from mutable `herdr-core` labels!
+        // Only prune grants/pins for terminals no longer alive.
         let live_local_ids: std::collections::HashSet<&str> = self
             .hosted
             .iter()
@@ -392,16 +398,14 @@ impl AppView {
                 // state so late events or in-flight fetches from an older
                 // terminal address can never route to a newly created Hosted
                 // entry with the same terminal ID.
-                if !incoming_remote && !hosted.worktree.is_empty() {
-                    self.trusted_terminal_worktrees
-                        .entry(id.clone())
-                        .or_insert_with(|| hosted.worktree.clone());
-                }
                 if let Some(previous) = self.hosted.insert(id.clone(), hosted)
                     && previous.address != address
                 {
                     self.hosted_addresses.remove(&previous.address);
                     self.remote_show.remove(&id);
+                    // Different core instance reusing the same terminal ID: revoke
+                    // any old capability token / worktree pin from the prior process.
+                    self.revoke_terminal_browser_grant(&id);
                 }
                 self.hosted_addresses.insert(address, id.clone());
                 let created_worktree =

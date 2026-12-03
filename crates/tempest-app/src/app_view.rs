@@ -1000,6 +1000,10 @@ impl AppView {
             self.sync_vcs_comments(&worktree, cx);
         }
         self.apply_layout(layout);
+        // Seed trusted terminal->worktree bindings strictly from Tempest's own
+        // persisted layout BEFORE adopting any herdr-core snapshot so mutable
+        // herdr-core labels mutated before restart can never establish trust.
+        self.seed_trusted_terminal_worktrees_from_layout();
         self.host = host;
         // Known before anything is drawn, so a tab whose terminal is still
         // running attaches to it rather than preparing to start it. When the

@@ -949,6 +949,26 @@ impl AppView {
 
     // ---- Agent → Browser RPC dispatcher (browser.sock) ----------------------
 
+    /// Seed trusted `(terminal_id -> worktree)` bindings strictly from Tempest's
+    /// own persisted local pane trees (`session-state.json`). Never trusts
+    /// mutable `herdr-core` labels for initial ownership.
+    pub(super) fn seed_trusted_terminal_worktrees_from_layout(&mut self) {
+        for (wt, tree) in &self.trees {
+            if tempest_core::hosts::is_host_path(wt) {
+                continue;
+            }
+            for pane in tree.all_panes() {
+                for tab in &pane.tabs {
+                    if let Some(tid) = tab.terminal_id.as_deref() {
+                        self.trusted_terminal_worktrees
+                            .entry(tid.to_owned())
+                            .or_insert_with(|| wt.clone());
+                    }
+                }
+            }
+        }
+    }
+
     /// Mint (or reuse for the same live terminal) a random 256-bit capability token
     /// (`TEMPEST_BROWSER_TOKEN`) bound to one local terminal and worktree, stored
     /// strictly in memory on `AppView`. Also pins the terminal's trusted worktree.
@@ -4069,29 +4089,29 @@ mod tests {
         let (scratch, view, cx) = app_on_repo(cx);
         let worktree = scratch.repo.to_string_lossy().into_owned();
 
-        // 1. Adopt terminal `agent-drift` via herdr-core snapshot pinned to `worktree`.
-        let make_hc = |wt: &str| HcTerminal {
-            address: "t99".into(),
+        // 1. Seed trusted binding from Tempest's own layout/launch record, then
+        // adopt terminal `agent-drift` via herdr-core snapshot in `worktree`.
+        let make_hc = |addr: &str, tid: &str, pid: u32, wt: &str| HcTerminal {
+            address: addr.into(),
             state: "live".into(),
-            pid: Some(55100),
+            pid: Some(pid),
             labels: BTreeMap::from([
                 (labels::OWNER.into(), "1".into()),
-                (labels::TERMINAL.into(), "agent-drift".into()),
+                (labels::TERMINAL.into(), tid.into()),
                 (labels::WORKTREE.into(), wt.into()),
                 (labels::KIND.into(), "claude".into()),
             ]),
             ..Default::default()
         };
-        view.update(cx, |app, cx| {
-            app.apply_hosted_snapshot(vec![make_hc(&worktree)], cx);
-        });
-        let tok = view.update(cx, |app, _| {
-            app.mint_browser_token(
+        let tok = view.update(cx, |app, cx| {
+            let tok = app.mint_browser_token(
                 worktree.clone(),
                 "agent-drift".into(),
                 "claude",
                 "Claude".into(),
-            )
+            );
+            app.apply_hosted_snapshot(vec![make_hc("t99", "agent-drift", 55100, &worktree)], cx);
+            tok
         });
         let caller = BrowserCaller {
             agent_id: Some("agent-drift".into()),
@@ -4137,9 +4157,24 @@ mod tests {
         .unwrap_err();
         assert_eq!(huge_err.code, "invalid_request");
 
-        // 3. Queued eval/navigate with a stale dispatch epoch after Take over does NOT execute.
+        // 3. Running eval taints the document; Take over disposes of the evaluated
+        // document via reload AND rejects stale-epoch evals.
+        send_browser_rpc_with_peer(
+            &view,
+            cx,
+            caller.clone(),
+            vec![55105, 55100],
+            BrowserRequest::Eval { tab_id: tab_id.clone(), expression: "1 + 1".into() },
+        )
+        .unwrap();
         let stale_epoch = agent_browser.read_with(cx, |b, _| b.control_epoch());
+        assert_eq!(agent_browser.read_with(cx, |b, _| b.eval_disposal_reloads()), 0);
         agent_browser.update_in(cx, |b, w, cx| b.take_over(w, cx));
+        assert_eq!(
+            agent_browser.read_with(cx, |b, _| b.eval_disposal_reloads()),
+            1,
+            "Take over after browser_eval must dispose of the evaluated document"
+        );
         let stale_eval = agent_browser
             .update(cx, |b, cx| b.call_agent_eval("1+1", stale_epoch, None, cx))
             .unwrap_err();
@@ -4190,7 +4225,10 @@ mod tests {
         // 5. Simulate mutable herdr-core WORKTREE label mutation across a new snapshot:
         // caller MUST be rejected with cross_worktree_forbidden instead of pivoting worktrees!
         view.update(cx, |app, cx| {
-            app.apply_hosted_snapshot(vec![make_hc("/tmp/hijacked-worktree")], cx);
+            app.apply_hosted_snapshot(
+                vec![make_hc("t99", "agent-drift", 55100, "/tmp/hijacked-worktree")],
+                cx,
+            );
         });
         let drift_err = send_browser_rpc_with_peer(
             &view,
@@ -4205,9 +4243,60 @@ mod tests {
         .unwrap_err();
         assert_eq!(drift_err.code, "cross_worktree_forbidden");
 
-        // 6. Revoking the terminal revokes its capability token!
-        view.update(cx, |app, _| app.revoke_terminal_browser_grant("agent-drift"));
-        let revoked_tok = send_browser_rpc(&view, cx, caller, BrowserRequest::Tabs {}).unwrap_err();
-        assert_eq!(revoked_tok.code, "unauthorized");
+        // 6. Terminal replacement (same terminal_id under a new herdr-core address)
+        // revokes the prior terminal's capability token!
+        view.update(cx, |app, cx| {
+            app.apply_hosted_snapshot(vec![make_hc("t100", "agent-drift", 55200, &worktree)], cx);
+        });
+        let replaced_tok =
+            send_browser_rpc(&view, cx, caller, BrowserRequest::Tabs {}).unwrap_err();
+        assert_eq!(replaced_tok.code, "unauthorized");
+
+        // 7. Restart scenario: persisted layout binds `agent-restart` to `worktree`,
+        // but the VERY FIRST snapshot after restart already carries a mutated WORKTREE
+        // label -> rejected with cross_worktree_forbidden; and an unverified terminal
+        // `agent-stranger` absent from Tempest's layout/launches -> rejected `unauthorized`!
+        view.update(cx, |app, cx| {
+            let pane_id = app.current_pane().unwrap().id.clone();
+            let mut saved_tab = PaneTab::new(PaneTabKind::Claude, "Claude");
+            saved_tab.terminal_id = Some("agent-restart".into());
+            let updated = app.trees.get(&worktree).unwrap().updating_pane(&pane_id, &|p| {
+                let mut p = p.clone();
+                p.tabs.push(saved_tab.clone());
+                p
+            });
+            app.trees.insert(worktree.clone(), updated);
+            app.trusted_terminal_worktrees.clear();
+            app.seed_trusted_terminal_worktrees_from_layout();
+            app.apply_hosted_snapshot(
+                vec![
+                    make_hc("t200", "agent-restart", 56100, "/tmp/hijacked-before-restart"),
+                    make_hc("t201", "agent-stranger", 56200, &worktree),
+                ],
+                cx,
+            );
+        });
+        let restart_mismatch = send_browser_rpc_with_peer(
+            &view,
+            cx,
+            BrowserCaller {
+                worktree_path: Some("/tmp/hijacked-before-restart".into()),
+                ..Default::default()
+            },
+            vec![56105, 56100],
+            BrowserRequest::Tabs {},
+        )
+        .unwrap_err();
+        assert_eq!(restart_mismatch.code, "cross_worktree_forbidden");
+
+        let unverified_adoption = send_browser_rpc_with_peer(
+            &view,
+            cx,
+            BrowserCaller { worktree_path: Some(worktree), ..Default::default() },
+            vec![56205, 56200],
+            BrowserRequest::Tabs {},
+        )
+        .unwrap_err();
+        assert_eq!(unverified_adoption.code, "unauthorized");
     }
 }

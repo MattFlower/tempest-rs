@@ -501,6 +501,12 @@ pub struct BrowserView {
     /// Monotonic tab-lifetime element ref counter so refs never alias across
     /// snapshots, reloads, or cross-document navigations.
     next_ref_id: u64,
+    /// True once `browser_eval` has submitted page-world JavaScript to the current
+    /// committed document. Disposed via document reload on Take over / Stop / handoff
+    /// so no pending eval continuation or timer can mutate the human's document.
+    eval_tainted_document: bool,
+    #[cfg(test)]
+    eval_disposal_reloads: u64,
     /// True while a screenshot capture (and possible off-screen host reparent)
     /// is running on this tab; serializes concurrent screenshots.
     capture_in_flight: bool,
@@ -706,6 +712,9 @@ impl BrowserView {
             control,
             control_epoch: 1,
             next_ref_id: 1,
+            eval_tainted_document: false,
+            #[cfg(test)]
+            eval_disposal_reloads: 0,
             capture_in_flight: false,
             committed_url: initial_committed,
             nav_gate,
@@ -1075,6 +1084,7 @@ impl BrowserView {
                     changed = true;
                 }
                 self.next_ref_id = self.next_ref_id.saturating_add(1);
+                self.eval_tainted_document = false;
                 if let Some(page) = &self.page {
                     let now = page.state();
                     if !now.url.is_empty() {
@@ -3064,8 +3074,45 @@ impl BrowserView {
         self.load_waiters = remaining;
     }
 
+    /// Dispose of the current document's JS execution context if `browser_eval`
+    /// previously ran on it, preventing any pending async continuation or timer
+    /// from mutating the page after the user takes control or stops the agent.
+    fn dispose_eval_tainted_document(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.eval_tainted_document {
+            return;
+        }
+        self.eval_tainted_document = false;
+        #[cfg(test)]
+        {
+            self.eval_disposal_reloads += 1;
+        }
+        if let Some(page) = &self.page {
+            page.stop();
+            let current = self.committed_url().to_owned();
+            if !current.is_empty() && !current.eq_ignore_ascii_case("about:blank") {
+                page.reload();
+            } else {
+                page.load("about:blank");
+            }
+        }
+        let _ = window;
+        cx.emit(BrowserViewEvent::Notice(
+            "Reloaded page to clear agent script state before human control.".into(),
+        ));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eval_disposal_reloads(&self) -> u64 {
+        self.eval_disposal_reloads
+    }
+
     /// Unilateral user takeover: lifts overlay + input lock, pauses console
-    /// capture, cancels in-flight waits/operations, and gives the page keyboard focus.
+    /// capture, cancels in-flight waits/operations, disposes of any eval-tainted
+    /// document so pending JS cannot mutate the human's page, and gives focus.
     pub fn take_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.control.take_over() {
             return;
@@ -3075,6 +3122,7 @@ impl BrowserView {
         self.set_console_paused(true);
         self.resolve_all_load_waiters(Err("user_driving".into()));
         self.sync_overlay_and_gate();
+        self.dispose_eval_tainted_document(Some(window), cx);
         self.focus(window, cx);
         cx.emit(BrowserViewEvent::ControlStateChanged);
         cx.notify();
@@ -3161,6 +3209,7 @@ impl BrowserView {
         self.set_console_paused(false);
         self.resolve_all_load_waiters(Err("tab_revoked".into()));
         self.sync_overlay_and_gate();
+        self.dispose_eval_tainted_document(None, cx);
         if let Some(waiter) = self.pending_handoff.take() {
             // Never disclose private page URL/title on Stop.
             let _ = waiter.send(RequestUserResponse {
@@ -3220,7 +3269,10 @@ impl BrowserView {
         self.resolve_all_load_waiters(Err("user_driving".into()));
         self.sync_overlay_and_gate();
         if let Some(target) = url {
+            self.eval_tainted_document = false;
             self.navigate(&target, window, cx);
+        } else {
+            self.dispose_eval_tainted_document(Some(window), cx);
         }
         self.focus(window, cx);
         let (tx, rx) = oneshot::channel();
@@ -3464,6 +3516,7 @@ impl BrowserView {
             .map_err(|msg| BrowserError::forbidden("eval_not_allowed", msg))?;
         let expected_origin = Origin::parse(&committed).map(|o| o.canonical());
         self.mark_agent_activity();
+        self.eval_tainted_document = true;
         self.control.set_action(Some("Evaluating script…".into()));
         cx.notify();
         let (tx, rx) = oneshot::channel();
@@ -4336,6 +4389,9 @@ async fn run_agent_screenshot_serialized(
     let need_host = browser.read_with(cx, |b, _| b.is_window_hidden_or_minimized());
     let mut host_restore =
         if need_host { browser.read_with(cx, |b, _| b.move_to_offscreen_host()) } else { None };
+    if host_restore.is_some() {
+        cx.background_executor().timer(Duration::from_millis(80)).await;
+    }
 
     // Read synchronous viewport metrics first (never blocks on rAF, so even paused
     // tabs know exact scrollX/scrollY/innerWidth/innerHeight for PDF cropping).
@@ -4453,7 +4509,11 @@ async fn run_agent_screenshot_serialized(
                 clamp_element_capture_rect(sx + r.x, sy + r.y, r.width, r.height).ok()
             }
             (None, None, Some((sx, sy, iw, ih))) => {
-                clamp_element_capture_rect(sx, sy, iw.max(1.0), ih.max(1.0)).ok()
+                // If an unactivated window had not laid out a viewport yet (`<= 2px`),
+                // capture a standard 1280x800 viewport slice rather than a 1x1 corner.
+                let w = if iw > 2.0 { iw } else { 1280.0 };
+                let h = if ih > 2.0 { ih } else { 800.0 };
+                clamp_element_capture_rect(sx, sy, w, h).ok()
             }
             // Fail closed rather than rasterizing an unbounded full scrollable document
             // or misplacing a scrolled rect.
@@ -6528,9 +6588,18 @@ mod native {
                     }
                 }
                 let allocated: Allocated<AnyObject> = msg_send![web_view_class(), alloc];
-                let zero = CgRect { x: 0., y: 0., width: 0., height: 0. };
-                let web_view: Retained<AnyObject> =
-                    msg_send![allocated, initWithFrame: zero, configuration: &*configuration];
+                let initial_frame = if options.agent_tab {
+                    // Give isolated agent tabs a desktop-sized initial layout viewport so
+                    // background-worktree or unactivated tabs lay out cleanly before GPUI paints.
+                    CgRect { x: 0., y: 0., width: 1280., height: 800. }
+                } else {
+                    CgRect { x: 0., y: 0., width: 0., height: 0. }
+                };
+                let web_view: Retained<AnyObject> = msg_send![
+                    allocated,
+                    initWithFrame: initial_frame,
+                    configuration: &*configuration
+                ];
                 if options.agent_tab
                     && responds(&web_view, sel!(_setWindowOcclusionDetectionEnabled:))
                 {
@@ -6834,6 +6903,10 @@ mod native {
                 }
                 let win: *mut AnyObject = msg_send![&*self.web_view, window];
                 if win.is_null() {
+                    return true;
+                }
+                let bounds: CgRect = msg_send![&*self.web_view, bounds];
+                if bounds.width <= 1.0 || bounds.height <= 1.0 {
                     return true;
                 }
                 let mini: Bool = msg_send![win, isMiniaturized];

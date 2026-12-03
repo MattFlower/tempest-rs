@@ -304,14 +304,17 @@
     return false;
   };
 
-  // Collect text from `node` while skipping any sensitive/redacted descendant
-  // controls (so a wrapping <label> or aria-labelledby container around a
-  // sensitive <textarea>/<select>/<contenteditable> never leaks its value).
+  // Collect text from `node` while skipping any sensitive/redacted control or
+  // any node nested inside a sensitive ancestor (e.g. an aria-labelledby target
+  // pointing to a <span> inside a sensitive contenteditable).
   const safeTextContent = (node) => {
     if (!node) return "";
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (node.parentElement && hasRedactedAncestor(node.parentElement)) return "";
+      return node.textContent || "";
+    }
     if (!(node instanceof Element)) return "";
-    if (isRedactedControl(node)) return "";
+    if (hasRedactedAncestor(node)) return "";
     let acc = "";
     for (const child of node.childNodes) {
       if (child.nodeType === Node.TEXT_NODE) {

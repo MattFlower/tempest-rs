@@ -78,7 +78,13 @@ pub fn plan(settings: &Settings, interfaces: &[Interface]) -> Vec<Target> {
             }
             Network::Tailscale
         } else {
-            if !(settings.local_network && is_private(interface.address)) {
+            // Ethernet and Wi-Fi only (`en0`, `en1`, …): not the bridges
+            // macOS makes for virtual machines and Internet Sharing, nor
+            // AirDrop's interfaces.
+            let ethernet = interface.name.strip_prefix("en").is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            });
+            if !(settings.local_network && ethernet && is_private(interface.address)) {
                 continue;
             }
             Network::Local
@@ -160,6 +166,9 @@ mod tests {
             // A phone carrier's address in Tailscale's range, not on a tunnel.
             interface("en9", [100, 70, 1, 1], false),
             Interface { up: false, ..interface("en8", [192, 168, 9, 9], false) },
+            // A virtual machine's network and AirDrop's interface.
+            interface("bridge100", [192, 168, 64, 1], false),
+            interface("awdl0", [169, 254, 3, 4], false),
         ]
     }
 
@@ -179,9 +188,18 @@ mod tests {
         settings.local_network = true;
         let all = plan(&settings, &this_mac());
         assert_eq!(all.len(), 4);
-        // Never the VPN, the public address, the carrier's address, or
-        // an interface that is down, whatever is chosen.
-        for never in ["10.8.0.2", "203.0.113.9", "100.70.1.1", "192.168.9.9", "0.0.0.0"] {
+        // Never the VPN, the public address, the carrier's address, an
+        // interface that is down, a virtual machine's network or
+        // AirDrop's, whatever is chosen.
+        for never in [
+            "10.8.0.2",
+            "203.0.113.9",
+            "100.70.1.1",
+            "192.168.9.9",
+            "192.168.64.1",
+            "169.254.3.4",
+            "0.0.0.0",
+        ] {
             assert!(all.iter().all(|target| target.address.ip().to_string() != never), "{never}");
         }
         assert!(all.iter().all(|target| may_ever_bind(target.address.ip())));

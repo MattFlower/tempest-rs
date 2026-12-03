@@ -170,7 +170,11 @@ key, which never leaves the Secure Enclave.
 4. **The daemon checks, in this order:** a code is open and not expired;
    the code matches (in constant time, against the stored hash); the key
    is a valid P-256 point and the signature verifies. A wrong code or a
-   bad signature counts against the code.
+   bad signature counts against the code. No open code and a wrong code
+   get the same answer, `pairing_closed`: a stranger must not learn from
+   the reply that a code is open just now, which would tell them when
+   guessing can cancel it. The phone does the same thing for both anyway
+   (ask for a new QR code), so nothing is lost by not telling them apart.
 5. **The Mac asks its user.** The request waits. Settings → Phone shows
    the phone's name, where it connects from, and six **check digits**
    worked out from its public key. The phone shows the same digits. The
@@ -190,7 +194,8 @@ Rules:
 - **One code at a time, one use, five minutes.** The daemon caps the
   lifetime itself (`createdAt` + 5 min), whatever the file says.
 - **Five wrong tries cancel the code**, and Settings → Phone shows the
-  count ("2 of 5 wrong codes") and where the last came from. With
+  count ("2 of 5 wrong codes") and where the last came from. A right
+  code with a key or signature that does not hold counts too. With
   128-bit codes that leaves a guesser a chance of 5 in 2¹²⁸ per code a
   person chooses to show.
 - **While a phone waits for approval, the code is taken.** The same key
@@ -255,8 +260,16 @@ Rules:
 
 - **`127.0.0.1` always**, for the app's own `hello`.
 - **Local network**, when chosen: each IPv4 address on a private range
-  (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`) of an interface that
-  is up and is not a tunnel.
+  (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`) of an Ethernet or
+  Wi-Fi interface (`en0`, `en1`, …) that is up. Not tunnels, and not the
+  bridges macOS makes for virtual machines and Internet Sharing.
+  - **This is a kind of interface, not a particular network.** Chosen
+    once, it applies to every network the Mac joins afterwards: a café's,
+    a hotel's, a conference's. Settings → Phone says so in those words,
+    and recommends Tailscale instead for a Mac that travels.
+  - Limiting it to named networks is possible later. It needs the Wi-Fi
+    network's name, which macOS gives only to an app with Location
+    permission, so it is not built now.
 - **Tailscale**, when chosen: each address in `100.64.0.0/10` on a
   `utun` interface.
 - **Nothing else, ever.** It binds each address by itself and never
@@ -274,11 +287,20 @@ Rules:
   `_tempest._tcp` on those interfaces, through macOS's own DNS-SD
   (`DNSServiceRegister`, so mDNSResponder does the answering and the
   daemon opens no socket for it). The service's name is left to macOS,
-  which uses the computer's name. Its TXT record holds `v=1` and
-  `id=<the first 16 characters of the fingerprint>`, so a phone can tell
-  which of its Macs it found. It is not advertised on Tailscale, which
-  carries no multicast. What Bonjour says is a hint for finding an
-  address; the pin still decides whom the phone talks to.
+  which uses the computer's name. Its TXT record holds `v=1` and nothing
+  else. In particular it holds nothing stable such as the fingerprint:
+  broadcast on every network the Mac joins, that would let the Mac be
+  followed from one to the next. A phone learns which of its Macs it
+  found by connecting: the pinned certificate matches or it does not. It
+  is not advertised on Tailscale, which carries no multicast. What
+  Bonjour says is a hint for finding an address; the pin still decides
+  whom the phone talks to.
+- **`hello` keeps the exact version from strangers.** Asked without a
+  session from another machine, `version` is an empty string;
+  `apiVersions` and `features` are as usual. With a session, or from
+  this Mac itself (Tempest's own check after an update reads it over
+  loopback), it is the real version. That is the one thing loopback is
+  given that others are not, and it is no access.
 
 ### Threat model
 
@@ -287,6 +309,7 @@ What a phone can do once in is the companion API and nothing more
 
 | Threat | What happens |
 |---|---|
+| **An untrusted network the Mac joins later** (a café, a hotel, a conference), with "Local network" on | The daemon listens there too and announces `_tempest._tcp` under the computer's name, so everyone there can see that this Mac runs Tempest and can connect to it. They get what "someone on the same Wi-Fi" gets below, and no more: no session, no pairing, no version number, and no stable id to follow the Mac by beyond the computer name macOS already announces. The exposure is the daemon's own code before authentication (TLS, the HTTP parser, the four open endpoints), on a hostile network. Settings says plainly that the switch covers every network; Tailscale avoids it altogether |
 | **Someone on the same Wi-Fi** | They can connect, and get `hello` and refusals. They cannot read or change a phone's traffic (TLS 1.3 to a pinned certificate), cannot open a session (no paired key), and cannot pair (no code; five tries at a 128-bit one). They can use up the 64 connections or cancel a code by guessing at it, which stops a phone connecting or pairing until they stop. That is all, and Settings shows the wrong codes |
 | **A stolen QR code or screenshot** | Useless after five minutes or after one use. Used in time, the thief's phone still has to be allowed on the Mac, where the real owner's phone shows other check digits, or an error because the code was taken. A stolen code never lets anyone impersonate the Mac or read another phone's traffic. An old QR code holds only addresses and the fingerprint, which anyone on the network can learn anyway |
 | **A stolen phone** | The key cannot be copied off it (Secure Enclave), and the app can require Face ID to use it. Remove the phone in Settings → Phone: its sessions and sockets end within half a second and it can never open another. Until then the thief can do what the app can, for an unlocked phone |
@@ -300,7 +323,8 @@ What a phone can do once in is the companion API and nothing more
 
 Left out on purpose: binding the session to the TLS connection itself
 (the phone's `URLSession` cannot), and hiding that a Mac runs Tempest
-from its own network (`hello` answers anyone).
+from the network it is on (`hello` answers anyone, though without the
+version, and Bonjour says so when the local network is chosen).
 
 ## Endpoints
 
@@ -410,8 +434,7 @@ change. Kinds so far:
 |---|---|---|---|
 | `unauthorized` | 401 | No session, or one that has ended; a challenge that is unknown, used or too old; a signature that does not verify | Open a new session, once |
 | `not_paired` | 401 | `auth/session` from a phone this Mac does not know: never paired, or removed | Say so; offer to pair again |
-| `pairing_closed` | 403 | `pair` with no code open: none shown, expired, used, cancelled, or another phone is waiting on it | Ask for a new QR code |
-| `wrong_code` | 403 | `pair` with a code that is not the open one. Counts toward the five | Ask for a new QR code |
+| `pairing_closed` | 403 | `pair` with no code open (none shown, expired, used, cancelled, another phone waiting on it), and equally `pair` with a wrong code, which counts toward the five | Ask for a new QR code |
 | `approval_denied` | 403 | The Mac's user pressed Deny | Say so |
 | `approval_timeout` | 408 | Nobody answered on the Mac within two minutes | Ask for a new QR code |
 | `too_busy` | 503 | Too many challenges or connections outstanding | Try again shortly |
@@ -452,14 +475,18 @@ nothing of it is left in launchd.
   reports another version in `/v1/hello`, or that the bundle's binary is
   newer than the daemon's current run, it restarts it with
   `launchctl kickstart -k`. launchd then runs the new binary.
-- **Its files** are in `<data dir>/companion/`:
-  - `dev-token`;
-  - `state.json`: pid, version, port, start time, and why it last could
-    not start;
-  - `companion.log`, moved to `companion.log.1` at 1 MB, as
-    `perf/backend.jsonl` is.
+- **Its files** are in `<data dir>/companion/`, listed under "What is
+  kept where" above. `state.json` is where it says how it started or why
+  it could not, and `companion.log` is moved to `companion.log.1` at
+  1 MB, as `perf/backend.jsonl` is.
 - **The app learns its state only from outside**: the registration,
-  `launchctl print`, those files, and `hello` on loopback.
+  `launchctl print`, those files, and `hello` on loopback, over TLS
+  pinned to `tls-cert.der`. An answer is therefore this channel's daemon
+  and no other program that took the port.
+- **The app tells it things only through those files**: where to listen
+  (`settings.json`), a pairing code's hash (`pairing.json`), allow or deny
+  (`pairing-decision.json`), and a phone removed (`phones.json`). The
+  daemon looks at them twice a second.
 
 `tempest companion status [--json]` shows the same with Tempest closed: the
 launchd job, the address, what `hello` answers, the last run and the end of
@@ -480,27 +507,40 @@ show:
 
 ```sh
 cargo build --release
-./target/release/tempest-companion --token dev       # 127.0.0.1:7420 (a dev build), the hc session Tempest uses
-curl -s localhost:7420/v1/hello
-curl -s -H 'Authorization: Bearer dev' localhost:7420/v1/agents
-websocat --header='Authorization: Bearer dev' ws://127.0.0.1:7420/v1/events   # the event stream, one JSON per line
+export TEMPEST_CONFIG_DIR=/path/to/scratch TEMPEST_HC_SESSION=tempest3-scratch   # keep away from the real one
+./target/release/tempest-companion                    # 127.0.0.1:7420 (a dev build), TLS only
+curl -sk https://127.0.0.1:7420/v1/hello              # -k: curl cannot pin; compare the fingerprint yourself
+curl -sk https://127.0.0.1:7420/v1/agents             # 401: there is no token to give it
+openssl s_client -connect 127.0.0.1:7420 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256
+echo '{"port":7420,"localNetwork":true}' > "$TEMPEST_CONFIG_DIR/companion/settings.json"   # followed within half a second
 ```
+
+There is no way in without pairing, by hand either. To drive the API from
+a script, do what `tests/common/mod.rs` does: make a P-256 key, write a
+pairing code's hash to `pairing.json`, `POST /v1/pair`, write the Allow to
+`pairing-decision.json`, then sign a challenge for a session.
 
 Run from a Tempest terminal, it inherits that Tempest's
 `TEMPEST_CONFIG_DIR` and `TEMPEST_HC_SESSION`; set them to a scratch
 directory and session to keep away from it. Don't run it by hand on the
 port of a daemon launchd is running.
 
-websocat's `-H` takes several values and would read the address as a
-second header, so give the header as `--header=…`. Piped into another
-program, keep its input open (`sleep 600 | websocat …`): at the end of its
-input it closes the connection.
+`--port` (instead of the one in `settings.json`), `--session` (the hc
+session, normally worked out as Tempest does) and `--print-schema` are
+its options. It follows the same data directory and hc session as the
+build it comes from. It never starts herdr-core itself.
 
-`--port`, `--session` (the hc session, normally worked out as Tempest
-does) and `--print-schema` are the other options. It follows the same
-data directory and hc session as the build it comes from
-(`TEMPEST_CONFIG_DIR`, `TEMPEST_HC_SESSION`). It never starts herdr-core
-itself.
+### Tests
+
+`tests/security.rs` is a phone written in Rust, over real TLS on
+loopback: pairing, and every refusal in the threat model that a test can
+show. `tests/daemon.rs` pairs the same way before it follows agents on a
+scratch herdr-core. One test is left out of the usual run because it
+listens on the local network for a moment:
+
+```sh
+cargo test -p tempest-companion --test security -- --ignored
+```
 
 ## Not yet
 
@@ -509,6 +549,6 @@ These come in later sessions of the mobile plan, as growth:
 - `read`, `send`, `keys`, `interrupt`, marking seen;
 - `launch` and `worktree create`;
 - the terminal stream;
-- pairing and TLS;
+- the notification key and push (session 11);
 - plain terminals in the lists;
 - the daemon's own connection state on the event stream.

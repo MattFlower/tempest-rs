@@ -499,6 +499,94 @@ impl Registry {
         Some(process.call(method, params, timeout))
     }
 
+    /// Ask the language's server something it must advertise
+    /// `capability` for. Fails, saying why, when no server is ready, it
+    /// does not advertise it, or the request fails.
+    fn ask(
+        &self,
+        workspace_path: &str,
+        language_id: &str,
+        capability: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let process = self
+            .ready_process(workspace_path, language_id)
+            .ok_or_else(|| format!("no language server is ready for {language_id}"))?;
+        let capabilities = process.capabilities().unwrap_or_default();
+        if !crate::features::advertises(&capabilities, capability) {
+            return Err(format!("the {language_id} server does not offer {method}"));
+        }
+        process.call(method, params, timeout).map_err(|error| format!("{method}: {error}"))
+    }
+
+    /// The calls into whatever is at a place in a document, one hop out:
+    /// `textDocument/prepareCallHierarchy`, then
+    /// `callHierarchy/incomingCalls` for the first item it names. Empty
+    /// when there is nothing callable there. Blocks for up to `timeout`
+    /// per request, so call it off the main thread; the document should
+    /// be open, as most servers answer only about those.
+    pub fn incoming_calls_at(
+        &self,
+        workspace_path: &str,
+        language_id: &str,
+        uri: &str,
+        line: u64,
+        character: u64,
+        timeout: Duration,
+    ) -> Result<Vec<crate::features::IncomingCall>, String> {
+        let prepared = self.ask(
+            workspace_path,
+            language_id,
+            "callHierarchyProvider",
+            "textDocument/prepareCallHierarchy",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+            }),
+            timeout,
+        )?;
+        let Some(item) = crate::features::call_hierarchy_items(&prepared).into_iter().next() else {
+            return Ok(Vec::new());
+        };
+        let answer = self.ask(
+            workspace_path,
+            language_id,
+            "callHierarchyProvider",
+            "callHierarchy/incomingCalls",
+            json!({ "item": item.raw }),
+            timeout,
+        )?;
+        Ok(crate::features::incoming_calls(&answer))
+    }
+
+    /// The references to whatever is at a place in a document, leaving
+    /// out its declaration. Blocks like [`Registry::incoming_calls_at`].
+    pub fn references_at(
+        &self,
+        workspace_path: &str,
+        language_id: &str,
+        uri: &str,
+        line: u64,
+        character: u64,
+        timeout: Duration,
+    ) -> Result<Vec<crate::features::Place>, String> {
+        let answer = self.ask(
+            workspace_path,
+            language_id,
+            "referencesProvider",
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "context": { "includeDeclaration": false },
+            }),
+            timeout,
+        )?;
+        Ok(crate::features::places(&answer))
+    }
+
     /// Update `uri` to `text` and enqueue `method` with `params` under the
     /// same lock so no other `didChange` can slip between the snapshot and
     /// the request. If `still_current` returns `false` once the lock is held,
@@ -672,5 +760,77 @@ impl Registry {
         }
         self.inner.announce(state);
         self.begin(id.to_owned(), generation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    use super::*;
+
+    static RECIPES: [Recipe; 1] = [Recipe {
+        name: "fake-ls",
+        language_ids: &["fake"],
+        installer: Spec::System { binary: "fake-ls" },
+        args: &[],
+    }];
+
+    struct Quiet;
+
+    impl RegistryEvents for Quiet {
+        fn state(&self, _state: ServerState) {}
+        fn diagnostics(&self, _id: String, _uri: String, _version: Option<i64>, _list: Value) {}
+    }
+
+    /// A registry whose "fake-ls" is the Python stand-in in `tests/`.
+    /// `None` without `python3`.
+    fn registry(dir: &Path) -> Option<Registry> {
+        let python = std::process::Command::new("python3").arg("--version").output().ok()?;
+        if !python.status.success() {
+            return None;
+        }
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_server.py");
+        let launcher = bin.join("fake-ls");
+        std::fs::write(&launcher, format!("#!/bin/sh\nexec python3 '{script}' \"$@\"\n")).unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let search_path =
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let installer = Installer::new(dir.join("lsp"), search_path.clone());
+        Some(Registry::new(&RECIPES, installer, search_path, Box::new(Quiet)))
+    }
+
+    #[test]
+    fn one_hop_queries_say_why_they_cannot_answer_and_find_references() {
+        const WS: &str = "/ws/app";
+        const URI: &str = "file:///ws/app/a.fake";
+        let dir = tempfile::tempdir().unwrap();
+        let Some(registry) = registry(dir.path()) else {
+            eprintln!("skipped: python3 is not installed");
+            return;
+        };
+        let timeout = Duration::from_secs(10);
+        let not_ready = registry.references_at(WS, "fake", URI, 0, 0, timeout).unwrap_err();
+        assert!(not_ready.contains("no language server is ready"), "{not_ready}");
+
+        assert!(registry.did_open(WS, URI, "fake", 1, "parse\nuse parse\nother parse"));
+        let deadline = Instant::now() + timeout;
+        while registry.ready_process(WS, "fake").is_none() {
+            assert!(Instant::now() < deadline, "the stand-in server never got ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let found = registry.references_at(WS, "fake", URI, 0, 2, timeout).unwrap();
+        let lines: Vec<u64> = found.iter().map(|place| place.start.line).collect();
+        assert_eq!(lines, [0, 1, 2]);
+        assert!(found.iter().all(|place| place.uri == URI));
+
+        // The stand-in has no call hierarchy, and says so by leaving it out.
+        let refused = registry.incoming_calls_at(WS, "fake", URI, 0, 2, timeout).unwrap_err();
+        assert!(refused.contains("does not offer"), "{refused}");
+        registry.stop_all_and_wait();
     }
 }

@@ -426,7 +426,7 @@ impl DiffScroll {
         (state.content - state.viewport).max(0.)
     }
 
-    fn set_offset(&self, offset: f32) -> bool {
+    pub(crate) fn set_offset(&self, offset: f32) -> bool {
         let mut state = self.0.borrow_mut();
         let max = (state.content - state.viewport).max(0.);
         let clamped = offset.clamp(0., max);
@@ -1496,8 +1496,11 @@ pub(crate) fn button(
     label: impl Into<SharedString>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     // Shaped as the small outlined buttons of the worktree toolbar are.
+    let id: SharedString = id.into();
+    let selector = id.to_string();
     div()
-        .id(id.into())
+        .id(id)
+        .debug_selector(move || selector)
         .h(px(22.))
         .px_2()
         .flex_none()

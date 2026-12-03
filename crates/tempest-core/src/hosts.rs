@@ -463,6 +463,11 @@ pub struct HostSettings {
     /// `false` so no secret leaves this Mac without explicit per-host consent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forward_keys: bool,
+    /// Exact herdr-core `Machine.target` (SSH destination) approved when
+    /// `forward_keys` was enabled, so replacing a machine registration under
+    /// the same name with a different target never inherits the old grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_keys_target: Option<String>,
 }
 
 /// The folders on other machines, kept in `hosts.json` beside the settings.
@@ -513,24 +518,68 @@ impl HostFolders {
     }
 
     /// Whether the user has explicitly opted in to sending Keychain agent
-    /// environment variables to `machine`. Defaults to `false`.
-    pub fn forward_keys(&self, machine: &str) -> bool {
-        self.host_settings.get(machine).is_some_and(|settings| settings.forward_keys)
+    /// environment variables to `machine` at its exact current SSH `target`.
+    /// Defaults to `false`, and returns `false` if `machine` was re-registered
+    /// with a different target (or if no target was bound).
+    pub fn forward_keys_for(&self, machine: &str, target: &str) -> bool {
+        if target.trim().is_empty() {
+            return false;
+        }
+        self.host_settings.get(machine).is_some_and(|settings| {
+            settings.forward_keys && settings.forward_keys_target.as_deref() == Some(target)
+        })
     }
 
-    /// Set whether Keychain agent environment variables may be sent to `machine`.
-    pub fn set_forward_keys(&mut self, machine: &str, forward: bool) {
+    /// Whether any Keychain forwarding grant is currently recorded for `machine`.
+    pub fn forward_keys(&self, machine: &str) -> bool {
+        self.host_settings
+            .get(machine)
+            .is_some_and(|settings| settings.forward_keys && settings.forward_keys_target.is_some())
+    }
+
+    /// Set whether Keychain agent environment variables may be sent to `machine`
+    /// bound to `target`. Disabling clears both the flag and the bound target.
+    pub fn set_forward_keys_for(&mut self, machine: &str, target: Option<&str>, forward: bool) {
         if !is_machine_name(machine) {
             return;
         }
         if forward {
-            self.host_settings.entry(machine.to_owned()).or_default().forward_keys = true;
+            let Some(target) = target.map(str::trim).filter(|t| !t.is_empty()) else {
+                return;
+            };
+            let entry = self.host_settings.entry(machine.to_owned()).or_default();
+            entry.forward_keys = true;
+            entry.forward_keys_target = Some(target.to_owned());
         } else if let Some(settings) = self.host_settings.get_mut(machine) {
             settings.forward_keys = false;
+            settings.forward_keys_target = None;
             if *settings == HostSettings::default() {
                 self.host_settings.remove(machine);
             }
         }
+    }
+
+    /// Convenience setter used by unit tests; binds to `machine` as target when
+    /// enabling. Production callers should use [`Self::set_forward_keys_for`]
+    /// with the live `Machine.target`.
+    pub fn set_forward_keys(&mut self, machine: &str, forward: bool) {
+        self.set_forward_keys_for(machine, forward.then_some(machine), forward);
+    }
+
+    /// Revoke any `forward_keys` grant on `machine` whose bound target differs
+    /// from `current_target`. Returns `true` if a stale grant was revoked.
+    pub fn revoke_forward_keys_if_target_changed(
+        &mut self,
+        machine: &str,
+        current_target: &str,
+    ) -> bool {
+        let mismatch = self.host_settings.get(machine).is_some_and(|settings| {
+            settings.forward_keys && settings.forward_keys_target.as_deref() != Some(current_target)
+        });
+        if mismatch {
+            self.set_forward_keys_for(machine, None, false);
+        }
+        mismatch
     }
 
     /// Add a folder, named after its last part. Returns its worktree
@@ -1627,5 +1676,30 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("\"id\":2"), "{text}");
+    }
+
+    #[test]
+    fn forward_keys_is_bound_to_exact_ssh_target_and_revokes_on_change() {
+        let mut folders = HostFolders::default();
+        // Default off.
+        assert!(!folders.forward_keys_for("devbox", "me@host-a"));
+
+        // Target-bound grant matches only the approved target.
+        folders.set_forward_keys_for("devbox", Some("me@host-a"), true);
+        assert!(folders.forward_keys_for("devbox", "me@host-a"));
+        assert!(!folders.forward_keys_for("devbox", "me@host-b"));
+
+        // Rebinding machine name to a different SSH target revokes the grant.
+        assert!(!folders.revoke_forward_keys_if_target_changed("devbox", "me@host-a"));
+        assert!(folders.revoke_forward_keys_if_target_changed("devbox", "me@host-b"));
+        assert!(!folders.forward_keys("devbox"));
+        assert!(!folders.forward_keys_for("devbox", "me@host-a"));
+        assert!(!folders.forward_keys_for("devbox", "me@host-b"));
+
+        // Legacy grant without target binding fails closed and is revoked on observation.
+        folders.set_forward_keys("legacy", true);
+        assert!(!folders.forward_keys_for("legacy", "me@any-host"));
+        assert!(folders.revoke_forward_keys_if_target_changed("legacy", "me@any-host"));
+        assert!(!folders.forward_keys("legacy"));
     }
 }

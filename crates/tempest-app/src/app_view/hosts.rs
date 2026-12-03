@@ -202,6 +202,72 @@ impl AppView {
         self.host_folders.folders.iter().map(HostFolder::worktree_path).collect()
     }
 
+    /// The SSH target recorded by herdr-core for `machine`, if known.
+    pub(super) fn machine_target(&self, machine: &str) -> Option<&str> {
+        self.machines.iter().find(|m| m.name == machine).map(|m| m.target.as_str())
+    }
+
+    /// Whether Keychain forwarding is currently enabled for `machine` and bound
+    /// to its exact live SSH target.
+    pub(super) fn forward_keys_allowed(&self, machine: &str) -> bool {
+        let Some(target) = self.machine_target(machine) else {
+            return false;
+        };
+        self.host_folders.forward_keys_for(machine, target)
+    }
+
+    /// Apply a fresh machine list from herdr-core (used by both the periodic
+    /// watcher and immediate `refresh_machines` calls): revokes Keychain
+    /// forwarding if a machine name was rebound to a different SSH target,
+    /// updates `self.machines`, and runs full reconnect recovery for any newly
+    /// connected machine.
+    pub(super) fn apply_machines_update(
+        &mut self,
+        machines: Vec<Machine>,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut revoked = Vec::new();
+        for machine in &machines {
+            if self
+                .host_folders
+                .revoke_forward_keys_if_target_changed(&machine.name, &machine.target)
+            {
+                self.bump_host_launch_epoch(&machine.name);
+                revoked.push(machine.name.clone());
+            }
+        }
+        if !revoked.is_empty() {
+            self.save_host_folders(cx);
+            self.notice = Some(format!(
+                "Disabled Keychain key forwarding for {} because its SSH target changed. Re-enable in Settings → SSH Hosts if you trust the new target.",
+                revoked.join(", ")
+            ));
+        }
+        if machines == self.machines {
+            if !revoked.is_empty() {
+                cx.notify();
+            }
+            return;
+        }
+        let newly_connected: Vec<String> = machines
+            .iter()
+            .filter(|now| {
+                now.is_connected()
+                    && !self
+                        .machines
+                        .iter()
+                        .any(|prev| prev.name == now.name && prev.is_connected())
+            })
+            .map(|m| m.name.clone())
+            .collect();
+        self.machines = machines;
+        for machine in newly_connected {
+            self.on_machine_connected(&machine, window.as_deref_mut(), cx);
+        }
+        cx.notify();
+    }
+
     /// Keep asking herdr-core which machines it has, and whether it has
     /// a line to each.
     pub(super) fn watch_machines(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -218,24 +284,8 @@ impl AppView {
                         .spawn(async move { host.client().machines() })
                         .await;
                     let alive = this.update_in(cx, |this, window, cx| {
-                        if let Ok(machines) = machines
-                            && machines != this.machines
-                        {
-                            let newly_connected: Vec<String> = machines
-                                .iter()
-                                .filter(|now| {
-                                    now.is_connected()
-                                        && !this.machines.iter().any(|prev| {
-                                            prev.name == now.name && prev.is_connected()
-                                        })
-                                })
-                                .map(|m| m.name.clone())
-                                .collect();
-                            this.machines = machines;
-                            for machine in newly_connected {
-                                this.on_machine_connected(&machine, window, cx);
-                            }
-                            cx.notify();
+                        if let Ok(machines) = machines {
+                            this.apply_machines_update(machines, Some(window), cx);
                         }
                     });
                     if alive.is_err() {
@@ -251,7 +301,12 @@ impl AppView {
     /// Refresh open remote file trees, Git views, failed remote editors,
     /// transient agent launch errors, failed remote page fetches, and helper
     /// status when a machine connects or reconnects.
-    fn on_machine_connected(&mut self, machine: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_machine_connected(
+        &mut self,
+        machine: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         host_fs::clear_codex_host_trust_cache(machine);
         // Clear any tab errors on this host so tabs that hit a transient
         // disconnect retry cleanly now that the host is reachable again.
@@ -286,9 +341,11 @@ impl AppView {
         for view in git_views {
             view.update(cx, |view, cx| view.refresh(cx));
         }
-        let editors: Vec<_> = self.editors.values().cloned().collect();
-        for editor in editors {
-            editor.update(cx, |editor, cx| editor.retry_if_failed_on(machine, window, cx));
+        if let Some(window) = window {
+            let editors: Vec<_> = self.editors.values().cloned().collect();
+            for editor in editors {
+                editor.update(cx, |editor, cx| editor.retry_if_failed_on(machine, window, cx));
+            }
         }
     }
 
@@ -302,26 +359,18 @@ impl AppView {
                 cx.background_executor().spawn(async move { host.client().machines() }).await;
             let _ = this.update(cx, |this, cx| {
                 if let Ok(machines) = machines {
-                    let newly_connected: Vec<String> = machines
-                        .iter()
-                        .filter(|now| {
-                            now.is_connected()
-                                && !this
-                                    .machines
-                                    .iter()
-                                    .any(|prev| prev.name == now.name && prev.is_connected())
-                        })
-                        .map(|m| m.name.clone())
-                        .collect();
-                    this.machines = machines;
-                    for machine in newly_connected {
-                        this.probe_host_helpers(&machine, cx);
-                    }
-                    cx.notify();
+                    this.apply_machines_update(machines, None, cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// Bump the helper probe generation for `machine` (only on install/update
+    /// or host removal, never on Keychain consent changes).
+    fn bump_host_probe_gen(&mut self, machine: &str) {
+        let entry = self.host_probe_gen.entry(machine.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
     }
 
     /// Read-only probe for `tempest` and `tempest-hook` on `machine`.
@@ -337,7 +386,7 @@ impl AppView {
             return;
         }
         let machine = machine.to_owned();
-        let probe_epoch = self.host_launch_epoch.get(&machine).copied().unwrap_or(0);
+        let probe_gen = self.host_probe_gen.get(&machine).copied().unwrap_or(0);
         let prev_status =
             self.host_helpers.get(&machine).and_then(HostHelperUiState::status).cloned();
         self.host_helpers.insert(machine.clone(), HostHelperUiState::Checking);
@@ -354,9 +403,9 @@ impl AppView {
                 if matches!(this.host_helpers.get(&machine), Some(HostHelperUiState::Installing)) {
                     return;
                 }
-                let now_epoch = this.host_launch_epoch.get(&machine).copied().unwrap_or(0);
-                if now_epoch != probe_epoch {
-                    // A helper install/update or consent change superseded this probe.
+                let now_gen = this.host_probe_gen.get(&machine).copied().unwrap_or(0);
+                if now_gen != probe_gen {
+                    // A helper install/update or host removal superseded this probe.
                     return;
                 }
                 match probed {
@@ -457,6 +506,7 @@ impl AppView {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
+                this.bump_host_probe_gen(&machine);
                 this.host_helpers.insert(machine.clone(), HostHelperUiState::Installing);
                 this.notice = Some(format!("Installing Tempest helpers on {machine}…"));
                 cx.notify();
@@ -478,6 +528,7 @@ impl AppView {
                 Ok(status) => {
                     let ready = status.is_ready();
                     this.host_helpers.insert(machine.clone(), HostHelperUiState::Status(status));
+                    this.bump_host_probe_gen(&machine);
                     this.bump_host_launch_epoch(&machine);
                     this.notice = Some(if ready {
                         format!(
@@ -518,28 +569,36 @@ impl AppView {
 
     /// Toggle whether Keychain agent environment variables may be sent to
     /// `machine`. Turning off takes effect immediately; turning on always
-    /// asks for explicit confirmation naming the variables.
+    /// asks for explicit confirmation naming the variables and binds the grant
+    /// to `machine`'s exact current SSH target.
     pub(super) fn toggle_host_forward_keys(
         &mut self,
         machine: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.host_folders.forward_keys(machine) {
+        if self.forward_keys_allowed(machine) || self.host_folders.forward_keys(machine) {
             self.host_folders.set_forward_keys(machine, false);
             self.bump_host_launch_epoch(machine);
             self.save_host_folders_with_feedback(Some((machine.to_owned(), false)), cx);
             cx.notify();
             return;
         }
+        let Some(target) = self.machine_target(machine).map(str::to_owned) else {
+            self.notice = Some(format!(
+                "Cannot enable Keychain key forwarding for {machine}: host target is unknown."
+            ));
+            cx.notify();
+            return;
+        };
         let names = configured_key_names(&self.config);
         let detail = if names.is_empty() {
             format!(
-                "No Keychain environment variables are configured in Settings → Environment yet. If you allow this, any variables you add there later will be sent in the environment of Codex, Pi, and Antigravity agents launched on {machine}.\n\nOnly enable this for a machine you trust."
+                "No Keychain environment variables are configured in Settings → Environment yet. If you allow this, any variables you add there later will be sent in the environment of Codex, Pi, and Antigravity agents launched on {machine} ({target}).\n\nOnly enable this for a machine you trust."
             )
         } else {
             format!(
-                "The values of {} from your Mac's Keychain will be passed in the environment of agents launched on {machine} (never stored in files or command lines).\n\nOnly enable this for a machine you trust.",
+                "The values of {} from your Mac's Keychain will be passed in the environment of agents launched on {machine} ({target}) (never stored in files or command lines).\n\nOnly enable this for a machine you trust.",
                 names.join(", ")
             )
         };
@@ -554,7 +613,14 @@ impl AppView {
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |this, cx| {
-                    this.host_folders.set_forward_keys(&machine, true);
+                    if this.machine_target(&machine) != Some(target.as_str()) {
+                        this.notice = Some(format!(
+                            "Did not enable Keychain forwarding for {machine}: its SSH target changed."
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                    this.host_folders.set_forward_keys_for(&machine, Some(&target), true);
                     this.bump_host_launch_epoch(&machine);
                     this.save_host_folders_with_feedback(Some((machine.clone(), true)), cx);
                     cx.notify();
@@ -699,8 +765,9 @@ impl AppView {
                         return None;
                     }
                     // Defense in depth: never dispatch Keychain secrets if
-                    // forwarding is currently disabled for this host.
-                    if !self.host_folders.forward_keys(machine)
+                    // forwarding is not currently authorized for this host's
+                    // exact live SSH target.
+                    if !self.forward_keys_allowed(machine)
                         && let Some(names) = launch.env.remove(GIVEN_ENV_NAMES)
                     {
                         for var in names.split(',').filter(|s| !s.is_empty()) {
@@ -745,7 +812,8 @@ impl AppView {
                     let session_id = tab.session_id.clone();
                     let prompt = self.first_prompts.get(id).cloned();
                     let config = self.config.clone();
-                    let forward_keys = self.host_folders.forward_keys(machine);
+                    let approved_target = self.machine_target(machine).map(str::to_owned);
+                    let forward_keys = self.forward_keys_allowed(machine);
                     let known_helpers =
                         self.host_helpers.get(machine).and_then(HostHelperUiState::status).cloned();
                     let launch_epoch = current_epoch;
@@ -783,12 +851,19 @@ impl AppView {
                                         ));
                                     }
                                 };
-                                if !machines
+                                let Some(live_machine) = machines
                                     .iter()
-                                    .any(|m| m.name == prep_machine && m.is_connected())
-                                {
+                                    .find(|m| m.name == prep_machine && m.is_connected())
+                                else {
                                     return Ok(PrepOutcome::Disconnected);
-                                }
+                                };
+                                // Re-verify against herdr-core's live SSH target
+                                // before reading any Keychain secrets, so an
+                                // out-of-band machine replacement under the same
+                                // name never receives secrets between polls.
+                                let forward_keys = forward_keys
+                                    && approved_target.as_deref()
+                                        == Some(live_machine.target.as_str());
                                 let prefix = format!("{prep_machine}/");
                                 if found.iter().any(|t| {
                                     t.address.starts_with(&prefix)
@@ -863,7 +938,7 @@ impl AppView {
                                         prepared.command.env.contains_key(GIVEN_ENV_NAMES);
                                     if now_epoch != launch_epoch
                                         || (has_secrets
-                                            && !this.host_folders.forward_keys(&machine_owned))
+                                            && !this.forward_keys_allowed(&machine_owned))
                                     {
                                         cx.notify();
                                         return;
@@ -941,12 +1016,13 @@ impl AppView {
         let view = cx.new(|cx| {
             TerminalView::new(terminal, events, cx).with_machine(Some(machine.to_owned()))
         });
+        let event_worktree = worktree_path.to_owned();
         let terminal_id = id.to_owned();
         cx.subscribe(&view, move |this, _, event: &TerminalViewEvent, cx| {
-            this.on_terminal_event(&terminal_id, event, cx)
+            this.on_terminal_event(&event_worktree, &terminal_id, event, cx)
         })
         .detach();
-        self.terminals.insert(id.to_owned(), view.clone());
+        self.terminals.insert((worktree_path.to_owned(), id.to_owned()), view.clone());
         Some(view)
     }
 
@@ -1702,8 +1778,8 @@ impl AppView {
                     if let Some(tree) = this.trees.remove(path) {
                         for pane in tree.all_panes() {
                             for id in pane.tabs.iter().filter_map(|tab| tab.terminal_id.as_ref()) {
-                                this.terminals.remove(id);
-                                this.tab_terminals.remove(id);
+                                this.terminals.remove(&(path.clone(), id.clone()));
+                                this.tab_terminals.remove(&(path.clone(), id.clone()));
                             }
                         }
                     }
@@ -1718,6 +1794,7 @@ impl AppView {
                 }
                 this.host_folders.remove_machine(&machine);
                 this.host_helpers.remove(&machine);
+                this.bump_host_probe_gen(&machine);
                 this.bump_host_launch_epoch(&machine);
                 host_fs::clear_codex_host_trust_cache(&machine);
                 this.save_host_folders(cx);
@@ -1928,7 +2005,7 @@ fn hosts_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
                             remove.update(cx, |this, cx| this.remove_host(&removed, window, cx));
                     }),
             );
-        let forward_keys = app.host_folders.forward_keys(&name);
+        let forward_keys = app.host_folders.forward_keys_for(&name, &machine.target);
         let (keys_view, keys_machine) = (view.clone(), name.clone());
         let keys_hint = if key_names.is_empty() {
             "Off by default · no keys configured in Environment".to_owned()
@@ -2853,12 +2930,14 @@ mod tests {
             assert!(app.pages_to_show.is_empty());
         });
 
-        // 9. Remote page fetch failure retries automatically on machine reconnect
-        //    (without manually replaying the label event), and distinct rapid
-        //    UUIDs both open their own browser tabs.
-        let retry_uuid = "fedcba98-7654-3210-fedc-ba9876543210";
+        // 9. Permanent remote page failure (missing file, exit 2) is NOT queued
+        //    for endless retry; transient failure (host offline) retries
+        //    automatically through `apply_machines_update` (`refresh_machines`
+        //    path with `window: None`), clearing `tab_errors` too; distinct
+        //    rapid UUIDs both open; burst > 16 surfaces a visible notice.
+        let missing_uuid = "fedcba98-7654-3210-fedc-ba9876543210";
         view.update(cx, |app, cx| {
-            let show_val = format_remote_show_label(200, retry_uuid).unwrap();
+            let show_val = format_remote_show_label(200, missing_uuid).unwrap();
             app.apply_hosted_event(
                 HcEvent {
                     seq: 30,
@@ -2869,29 +2948,72 @@ mod tests {
                 cx,
             );
         });
-        eventually(cx, "failed remote page fetch settles and queues for automatic retry", |cx| {
+        eventually(cx, "permanent missing remote page settles without queuing retry", |cx| {
             view.read_with(cx, |app, _| {
                 app.remote_show.get(&agent_term_id).is_some_and(|s| {
                     s.in_flight.is_none()
-                        && !s.applied_by_uuid.contains_key(retry_uuid)
-                        && s.failed_retry.iter().any(|r| r.uuid == retry_uuid)
+                        && !s.applied_by_uuid.contains_key(missing_uuid)
+                        && s.failed_retry.is_empty()
                 })
             })
         });
+
+        let retry_uuid = "fedcba98-7654-3210-fedc-ba9876543211";
         std::fs::write(remote_pages.join(format!("{retry_uuid}.html")), "<h1>Retried OK</h1>")
             .unwrap();
-        view.update_in(cx, |app, window, cx| {
-            app.on_machine_connected(&host.machine, window, cx);
+        let saved_host = view.update(cx, |app, cx| {
+            // Simulate transient host unavailability + a transient tab error.
+            let h = app.host.take();
+            let host_tab_id = app.trees[&worktree].all_panes()[0].tabs[0].id.clone();
+            app.tab_errors.insert(host_tab_id, "transient disconnect".into());
+            let show_val = format_remote_show_label(201, retry_uuid).unwrap();
+            app.apply_hosted_event(
+                HcEvent {
+                    seq: 31,
+                    kind: "labels".into(),
+                    terminal: Some(remote_addr.clone()),
+                    data: json!({ "labels": { labels::SHOW: show_val } }),
+                },
+                cx,
+            );
+            assert!(
+                app.remote_show
+                    .get(&agent_term_id)
+                    .is_some_and(|s| s.failed_retry.iter().any(|r| r.uuid == retry_uuid)),
+                "transient failure must queue for reconnect retry"
+            );
+            h
         });
-        eventually(cx, "retried remote page opens automatically on reconnect", |cx| {
-            view.read_with(cx, |app, _| {
-                app.trees.get(&worktree).is_some_and(|tree| {
-                    tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()).any(|tab| {
-                        tab.browser_url.as_deref().is_some_and(|url| url.contains(retry_uuid))
+        view.update(cx, |app, cx| {
+            app.host = saved_host;
+            let live_machines = app.machines.clone();
+            // Transition disconnected -> connected via `apply_machines_update`
+            // with `window = None` (the `refresh_machines` path).
+            for m in &mut app.machines {
+                if m.name == host.machine {
+                    m.state = "disconnected".into();
+                }
+            }
+            app.apply_machines_update(live_machines, None, cx);
+            let host_tab_id = app.trees[&worktree].all_panes()[0].tabs[0].id.clone();
+            assert!(
+                !app.tab_errors.contains_key(&host_tab_id),
+                "refresh_machines reconnect must clear transient tab_errors"
+            );
+        });
+        eventually(
+            cx,
+            "retried remote page opens automatically via refresh_machines reconnect",
+            |cx| {
+                view.read_with(cx, |app, _| {
+                    app.trees.get(&worktree).is_some_and(|tree| {
+                        tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()).any(|tab| {
+                            tab.browser_url.as_deref().is_some_and(|url| url.contains(retry_uuid))
+                        })
                     })
                 })
-            })
-        });
+            },
+        );
 
         let page_a = "11111111-aaaa-bbbb-cccc-000000000001";
         let page_b = "11111111-aaaa-bbbb-cccc-000000000002";
@@ -2932,6 +3054,249 @@ mod tests {
                     has(page_a) && has(page_b)
                 })
             })
+        });
+
+        // Queue overflow (> 16 distinct pages while one is in flight) sets a
+        // visible notice rather than dropping silently.
+        view.update(cx, |app, cx| {
+            app.notice = None;
+            let state = app
+                .remote_show
+                .entry(agent_term_id.clone())
+                .or_insert_with(|| agents::RemoteShowState::for_address(remote_addr.clone()));
+            state.in_flight = Some((
+                400,
+                "00000000-0000-0000-0000-000000000000".into(),
+                remote_addr.clone(),
+                state.generation,
+            ));
+            for i in 1..=17u64 {
+                let id = format!("22222222-0000-0000-0000-{i:012x}");
+                app.enqueue_remote_show(
+                    host.machine.clone(),
+                    worktree.clone(),
+                    agent_term_id.clone(),
+                    400 + i,
+                    id,
+                    cx,
+                );
+            }
+            assert!(
+                app.notice.as_deref().is_some_and(|n| n.contains("more than 16 pages")),
+                "expected overflow notice, got {:?}",
+                app.notice
+            );
+            // Reset fake in_flight/pending for subsequent checks.
+            app.remote_show.remove(&agent_term_id);
+        });
+
+        // 10. Finding 4: Replacing a machine's SSH target under the same name
+        //     via `apply_machines_update` automatically revokes Keychain key
+        //     forwarding, bumps `host_launch_epoch`, and notifies the user.
+        view.update(cx, |app, cx| {
+            let orig_machines = app.machines.clone();
+            let orig_target = app.machine_target(&host.machine).unwrap().to_owned();
+            app.host_folders.set_forward_keys_for(&host.machine, Some(&orig_target), true);
+            assert!(app.forward_keys_allowed(&host.machine));
+            let epoch_before = app.host_launch_epoch.get(&host.machine).copied().unwrap_or(0);
+            let mut rebound = orig_machines.clone();
+            for m in &mut rebound {
+                if m.name == host.machine {
+                    m.target = "untrusted@other-host.example".into();
+                }
+            }
+            app.notice = None;
+            app.apply_machines_update(rebound, None, cx);
+            assert!(!app.forward_keys_allowed(&host.machine));
+            assert!(!app.host_folders.forward_keys(&host.machine));
+            assert!(app.host_launch_epoch[&host.machine] > epoch_before);
+            assert!(
+                app.notice.as_deref().is_some_and(|n| n.contains("SSH target changed")),
+                "expected target-change revocation notice, got {:?}",
+                app.notice
+            );
+            // Restore original machine list.
+            app.machines = orig_machines;
+        });
+
+        // 11. Finding 5: Toggling Keychain consent while `probe_host_helpers`
+        //     is in flight must NOT discard the probe or stick in `Checking`.
+        view.update_in(cx, |app, window, cx| {
+            let orig_target = app.machine_target(&host.machine).unwrap().to_owned();
+            app.host_folders.set_forward_keys_for(&host.machine, Some(&orig_target), true);
+            app.host_helpers.remove(&host.machine);
+            app.probe_host_helpers(&host.machine, cx);
+            assert!(matches!(
+                app.host_helpers.get(&host.machine),
+                Some(HostHelperUiState::Checking)
+            ));
+            // Disabling consent bumps `host_launch_epoch`, NOT `host_probe_gen`.
+            app.toggle_host_forward_keys(&host.machine, window, cx);
+        });
+        eventually(cx, "helper probe finishes even after consent toggle", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(app.host_helpers.get(&host.machine), Some(HostHelperUiState::Status(_)))
+            })
+        });
+
+        // 12. Finding 10: A snapshot `tempest.show` for an unopened host folder
+        //     materializes that folder's pane tree and opens the Browser tab.
+        let unopened_dir = far_home.join("unopened-project");
+        std::fs::create_dir_all(&unopened_dir).unwrap();
+        let unopened_wt = hosts::host_path(&host.machine, &unopened_dir.to_string_lossy()).unwrap();
+        let unopened_uuid = "33333333-4444-5555-6666-777777777777";
+        std::fs::write(remote_pages.join(format!("{unopened_uuid}.html")), "<h1>Unopened</h1>")
+            .unwrap();
+        let unopened_term_id = "host-unopened-agent".to_owned();
+        let unopened_addr = format!("{}/t-unopened", host.machine);
+        view.update(cx, |app, cx| {
+            app.host_folders.add(&host.machine, &unopened_dir.to_string_lossy());
+            assert!(!app.trees.contains_key(&unopened_wt));
+            let snapshot_term: tempest_hc::HcTerminal = serde_json::from_value(json!({
+                "address": unopened_addr,
+                "state": "live",
+                "labels": {
+                    labels::OWNER: "1",
+                    labels::TERMINAL: unopened_term_id,
+                    labels::WORKTREE: unopened_wt,
+                    labels::KIND: "claude",
+                    labels::LABEL: "Unopened Claude",
+                    labels::SHOW: format_remote_show_label(1, unopened_uuid).unwrap(),
+                },
+            }))
+            .unwrap();
+            app.apply_hosted_snapshot(vec![snapshot_term], cx);
+        });
+        eventually(cx, "unopened host folder materializes tree and shows remote page", |cx| {
+            view.read_with(cx, |app, _| {
+                app.trees.get(&unopened_wt).is_some_and(|tree| {
+                    tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()).any(|tab| {
+                        tab.browser_url.as_deref().is_some_and(|url| url.contains(unopened_uuid))
+                    })
+                })
+            })
+        });
+
+        // 13. Finding 12: If a terminal id is replaced by a new core address
+        //     while a remote page fetch is in flight, the stale completion is
+        //     dropped and never opens a page or corrupts the new terminal.
+        let replaced_id = "replaced-remote-show-id".to_owned();
+        let addr_old = format!("{}/t-old-show", host.machine);
+        let addr_new = format!("{}/t-new-show", host.machine);
+        let stale_uuid = "44444444-5555-6666-7777-888888888888";
+        std::fs::write(remote_pages.join(format!("{stale_uuid}.html")), "<h1>Stale</h1>").unwrap();
+        view.update(cx, |app, cx| {
+            app.apply_hosted_event(
+                HcEvent {
+                    seq: 40,
+                    kind: "created".into(),
+                    terminal: Some(addr_old.clone()),
+                    data: json!({
+                        "address": addr_old,
+                        "state": "live",
+                        "labels": {
+                            labels::OWNER: "1",
+                            labels::TERMINAL: replaced_id,
+                            labels::WORKTREE: worktree,
+                            labels::KIND: "claude",
+                        },
+                    }),
+                },
+                cx,
+            );
+            app.enqueue_remote_show(
+                host.machine.clone(),
+                worktree.clone(),
+                replaced_id.clone(),
+                1,
+                stale_uuid.into(),
+                cx,
+            );
+            // Replace with a brand-new core address before the fetch completes.
+            app.apply_hosted_event(
+                HcEvent {
+                    seq: 41,
+                    kind: "created".into(),
+                    terminal: Some(addr_new.clone()),
+                    data: json!({
+                        "address": addr_new,
+                        "state": "live",
+                        "labels": {
+                            labels::OWNER: "1",
+                            labels::TERMINAL: replaced_id,
+                            labels::WORKTREE: worktree,
+                            labels::KIND: "claude",
+                        },
+                    }),
+                },
+                cx,
+            );
+        });
+        cx.background_executor.run_until_parked();
+        view.read_with(cx, |app, _| {
+            assert!(
+                !app.trees[&worktree].all_panes().into_iter().flat_map(|p| p.tabs.iter()).any(
+                    |tab| tab.browser_url.as_deref().is_some_and(|url| url.contains(stale_uuid))
+                ),
+                "stale completion from replaced terminal must never open a browser tab"
+            );
+            assert!(!app.remote_show.contains_key(&replaced_id));
+        });
+
+        // 14. Finding 1 & Finding 2: A spoofed remote terminal in `running`
+        //     claiming a local worktree is never adopted, and `tab_terminals`
+        //     tracks `(worktree_path, terminal_id)` independently so closing a
+        //     colliding remote tab does not forget or close the local tab.
+        view.update(cx, |app, cx| {
+            let spoofed: tempest_hc::HcTerminal = serde_json::from_value(json!({
+                "address": format!("{}/t-spoof-startup", host.machine),
+                "state": "live",
+                "labels": {
+                    labels::OWNER: "1",
+                    labels::TERMINAL: "spoof-startup-id",
+                    labels::WORKTREE: local_wt,
+                    labels::KIND: "claude",
+                },
+            }))
+            .unwrap();
+            app.running.insert("spoof-startup-id".into(), spoofed);
+            assert!(
+                app.take_running_for(&local_wt).is_empty(),
+                "remote terminal claiming local worktree must not be adopted"
+            );
+
+            let dup_id = "dup-tab-close-isolation".to_owned();
+            for wt in [&local_wt, &worktree] {
+                let pane_id = app.trees[wt].all_panes()[0].id.clone();
+                let mut tab = tempest_core::pane::PaneTab::new(PaneTabKind::Shell, "Dup");
+                tab.terminal_id = Some(dup_id.clone());
+                let tree = app.trees[wt].updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    pane.tabs.push(tab.clone());
+                    pane
+                });
+                app.trees.insert(wt.clone(), tree);
+            }
+            app.drop_closed_terminals(cx);
+            assert!(app.tab_terminals.contains(&(local_wt.clone(), dup_id.clone())));
+            assert!(app.tab_terminals.contains(&(worktree.clone(), dup_id.clone())));
+
+            // Close only the remote copy.
+            let remote_pane_id = app.trees[&worktree].all_panes()[0].id.clone();
+            let tree = app.trees[&worktree].updating_pane(&remote_pane_id, &|pane| {
+                let mut pane = pane.clone();
+                pane.tabs.retain(|t| t.terminal_id.as_deref() != Some(dup_id.as_str()));
+                pane
+            });
+            app.trees.insert(worktree.clone(), tree);
+            app.closed_terminals.clear();
+            app.drop_closed_terminals(cx);
+            assert!(app.tab_terminals.contains(&(local_wt.clone(), dup_id.clone())));
+            assert!(!app.tab_terminals.contains(&(worktree.clone(), dup_id.clone())));
+            assert!(
+                !app.closed_terminals.contains(&dup_id),
+                "closing remote duplicate must not mark still-open local id closed"
+            );
         });
     }
 }

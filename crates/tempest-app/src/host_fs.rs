@@ -764,6 +764,11 @@ pub fn install_host_helpers(
                 }
             }
         }
+        // Once commit starts, preserve the staging directory by default so a
+        // mid-swap timeout, disconnect, or rollback failure (exit 44) can never
+        // have its `$stage/prev-tempest` backup deleted by cleanup. Only clear
+        // the guard on definitive pre-swap or cleanly-rolled-back exit codes.
+        preserve_stage_for_recovery = true;
         let committed = client
             .exec_argv(
                 Some(machine),
@@ -787,8 +792,8 @@ pub fn install_host_helpers(
             )
             .map_err(|error| hc_error(machine, error))?;
         if !committed.succeeded() {
-            if committed.code == Some(44) {
-                preserve_stage_for_recovery = true;
+            if !committed.timed_out && matches!(committed.code, Some(1 | 18 | 22 | 41 | 42)) {
+                preserve_stage_for_recovery = false;
             }
             let reason = String::from_utf8_lossy(&committed.stderr).trim().to_owned();
             return Err(if reason.is_empty() {
@@ -818,33 +823,55 @@ pub fn install_host_helpers(
     probe_host_helpers(client, machine, expected_version)
 }
 
+/// Error returned when reading a remote MCP page, distinguishing transient
+/// transport/timeout failures from permanent errors (missing file, symlink or
+/// FIFO refusal, oversize page, invalid UTF-8, or missing safe reader).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemotePageFetchError {
+    pub retryable: bool,
+    pub message: String,
+}
+
+impl RemotePageFetchError {
+    fn retryable(message: String) -> Self {
+        Self { retryable: true, message }
+    }
+
+    fn permanent(message: String) -> Self {
+        Self { retryable: false, message }
+    }
+}
+
 /// Fetch an HTML page rendered by `tempest mcp` (`show_webpage`, `show_markdown`,
 /// `show_mermaid_diagram`) on `machine`, strictly under
-/// `$HOME/.local/share/tempest/mcp-pages/<uuid>.html` with symlink checks on
-/// every Tempest-managed directory and the file itself.
-pub fn fetch_remote_mcp_page(
+/// `$HOME/.local/share/tempest/mcp-pages/<uuid>.html` with `O_NOFOLLOW` /
+/// `O_NONBLOCK` checks on every Tempest-managed directory and the file itself.
+pub fn fetch_remote_mcp_page_classified(
     client: &HcClient,
     machine: &str,
     known_home: Option<&str>,
     uuid: &str,
-) -> Result<String, String> {
+) -> Result<String, RemotePageFetchError> {
     use tempest_core::host_helpers::{
         HostHelperPaths, REMOTE_READ_MCP_PAGE_SCRIPT, is_strict_uuid,
     };
     if !is_strict_uuid(uuid) {
-        return Err("Invalid remote page id".to_owned());
+        return Err(RemotePageFetchError::permanent("Invalid remote page id".to_owned()));
     }
     let home = match known_home.and_then(HostHelperPaths::from_home) {
         Some(paths) => paths,
         None => {
             let out = client
                 .exec(Some(machine), "printf %s \"$HOME\"", None, FS_TIMEOUT)
-                .map_err(|error| hc_error(machine, error))?;
+                .map_err(|error| RemotePageFetchError::retryable(hc_error(machine, error)))?;
             if !out.succeeded() {
-                return Err(format!("Could not determine home directory on {machine}."));
+                return Err(RemotePageFetchError::retryable(format!(
+                    "Could not determine home directory on {machine}."
+                )));
             }
-            HostHelperPaths::from_home(&out.text())
-                .ok_or_else(|| format!("Invalid home directory on {machine}."))?
+            HostHelperPaths::from_home(&out.text()).ok_or_else(|| {
+                RemotePageFetchError::permanent(format!("Invalid home directory on {machine}."))
+            })?
         }
     };
     let out = client
@@ -856,21 +883,59 @@ pub fn fetch_remote_mcp_page(
             None,
             FS_TIMEOUT,
         )
-        .map_err(|error| hc_error(machine, error))?;
+        .map_err(|error| RemotePageFetchError::retryable(hc_error(machine, error)))?;
+    if out.timed_out {
+        return Err(RemotePageFetchError::retryable(format!(
+            "Timed out reading remote page {uuid} on {machine}"
+        )));
+    }
     if out.truncated {
-        return Err(format!("Remote page {uuid} on {machine} was truncated during transfer"));
+        return Err(RemotePageFetchError::permanent(format!(
+            "Remote page {uuid} on {machine} was truncated during transfer"
+        )));
     }
     if !out.succeeded() {
         let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(match out.code {
-            Some(18) => format!("Refused symlink while reading remote page on {machine}"),
-            Some(2) => format!("Remote page {uuid} not found on {machine}"),
-            _ if !detail.is_empty() => detail,
-            _ => format!("Could not read remote page {uuid} on {machine}"),
+            Some(2) => RemotePageFetchError::permanent(format!(
+                "Remote page {uuid} not found on {machine}"
+            )),
+            Some(18) => RemotePageFetchError::permanent(format!(
+                "Refused symlink or non-regular file while reading remote page on {machine}"
+            )),
+            Some(22) => RemotePageFetchError::permanent(format!(
+                "Invalid remote page path or id on {machine}"
+            )),
+            Some(27) => RemotePageFetchError::permanent(format!(
+                "Remote page {uuid} on {machine} exceeds size limit"
+            )),
+            Some(45) => RemotePageFetchError::permanent(format!(
+                "No safe remote page reader available on {machine} (install Tempest helpers or Python 3)"
+            )),
+            _ if !detail.is_empty() => RemotePageFetchError::retryable(detail),
+            _ => RemotePageFetchError::retryable(format!(
+                "Could not read remote page {uuid} on {machine}"
+            )),
         });
     }
-    String::from_utf8(out.stdout)
-        .map_err(|_| format!("Remote page {uuid} on {machine} was not valid UTF-8"))
+    String::from_utf8(out.stdout).map_err(|_| {
+        RemotePageFetchError::permanent(format!(
+            "Remote page {uuid} on {machine} was not valid UTF-8"
+        ))
+    })
+}
+
+/// Fetch an HTML page rendered by `tempest mcp` (`show_webpage`, `show_markdown`,
+/// `show_mermaid_diagram`) on `machine`, strictly under
+/// `$HOME/.local/share/tempest/mcp-pages/<uuid>.html`.
+#[cfg(test)]
+pub fn fetch_remote_mcp_page(
+    client: &HcClient,
+    machine: &str,
+    known_home: Option<&str>,
+    uuid: &str,
+) -> Result<String, String> {
+    fetch_remote_mcp_page_classified(client, machine, known_home, uuid).map_err(|err| err.message)
 }
 
 static CODEX_HOST_TRUST_CACHE: std::sync::OnceLock<

@@ -432,15 +432,15 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let last = view.read(cx).last_pick_target().map(str::to_owned);
-        let tree = self.trees.values().find(|tree| {
+        let tree = self.trees.iter().find(|(_, tree)| {
             tree.all_panes().iter().any(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
         });
         let mut found =
-            tree.map(|tree| pick_candidates(tree, tab_id, &self.hosted)).unwrap_or_default();
+            tree.map(|(_, tree)| pick_candidates(tree, tab_id, &self.hosted)).unwrap_or_default();
         // When running without herdr-core (TEMPEST_NO_DAEMON=1), also detect
         // live local agent tabs so Ask does not spawn a duplicate Claude.
         if self.host.is_none()
-            && let Some(tree) = tree
+            && let Some((worktree_path, tree)) = tree
         {
             let panes = tree.all_panes();
             let here = panes.iter().position(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id));
@@ -456,7 +456,7 @@ impl AppView {
                     }
                     let alive = self
                         .terminals
-                        .get(terminal)
+                        .get(&(worktree_path.clone(), terminal.to_owned()))
                         .is_some_and(|tv| tv.read(cx).exit_code().is_none());
                     if !alive {
                         continue;
@@ -486,7 +486,7 @@ impl AppView {
         } else {
             // Prefer a live Claude tab as initial default (matching tempest2)
             // when no agent is visibly beside the viewer.
-            let first_claude = tree.and_then(|tree| {
+            let first_claude = tree.and_then(|(_, tree)| {
                 tree.all_panes()
                     .into_iter()
                     .flat_map(|pane| pane.tabs.iter())
@@ -738,6 +738,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.trees.contains_key(worktree) && tempest_core::hosts::is_host_path(worktree) {
+            self.ensure_worktree_tree(worktree, cx);
+        }
         let Some(tree) = self.trees.get(worktree) else {
             return;
         };
@@ -1686,7 +1689,11 @@ mod tests {
                 if let Some(error) = app.tab_errors.get(&claude_tab_id) {
                     panic!("failed to start stand-in claude: {error}");
                 }
-                if let Some(term_view) = app.terminals.get(&claude_terminal_id)
+                if let Some(term_view) = app
+                    .terminals
+                    .iter()
+                    .find(|((_, id), _)| id == &claude_terminal_id)
+                    .map(|(_, tv)| tv)
                     && let Some(exit) = term_view.read(cx).exit_code()
                     && !args_file.is_file()
                 {
@@ -1773,7 +1780,11 @@ mod tests {
                 if let Some(error) = app.tab_errors.get(&claude_tab_id) {
                     panic!("failed to start stand-in claude: {error}");
                 }
-                if let Some(term_view) = app.terminals.get(&claude_terminal_id)
+                if let Some(term_view) = app
+                    .terminals
+                    .iter()
+                    .find(|((_, id), _)| id == &claude_terminal_id)
+                    .map(|(_, tv)| tv)
                     && let Some(exit) = term_view.read(cx).exit_code()
                     && !out_file.is_file()
                 {

@@ -192,10 +192,12 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
 - **Working on the host**:
   - `show_webpage`, `show_markdown`, `show_mermaid_diagram`: rendered into
     `~/.local/share/tempest/mcp-pages/<uuid>.html` on the host; `tempest.show`
-    is set to `<timestamp>:id:<uuid>` (never a raw file path). The Mac fetches
-    only that validated UUID from the host via `file.read`, mirrors it into
-    `<config_dir>/mcp-pages/remote/<machine>/<uuid>.html`, and opens or reloads
-    it in a browser pane beside the host agent tab.
+    is set to `<counter>:id:<uuid>` (never a raw file path). The Mac fetches
+    only that validated UUID from the host via `tempest read-remote-page` (or
+    Python 3 `O_NOFOLLOW | O_NONBLOCK`, failing closed without a safe reader),
+    mirrors it into `<config_dir>/mcp-pages/remote/<machine>/<uuid>.html`, and
+    opens or reloads it in a confined opaque-origin browser pane beside the host
+    agent tab.
   - `launch_agent`: launches a new coding agent on that same host (defaulting
     to the caller's folder, or an explicit absolute path / `ssh://<same_machine>/…`
     directory on that host) with full hooks and MCP tools; the Mac adopts the
@@ -215,10 +217,14 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
 
 - By default, **no Keychain value is ever sent to any SSH host**.
 - Settings → SSH Hosts has a per-host checkbox **Send Keychain keys to agents**
-  (stored as `hostSettings.<machine>.forwardKeys` in `hosts.json`, default
-  `false`). Turning it on shows a warning confirmation naming the configured
-  variables; turning it off takes effect immediately. Removing a host deletes
-  its `hostSettings` entry so a later host with the same name never inherits it.
+  (stored as `hostSettings.<machine>.forwardKeys` + `forwardKeysTarget` in
+  `hosts.json`, default `false`). Turning it on shows a warning confirmation
+  naming the configured variables and the exact SSH target, and binds the grant
+  to that target; turning it off takes effect immediately and invalidates any
+  cached or in-flight launches. If `hc`'s registration for that name is replaced
+  with a different SSH target, forwarding is automatically revoked. Removing a
+  host deletes its `hostSettings` entry so a later host with the same name never
+  inherits it.
 - When enabled, values are read from the Mac's Keychain in memory at launch and
   passed only in `RunParams.env` (never on the command line or in any file on
   disk), together with `TEMPEST_AGENT_ENV_NAMES` so `tempest` on the host

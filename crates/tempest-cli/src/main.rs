@@ -152,9 +152,14 @@ fn read_remote_page_nofollow(home: &Path, uuid: &str) -> Result<Vec<u8>, i32> {
     }
     let filename = CString::new(format!("{uuid}.html")).map_err(|_| 22)?;
     use std::os::fd::AsRawFd;
-    // SAFETY: `dir_fd` is the verified `mcp-pages` directory; `O_NOFOLLOW` rejects symlinks.
+    // SAFETY: `dir_fd` is the verified `mcp-pages` directory; `O_NOFOLLOW`
+    // rejects symlinks and `O_NONBLOCK` prevents blocking on a FIFO before `fstat`.
     let raw_file = unsafe {
-        libc::openat(dir_fd.as_raw_fd(), filename.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW)
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            filename.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
     };
     if raw_file < 0 {
         return Err(map_errno());
@@ -367,6 +372,14 @@ mod tests {
         let link_id = "22222222-3333-4444-5555-666666666666";
         symlink(&secret, pages.join(format!("{link_id}.html"))).unwrap();
         assert_eq!(read_remote_page_nofollow(&tmp, link_id), Err(18));
+
+        // Named FIFO is rejected immediately (non-blocking) with 18.
+        let fifo_id = "33333333-4444-5555-6666-777777777777";
+        let fifo_path = pages.join(format!("{fifo_id}.html"));
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is NUL-terminated; creates a test FIFO in our tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_remote_page_nofollow(&tmp, fifo_id), Err(18));
 
         // Symlinked mcp-pages directory is refused with ELOOP/18.
         let moved = tmp.join("real-pages");

@@ -444,11 +444,12 @@ stage=\"${bin%/}/.staging-$token\"
 rm -rf -- \"$stage\"";
 
 /// POSIX `/bin/sh` script (`$1` = home, `$2` = strict uuid) that reads
-/// `$1/.local/share/tempest/mcp-pages/$2.html` without following symlinks or
-/// suffering check/open races: prefers the installed `tempest read-remote-page`
-/// helper (`openat(O_NOFOLLOW)` + `fstat` + bounded read on the same fd),
-/// falling back to Python 3 `openat(O_NOFOLLOW)` when running against stub
-/// helpers, and finally POSIX symlink checks only if neither is present.
+/// `$1/.local/share/tempest/mcp-pages/$2.html` without following symlinks,
+/// blocking on FIFOs, or suffering check/open races: prefers the installed
+/// `tempest read-remote-page` helper (`openat(O_NOFOLLOW | O_NONBLOCK)` +
+/// `fstat` + bounded read on the same fd), falling back to Python 3
+/// `os.open(..., dir_fd=..., O_NOFOLLOW | O_NONBLOCK)`. Refuses with exit 45
+/// if neither safe descriptor-based reader is available.
 pub const REMOTE_READ_MCP_PAGE_SCRIPT: &str = r#"set -eu
 home=$1 id=$2
 case "$home" in /*) ;; *) exit 22;; esac
@@ -470,7 +471,7 @@ import errno, os, stat, sys
 home, uuid = sys.argv[1], sys.argv[2]
 limit = 8 * 1024 * 1024
 dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 fd = None
 try:
     cur = os.open(home, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -508,18 +509,8 @@ finally:
         os.close(fd)
 ' "$base" "$id"
 fi
-[ ! -L "$base/.local" ] || exit 18
-[ ! -L "$base/.local/share" ] || exit 18
-data="$base/.local/share/tempest"
-[ -d "$data" ] && [ ! -L "$data" ] || exit 18
-pages="$data/mcp-pages"
-[ -d "$pages" ] && [ ! -L "$pages" ] || exit 18
-file="$pages/$id.html"
-[ ! -L "$file" ] || exit 18
-[ -f "$file" ] || exit 2
-size=$(wc -c < "$file" | tr -d '[:space:]')
-[ "$size" -le 8388608 ] || { echo "remote page exceeds 8 MiB limit" >&2; exit 27; }
-cat < "$file"
+echo "no safe no-follow remote page reader available on host" >&2
+exit 45
 "#;
 
 /// Where a pair of helper binaries came from.
@@ -1272,5 +1263,35 @@ mod tests {
         let (bin2, _) = unpack_helpers_tarball(&t2, &d2).unwrap();
         assert!(std::fs::read_to_string(bin1).unwrap().contains("first-build"));
         assert!(std::fs::read_to_string(bin2).unwrap().contains("second-build"));
+    }
+
+    #[test]
+    fn remote_read_mcp_page_refuses_without_safe_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().into_owned();
+        let paths = HostHelperPaths::from_home(&home).unwrap();
+        let pages = std::path::PathBuf::from(paths.mcp_pages_dir());
+        std::fs::create_dir_all(&pages).unwrap();
+        let uuid = "12345678-1234-1234-1234-123456789abc";
+        std::fs::write(pages.join(format!("{uuid}.html")), "<h1>Hello</h1>").unwrap();
+
+        // Empty PATH has no python3 and no installed tempest helper: must fail
+        // closed with exit 45 rather than falling back to unsafe shell `cat`.
+        let empty_bin = dir.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", REMOTE_READ_MCP_PAGE_SCRIPT, "_", &home, uuid])
+            .env("PATH", &empty_bin)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(45),
+            "expected exit 45 without safe reader, got {:?} stdout={:?} stderr={:?}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
     }
 }

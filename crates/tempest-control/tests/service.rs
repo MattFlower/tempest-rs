@@ -809,6 +809,94 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
             .is_err()
     );
     assert!(!launcher_ctrl.stop_session("thirdbox-agent").unwrap());
+
+    // Finding 3: a local caller with a duplicate live terminal id on both the
+    // local core and a federated host resolves consistently to the local
+    // terminal across `agents()`, `read()`, and `send()`.
+    let dup_id = "dup-local-vs-remote-id";
+    let local_dup_labels = std::collections::BTreeMap::from([
+        (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+        (tempest_hc::labels::TERMINAL.to_owned(), dup_id.to_owned()),
+        (tempest_hc::labels::WORKTREE.to_owned(), folder.clone()),
+        (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+        (tempest_hc::labels::LABEL.to_owned(), "Local Dup".to_owned()),
+    ]);
+    let remote_dup_labels = std::collections::BTreeMap::from([
+        (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+        (tempest_hc::labels::TERMINAL.to_owned(), dup_id.to_owned()),
+        (tempest_hc::labels::WORKTREE.to_owned(), format!("ssh://{far_machine}/tmp")),
+        (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+        (tempest_hc::labels::LABEL.to_owned(), "Remote Dup".to_owned()),
+    ]);
+    let _remote_dup = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), "echo REMOTE_DUP_MARKER; sleep 30".into()],
+            cwd: Some("/tmp".into()),
+            labels: remote_dup_labels,
+            cols: 80,
+            rows: 24,
+            on: Some(far_machine.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let _local_dup = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), "echo LOCAL_DUP_MARKER; sleep 30".into()],
+            cwd: Some(folder.clone()),
+            labels: local_dup_labels,
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut local_ctrl = Control::new(
+        scratch.client.clone(),
+        Paths::new(scratch.dir.path().to_path_buf()),
+        Caller::default(),
+    );
+    let listed = local_ctrl.agents(None, true).unwrap();
+    let dup_entry = listed.iter().find(|a| a.id == dup_id).expect("dup agent listed");
+    assert_eq!(dup_entry.label, "Local Dup", "local must win over remote duplicate");
+    let dup_deadline = Instant::now() + Duration::from_secs(5);
+    let mut dup_text = String::new();
+    while Instant::now() < dup_deadline {
+        if let Ok(read) = local_ctrl.read(dup_id, 50)
+            && read.text.contains("LOCAL_DUP_MARKER")
+        {
+            dup_text = read.text;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(dup_text.contains("LOCAL_DUP_MARKER"), "read targeted wrong terminal: {dup_text:?}");
+    assert!(!dup_text.contains("REMOTE_DUP_MARKER"));
+
+    // Finding 9: host-mode `show_page` fails closed (returns false) if its
+    // `mcp-pages` directory cannot be created / locked.
+    let blocked_root = scratch.dir.path().join("blocked-host-data");
+    std::fs::create_dir_all(&blocked_root).unwrap();
+    // Place a regular file where `mcp-pages` directory would be created.
+    std::fs::write(blocked_root.join("mcp-pages"), "blocker").unwrap();
+    let blocked_ctrl = Control::new(
+        scratch.client.clone(),
+        Paths::new(blocked_root.clone()),
+        Caller {
+            agent_id: Some("host-agent-1".to_owned()),
+            worktree_path: Some(format!("ssh://buildbox{folder}")),
+            cwd: folder.clone(),
+            hc_terminal: Some(t1.address.clone()),
+            host: Some(HostContext { machine: "buildbox".to_owned(), folder: folder.clone() }),
+        },
+    );
+    let blocked_page =
+        blocked_root.join("mcp-pages").join("11111111-2222-3333-4444-555555555555.html");
+    assert!(
+        !blocked_ctrl.show_page(&blocked_page),
+        "host show_page must fail closed when mcp-pages cannot be created or locked"
+    );
+
     let _ = scratch.client.remove_machine(far_machine);
     let _ = far_client.stop_server();
 }

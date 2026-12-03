@@ -114,21 +114,48 @@ pub(super) struct RemoteShowRequest {
     pub(super) worktree: String,
 }
 
+/// Monotonic generation counter for `RemoteShowState` instances so an in-flight
+/// remote page fetch for a closed or replaced terminal can never apply to a
+/// newer terminal that reuses the same terminal id or core address.
+fn next_remote_show_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Serialized per-terminal state for fetching remote `tempest.show` pages.
-/// Distinct page UUIDs are queued in FIFO order so rapid multi-page requests
-/// are never dropped, while repeated updates to the same UUID coalesce to the
-/// latest counter and transient failures are retained for automatic retry.
-#[derive(Clone, Debug, Default)]
+/// Bound to one exact `(address, generation)` so completions for a closed or
+/// replaced terminal are always dropped cleanly. Distinct page UUIDs are queued
+/// in FIFO order so rapid multi-page requests are never dropped, repeated
+/// updates to the same UUID coalesce to the latest counter, and transient
+/// failures are retained (bounded) for automatic retry.
+#[derive(Clone, Debug)]
 pub(super) struct RemoteShowState {
+    /// Exact core terminal address (`machine/tN`) this state belongs to.
+    pub(super) address: String,
+    /// Unique monotonic generation for this terminal instance.
+    pub(super) generation: u64,
     /// Highest counter successfully mirrored and queued to show per page UUID.
     pub(super) applied_by_uuid: HashMap<String, u64>,
-    /// Currently fetching `(counter, uuid)` for this terminal, if any.
-    pub(super) in_flight: Option<(u64, String)>,
+    /// Currently fetching `(counter, uuid, address, generation)`, if any.
+    pub(super) in_flight: Option<(u64, String, String, u64)>,
     /// Queued distinct pages waiting to run after `in_flight` completes.
     pub(super) pending: std::collections::VecDeque<RemoteShowRequest>,
     /// Requests that failed transiently and will be retried on reconnect or
     /// snapshot reconciliation.
     pub(super) failed_retry: Vec<RemoteShowRequest>,
+}
+
+impl RemoteShowState {
+    pub(super) fn for_address(address: String) -> Self {
+        Self {
+            address,
+            generation: next_remote_show_generation(),
+            applied_by_uuid: HashMap::new(),
+            in_flight: None,
+            pending: std::collections::VecDeque::new(),
+            failed_retry: Vec::new(),
+        }
+    }
 }
 
 const MAX_PENDING_REMOTE_SHOWS: usize = 16;
@@ -219,6 +246,11 @@ impl AppView {
         self.hosted = hosted;
         self.hosted_addresses =
             self.hosted.iter().map(|(id, hosted)| (hosted.address.clone(), id.clone())).collect();
+        // Drop any remote-show state whose terminal vanished or was replaced by
+        // a different core address under the same terminal id.
+        self.remote_show.retain(|id, state| {
+            self.hosted.get(id).is_some_and(|hosted| hosted.address == state.address)
+        });
         // A session that started while the app was away, bound strictly to the
         // terminal's own worktree and agent kind.
         let sessions: Vec<(String, String, String, String)> = self
@@ -305,13 +337,15 @@ impl AppView {
                 {
                     return;
                 }
-                // Remove any displaced reverse mapping so late events from an
-                // older remote address can never route to a newly winning local
-                // Hosted entry with the same terminal ID.
+                // Remove any displaced reverse mapping and stale remote-show
+                // state so late events or in-flight fetches from an older
+                // terminal address can never route to a newly created Hosted
+                // entry with the same terminal ID.
                 if let Some(previous) = self.hosted.insert(id.clone(), hosted)
                     && previous.address != address
                 {
                     self.hosted_addresses.remove(&previous.address);
+                    self.remote_show.remove(&id);
                 }
                 self.hosted_addresses.insert(address, id.clone());
                 if let Some(terminal) = record {
@@ -423,8 +457,8 @@ impl AppView {
 
     /// Queue a remote `tempest.show` fetch, serialized per terminal so rapid
     /// updates never race or overwrite newer renderings, distinct page UUIDs
-    /// are preserved in FIFO order, failed fetches retry on reconnect, and
-    /// completions for closed terminals are dropped.
+    /// are preserved in FIFO order, transient failures retry on reconnect, and
+    /// completions for closed or replaced terminals are dropped.
     pub(super) fn enqueue_remote_show(
         &mut self,
         machine: String,
@@ -434,31 +468,70 @@ impl AppView {
         uuid: String,
         cx: &mut Context<Self>,
     ) {
-        let state = self.remote_show.entry(terminal_id.clone()).or_default();
-        if state.applied_by_uuid.get(&uuid).copied().is_some_and(|applied| counter <= applied) {
+        let Some(expected_address) = self
+            .hosted
+            .get(&terminal_id)
+            .filter(|h| tempest_term::hosted::is_remote(&h.address))
+            .map(|h| h.address.clone())
+        else {
             return;
-        }
-        if state.in_flight.as_ref().is_some_and(|(c, u)| *u == uuid && counter <= *c) {
-            return;
-        }
-        state.failed_retry.retain(|req| req.uuid != uuid || req.counter > counter);
-        if state.in_flight.is_some() {
-            if let Some(existing) = state.pending.iter_mut().find(|req| req.uuid == uuid) {
-                if counter > existing.counter {
-                    existing.counter = counter;
-                    existing.machine = machine;
-                    existing.worktree = worktree;
+        };
+        let mut evicted = false;
+        let generation = {
+            let state = match self.remote_show.get_mut(&terminal_id) {
+                Some(state) if state.address == expected_address => state,
+                _ => {
+                    self.remote_show.insert(
+                        terminal_id.clone(),
+                        RemoteShowState::for_address(expected_address.clone()),
+                    );
+                    self.remote_show.get_mut(&terminal_id).unwrap()
                 }
-            } else {
-                if state.pending.len() >= MAX_PENDING_REMOTE_SHOWS {
-                    state.pending.pop_front();
-                }
-                state.pending.push_back(RemoteShowRequest { counter, uuid, machine, worktree });
+            };
+            if state.applied_by_uuid.get(&uuid).copied().is_some_and(|applied| counter <= applied) {
+                return;
             }
-            return;
-        }
-        state.in_flight = Some((counter, uuid.clone()));
-        self.fetch_and_show_remote_page(machine, worktree, terminal_id, counter, uuid, cx);
+            if state.in_flight.as_ref().is_some_and(|(c, u, _, _)| *u == uuid && counter <= *c) {
+                return;
+            }
+            state.failed_retry.retain(|req| req.uuid != uuid || req.counter > counter);
+            if state.in_flight.is_some() {
+                if let Some(existing) = state.pending.iter_mut().find(|req| req.uuid == uuid) {
+                    if counter > existing.counter {
+                        existing.counter = counter;
+                        existing.machine = machine;
+                        existing.worktree = worktree;
+                    }
+                } else {
+                    if state.pending.len() >= MAX_PENDING_REMOTE_SHOWS {
+                        state.pending.pop_front();
+                        evicted = true;
+                    }
+                    state.pending.push_back(RemoteShowRequest { counter, uuid, machine, worktree });
+                }
+                if evicted {
+                    self.notice = Some(
+                        "Remote agent opened more than 16 pages at once; dropped the oldest queued page."
+                            .to_owned(),
+                    );
+                    cx.notify();
+                }
+                return;
+            }
+            let generation = state.generation;
+            state.in_flight = Some((counter, uuid.clone(), expected_address.clone(), generation));
+            generation
+        };
+        self.fetch_and_show_remote_page(
+            machine,
+            worktree,
+            terminal_id,
+            expected_address,
+            generation,
+            counter,
+            uuid,
+            cx,
+        );
     }
 
     /// Retry transiently failed remote `show_*` page fetches (for a specific
@@ -470,7 +543,7 @@ impl AppView {
     ) {
         let mut retries: Vec<(String, RemoteShowRequest)> = Vec::new();
         for (terminal_id, state) in &mut self.remote_show {
-            if !self.hosted.contains_key(terminal_id) {
+            if !self.hosted.get(terminal_id).is_some_and(|hosted| hosted.address == state.address) {
                 continue;
             }
             let mut remaining = Vec::new();
@@ -497,18 +570,27 @@ impl AppView {
 
     /// Fetch an HTML page written by `tempest mcp` on `machine` and open (or
     /// reload) it in a browser pane on this Mac beside the host agent tab.
+    #[allow(clippy::too_many_arguments)]
     fn fetch_and_show_remote_page(
         &mut self,
         machine: String,
         worktree: String,
         terminal_id: String,
+        expected_address: String,
+        expected_generation: u64,
         counter: u64,
         uuid: String,
         cx: &mut Context<Self>,
     ) {
         let Some(host) = self.host.clone() else {
-            if let Some(state) = self.remote_show.get_mut(&terminal_id) {
+            if let Some(state) = self.remote_show.get_mut(&terminal_id)
+                && state.address == expected_address
+                && state.generation == expected_generation
+            {
                 state.in_flight = None;
+                if state.failed_retry.len() >= MAX_PENDING_REMOTE_SHOWS {
+                    state.failed_retry.remove(0);
+                }
                 state.failed_retry.push(RemoteShowRequest { counter, uuid, machine, worktree });
             }
             return;
@@ -523,31 +605,55 @@ impl AppView {
             let fetched = cx
                 .background_executor()
                 .spawn(async move {
-                    let html = crate::host_fs::fetch_remote_mcp_page(
+                    let html = crate::host_fs::fetch_remote_mcp_page_classified(
                         host.client(),
                         &fetch_machine,
                         known_home.as_deref(),
                         &fetch_uuid,
                     )?;
-                    tempest_core::config::write_atomic(&local_file, html.as_bytes())
-                        .map_err(|error| format!("Could not save remote page: {error}"))?;
-                    Ok::<_, String>(tempest_core::url_utils::file_url(
-                        &local_file.to_string_lossy(),
-                    ))
+                    tempest_core::config::write_atomic(&local_file, html.as_bytes()).map_err(
+                        |error| crate::host_fs::RemotePageFetchError {
+                            retryable: false,
+                            message: format!("Could not save remote page: {error}"),
+                        },
+                    )?;
+                    Ok::<_, crate::host_fs::RemotePageFetchError>(
+                        tempest_core::url_utils::file_url(&local_file.to_string_lossy()),
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                // Verify the terminal is still alive with the exact same core
+                // address and RemoteShowState generation before mutating any
+                // state or queueing `pages_to_show`.
+                let still_same_terminal = this
+                    .hosted
+                    .get(&terminal_id)
+                    .is_some_and(|hosted| hosted.address == expected_address);
+                if !still_same_terminal {
+                    if this.remote_show.get(&terminal_id).is_some_and(|s| {
+                        s.address == expected_address && s.generation == expected_generation
+                    }) {
+                        this.remote_show.remove(&terminal_id);
+                    }
+                    return;
+                }
                 let next = {
                     let Some(state) = this.remote_show.get_mut(&terminal_id) else {
                         return;
                     };
-                    state.in_flight = None;
-                    // Drop completions if the terminal ended or its tab closed while fetching.
-                    let still_alive = this.hosted.contains_key(&terminal_id);
-                    if !still_alive {
-                        this.remote_show.remove(&terminal_id);
+                    let matches_in_flight = state.address == expected_address
+                        && state.generation == expected_generation
+                        && state.in_flight.as_ref().is_some_and(|(c, u, a, g)| {
+                            *c == counter
+                                && *u == uuid
+                                && *a == expected_address
+                                && *g == expected_generation
+                        });
+                    if !matches_in_flight {
                         return;
                     }
+                    state.in_flight = None;
                     match fetched {
                         Ok(url) => {
                             let prev = state.applied_by_uuid.get(&uuid).copied().unwrap_or(0);
@@ -565,13 +671,17 @@ impl AppView {
                             }
                         }
                         Err(error) => {
-                            // Do NOT advance `applied_by_uuid` on failure, and retain for
+                            // Retain ONLY transient/retryable failures (bounded) for
                             // automatic retry on reconnect / snapshot reconciliation.
-                            if !state
-                                .failed_retry
-                                .iter()
-                                .any(|r| r.uuid == uuid && r.counter >= counter)
+                            if error.retryable
+                                && !state
+                                    .failed_retry
+                                    .iter()
+                                    .any(|r| r.uuid == uuid && r.counter >= counter)
                             {
+                                if state.failed_retry.len() >= MAX_PENDING_REMOTE_SHOWS {
+                                    state.failed_retry.remove(0);
+                                }
                                 state.failed_retry.push(RemoteShowRequest {
                                     counter,
                                     uuid,
@@ -579,9 +689,11 @@ impl AppView {
                                     worktree,
                                 });
                             }
-                            eprintln!("tempest: could not show remote page: {error}");
-                            this.notice =
-                                Some(format!("Could not load page from remote host: {error}"));
+                            eprintln!("tempest: could not show remote page: {}", error.message);
+                            this.notice = Some(format!(
+                                "Could not load page from remote host: {}",
+                                error.message
+                            ));
                         }
                     }
                     state.pending.pop_front()
@@ -803,7 +915,7 @@ impl AppView {
             if self.host.is_some() || !self.hosted.is_empty() {
                 self.hosted.keys().cloned().collect()
             } else {
-                self.terminals.keys().cloned().collect()
+                self.terminals.keys().map(|(_, id)| id.clone()).collect()
             };
         alive.extend(self.run_terminal_ids().map(str::to_owned));
         // Terminals on SSH machines that herdr-core has not connected to yet

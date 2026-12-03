@@ -321,7 +321,15 @@ impl Control {
         Ok(())
     }
 
-    /// Every agent terminal, live ones first where an id appears twice.
+    /// Canonical preference ordering shared by listing and ID lookup: live
+    /// terminals beat finished ones, local terminals (`!address.contains('/')`)
+    /// always beat remote duplicates so a federated host can never shadow a
+    /// local agent, and oldest wins ties consistently.
+    fn agent_priority(terminal: &HcTerminal) -> (bool, bool, u64) {
+        (!terminal.is_live(), terminal.address.contains('/'), terminal.created_ms)
+    }
+
+    /// Every agent terminal, live local ones first where an id appears twice.
     fn all_agents(&self) -> Result<Vec<Agent>, ControlError> {
         let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
         let mut agents: Vec<Agent> = self
@@ -332,7 +340,7 @@ impl Control {
             .filter(|terminal| self.visible_in_this_core(terminal))
             .filter_map(Agent::of)
             .collect();
-        agents.sort_by_key(|agent| (!agent.terminal.is_live(), agent.terminal.created_ms));
+        agents.sort_by_key(|agent| Self::agent_priority(&agent.terminal));
         let mut seen = std::collections::HashSet::new();
         agents.retain(|agent| seen.insert(agent.id.clone()));
         agents.sort_by_key(|agent| agent.terminal.created_ms);
@@ -351,7 +359,27 @@ impl Control {
             .into_iter()
             .filter(|terminal| self.visible_in_this_core(terminal))
             .collect();
-        found.sort_by_key(|terminal| (!terminal.is_live(), std::cmp::Reverse(terminal.created_ms)));
+        found.sort_by_key(Self::agent_priority);
+        // If no live local terminal holds `id`, refuse if multiple live remote
+        // terminals on different machines share the same `id` so we never
+        // route a command to the wrong host.
+        let has_live_local = found.iter().any(|t| t.is_live() && !t.address.contains('/'));
+        if !has_live_local {
+            let live_machines: std::collections::HashSet<&str> = found
+                .iter()
+                .filter(|t| t.is_live())
+                .filter_map(|t| t.address.split_once('/').map(|(m, _)| m))
+                .collect();
+            if live_machines.len() > 1 {
+                return Err(ControlError::new(
+                    409,
+                    "ambiguous_agent_id",
+                    format!(
+                        "Agent id '{id}' is live on multiple remote hosts; cannot route safely without ambiguity."
+                    ),
+                ));
+            }
+        }
         let Some(terminal) = found.into_iter().next() else {
             return Ok(None);
         };
@@ -673,46 +701,58 @@ impl Control {
         };
         let value = if self.is_on_host() {
             // On an SSH host, send only the validated UUID (never a file path)
-            // so the Mac fetches the rendered page from this host safely. Hold
-            // a short advisory lock around reading the previous counter and
-            // publishing the new label so concurrent producers never emit equal
-            // counters.
+            // so the Mac fetches the rendered page from this host safely. Fail
+            // closed if the counter lock cannot be acquired or the current
+            // label cannot be read, so concurrent updates or clock rollbacks
+            // never silently publish a regressed counter.
             let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
                 return false;
             };
-            let _lock = file.parent().and_then(|pages_dir| {
-                let _ = std::fs::create_dir_all(pages_dir);
-                let lock_path = pages_dir.join(".show.lock");
-                let mut opts = std::fs::OpenOptions::new();
-                opts.create(true).truncate(false).write(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
+            let Some(pages_dir) = file.parent() else {
+                return false;
+            };
+            if std::fs::create_dir_all(pages_dir).is_err() {
+                return false;
+            }
+            let lock_path = pages_dir.join(".show.lock");
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).truncate(false).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let Ok(lock_file) = opts.open(&lock_path) else {
+                return false;
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut locked = false;
+            while Instant::now() < deadline {
+                if lock_file.try_lock().is_ok() {
+                    locked = true;
+                    break;
                 }
-                let f = opts.open(&lock_path).ok()?;
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while f.try_lock().is_err() {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Some(f)
-            });
-            let prev = self
-                .hc
-                .get(terminal)
-                .ok()
-                .and_then(|t| t.labels.get(labels::SHOW).cloned())
-                .and_then(|raw| tempest_core::host_helpers::parse_remote_show_label(&raw))
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !locked {
+                return false;
+            }
+            let Ok(current) = self.hc.get(terminal) else {
+                return false;
+            };
+            let prev = current
+                .labels
+                .get(labels::SHOW)
+                .and_then(|raw| tempest_core::host_helpers::parse_remote_show_label(raw))
                 .map_or(0, |(counter, _)| counter);
             let counter = crate::time::now_ms().max(prev.saturating_add(1));
             let Some(formatted) = format_remote_show_label(counter, stem) else {
                 return false;
             };
             let labels = BTreeMap::from([(labels::SHOW.to_owned(), formatted)]);
-            return self.hc.label(terminal, &labels).is_ok();
+            let ok = self.hc.label(terminal, &labels).is_ok();
+            drop(lock_file);
+            return ok;
         } else {
             // The app acts on a change of this label; the time makes showing
             // the same page again a change.

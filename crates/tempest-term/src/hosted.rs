@@ -180,19 +180,58 @@ impl SessionHost {
         self.client.is_connected()
     }
 
+    /// Whether a remote terminal's `worktree` label belongs to the exact SSH
+    /// machine named in its core address (rejecting spoofed remote labels
+    /// claiming a local path or another host).
+    pub fn valid_remote_ownership(terminal: &HcTerminal) -> bool {
+        if !is_remote(&terminal.address) {
+            return true;
+        }
+        let Some((addr_machine, _)) = terminal.address.split_once('/') else {
+            return false;
+        };
+        let Some(worktree) = terminal.labels.get(LABEL_WORKTREE) else {
+            return false;
+        };
+        let Some(rest) = worktree.strip_prefix("ssh://") else {
+            return false;
+        };
+        let Some((wt_machine, _)) = rest.split_once('/') else {
+            return false;
+        };
+        wt_machine == addr_machine
+    }
+
     /// Tempest's live terminals, by the terminal id their tab uses.
+    /// Remote terminals whose `worktree` label does not match their own SSH
+    /// machine are excluded, and local terminals always take precedence over
+    /// remote duplicates on an id collision.
     pub fn hosted(&self) -> Result<BTreeMap<String, HcTerminal>, HcError> {
-        Ok(self
-            .client
-            .list(&Self::ours())?
-            .into_iter()
-            .filter_map(|terminal| Some((terminal.labels.get(LABEL_TERMINAL)?.clone(), terminal)))
-            .collect())
+        let mut map: BTreeMap<String, HcTerminal> = BTreeMap::new();
+        for terminal in self.client.list(&Self::ours())? {
+            if !Self::valid_remote_ownership(&terminal) {
+                continue;
+            }
+            let Some(id) = terminal.labels.get(LABEL_TERMINAL).cloned() else {
+                continue;
+            };
+            let incoming_remote = is_remote(&terminal.address);
+            if let Some(existing) = map.get(&id)
+                && !is_remote(&existing.address)
+                && incoming_remote
+            {
+                continue;
+            }
+            map.insert(id, terminal);
+        }
+        Ok(map)
     }
 
     /// Whether `terminal` belongs to the requested machine (local when `None`,
     /// or `Some(machine)` on a remote host), and optionally matches the
-    /// expected worktree and agent/tab kind.
+    /// expected worktree and agent/tab kind. A `"shell"` tab may also adopt a
+    /// stray `"editor"` terminal (since orphaned terminal editors are presented
+    /// as shell tabs on adoption).
     fn matches_target(
         terminal: &HcTerminal,
         machine: Option<&str>,
@@ -211,10 +250,13 @@ impl SessionHost {
         {
             return false;
         }
-        if let Some(expected_kind) = kind.filter(|k| !k.is_empty())
-            && terminal.labels.get(LABEL_KIND).map(String::as_str) != Some(expected_kind)
-        {
-            return false;
+        if let Some(expected_kind) = kind.filter(|k| !k.is_empty()) {
+            let actual = terminal.labels.get(LABEL_KIND).map(String::as_str);
+            let kind_ok = actual == Some(expected_kind)
+                || (expected_kind == "shell" && actual == Some("editor"));
+            if !kind_ok {
+                return false;
+            }
         }
         true
     }
@@ -422,16 +464,22 @@ impl SessionHost {
 
     /// End a local tab's program, if it is still running.
     pub fn close(&self, terminal_id: &str) -> Result<(), HcError> {
-        self.close_on(terminal_id, None)
+        self.close_on(terminal_id, None, None)
     }
 
     /// End a tab's program strictly on `machine` (local when `None`, or a
-    /// specific SSH machine when `Some`) so a colliding `tempest.terminal`
-    /// label on another machine is never killed.
-    pub fn close_on(&self, terminal_id: &str, machine: Option<&str>) -> Result<(), HcError> {
+    /// specific SSH machine when `Some`) and `worktree` (when given) so a
+    /// colliding `tempest.terminal` label on another machine or worktree is
+    /// never killed.
+    pub fn close_on(
+        &self,
+        terminal_id: &str,
+        machine: Option<&str>,
+        worktree: Option<&str>,
+    ) -> Result<(), HcError> {
         let labels = BTreeMap::from([(LABEL_TERMINAL.to_owned(), terminal_id.to_owned())]);
         for terminal in self.client.list_all(&labels)? {
-            if Self::matches_target(&terminal, machine, None, None) {
+            if Self::matches_target(&terminal, machine, worktree, None) {
                 self.end(&terminal)?;
             }
         }
@@ -640,6 +688,7 @@ mod tests {
 
         let mut remote = spec(ID, "echo started-there; sleep 30");
         remote.machine = Some("box".into());
+        remote.worktree = "ssh://box/tmp".into();
         let (terminal, _events) = host.open(remote.clone(), TermSize::new(100, 30));
         wait_for(&terminal, "started-there");
         let there = host.hosted().unwrap();
@@ -881,5 +930,27 @@ mod tests {
             Some("ssh://box-b/repo"),
             Some("pi")
         ));
+
+        // Finding 13: a stray terminal-editor (`kind == "editor"`) adopted as a
+        // `PaneTabKind::Shell` (`expected_kind == "shell"`) still attaches cleanly.
+        let editor = mk("t2", "/local/repo", "editor");
+        assert!(SessionHost::matches_target(&editor, None, Some("/local/repo"), Some("shell")));
+        let remote_editor = mk("box-a/t2", "ssh://box-a/repo", "editor");
+        assert!(SessionHost::matches_target(
+            &remote_editor,
+            Some("box-a"),
+            Some("ssh://box-a/repo"),
+            Some("shell")
+        ));
+        assert!(!SessionHost::matches_target(&editor, None, Some("/local/repo"), Some("claude")));
+
+        // Finding 1: valid_remote_ownership rejects remote terminals claiming
+        // a local worktree or a different SSH machine.
+        let spoofed_local = mk("box-a/t9", "/local/repo", "claude");
+        let spoofed_other_host = mk("box-a/t10", "ssh://box-b/repo", "claude");
+        assert!(SessionHost::valid_remote_ownership(&local));
+        assert!(SessionHost::valid_remote_ownership(&remote_a));
+        assert!(!SessionHost::valid_remote_ownership(&spoofed_local));
+        assert!(!SessionHost::valid_remote_ownership(&spoofed_other_host));
     }
 }

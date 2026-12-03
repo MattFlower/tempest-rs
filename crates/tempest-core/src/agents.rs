@@ -489,7 +489,6 @@ fn create_private_antigravity_injection(
     mcp_json: Option<&str>,
 ) -> std::io::Result<Option<PathBuf>> {
     use std::os::unix::fs::DirBuilderExt;
-    let canon_wt = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
     for root in roots {
         if !root.is_dir() {
             continue;
@@ -511,30 +510,16 @@ fn create_private_antigravity_injection(
             }
             None => parent.clone(),
         };
-        let canon = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-        let raw_ok =
-            candidate.as_os_str().as_encoded_bytes() > worktree.as_os_str().as_encoded_bytes();
-        let canon_ok =
-            canon.as_os_str().as_encoded_bytes() > canon_wt.as_os_str().as_encoded_bytes();
-        // When the worktree itself is already canonical, also ensure the
-        // canonical injection path sorts after it (e.g. macOS /tmp -> /private/tmp).
-        let cross_ok = worktree != canon_wt
-            || canon.as_os_str().as_encoded_bytes() > worktree.as_os_str().as_encoded_bytes();
-        if !raw_ok || !canon_ok || !cross_ok {
+        if !injection_sorts_after_worktree(&candidate, worktree) {
             let _ = std::fs::remove_dir_all(&parent);
             continue;
         }
-        let chosen =
-            if canon.as_os_str().as_encoded_bytes() > worktree.as_os_str().as_encoded_bytes() {
-                canon
-            } else {
-                candidate
-            };
-        if let Err(err) = write_antigravity_injection(&chosen, hooks_json, mcp_json) {
+        let canon = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if let Err(err) = write_antigravity_injection(&canon, hooks_json, mcp_json) {
             let _ = std::fs::remove_dir_all(&parent);
             return Err(err);
         }
-        return Ok(Some(chosen));
+        return Ok(Some(canon));
     }
     Ok(None)
 }
@@ -1423,8 +1408,9 @@ mod tests {
     fn agents_are_given_tempests_mcp_server() {
         let fixture = Fixture::new();
         let trusted = |_: &Path, _: &str, _: &str| Some(full_trust());
-        let late = fixture.dir.path().join("zzz");
-        let worktree = fixture.dir.path().join("aaa");
+        let base = fixture.dir.path().canonicalize().unwrap();
+        let late = base.join("zzz");
+        let worktree = base.join("aaa");
         std::fs::create_dir_all(&worktree).unwrap();
         let launcher = AgentLauncher {
             hook_binary: Some(Path::new(HOOK)),
@@ -1568,8 +1554,9 @@ mod tests {
     fn antigravity_injects_hooks_through_a_private_directory() {
         let fixture = Fixture::new();
         // A root that sorts after the worktree, and one that does not.
-        let late = fixture.dir.path().join("zzz");
-        let worktree = fixture.dir.path().join("aaa-worktree");
+        let base = fixture.dir.path().canonicalize().unwrap();
+        let late = base.join("zzz");
+        let worktree = base.join("aaa-worktree");
         std::fs::create_dir_all(&worktree).unwrap();
         let params = LaunchParams {
             worktree_path: worktree.to_string_lossy().into_owned(),

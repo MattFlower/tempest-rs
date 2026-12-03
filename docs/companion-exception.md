@@ -278,7 +278,9 @@ that schema, reviewed against this document.
 - Reading or writing files.
 - The MCP tools, or browser control.
 - Any channel into the app. The app and the daemon learn about each
-  other only through herdr-core and the config directory.
+  other only through herdr-core and the config directory. The app also
+  reads launchd's word on the daemon (its registration, `launchctl print`)
+  and the `hello` the daemon serves to any client on loopback.
 - Being a precedent. A later feature that seems to need a port, a socket
   or a resident process gets its own argued document and is refused by
   default. It is never folded into this one. Examples that would be

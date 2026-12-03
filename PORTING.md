@@ -15,6 +15,7 @@ Branch followed: git main
 | --- | --- | --- |
 | 2026-11-30 | `e8a9b15c..5f8899d0` | Nothing to port (packaging only). Note for Phase 10: the Homebrew cask now exposes `tempest` through a `postflight` shim because the Electrobun bundle is unpacked on first launch. A native bundle has the binary in place at install time, so tempest3 can use a `binary` stanza. |
 | 2026-12-02 | `5f8899d0` (no new commits) | Nothing to port. The day went to the areas already listed (PRs #7 to #24); see the port map. |
+| 2026-12-02 | `5f8899d0` (no new commits) | Nothing to port. Session for the phone daemon's lifecycle (Settings → Phone, launchd), which is new in tempest3. |
 
 ## Port map
 

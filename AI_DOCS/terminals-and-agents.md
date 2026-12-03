@@ -15,7 +15,7 @@ they outlive the app. The app is one client of it among several:
 | The app | `tempest-app` through `tempest-term::hosted` | Starts terminals for tabs, attaches to the ones on screen, follows events |
 | `tempest` (CLI and `tempest mcp`) | `tempest-cli` over `tempest-control` | Launches agents, sends to them, reads them, waits for them |
 | `tempest-hook` | `tempest-hook` | Run by an agent's hooks; reports its status and session id |
-| `tempest-companion` | `tempest-companion` | Off by default. Serves paired phones the companion API (`docs/companion-api.md`): worktrees, agents and their status, events |
+| `tempest-companion` | `tempest-companion` | Off by default. Serves paired phones the companion API (`docs/companion-api.md`): worktrees, agents and their status, events. Run by launchd once Settings → Phone turns it on (see below) |
 
 There is no server inside the app and no socket of the app's own
 (PLAN.md, Phase 4). Everything they need to share is in herdr-core:
@@ -23,6 +23,34 @@ the terminal's screen and history, its status, and its **labels**.
 
 `TEMPEST_NO_DAEMON=1` runs without herdr-core: terminals are then local
 PTYs (`tempest-term`'s `LocalPty`) and end with the app.
+
+### The phone daemon's lifecycle
+
+Easy to get wrong, because it is the one client that runs on its own:
+
+- **launchd runs it, not the app.** Settings → Phone registers the bundle's
+  `Contents/Library/LaunchAgents/<label>.plist` with `SMAppService`
+  (`native::login_item`); off unregisters it, which also stops it. Whether
+  it is on is the registration itself: nothing in `config.json`.
+- **It never gets Tempest's environment.** launchd starts it with no
+  `TEMPEST_CONFIG_DIR` or `TEMPEST_HC_SESSION`, so it always uses its
+  channel's data directory and session (`tempest_core::companion::launchd_paths`),
+  even when the app was started on a scratch directory. The app reads the
+  daemon's files from there too.
+- **Channels never cross.** Label, port and directory come from the
+  compiled channel: stable `com.tempest.app.companion`, port 7419,
+  `~/.config/tempest`, session `tempest`; dev `com.tempest.app.dev.companion`,
+  port 7420, `~/.config/tempest3-dev`, session `tempest3-dev`. A dev build
+  only ever registers, restarts or probes its own.
+- **The app learns its state from outside only**: the registration,
+  `launchctl print`, `companion/state.json` and `companion.log` in the data
+  directory, and `GET /v1/hello` on loopback. There is no channel into it.
+- **After an update** the app, at startup, restarts it
+  (`launchctl kickstart -k`) when `/v1/hello` reports another version or
+  the bundle's `tempest-companion` is newer than the run in `state.json`.
+- `tempest companion status` shows all of this with Tempest closed.
+- An ad hoc signed bundle can register it (tried on macOS 27.2). A run
+  from `target/release` cannot: it has no bundle, so the page says so.
 
 ## Sessions
 

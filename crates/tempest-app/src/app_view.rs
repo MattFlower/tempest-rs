@@ -22,6 +22,7 @@ mod hosts;
 #[cfg(test)]
 mod language_tests;
 mod layout;
+mod phone;
 mod pr;
 mod pr_watch;
 mod run;
@@ -574,6 +575,8 @@ pub struct AppView {
     machines: Vec<tempest_hc::Machine>,
     /// Status of `tempest` and `tempest-hook` helper binaries on each SSH host.
     host_helpers: HashMap<String, hosts::HostHelperUiState>,
+    /// What Settings → Phone last saw of the phone daemon.
+    phone: phone::Phone,
     /// The offer to install herdr-core was turned down.
     core_install_declined: bool,
     /// Where the updater stands: what it found, downloaded or will install.
@@ -818,6 +821,7 @@ impl AppView {
             ai_panel_ratio: None,
             machines: Vec::new(),
             host_helpers: HashMap::new(),
+            phone: Default::default(),
             core_install_declined: false,
             updates: updates::Updates::default(),
             host_folders: Default::default(),
@@ -915,6 +919,7 @@ impl AppView {
             self.offer_onboarding(window, cx);
             self.watch_machines(window, cx);
             self.watch_for_updates(cx);
+            self.watch_phone(cx);
             // Said where it is seen, not only in a log: without it a quit
             // ends what the user may expect to find running.
             let wanted = !std::env::var("TEMPEST_NO_DAEMON").is_ok_and(|value| value == "1");
@@ -1127,6 +1132,9 @@ impl AppView {
             for command_id in commands.split(',').filter(|id| !id.is_empty()) {
                 match command_id {
                     "debug.open-pr" => self.open_or_update_pr(true, window, cx),
+                    // What the switch in Settings → Phone does.
+                    "debug.phone-on" => self.set_phone_on(true, cx),
+                    "debug.phone-off" => self.set_phone_on(false, cx),
                     "debug.new-worktree" | "debug.new-workspace" => {
                         if let Some(repo_id) = self.repos.first().map(|repo| repo.id.clone()) {
                             self.open_new_worktree(&repo_id, window, cx);

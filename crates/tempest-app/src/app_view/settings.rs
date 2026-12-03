@@ -955,6 +955,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppView) -> Vec<SettingPage> {
         keyboard_page(view),
         programs,
         diagnostics_page(view, app),
+        super::phone::phone_page(view),
     ]
 }
 
@@ -963,7 +964,7 @@ fn pages(view: &WeakEntity<AppView>, app: &AppView) -> Vec<SettingPage> {
 pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
     let trimmed = wanted.trim();
     if let Ok(index) = trimmed.parse::<usize>() {
-        return (index < 9).then_some(index);
+        return (index < 10).then_some(index);
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "general" => Some(0),
@@ -975,6 +976,7 @@ pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
         "keyboard" => Some(6),
         "programs" => Some(7),
         "diagnostics" => Some(8),
+        "phone" => Some(9),
         _ => None,
     }
 }

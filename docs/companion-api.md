@@ -62,7 +62,8 @@ Until pairing exists (mobile plan, session 4):
 - **The development token** goes in `Authorization: Bearer <token>` on
   every request but `hello`, the WebSocket included. It comes from
   `--token`, or `TEMPEST_COMPANION_TOKEN`, or else is made on first run
-  and kept in `<data dir>/companion/dev-token` (mode `0600`).
+  and kept in `<data dir>/companion/dev-token` (mode `0600`, in a `0700`
+  folder). Settings → Phone shows it, marked as temporary.
 
 Session 4 replaces both with TLS, a pinned certificate and paired keys,
 which is a change of transport, not of the API.
@@ -174,13 +175,71 @@ More kinds may be added. Treat an unknown kind as `internal`.
 
 ## Running it
 
+### As Tempest runs it
+
+Off by default. **Settings → Phone → Let phones connect** registers the
+daemon with launchd through `SMAppService` (macOS 13+). The plist is in the
+bundle, `Contents/Library/LaunchAgents/<label>.plist`, beside the binary
+in `Contents/MacOS` (`scripts/bundle.sh`). launchd starts it at once and at
+every login, keeps it running while Tempest is closed, and starts it again
+if it ends. Turning the switch off unregisters it, which stops it, and
+nothing of it is left in launchd.
+
+| Channel | launchd label | Port | Data directory | hc session |
+|---|---|---|---|---|
+| Released (`CHANNEL=stable`) | `com.tempest.app.companion` | 7419 | `~/.config/tempest` | `tempest` |
+| Development | `com.tempest.app.dev.companion` | 7420 | `~/.config/tempest3-dev` | `tempest3-dev` |
+
+- **The two channels run side by side.** Each build only ever registers,
+  restarts or asks after its own channel's daemon.
+- **launchd gives it none of Tempest's environment**, so it always uses
+  its channel's data directory and session. That holds even when the app
+  runs with another `TEMPEST_CONFIG_DIR`, and Settings → Phone then says so.
+- **macOS may ask for approval.** If it wants the user to allow the item
+  (status "requires approval"), Settings → Phone says so and offers to
+  open System Settings → General → Login Items.
+- **After an update.** When Tempest starts and finds that the daemon
+  reports another version in `/v1/hello`, or that the bundle's binary is
+  newer than the daemon's current run, it restarts it with
+  `launchctl kickstart -k`. launchd then runs the new binary.
+- **Its files** are in `<data dir>/companion/`:
+  - `dev-token`;
+  - `state.json`: pid, version, port, start time, and why it last could
+    not start;
+  - `companion.log`, moved to `companion.log.1` at 1 MB, as
+    `perf/backend.jsonl` is.
+- **The app learns its state only from outside**: the registration,
+  `launchctl print`, those files, and `hello` on loopback.
+
+`tempest companion status [--json]` shows the same with Tempest closed: the
+launchd job, the address, what `hello` answers, the last run and the end of
+the log. It exits 0 when the daemon answers and 1 otherwise. It is for
+debugging, and is not in the agents' manual.
+
+**Signing.** An ad hoc signed bundle (`scripts/bundle.sh`) can register and
+run the agent: this was tried on macOS 27.2, with no approval asked. A copy
+run outside a bundle (`target/release/tempest-app`) has no plist to
+register, and Settings → Phone says so. What only a Developer ID build can
+show:
+
+- how a notarised release behaves on a Mac that has never seen it;
+- the Login Items entry and its approval prompt as users will see them;
+- that an update installed over the bundle keeps the registration.
+
+### By hand
+
 ```sh
 cargo build --release
-./target/release/tempest-companion --token dev       # 127.0.0.1:7419, the hc session Tempest uses
-curl -s localhost:7419/v1/hello
-curl -s -H 'Authorization: Bearer dev' localhost:7419/v1/agents
-websocat --header='Authorization: Bearer dev' ws://127.0.0.1:7419/v1/events   # the event stream, one JSON per line
+./target/release/tempest-companion --token dev       # 127.0.0.1:7420 (a dev build), the hc session Tempest uses
+curl -s localhost:7420/v1/hello
+curl -s -H 'Authorization: Bearer dev' localhost:7420/v1/agents
+websocat --header='Authorization: Bearer dev' ws://127.0.0.1:7420/v1/events   # the event stream, one JSON per line
 ```
+
+Run from a Tempest terminal, it inherits that Tempest's
+`TEMPEST_CONFIG_DIR` and `TEMPEST_HC_SESSION`; set them to a scratch
+directory and session to keep away from it. Don't run it by hand on the
+port of a daemon launchd is running.
 
 websocat's `-H` takes several values and would read the address as a
 second header, so give the header as `--header=…`. Piped into another

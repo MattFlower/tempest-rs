@@ -97,6 +97,8 @@ struct Run {
     wrong: u32,
     last_wrong_from: Option<String>,
     waiting: Option<Waiting>,
+    /// Other keys that came with the right code while one was waiting.
+    others: u32,
     outcome: Option<&'static str>,
 }
 
@@ -173,6 +175,9 @@ fn verifies(public_key: &[u8], message: &str, signature_base64: &str) -> bool {
 impl Auth {
     pub fn new(files: Files, fingerprint: String, limits: Limits) -> Auth {
         let auth = Auth { files, fingerprint, limits, inner: Mutex::default() };
+        // A code never outlives the daemon that was counting its wrong
+        // tries: one left over from an earlier run is not opened again.
+        auth.files.remove_offer();
         auth.reload_phones(&mut auth.inner.lock());
         auth
     }
@@ -339,8 +344,11 @@ impl Auth {
             let _ = waiting.verdict.send(Some(verdict));
         }
         let id = run.offer.id.clone();
+        // Only this code's file: the app may already have shown another.
+        if self.files.read_offer().is_none_or(|offer| offer.id == id) {
+            self.files.remove_offer();
+        }
         inner.spent.insert(id);
-        self.files.remove_offer();
     }
 
     /// Follow `pairing.json`: a new code starts a run, a deleted one
@@ -370,6 +378,7 @@ impl Auth {
                         wrong: 0,
                         last_wrong_from: None,
                         waiting: None,
+                        others: 0,
                         outcome: None,
                     });
                 }
@@ -432,7 +441,12 @@ impl Auth {
             match &run.waiting {
                 // The same phone asking again, after a dropped connection.
                 Some(waiting) if waiting.phone.id == id => waiting.verdict.subscribe(),
-                Some(_) => return Err(pairing_closed()),
+                // Another phone has this code too. It is turned away, and
+                // the Mac's user is told before they answer.
+                Some(_) => {
+                    run.others += 1;
+                    return Err(pairing_closed());
+                }
                 None => {
                     let public_key = base64_encode(&key);
                     let (sender, receiver) = watch::channel(None);
@@ -546,6 +560,7 @@ impl Auth {
                 from: waiting.from.clone(),
                 since: waiting.since_ms,
             }),
+            other_phones: run.others,
             outcome: run.outcome.map(str::to_owned),
         });
         (pairing, inner.seen.clone())

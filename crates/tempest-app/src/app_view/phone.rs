@@ -468,7 +468,7 @@ pub(super) fn phone_page(view: &WeakEntity<AppView>) -> SettingPage {
                 .item(
                     SettingItem::new("Tailscale", network_switch(view, false))
                         .description(
-                            "Listens on this Mac's Tailscale address, which only your own tailnet can reach, wherever the phone is.",
+                            "Listens on this Mac's Tailscale address, which only your own tailnet can reach, wherever the phone is. Another VPN that uses Tailscale's address range (100.64.0.0/10) is taken for it.",
                         )
                         .keywords(["phone", "tailscale", "vpn", "remote", "interface"]),
                 )
@@ -750,6 +750,11 @@ fn pairing_field(view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
             .child(note(
                 "Allow it only if your phone shows these same six digits. If your phone shows an error or other digits, someone else has your code: deny.",
             ))
+            .children(pairing.filter(|pairing| pairing.other_phones > 0).map(|_| {
+                div().text_size(px(12.)).text_color(theme::red()).child(
+                    "Another phone gave this same code while this one was waiting, so more than one device has seen it. Deny unless the digits match your phone exactly.",
+                )
+            }))
             .child(
                 div()
                     .flex()

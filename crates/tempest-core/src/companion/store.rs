@@ -193,6 +193,9 @@ pub struct PairingState {
     /// The phone waiting to be allowed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting: Option<WaitingPhone>,
+    /// How many times another phone gave this same code while one was
+    /// waiting: the code is known to more than one device.
+    pub other_phones: u32,
     /// How it ended: `paired`, `denied`, `timedOut`, `expired`,
     /// `tooManyWrongCodes` or `cancelled`. Absent while it is open.
     #[serde(skip_serializing_if = "Option::is_none")]

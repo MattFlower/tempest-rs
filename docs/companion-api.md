@@ -200,7 +200,10 @@ Rules:
   person chooses to show.
 - **While a phone waits for approval, the code is taken.** The same key
   asking again joins the wait (a retry after a dropped connection).
-  Any other key is refused with `pairing_closed`.
+  Any other key is refused with `pairing_closed`, and the Allow prompt
+  then says that a second device has the code.
+- **A code does not outlive the daemon.** Wrong tries are counted in
+  memory, so a daemon that starts deletes any `pairing.json` it finds.
 - **A phone that pairs again with the same key** replaces its own entry.
 - **The phone should allow 130 seconds** for this one request.
 - **The place for the notification key (session 11).** The phone and
@@ -271,9 +274,14 @@ Rules:
     network's name, which macOS gives only to an app with Location
     permission, so it is not built now.
 - **Tailscale**, when chosen: each address in `100.64.0.0/10` on a
-  `utun` interface.
+  `utun` interface. Another tunnel that hands out addresses in that
+  range (some VPNs do) is taken for Tailscale; Settings says so.
 - **Nothing else, ever.** It binds each address by itself and never
-  `0.0.0.0`, so an interface that is not chosen has no listener on it.
+  `0.0.0.0`, so an address that is not chosen has no listener on it.
+  That is about addresses, not wires: macOS accepts a packet for one of
+  its addresses whichever interface it arrives on, so a virtual machine
+  on this Mac, or a VPN peer that can route to the Mac's Wi-Fi address,
+  can reach the listener bound there. They are strangers like any other.
   A public address is never bound, nor is IPv6, whatever is chosen. It
   looks again every few seconds and follows addresses that come and go.
   Turning a network off closes its listeners and every connection that

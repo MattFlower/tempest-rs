@@ -205,6 +205,16 @@ async fn a_code_works_once() {
     let (status, reply) = daemon.post("/v1/pair", &again).await;
     assert_eq!((status, kind(&reply)), (403, "pairing_closed"));
     assert!(daemon.files.read_offer().is_none(), "a spent code's file is deleted");
+    // A code left behind by an earlier run of the daemon is not opened
+    // by the next one, which never counted its wrong tries.
+    let (left_over, _) = Offer::new(tempest_core::time::now_ms());
+    daemon.files.write_offer(&left_over).unwrap();
+    let _restarted = tempest_companion::auth::Auth::new(
+        daemon.files.clone(),
+        daemon.fingerprint.clone(),
+        quick(),
+    );
+    assert!(daemon.files.read_offer().is_none());
     assert_eq!(daemon.files.read_phones().unwrap().len(), 1);
     assert!(
         matches!(daemon.session(&second).await, Err((401, reply)) if kind(&reply) == "not_paired")
@@ -257,6 +267,7 @@ async fn the_mac_must_allow_a_phone_and_only_one_waits() {
     };
     let ((status, reply), refused) = tokio::join!(waiting, meanwhile);
     assert_eq!((refused.0, kind(&refused.1)), (403, "pairing_closed"));
+    assert_eq!(daemon.auth.report().0.unwrap().other_phones, 1, "the Mac's user is told");
     assert_eq!((status, kind(&reply)), (408, "approval_timeout"));
     assert!(daemon.files.read_phones().unwrap().is_empty(), "nobody was allowed");
 

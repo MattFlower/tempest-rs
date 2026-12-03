@@ -79,10 +79,11 @@ pub struct PaneTab {
     /// Transient: the terminal survived the last quit; attach, and only
     /// start a new one if that fails.
     pub reattach: bool,
-    /// Persisted while live: true when this tab was adopted from an external
-    /// `herdr-core` terminal rather than launched by Tempest GUI, so saving or
-    /// rendering it never upgrades its mutable labels into trusted browser authority.
-    pub adopted_terminal: bool,
+    /// Persisted while live: true ONLY when this tab's terminal was explicitly
+    /// launched by Tempest GUI (positive launch provenance). Missing/legacy
+    /// session records and adopted `herdr-core` strays stay `false` so upgrades
+    /// and adoptions fail closed and never grant browser authority from labels.
+    pub gui_launched_terminal: bool,
     /// Transient: editor tab opened from the Session panel marks the lines
     /// this coding-agent session changed.
     pub session_changes: Option<SessionChangesRef>,
@@ -115,7 +116,7 @@ impl PaneTab {
             scrollback_content: None,
             prestarted: false,
             reattach: false,
-            adopted_terminal: false,
+            gui_launched_terminal: false,
             session_changes: None,
             restored_from_session: false,
         }
@@ -526,11 +527,11 @@ pub struct PaneTabState {
     pub scrollback_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unseen_done: Option<bool>,
-    /// True when this tab was adopted from an external `herdr-core` terminal
-    /// rather than launched by Tempest GUI; prevents restart from seeding
-    /// label-derived browser trust for it.
+    /// Positive provenance: `Some(true)` ONLY when this terminal was explicitly
+    /// launched by Tempest GUI. Legacy records (`None`) and adopted strays fail
+    /// closed and never seed trusted browser authority across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adopted_terminal: Option<bool>,
+    pub gui_launched_terminal: Option<bool>,
     /// Set on load, never saved: the tab's terminal is still running.
     #[serde(default, skip_serializing)]
     pub live: Option<bool>,
@@ -625,7 +626,7 @@ impl PaneNode {
                         shell_cwd: tab.shell_cwd.clone(),
                         scrollback_content: None,
                         unseen_done: tab.unseen_done.then_some(true),
-                        adopted_terminal: tab.adopted_terminal.then_some(true),
+                        gui_launched_terminal: tab.gui_launched_terminal.then_some(true),
                         live: None,
                     });
                 }
@@ -670,7 +671,8 @@ impl PaneNode {
                         if tab.needs_terminal() {
                             let live = saved.live == Some(true) && saved.terminal_id.is_some();
                             tab.reattach = live;
-                            tab.adopted_terminal = live && saved.adopted_terminal == Some(true);
+                            tab.gui_launched_terminal =
+                                live && saved.gui_launched_terminal == Some(true);
                             tab.terminal_id =
                                 if live { saved.terminal_id.clone() } else { Some(new_id()) };
                         }

@@ -68,7 +68,7 @@ pub(super) fn tab_for_stray(terminal_id: &str, terminal: &HcTerminal) -> PaneTab
     }
     tab.terminal_id = Some(terminal_id.to_owned());
     tab.reattach = true;
-    tab.adopted_terminal = true;
+    tab.gui_launched_terminal = false;
     tab
 }
 

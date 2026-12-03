@@ -1981,12 +1981,11 @@ impl AppView {
             repo.map(|repo| repo.id.as_str()),
             kind,
         ));
-        // Mint a worktree-scoped capability token and pin `trusted_terminal_worktrees`
-        // ONLY when Tempest GUI is launching a brand-new terminal process. Attaching
-        // a view to an already-running / adopted `herdr-core` terminal must never
-        // upgrade its mutable labels into trusted browser authority.
-        let attaching_existing =
-            self.hosted.contains_key(&id) || tab.reattach || tab.adopted_terminal;
+        // Mint a worktree-scoped capability token, pin `trusted_terminal_worktrees`,
+        // and persist positive `gui_launched_terminal` provenance ONLY when Tempest GUI
+        // is launching a brand-new terminal process. Attaching a view to an already-running,
+        // adopted, or legacy `herdr-core` terminal never upgrades it into trusted authority.
+        let attaching_existing = self.hosted.contains_key(&id) || tab.reattach;
         if !attaching_existing {
             let browser_token = self.mint_browser_token(
                 worktree_path.to_owned(),
@@ -1995,6 +1994,7 @@ impl AppView {
                 tab.label.clone(),
             );
             launch.env.insert("TEMPEST_BROWSER_TOKEN".to_owned(), browser_token);
+            self.mark_tab_gui_launched(worktree_path, &id, cx);
         }
         // So the `tempest` command line inside finds the same data.
         launch.env.insert(

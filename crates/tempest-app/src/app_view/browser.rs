@@ -949,10 +949,46 @@ impl AppView {
 
     // ---- Agent → Browser RPC dispatcher (browser.sock) ----------------------
 
+    /// Record positive GUI-launch provenance (`gui_launched_terminal = true`) on
+    /// the local tab whose terminal Tempest GUI just launched, persisting it to
+    /// `session-state.json` so legitimate GUI launches keep trusted authority
+    /// across restarts while legacy (`None`) and adopted tabs fail closed.
+    pub(super) fn mark_tab_gui_launched(
+        &mut self,
+        worktree_path: &str,
+        terminal_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tree) = self.trees.get(worktree_path).cloned() else {
+            return;
+        };
+        let target_pane = tree.all_panes().into_iter().find_map(|pane| {
+            pane.tabs
+                .iter()
+                .find(|t| t.terminal_id.as_deref() == Some(terminal_id) && !t.gui_launched_terminal)
+                .map(|_| pane.id.clone())
+        });
+        let Some(pane_id) = target_pane else {
+            return;
+        };
+        let updated = tree.updating_pane(&pane_id, &|pane| {
+            let mut pane = pane.clone();
+            for tab in &mut pane.tabs {
+                if tab.terminal_id.as_deref() == Some(terminal_id) {
+                    tab.gui_launched_terminal = true;
+                }
+            }
+            pane
+        });
+        self.trees.insert(worktree_path.to_owned(), updated);
+        self.save_tree(worktree_path, cx);
+    }
+
     /// Seed trusted `(terminal_id -> worktree)` bindings strictly from Tempest's
-    /// own persisted `session-state.json` pane trees, skipping any tab previously
-    /// adopted from an external `herdr-core` terminal. Never trusts mutable
-    /// `herdr-core` labels for initial ownership.
+    /// own persisted `session-state.json` pane trees, requiring explicit positive
+    /// GUI-launch provenance (`gui_launched_terminal == Some(true)`). Legacy
+    /// session records without provenance (`None`) and adopted stray tabs fail
+    /// closed and never receive trusted browser authority.
     pub(super) fn seed_trusted_terminal_worktrees_from_session(
         &mut self,
         session: &tempest_core::session_state::SessionStateStore,
@@ -962,7 +998,7 @@ impl AppView {
                 continue;
             }
             for tab in state.tabs() {
-                if tab.adopted_terminal == Some(true) {
+                if tab.gui_launched_terminal != Some(true) {
                     continue;
                 }
                 if let Some(tid) = tab.terminal_id.as_deref() {
@@ -4289,20 +4325,22 @@ mod tests {
             send_browser_rpc(&view, cx, caller, BrowserRequest::Tabs {}).unwrap_err();
         assert_eq!(replaced_tok.code, "unauthorized");
 
-        // 7. Full restart + adoption + render scenario:
-        // - Persist `agent-restart` (Tempest-launched) into `SessionStore`, clear
-        //   in-memory `trees` and `trusted_terminal_worktrees` (matching real startup
-        //   before `ensure_worktree_tree`), then seed strictly from `SessionStore`
-        //   BEFORE `apply_hosted_snapshot`!
-        // - `agent-restart` arrives with a mutated WORKTREE label -> cross_worktree_forbidden.
-        // - `agent-stranger` arrives unverified, is adopted into a tab (`adopt_created`,
-        //   saved to `SessionStore`), AND its tab is rendered/attached (`terminal_for`)
-        //   -> MUST STILL NOT mint a browser pin or gain browser authority, even after
-        //   a subsequent restart!
+        // 7. Full restart + adoption + render + legacy upgrade scenario:
+        // - `agent-restart` has explicit positive GUI-launch provenance
+        //   (`gui_launched_terminal = true`), persisted to `SessionStateStore`.
+        //   Its first snapshot carries a mutated WORKTREE label -> cross_worktree_forbidden.
+        // - `agent-legacy-stray` is a pre-change/upgrade session record deserialized
+        //   from JSON with NO provenance field (`guiLaunchedTerminal` absent -> `None`),
+        //   still running in `herdr-core`! It MUST fail closed (`unauthorized`) on first
+        //   restart, after `ensure_worktree_tree` + `save_tree` + `terminal_for`, AND
+        //   on a second restart!
+        // - `agent-stranger` arrives unverified, is adopted (`adopt_created`), saved,
+        //   and rendered (`terminal_for`) -> MUST stay `unauthorized` before and after restart!
         view.update(cx, |app, cx| {
             let pane_id = app.current_pane().unwrap().id.clone();
             let mut saved_tab = PaneTab::new(PaneTabKind::Claude, "Claude");
             saved_tab.terminal_id = Some("agent-restart".into());
+            saved_tab.gui_launched_terminal = true;
             let updated = app.trees.get(&worktree).unwrap().updating_pane(&pane_id, &|p| {
                 let mut p = p.clone();
                 p.tabs.push(saved_tab.clone());
@@ -4310,6 +4348,26 @@ mod tests {
             });
             app.trees.insert(worktree.clone(), updated);
             app.save_tree(&worktree, cx);
+
+            // Inject a pre-change/legacy session tab JSON (NO `guiLaunchedTerminal` field!)
+            // directly into the persisted `SessionStateStore`, simulating an upgrade with
+            // a still-running previously adopted terminal.
+            let legacy_tab: tempest_core::pane::PaneTabState =
+                serde_json::from_value(serde_json::json!({
+                    "kind": "claude",
+                    "label": "Legacy Stray",
+                    "terminalId": "agent-legacy-stray"
+                }))
+                .expect("legacy pre-change PaneTabState JSON must deserialize");
+            assert_eq!(legacy_tab.gui_launched_terminal, None);
+            if let Some(session) = app.session.as_mut()
+                && let Some(mut state) = session.pane_state(&worktree).cloned()
+            {
+                if let tempest_core::pane::PaneNodeState::Leaf { ref mut pane } = state {
+                    pane.tabs.push(legacy_tab);
+                }
+                session.save_pane_state(&worktree, state);
+            }
 
             // Simulate fresh startup: `self.trees` is empty before `ensure_worktree_tree`.
             app.trees.clear();
@@ -4319,18 +4377,42 @@ mod tests {
                 app.seed_trusted_terminal_worktrees_from_session(&session);
                 app.session = Some(session);
             }
+            let legacy_hc = make_hc("t199", "agent-legacy-stray", 56050, &worktree);
             let stranger_hc = make_hc("t201", "agent-stranger", 56200, &worktree);
+            app.running.insert("agent-legacy-stray".into(), legacy_hc.clone());
             app.apply_hosted_snapshot(
                 vec![
+                    legacy_hc,
                     make_hc("t200", "agent-restart", 56100, "/tmp/hijacked-before-restart"),
                     stranger_hc.clone(),
                 ],
                 cx,
             );
-            // Now adopt `agent-stranger` into a tab under its advertised worktree,
-            // save it to `SessionStore`, and render/attach it via `terminal_for`!
+            // Restore & re-save the worktree tree (which reattaches `agent-legacy-stray`),
+            // adopt `agent-stranger`, and render/attach BOTH via `terminal_for`!
             app.ensure_worktree_tree(&worktree, cx);
             app.adopt_created("agent-stranger", stranger_hc, cx);
+
+            let legacy_restored = app
+                .trees
+                .get(&worktree)
+                .unwrap()
+                .all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .find(|t| t.terminal_id.as_deref() == Some("agent-legacy-stray"))
+                .cloned()
+                .expect("legacy stray tab should restore while live");
+            assert!(
+                !legacy_restored.gui_launched_terminal,
+                "legacy pre-change tab without provenance must remain untrusted across load/save"
+            );
+            let _ = app.terminal_for(&legacy_restored, &worktree, cx);
+            assert!(
+                !app.trusted_terminal_worktrees.contains_key("agent-legacy-stray"),
+                "attaching a legacy pre-change terminal must NEVER mint a trusted worktree pin"
+            );
+
             let adopted_tab = app
                 .trees
                 .get(&worktree)
@@ -4342,8 +4424,8 @@ mod tests {
                 .cloned()
                 .expect("stranger tab should be adopted");
             assert!(
-                adopted_tab.adopted_terminal,
-                "adopted tab must carry adopted_terminal provenance"
+                !adopted_tab.gui_launched_terminal,
+                "adopted tab must NOT carry positive GUI-launch provenance"
             );
             let _ = app.terminal_for(&adopted_tab, &worktree, cx);
             assert!(
@@ -4364,6 +4446,16 @@ mod tests {
         .unwrap_err();
         assert_eq!(restart_mismatch.code, "cross_worktree_forbidden");
 
+        let legacy_first_restart = send_browser_rpc_with_peer(
+            &view,
+            cx,
+            BrowserCaller { worktree_path: Some(worktree.clone()), ..Default::default() },
+            vec![56055, 56050],
+            BrowserRequest::Tabs {},
+        )
+        .unwrap_err();
+        assert_eq!(legacy_first_restart.code, "unauthorized");
+
         let unverified_adoption = send_browser_rpc_with_peer(
             &view,
             cx,
@@ -4374,8 +4466,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(unverified_adoption.code, "unauthorized");
 
-        // 8. Second restart after the adopted stranger tab was saved to `SessionStore`:
-        // `adopted_terminal: Some(true)` prevents it from becoming trusted on reload!
+        // 8. Second restart after BOTH the legacy stray tab and newly adopted tab
+        // were re-saved to `SessionStateStore`: missing positive provenance stays
+        // `None`/`false` across restarts so BOTH remain denied!
         view.update(cx, |app, cx| {
             app.trees.clear();
             app.trusted_terminal_worktrees.clear();
@@ -4384,10 +4477,23 @@ mod tests {
                 app.session = Some(session);
             }
             app.apply_hosted_snapshot(
-                vec![make_hc("t201", "agent-stranger", 56200, &worktree)],
+                vec![
+                    make_hc("t199", "agent-legacy-stray", 56050, &worktree),
+                    make_hc("t201", "agent-stranger", 56200, &worktree),
+                ],
                 cx,
             );
         });
+        let legacy_second_restart = send_browser_rpc_with_peer(
+            &view,
+            cx,
+            BrowserCaller { worktree_path: Some(worktree.clone()), ..Default::default() },
+            vec![56055, 56050],
+            BrowserRequest::Tabs {},
+        )
+        .unwrap_err();
+        assert_eq!(legacy_second_restart.code, "unauthorized");
+
         let post_restart_stranger = send_browser_rpc_with_peer(
             &view,
             cx,

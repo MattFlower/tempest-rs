@@ -3612,4 +3612,524 @@ mod tests {
             })
         });
     }
+
+    /// Live end-to-end test against a real Debian arm64 SSH container managed
+    /// by Docker/OrbStack. Ignored by default; run explicitly with
+    /// `TEMPEST_LIVE_LINUX_SOCKET=<path> TEMPEST_HOST_HELPERS_DIR=<dir> cargo test -p tempest-app live_linux_ssh_container_end_to_end -- --ignored --nocapture`.
+    #[gpui_kit::test]
+    #[ignore]
+    fn live_linux_ssh_container_end_to_end(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::test_support::{app_on_repo, eventually};
+        use std::os::unix::fs::PermissionsExt;
+        use tempest_core::host_helpers::{HostHelpersStatus, HostTarget, resolve_helper_binaries};
+        use tempest_core::secrets::SecretStore;
+
+        let socket = std::env::var("TEMPEST_LIVE_LINUX_SOCKET")
+            .expect("set TEMPEST_LIVE_LINUX_SOCKET to scratch hc socket");
+        let container = std::env::var("TEMPEST_LIVE_LINUX_CONTAINER")
+            .unwrap_or_else(|_| "tempest-ssh-host-test".to_owned());
+        let machine = "linuxbox";
+        let remote_home = "/home/testuser";
+        let remote_folder = "/home/testuser/project";
+        let worktree = hosts::host_path(machine, remote_folder).unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+
+        let client = tempest_hc::HcClient::connect_socket(std::path::Path::new(&socket))
+            .expect("connect to scratch Mac herdr-core");
+        let machines = client.machines().expect("list machines");
+        let live_m = machines
+            .iter()
+            .find(|m| m.name == machine && m.is_connected())
+            .unwrap_or_else(|| panic!("expected connected {machine} in {machines:?}"));
+        let ssh_target = live_m.target.clone();
+        eprintln!(
+            "[live-linux] connected machine={machine} target={ssh_target} hc={}",
+            live_m.version
+        );
+
+        // 1. Probe before install -> Missing (LinuxAarch64).
+        let before = host_fs::probe_host_helpers(&client, machine, version).unwrap();
+        assert!(
+            matches!(
+                &before,
+                HostHelpersStatus::Missing { target: HostTarget::LinuxAarch64, home, .. }
+                if home == remote_home
+            ),
+            "expected Missing LinuxAarch64 before install, got {before:?}"
+        );
+        eprintln!("[live-linux] probe before install: {before:?}");
+
+        // 2. Graceful absence: launch without helpers succeeds with hooks_active=false.
+        let base_cfg = tempest_core::config::AppConfig::default();
+        let no_helpers_prep = host_fs::prepare_host_agent_launch(
+            &client,
+            &host_fs::HostAgentLaunchRequest {
+                machine,
+                remote_folder,
+                remote_cwd: remote_folder,
+                worktree_path: &worktree,
+                folder_name: "project",
+                terminal_id: "live-graceful-id",
+                kind: "claude",
+                resume: false,
+                session_id: None,
+                prompt: None,
+                config: &base_cfg,
+                forward_keys: false,
+                secrets: None,
+                known_helpers: Some(before),
+            },
+        )
+        .unwrap();
+        assert!(!no_helpers_prep.command.hooks_active);
+        assert!(!no_helpers_prep.command.mcp_active);
+        assert!(no_helpers_prep.command.hooks_disabled_reason.is_some());
+        eprintln!(
+            "[live-linux] graceful absence OK: {:?}",
+            no_helpers_prep.command.hooks_disabled_reason
+        );
+
+        // 3. Consent-gated install of REAL Linux arm64 helpers via TEMPEST_HOST_HELPERS_DIR.
+        let cache_dir = tempfile::tempdir().unwrap();
+        let resolved =
+            resolve_helper_binaries(HostTarget::LinuxAarch64, version, None, cache_dir.path())
+                .expect("resolve Linux aarch64 helpers from TEMPEST_HOST_HELPERS_DIR");
+        let after_install = host_fs::install_host_helpers_for_target(
+            &client,
+            machine,
+            Some(&ssh_target),
+            remote_home,
+            &resolved,
+            version,
+        )
+        .expect("install Linux aarch64 helpers over SSH");
+        assert!(after_install.is_ready(), "expected Ready after install, got {after_install:?}");
+        eprintln!("[live-linux] installed Linux arm64 helpers: {after_install:?}");
+
+        // 4. Version-mismatch handling: overwrite tempest-hook with old version stub.
+        let mismatch_out = client
+            .exec_argv(
+                Some(machine),
+                &[
+                    "/bin/sh",
+                    "-c",
+                    "printf '#!/bin/sh\\necho \"tempest-hook 0.1.0\"\\n' > \"$HOME/.local/share/tempest/bin/tempest-hook\" && chmod 755 \"$HOME/.local/share/tempest/bin/tempest-hook\"",
+                ],
+                None,
+                &BTreeMap::new(),
+                None,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        assert!(mismatch_out.succeeded());
+        let mismatched = host_fs::probe_host_helpers(&client, machine, version).unwrap();
+        assert!(
+            matches!(mismatched, HostHelpersStatus::VersionMismatch { .. }),
+            "expected VersionMismatch, got {mismatched:?}"
+        );
+        let mismatch_prep = host_fs::prepare_host_agent_launch(
+            &client,
+            &host_fs::HostAgentLaunchRequest {
+                machine,
+                remote_folder,
+                remote_cwd: remote_folder,
+                worktree_path: &worktree,
+                folder_name: "project",
+                terminal_id: "live-mismatch-id",
+                kind: "claude",
+                resume: false,
+                session_id: None,
+                prompt: None,
+                config: &base_cfg,
+                forward_keys: false,
+                secrets: None,
+                known_helpers: Some(mismatched),
+            },
+        )
+        .unwrap();
+        assert!(!mismatch_prep.command.hooks_active);
+        assert!(!mismatch_prep.command.mcp_active);
+        eprintln!(
+            "[live-linux] version mismatch gracefully disabled hooks: {:?}",
+            mismatch_prep.command.hooks_disabled_reason
+        );
+
+        // Re-install matching Linux arm64 helpers.
+        let reinstalled = host_fs::install_host_helpers_for_target(
+            &client,
+            machine,
+            Some(&ssh_target),
+            remote_home,
+            &resolved,
+            version,
+        )
+        .unwrap();
+        assert!(reinstalled.is_ready(), "{reinstalled:?}");
+        eprintln!("[live-linux] reinstalled matching helpers: {reinstalled:?}");
+
+        // 5. Real AppView + live stand-in Claude launch firing REAL Linux
+        //    `tempest-hook` (working -> blocked -> idle + session_id) AND REAL
+        //    Linux `tempest mcp` (`show_markdown`, `launch_agent`, `list_worktrees`).
+        let (scratch, view, cx) = app_on_repo(cx);
+        let session_host = tempest_term::hosted::SessionHost::from_client(client.clone());
+        let live_agent_id = format!("live-linux-claude-{}", uuid::Uuid::new_v4().simple());
+        view.update_in(cx, |app, window, cx| {
+            app.host = Some(session_host.clone());
+            app.machines = client.machines().unwrap();
+            app.host_folders.add(machine, remote_folder);
+            app.host_helpers
+                .insert(machine.to_owned(), HostHelperUiState::Status(reinstalled.clone()));
+            app.watch_session_host(cx);
+            app.select_worktree(&worktree, window, cx);
+            let pane_id = app.trees[&worktree].all_panes()[0].id.clone();
+            let mut tab = tempest_core::pane::PaneTab::new(PaneTabKind::Claude, "Linux Claude");
+            tab.terminal_id = Some(live_agent_id.clone());
+            app.add_tab(&pane_id, tab, window, cx);
+        });
+
+        // Wait for hooks (session_id + idle turn >= 1), mirrored `show_markdown`
+        // browser tab, AND `launch_agent` child tab adoption!
+        let want_session = "11112222-3333-4444-5555-666677778888";
+        eventually(cx, "real Linux tempest-hook reported session_id and turn >= 1", |cx| {
+            view.read_with(cx, |app, _| {
+                app.hosted
+                    .get(&live_agent_id)
+                    .is_some_and(|h| h.session.as_deref() == Some(want_session) && h.turn >= 1)
+            })
+        });
+        // Verify session_id reached the saved tab in AppView.
+        let saved_tab_session = view.read_with(cx, |app, _| {
+            app.trees[&worktree]
+                .all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .find(|t| t.terminal_id.as_deref() == Some(live_agent_id.as_str()))
+                .and_then(|t| t.session_id.clone())
+        });
+        assert_eq!(saved_tab_session.as_deref(), Some(want_session));
+        eprintln!("[live-linux] hook status + turn + session_id verified on Mac tab");
+
+        // Wait for `show_markdown` from REAL Linux `tempest mcp` to be fetched
+        // via REAL Linux `tempest read-remote-page` and opened in a confined Mac pane.
+        eventually(cx, "show_markdown page mirrored to Mac browser tab", |cx| {
+            view.read_with(cx, |app, _| {
+                app.trees[&worktree].all_panes().into_iter().flat_map(|p| p.tabs.iter()).any(
+                    |tab| {
+                        tab.kind == PaneTabKind::Browser
+                            && tab
+                                .browser_url
+                                .as_deref()
+                                .is_some_and(|u| u.contains("/mcp-pages/remote/linuxbox/"))
+                    },
+                )
+            })
+        });
+        let mirror_url = view.read_with(cx, |app, _| {
+            app.trees[&worktree]
+                .all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .find_map(|tab| {
+                    (tab.kind == PaneTabKind::Browser)
+                        .then(|| tab.browser_url.clone())
+                        .flatten()
+                        .filter(|u| u.contains("/mcp-pages/remote/linuxbox/"))
+                })
+                .unwrap()
+        });
+        let mirror_path = tempest_core::url_utils::file_url_to_path(&mirror_url).unwrap();
+        let mirror_html = std::fs::read_to_string(&mirror_path).unwrap();
+        assert!(
+            mirror_html.contains("Live Linux Page") && mirror_html.contains("Debian arm64"),
+            "{mirror_html}"
+        );
+        let mirror_mode = std::fs::metadata(&mirror_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mirror_mode, 0o600, "mirrored page must be 0600, got {mirror_mode:o}");
+        eprintln!(
+            "[live-linux] show_markdown mirrored via real Linux tempest read-remote-page (0600): {}",
+            mirror_path.display()
+        );
+
+        // Wait for `launch_agent` child ("Spawned Child") to be adopted in Mac AppView.
+        eventually(cx, "launch_agent child adopted on Mac", |cx| {
+            view.read_with(cx, |app, _| {
+                app.trees[&worktree]
+                    .all_panes()
+                    .into_iter()
+                    .flat_map(|p| p.tabs.iter())
+                    .any(|tab| tab.label == "Spawned Child")
+            })
+        });
+        eprintln!("[live-linux] launch_agent child adopted on Mac");
+
+        // Verify MCP JSON-RPC responses recorded in the Linux container (`list_worktrees` refused).
+        let mcp_json_out = client
+            .exec_argv(
+                Some(machine),
+                &["/bin/cat", "/home/testuser/project/.mcp-results.json"],
+                None,
+                &BTreeMap::new(),
+                None,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        assert!(mcp_json_out.succeeded());
+        let mcp_results: serde_json::Value = serde_json::from_str(&mcp_json_out.text()).unwrap();
+        assert_ne!(mcp_results["show"]["result"]["isError"].as_bool(), Some(true), "{mcp_results}");
+        assert_ne!(
+            mcp_results["launch"]["result"]["isError"].as_bool(),
+            Some(true),
+            "{mcp_results}"
+        );
+        assert_eq!(
+            mcp_results["worktrees"]["result"]["isError"].as_bool(),
+            Some(true),
+            "{mcp_results}"
+        );
+        let wt_err_text =
+            mcp_results["worktrees"]["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            wt_err_text.contains("unsupported_on_host") || wt_err_text.contains("SSH host"),
+            "{wt_err_text}"
+        );
+        eprintln!(
+            "[live-linux] MCP results verified: show_markdown OK, launch_agent OK, list_worktrees refused"
+        );
+
+        // 6. Validated resume on Linux host: present session resumes, missing starts fresh.
+        let resume_hit = host_fs::prepare_host_agent_launch(
+            &client,
+            &host_fs::HostAgentLaunchRequest {
+                machine,
+                remote_folder,
+                remote_cwd: remote_folder,
+                worktree_path: &worktree,
+                folder_name: "project",
+                terminal_id: "live-resume-hit",
+                kind: "claude",
+                resume: true,
+                session_id: Some(want_session),
+                prompt: None,
+                config: &base_cfg,
+                forward_keys: false,
+                secrets: None,
+                known_helpers: Some(reinstalled.clone()),
+            },
+        )
+        .unwrap();
+        let hit_cmd = resume_hit.command.command.join(" ");
+        assert!(
+            hit_cmd.contains("--resume") && hit_cmd.contains(want_session),
+            "expected --resume + session id, got: {hit_cmd}"
+        );
+        let resume_miss = host_fs::prepare_host_agent_launch(
+            &client,
+            &host_fs::HostAgentLaunchRequest {
+                machine,
+                remote_folder,
+                remote_cwd: remote_folder,
+                worktree_path: &worktree,
+                folder_name: "project",
+                terminal_id: "live-resume-miss",
+                kind: "claude",
+                resume: true,
+                session_id: Some("99999999-9999-9999-9999-999999999999"),
+                prompt: None,
+                config: &base_cfg,
+                forward_keys: false,
+                secrets: None,
+                known_helpers: Some(reinstalled.clone()),
+            },
+        )
+        .unwrap();
+        let miss_cmd = resume_miss.command.command.join(" ");
+        assert!(
+            !miss_cmd.contains("--resume") && !miss_cmd.contains("'-c'"),
+            "missing exact session must start fresh, got: {miss_cmd}"
+        );
+        eprintln!("[live-linux] validated resume hit & miss OK");
+
+        // 7. Keychain forwarding OFF by default over real SSH (scratch Keychain service).
+        let kc_service = format!("com.tempest.live-linux-test-{}", std::process::id());
+        let keychain = MacKeychain::new(kc_service);
+        struct KeychainCleanup<'a>(&'a MacKeychain);
+        impl Drop for KeychainCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.delete("LIVE_TEST_SECRET");
+            }
+        }
+        let _kc_guard = KeychainCleanup(&keychain);
+        keychain
+            .set("LIVE_TEST_SECRET", "super-secret-live-linux-val")
+            .expect("store scratch keychain item");
+        let mut kc_cfg = base_cfg.clone();
+        kc_cfg.codex_env_var_names = Some(vec!["LIVE_TEST_SECRET".to_owned()]);
+
+        // Default OFF (`forward_keys: false`) must NOT transmit secret to Linux.
+        let codex_off = host_fs::prepare_host_agent_launch(
+            &client,
+            &host_fs::HostAgentLaunchRequest {
+                machine,
+                remote_folder,
+                remote_cwd: remote_folder,
+                worktree_path: &worktree,
+                folder_name: "project",
+                terminal_id: "live-codex-off",
+                kind: "codex",
+                resume: false,
+                session_id: None,
+                prompt: None,
+                config: &kc_cfg,
+                forward_keys: false,
+                secrets: Some(&keychain),
+                known_helpers: Some(reinstalled.clone()),
+            },
+        )
+        .unwrap();
+        assert!(!codex_off.command.env.contains_key("LIVE_TEST_SECRET"));
+        let _t_off = client
+            .run(tempest_hc::RunParams {
+                argv: codex_off.command.command,
+                cwd: Some(remote_folder.into()),
+                env: codex_off.command.env,
+                labels: BTreeMap::from([
+                    (tempest_hc::labels::OWNER.into(), "1".into()),
+                    (tempest_hc::labels::TERMINAL.into(), "live-codex-off".into()),
+                    (tempest_hc::labels::WORKTREE.into(), worktree.clone()),
+                    (tempest_hc::labels::KIND.into(), "codex".into()),
+                ]),
+                cols: 100,
+                rows: 30,
+                on: Some(machine.into()),
+            })
+            .unwrap();
+
+        // Explicit opt-in (`forward_keys: true`) DOES transmit secret in RunParams.env.
+        let codex_on = host_fs::prepare_host_agent_launch(
+            &client,
+            &host_fs::HostAgentLaunchRequest {
+                machine,
+                remote_folder,
+                remote_cwd: remote_folder,
+                worktree_path: &worktree,
+                folder_name: "project",
+                terminal_id: "live-codex-on",
+                kind: "codex",
+                resume: false,
+                session_id: None,
+                prompt: None,
+                config: &kc_cfg,
+                forward_keys: true,
+                secrets: Some(&keychain),
+                known_helpers: Some(reinstalled),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            codex_on.command.env.get("LIVE_TEST_SECRET").map(String::as_str),
+            Some("super-secret-live-linux-val")
+        );
+        let _t_on = client
+            .run(tempest_hc::RunParams {
+                argv: codex_on.command.command,
+                cwd: Some(remote_folder.into()),
+                env: codex_on.command.env,
+                labels: BTreeMap::from([
+                    (tempest_hc::labels::OWNER.into(), "1".into()),
+                    (tempest_hc::labels::TERMINAL.into(), "live-codex-on".into()),
+                    (tempest_hc::labels::WORKTREE.into(), worktree.clone()),
+                    (tempest_hc::labels::KIND.into(), "codex".into()),
+                ]),
+                cols: 100,
+                rows: 30,
+                on: Some(machine.into()),
+            })
+            .unwrap();
+
+        let env_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let codex_lines: Vec<serde_json::Value> = loop {
+            if let Ok(out) = client.exec_argv(
+                Some(machine),
+                &["/bin/cat", "/home/testuser/project/.codex-env.log"],
+                None,
+                &BTreeMap::new(),
+                None,
+                Duration::from_secs(5),
+            ) && out.succeeded()
+            {
+                let parsed: Vec<serde_json::Value> =
+                    out.text().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+                if parsed.len() >= 2 {
+                    break parsed;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < env_deadline,
+                "codex env log did not receive 2 runs"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(
+            codex_lines.iter().any(|l| l["live_test_secret"].is_null()),
+            "default-off run must not receive secret: {codex_lines:?}"
+        );
+        assert!(
+            codex_lines.iter().any(|l| {
+                l["live_test_secret"].as_str() == Some("super-secret-live-linux-val")
+                    && l["given_env_names"].as_str() == Some("LIVE_TEST_SECRET")
+            }),
+            "opt-in run must receive secret in env: {codex_lines:?}"
+        );
+        drop(_kc_guard);
+        assert_eq!(keychain.get("LIVE_TEST_SECRET").unwrap(), None);
+        eprintln!("[live-linux] Keychain default-off & opt-in verified + scratch item deleted");
+
+        // 8. Dropped SSH connection followed by reconnect: kill sshd inside container,
+        //    observe disconnected state, restart sshd, reconnect, and verify the Linux
+        //    agent terminal kept running and reappeared!
+        assert!(
+            std::process::Command::new("docker")
+                .args(["exec", &container, "pkill", "-9", "sshd"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let drop_deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while client.machines().unwrap().iter().any(|m| m.name == machine && m.is_connected()) {
+            assert!(
+                std::time::Instant::now() < drop_deadline,
+                "linuxbox never dropped after killing sshd"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        eprintln!("[live-linux] SSH drop detected by herdr-core");
+
+        assert!(
+            std::process::Command::new("docker")
+                .args(["exec", &container, "/usr/sbin/sshd"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _ = client.connect_machine(machine);
+        let reconn_deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !client.machines().unwrap().iter().any(|m| m.name == machine && m.is_connected()) {
+            let _ = client.connect_machine(machine);
+            assert!(std::time::Instant::now() < reconn_deadline, "linuxbox never reconnected");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let after_reconn =
+            client.list(&BTreeMap::from([(tempest_hc::labels::OWNER.into(), "1".into())])).unwrap();
+        assert!(
+            after_reconn.iter().any(|t| {
+                t.address.starts_with("linuxbox/")
+                    && t.labels.get(tempest_hc::labels::TERMINAL).map(String::as_str)
+                        == Some(live_agent_id.as_str())
+                    && t.is_live()
+            }),
+            "Linux agent must survive SSH drop and reappear on reconnect: {after_reconn:?}"
+        );
+        eprintln!("[live-linux] SSH reconnect verified: Linux agent survived and reappeared!");
+        let _ = scratch;
+    }
 }

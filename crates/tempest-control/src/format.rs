@@ -2,7 +2,7 @@
 
 use crate::types::{
     AgentInfo, AgentMessagesResult, CreateWorktreeResult, Delivery, LaunchAgentResult, RepoInfo,
-    SendMessageResult, WaitResult, WaitStatus, WhoamiResult, WorktreeInfo,
+    SendMessageResult, SetWorktreeTitleResult, WaitResult, WaitStatus, WhoamiResult, WorktreeInfo,
 };
 
 /// Columns padded to their widest cell, with no trailing spaces.
@@ -52,10 +52,23 @@ pub fn worktrees(worktrees: &[WorktreeInfo]) -> String {
                 ws.activity_state.clone(),
                 ws.id.clone(),
                 ws.path.clone(),
+                // Last, being words: the columns before it stay where
+                // tempest2 put them for whatever reads them by position.
+                ws.title.clone().unwrap_or_default(),
             ]
         })
         .collect();
-    table(&["REPO", "WORKTREE", "ACTIVITY", "ID", "PATH"], &rows)
+    table(&["REPO", "WORKTREE", "ACTIVITY", "ID", "PATH", "TITLE"], &rows)
+}
+
+pub fn titled_worktree(result: &SetWorktreeTitleResult) -> String {
+    let worktree = &result.worktree;
+    let name = format!("{}/{}", worktree.repo_name, worktree.name);
+    match (&result.note, &worktree.title) {
+        (Some(note), _) => note.clone(),
+        (None, Some(title)) => format!("Worktree {name} is now titled “{title}”"),
+        (None, None) => format!("Worktree {name} has no title now"),
+    }
 }
 
 fn activity_notes(agent: &LaunchAgentResult, prefix: &str) -> Vec<String> {
@@ -73,10 +86,14 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
     let mut lines = vec![
         format!("Created worktree {}/{}", worktree.repo_name, worktree.name),
         format!("  id:   {}", worktree.id),
-        format!("  path: {}", worktree.path),
     ];
+    lines.extend(worktree.title.iter().map(|title| format!("  title: {title}")));
+    lines.extend([format!("  path: {}", worktree.path)]);
     if let Some(error) = &result.prepare_script_error {
         lines.push(format!("  warning: {error}"));
+    }
+    if let Some(note) = &result.title_note {
+        lines.push(format!("  note: {note}"));
     }
     if let Some(agent) = &result.agent {
         lines.push(format!("Launched {} agent {}", agent.kind, agent.id));
@@ -306,12 +323,14 @@ mod tests {
             repo_id: "r1".into(),
             repo_name: "api".into(),
             repo_path: "/code/api".into(),
+            title: None,
             activity_state: "none".into(),
             status: "idle".into(),
         };
         let result = CreateWorktreeResult {
             worktree,
             prepare_script_error: Some("prepare failed".into()),
+            title_note: None,
             agent: None,
         };
         assert_eq!(

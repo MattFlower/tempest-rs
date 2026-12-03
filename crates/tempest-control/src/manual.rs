@@ -6,9 +6,10 @@ Usage:
   tempest repo list [--json]
   tempest worktree list [--repo <id|name>] [--json]
   tempest worktree create <name> [--repo <id|name>] [--branch <branch>] [--use-existing-branch]
-      [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--prompt-file <path|->]
+      [--title <text>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--prompt-file <path|->]
       [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
       [--from <id>] [--no-header] [--focus] [--json]
+  tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]
 
   tempest agent launch <claude|codex|pi|antigravity> [prompt]
       [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>]
@@ -64,9 +65,13 @@ targets your current worktree and attaches your agent ID automatically.
 ### Repositories & Worktrees
 - `tempest repo list [--json]`
 - `tempest worktree list [--repo <id|name>] [--json]`
-- `tempest worktree create <name> [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--json]`
+- `tempest worktree create <name> [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--json]`
   - `--repo` defaults to your current worktree's repository (or the sole repo).
+  - `--title` is what the sidebar calls it, in place of the name: a few words saying what it is for.
   - `--plan-mode` is Claude-only.
+- `tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]`
+  - Gives a worktree (yours by default) a short descriptive title, shown in the sidebar in place of its name. Nothing else about it changes.
+  - Give your worktree one once you know what the work is. From an agent's tab, a title the user chose themselves is kept.
 
 ### Agents
 - `tempest agent launch <claude|codex|pi|antigravity> [prompt] [--prompt <text>] [--prompt-file <path|->] [--worktree <id|name|path>] [--model <model>] [--effort <level>] [--plan-mode] [--label <name>] [--from <id>] [--no-header] [--focus] [--json]`

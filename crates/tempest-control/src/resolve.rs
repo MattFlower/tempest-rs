@@ -158,6 +158,7 @@ mod tests {
 
     fn worktrees() -> Vec<Worktree> {
         let worktree = |id: &str, name: &str, path: &str, repo: &str| Worktree {
+            title: None,
             id: id.into(),
             name: name.into(),
             path: path.into(),

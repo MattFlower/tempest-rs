@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "not_paired",
+    "message": "This phone is not paired with this Mac. Pair it in Settings → Phone."
+  }
+}

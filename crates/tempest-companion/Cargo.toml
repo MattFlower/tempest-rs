@@ -7,6 +7,16 @@ publish.workspace = true
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }
+base64 = "0.22.1"
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+libc = "0.2.191"
+# The self-signed certificate, made once.
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
+ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tower = { version = "0.5.3", features = ["util"] }
 parking_lot = "0.13.0"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }

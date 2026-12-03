@@ -6,7 +6,12 @@
 //! agent is doing on this side, so that phones never read labels.
 
 pub mod api;
+pub mod auth;
+pub mod bonjour;
 pub mod hub;
+pub mod listen;
 pub mod model;
+pub mod net;
 pub mod schema;
 pub mod server;
+pub mod tls;

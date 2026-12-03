@@ -26,6 +26,23 @@
     },
     "errors": {
       "reply": "#/$defs/ErrorReply"
+    },
+    "POST /v1/pair": {
+      "request": "#/$defs/PairRequest",
+      "reply": "#/$defs/PairReply",
+      "auth": false
+    },
+    "POST /v1/auth/challenge": {
+      "reply": "#/$defs/ChallengeReply",
+      "auth": false
+    },
+    "POST /v1/auth/session": {
+      "request": "#/$defs/SessionRequest",
+      "reply": "#/$defs/SessionReply",
+      "auth": false
+    },
+    "pairing QR code": {
+      "content": "#/$defs/PairingCode"
     }
   },
   "$defs": {
@@ -38,7 +55,7 @@
         },
         "version": {
           "type": "string",
-          "description": "The daemon's version, which is the Tempest version it shipped with.\nFor display and bug reports only."
+          "description": "The daemon's version, which is the Tempest version it shipped with.\nFor display and bug reports only. Empty when asked without a\nsession from another machine: strangers on the network are not\ntold which build this is."
         },
         "apiVersions": {
           "type": "array",
@@ -61,7 +78,7 @@
         "apiVersions",
         "features"
       ],
-      "description": "`GET /v1/hello`. Needs no token, so a phone can tell an old daemon\nfrom a wrong token."
+      "description": "`GET /v1/hello`. Needs no session, so a phone can tell what a daemon\nserves before it has one."
     },
     "WorktreeList": {
       "type": "object",
@@ -406,7 +423,7 @@
       "properties": {
         "kind": {
           "type": "string",
-          "description": "`unauthorized`, `not_found`, `bad_request`, `herdr_core_unavailable`,\n`internal`. More kinds may be added; treat an unknown one as `internal`."
+          "description": "`unauthorized`, `not_paired`, `pairing_closed`, `approval_denied`,\n`approval_timeout`, `too_busy`, `not_found`, `bad_request`,\n`herdr_core_unavailable`, `internal`. More kinds may be added; treat\nan unknown one as `internal`."
         },
         "message": {
           "type": "string"
@@ -417,6 +434,161 @@
         "message"
       ],
       "description": "What went wrong. Clients act on `kind`, which is stable; `message` is\nfor people and may change."
+    },
+    "PairingCode": {
+      "type": "object",
+      "properties": {
+        "tempest": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Always 1: the version of this QR code's format."
+        },
+        "name": {
+          "type": "string",
+          "description": "The Mac's name, to list it under."
+        },
+        "addresses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "IPv4 addresses the daemon listens on. Try each."
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "fingerprint": {
+          "type": "string",
+          "description": "SHA-256 of the daemon's certificate, 64 lowercase hex characters.\nThe phone accepts only that certificate."
+        },
+        "code": {
+          "type": "string",
+          "description": "The one-time code: 32 lowercase hex characters, good for five\nminutes and one pairing."
+        }
+      },
+      "required": [
+        "tempest",
+        "name",
+        "addresses",
+        "port",
+        "fingerprint",
+        "code"
+      ],
+      "description": "What a pairing QR code holds, as JSON. Shown by Settings → Phone on\nthe Mac; it never travels over the network."
+    },
+    "PairRequest": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "The code from the QR code."
+        },
+        "publicKey": {
+          "type": "string",
+          "description": "The phone's P-256 public key: the uncompressed point (65 bytes,\nX9.63) in standard base64."
+        },
+        "name": {
+          "type": "string",
+          "description": "What to call the phone in Settings → Phone. At most 64 characters\nare kept."
+        },
+        "signature": {
+          "type": "string",
+          "description": "ECDSA P-256 with SHA-256, ASN.1 DER, in standard base64, over\n`tempest-companion pair v1\\n<fingerprint>\\n<code>\\n<publicKey>`."
+        }
+      },
+      "required": [
+        "code",
+        "publicKey",
+        "name",
+        "signature"
+      ],
+      "description": "The body of `POST /v1/pair`. The daemon ignores fields it does not\nknow, which is where a notification key will be added."
+    },
+    "PairReply": {
+      "type": "object",
+      "properties": {
+        "phoneId": {
+          "type": "string",
+          "description": "The phone's id: the first 16 bytes of SHA-256 of its public key,\nin hex. The phone can work it out itself."
+        },
+        "pairedAt": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "When it was paired, in milliseconds since 1970."
+        }
+      },
+      "required": [
+        "phoneId",
+        "pairedAt"
+      ],
+      "description": "The reply to `POST /v1/pair`, once the Mac's user has allowed it."
+    },
+    "ChallengeReply": {
+      "type": "object",
+      "properties": {
+        "challenge": {
+          "type": "string",
+          "description": "32 random bytes in standard base64. Good for one\n`POST /v1/auth/session`."
+        },
+        "expiresIn": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How many seconds it stays good."
+        }
+      },
+      "required": [
+        "challenge",
+        "expiresIn"
+      ],
+      "description": "The reply to `POST /v1/auth/challenge`."
+    },
+    "SessionRequest": {
+      "type": "object",
+      "properties": {
+        "phoneId": {
+          "type": "string"
+        },
+        "challenge": {
+          "type": "string",
+          "description": "The challenge, as it was given."
+        },
+        "signature": {
+          "type": "string",
+          "description": "ECDSA P-256 with SHA-256, ASN.1 DER, in standard base64, over\n`tempest-companion auth v1\\n<fingerprint>\\n<phoneId>\\n<challenge>`."
+        }
+      },
+      "required": [
+        "phoneId",
+        "challenge",
+        "signature"
+      ],
+      "description": "The body of `POST /v1/auth/session`."
+    },
+    "SessionReply": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string",
+          "description": "Sent as `Authorization: Bearer <token>` on every other request."
+        },
+        "expiresIn": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How many seconds the session lasts. It is not extended."
+        }
+      },
+      "required": [
+        "token",
+        "expiresIn"
+      ],
+      "description": "The reply to `POST /v1/auth/session`."
     }
   }
 }

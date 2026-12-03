@@ -78,6 +78,18 @@ pub fn parse_iso8601(text: &str) -> Option<i64> {
     Some(ms)
 }
 
+/// Seconds since the epoch as the calendar date where the user is, such as
+/// `2026-11-30`, or `None` for a time the system cannot convert.
+pub fn local_date(seconds: i64) -> Option<String> {
+    let time: libc::time_t = seconds;
+    // SAFETY: `localtime_r` writes only into `parts`, which it is given.
+    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut parts) }.is_null() {
+        return None;
+    }
+    Some(format!("{:04}-{:02}-{:02}", parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +120,12 @@ mod tests {
         assert_eq!(iso8601(951_782_400_000), "2000-02-29T00:00:00.000Z");
         assert_eq!(iso8601(1_796_068_009_565), "2026-11-30T19:46:49.565Z");
         assert_eq!(iso8601(4_102_444_799_999), "2099-12-31T23:59:59.999Z");
+    }
+
+    #[test]
+    fn local_dates_are_calendar_dates() {
+        // Noon UTC on 2 January is the 1st, 2nd or 3rd somewhere.
+        let date = local_date(1_767_355_200).unwrap();
+        assert!(["2026-01-01", "2026-01-02", "2026-01-03"].contains(&date.as_str()), "{date}");
     }
 }

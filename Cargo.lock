@@ -7435,6 +7435,7 @@ dependencies = [
  "comrak",
  "humantime",
  "ignore",
+ "libc",
  "notify",
  "regex",
  "serde",

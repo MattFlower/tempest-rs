@@ -349,18 +349,18 @@ impl AppView {
     /// The strip of icons down the left edge that chooses what the
     /// sidebar and the main area show.
     pub(super) fn render_activity_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        // Code Review covers the sidebar and the Git view: while it shows,
-        // theirs are not lit.
+        // Code Review and the Worktree Manager cover the sidebar, the Git
+        // view and the Run pane: while either shows, theirs are not lit.
         let review = self.code_review_open;
-        let showing =
-            |mode: SidebarMode| !review && self.sidebar_visible && self.sidebar_mode == mode;
-        let has_worktree = self.selected.is_some();
-        // The Worktree Manager covers whatever else the worktree shows.
         let managing = self.worktree_manager.is_some();
-        let vcs = !review
-            && !managing
-            && self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
-        let run = !review && self.selected.as_ref().is_some_and(|path| self.run_pane_visible(path));
+        let covered = review || managing;
+        let showing =
+            |mode: SidebarMode| !covered && self.sidebar_visible && self.sidebar_mode == mode;
+        let has_worktree = self.selected.is_some();
+        let vcs =
+            !covered && self.selected.as_ref().is_some_and(|path| self.vcs_mode.contains(path));
+        let run =
+            !covered && self.selected.as_ref().is_some_and(|path| self.run_pane_visible(path));
         // Who is waiting: the badge is red when someone needs an answer.
         let waiting: Vec<Activity> = self
             .attention
@@ -459,8 +459,9 @@ impl AppView {
                 IconName::HardDrive,
                 "Worktree Manager",
                 "worktree-manager",
-                self.worktree_manager.is_some(),
-                !self.repos.is_empty(),
+                managing,
+                // Lit with nothing left to manage, it still closes.
+                managing || !self.repos.is_empty(),
                 theme::blue(),
                 cx,
             ))

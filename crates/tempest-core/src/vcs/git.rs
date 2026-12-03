@@ -200,6 +200,13 @@ impl VcsProvider for GitProvider {
         self.run(&["branch", "-D", "--", branch], &self.repo_path).map(drop)
     }
 
+    fn last_commit_time(&self, worktree_path: &Path) -> Option<i64> {
+        let output = self
+            .run(&["log", "-1", "--no-show-signature", "--format=%ct", "HEAD"], worktree_path)
+            .ok()?;
+        output.trim().parse().ok()
+    }
+
     fn diff_stats(&self, worktree_path: &Path) -> Result<DiffStats, VcsError> {
         let base = self.base_branch(worktree_path);
         self.run(&["diff", "--stat", base], worktree_path).map(|out| parse_diff_stat_summary(&out))
@@ -301,6 +308,19 @@ mod tests {
             ]
         );
         assert!(parse_worktree_list("").is_empty());
+    }
+
+    #[test]
+    fn last_commit_time_is_the_head_commits() {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "app");
+        let git = GitProvider::new(&repo, tool("git"));
+        sh(
+            &repo,
+            "echo more > more.txt && git add more.txt && GIT_COMMITTER_DATE='2001-02-03T04:05:06Z' git commit -qm more",
+        );
+        assert_eq!(git.last_commit_time(&repo), Some(981_173_106));
+        assert_eq!(git.last_commit_time(&root.join("missing")), None);
     }
 
     #[test]

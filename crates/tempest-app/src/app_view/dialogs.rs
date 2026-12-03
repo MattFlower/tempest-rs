@@ -2352,7 +2352,10 @@ impl AppView {
             .child(item("repo-worktree-manager", "Worktree Manager", false).on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.repo_menu = None;
-                    this.open_worktree_manager(managed.clone(), window, cx);
+                    this.open_worktree_manager(window, cx);
+                    if let Some(view) = this.worktree_manager.clone() {
+                        view.update(cx, |view, cx| view.show_repo(&managed.id, cx));
+                    }
                 },
             )))
             .child(item("repo-refresh", "Refresh Worktrees", false).on_click(cx.listener(

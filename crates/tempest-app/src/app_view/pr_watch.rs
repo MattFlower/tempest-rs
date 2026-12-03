@@ -124,8 +124,11 @@ impl AppView {
     }
 
     fn poll_prs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (shown, rest) =
-            if self.session_panel_visible { self.selected_prs() } else { Default::default() };
+        let (shown, rest) = if self.session_panel_visible && !self.is_window_covered() {
+            self.selected_prs()
+        } else {
+            Default::default()
+        };
         let watched: Vec<String> = self
             .pr_watch
             .prs

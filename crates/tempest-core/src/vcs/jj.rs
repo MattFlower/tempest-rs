@@ -168,6 +168,19 @@ impl VcsProvider for JjProvider {
         Ok(output.split_whitespace().next().map(str::to_owned))
     }
 
+    fn last_commit_time(&self, workspace_path: &Path) -> Option<i64> {
+        let template = r#"committer.timestamp().format("%s") ++ "\n""#;
+        let output = self
+            .jj
+            .run(
+                &["log", "-r", "heads(::@- ~ empty())", "--no-graph", "-T", template],
+                workspace_path,
+            )
+            .ok()?;
+        // A merge has several heads: the newest counts.
+        output.lines().filter_map(|line| line.trim().parse().ok()).max()
+    }
+
     fn deletable_branch(&self, workspace_path: &Path) -> Option<String> {
         if workspace_path == self.repo_path {
             return None;
@@ -307,6 +320,12 @@ mod tests {
 
         assert_eq!(jj.bookmark_name(&feature).unwrap(), None);
         assert_eq!(jj.deletable_branch(&feature), None);
+        // The working copy does not count, edited or not: `second` below it does.
+        sh(
+            &repo,
+            "echo more >> file.txt && JJ_TIMESTAMP=2001-02-03T04:05:06Z jj --quiet describe -m second && JJ_TIMESTAMP=2001-02-03T04:05:06Z jj --quiet new && echo wip > wip.txt",
+        );
+        assert_eq!(jj.last_commit_time(&repo), Some(981_173_106));
         sh(&feature, "echo two >> file.txt && jj --quiet bookmark create topic -r @");
         assert_eq!(jj.bookmark_name(&feature).unwrap().as_deref(), Some("topic"));
         assert_eq!(jj.deletable_branch(&feature).as_deref(), Some("topic"));

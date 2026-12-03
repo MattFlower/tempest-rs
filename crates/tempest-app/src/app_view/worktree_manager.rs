@@ -1,16 +1,16 @@
-//! The Worktree Manager, shown in place of the worktree's panes: opening
-//! it on a repository, keeping it on that repository's worktrees, and
-//! acting on what is clicked in it.
+//! The Worktree Manager, which covers all but the activity bar as Code
+//! Review does: opening it on every repository, keeping it on their
+//! worktrees, and acting on what is clicked in it.
 
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Window};
-use tempest_core::worktree::SourceRepo;
 
 use super::AppView;
 use crate::worktree_manager_view::{WorktreeManagerEvent, WorktreeManagerView};
 
 /// Commands that leave the Worktree Manager open: those that do not show
-/// anything in the worktree's place.
+/// anything it covers (the worktree, the sidebar, the Session panel or the
+/// Run pane).
 pub(super) fn keeps_worktree_manager(command_id: &str) -> bool {
     matches!(
         command_id,
@@ -19,15 +19,8 @@ pub(super) fn keeps_worktree_manager(command_id: &str) -> bool {
             | "palette.files"
             | "palette.recent-files"
             | "find-in-files"
-            | "sidebar.workspaces"
-            | "sidebar.attention"
-            | "sidebar.files"
-            | "toggle-sidebar"
-            | "session-panel.toggle"
             | "open-settings"
             | "notifications.toggle-silence"
-            | "run-pane.toggle"
-            | "run-script"
             | "add-repo"
             | "clone-repo"
             | "add-host"
@@ -37,37 +30,32 @@ pub(super) fn keeps_worktree_manager(command_id: &str) -> bool {
 }
 
 impl AppView {
-    /// Open the manager on the selected worktree's repository, or close it.
+    /// Whether Code Review or the Worktree Manager covers the sidebar, the
+    /// worktree, the Session panel and the Run pane.
+    pub(super) fn is_window_covered(&self) -> bool {
+        self.code_review_open || self.worktree_manager.is_some()
+    }
+
+    /// Open the manager, or close it.
     pub(super) fn toggle_worktree_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.worktree_manager.is_some() {
             self.close_worktree_manager(window, cx);
-            return;
-        }
-        let selected_repo = self.selected.as_ref().and_then(|path| {
-            let worktree = self.worktrees.values().flatten().find(|ws| ws.path == *path)?;
-            self.repos.iter().find(|repo| repo.path == worktree.repo_path)
-        });
-        if let Some(repo) = selected_repo.or(self.repos.first()).cloned() {
-            self.open_worktree_manager(repo, window, cx);
+        } else if !self.repos.is_empty() {
+            self.open_worktree_manager(window, cx);
         }
     }
 
-    /// Show the manager for `repo`, in place of what it showed before.
-    pub(super) fn open_worktree_manager(
-        &mut self,
-        repo: SourceRepo,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Show the manager in place of what the window showed before.
+    pub(super) fn open_worktree_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(manager) = self.manager.clone() else {
             return;
         };
-        if self.worktree_manager.as_ref().is_some_and(|view| view.read(cx).repo_id() == repo.id) {
+        if self.worktree_manager.is_some() {
             return;
         }
-        let worktrees = self.worktrees.get(&repo.id).cloned().unwrap_or_default();
         let tools = self.pr_tools();
-        let view = cx.new(|cx| WorktreeManagerView::new(repo, worktrees, manager, tools, cx));
+        let (repos, worktrees) = (&self.repos, &self.worktrees);
+        let view = cx.new(|cx| WorktreeManagerView::new(repos, worktrees, manager, tools, cx));
         cx.subscribe_in(&view, window, |this, _, event: &WorktreeManagerEvent, window, cx| {
             match event {
                 WorktreeManagerEvent::Delete(worktree) => {
@@ -92,20 +80,14 @@ impl AppView {
         }
     }
 
-    /// Keep the manager on its repository's worktrees as they change: one
-    /// deleted from it, or added or removed outside Tempest. It closes when
-    /// the repository is removed.
+    /// Keep the manager on the repositories and their worktrees as they
+    /// change: one deleted from it, added or removed outside Tempest, a
+    /// repository added or removed.
     pub(super) fn sync_worktree_manager(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.worktree_manager.clone() else {
             return;
         };
-        let repo_id = view.read(cx).repo_id().to_owned();
-        if !self.repos.iter().any(|repo| repo.id == repo_id) {
-            self.worktree_manager = None;
-            return;
-        }
-        let worktrees = self.worktrees.get(&repo_id).cloned().unwrap_or_default();
-        view.update(cx, |view, cx| view.set_worktrees(worktrees, cx));
+        view.update(cx, |view, cx| view.set_repos(&self.repos, &self.worktrees, cx));
     }
 }
 
@@ -142,6 +124,23 @@ mod tests {
             manager.size_of(extra.to_str().unwrap())
         });
         assert!(extra_size.is_some_and(|size| size >= 300_000), "{extra_size:?}");
+
+        // When each was made and last committed to: just now, in a scratch repository.
+        eventually(cx, "the dates are read", |cx| {
+            view.read_with(cx, |app, cx| {
+                let manager = app.worktree_manager.as_ref().unwrap().read(cx);
+                manager.dates_of(extra.to_str().unwrap()).is_some()
+            })
+        });
+        let (created, committed) = view.read_with(cx, |app, cx| {
+            let manager = app.worktree_manager.as_ref().unwrap().read(cx);
+            manager.dates_of(extra.to_str().unwrap()).unwrap()
+        });
+        let now = (tempest_core::time::now_ms() / 1000) as i64;
+        let recent =
+            |time: Option<i64>| time.is_some_and(|time| (now - 600..=now + 60).contains(&time));
+        assert!(recent(created), "{created:?} vs {now}");
+        assert!(recent(committed), "{committed:?} vs {now}");
 
         // Delete asks first, then removes the worktree from git and Tempest.
         let target = view.read_with(cx, |app, _| {
@@ -227,5 +226,102 @@ mod tests {
             assert!(notice.contains("inner"), "{notice}");
         });
         assert!(inner.exists());
+    }
+
+    #[gpui_kit::test]
+    fn the_manager_shows_every_repository_and_covers_the_sidebar(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        // A second repository, beside the first.
+        let other = scratch.repo.with_file_name("other");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "-q", "-b", "main"]);
+        git(
+            &other,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@e",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "first",
+            ],
+        );
+        let manager = view.read_with(cx, |app, _| app.manager.clone().unwrap());
+        let added = manager.lock().add_repo(other.to_str().unwrap()).unwrap();
+        let worktrees = manager.lock().worktrees(&added.id);
+        view.update(cx, |app, _| {
+            app.repos.push(added.clone());
+            app.worktrees.insert(added.id.clone(), worktrees);
+        });
+
+        view.update_in(cx, |app, window, cx| app.run_command("worktree-manager", window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            let manager = app.worktree_manager.as_ref().unwrap().read(cx);
+            assert_eq!(manager.repo_count(), 2);
+            assert_eq!(manager.row_count(), 2, "each repository's own checkout");
+        });
+
+        // A repository removed while it is open goes from it.
+        view.update(cx, |app, cx| {
+            app.repos.retain(|repo| repo.id != added.id);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |app, cx| {
+            let manager = app.worktree_manager.as_ref().expect("still open").read(cx);
+            assert_eq!(manager.repo_count(), 1);
+        });
+
+        // The sidebar is behind it: showing the sidebar puts it away.
+        view.update_in(cx, |app, window, cx| app.run_command("sidebar.files", window, cx));
+        assert!(view.read_with(cx, |app, _| app.worktree_manager.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn showing_a_panel_the_manager_covers_shows_it(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let run = |command: &str, cx: &mut gpui_kit::VisualTestContext| {
+            view.update_in(cx, |app, window, cx| app.run_command(command, window, cx));
+        };
+        let manager = |cx: &mut gpui_kit::VisualTestContext| {
+            run("worktree-manager", cx);
+            assert!(view.read_with(cx, |app, _| app.worktree_manager.is_some()));
+        };
+        run("run-pane.toggle", cx);
+        run("session-panel.toggle", cx);
+        run("sidebar.attention", cx);
+        view.read_with(cx, |app, _| {
+            assert!(app.run_pane_visible(&worktree) && app.session_panel_visible);
+            assert!(
+                app.sidebar_visible && app.sidebar_mode == super::super::SidebarMode::Attention
+            );
+        });
+
+        // Each closes the manager and leaves its panel showing, as it was
+        // behind it, rather than hiding it or switching away.
+        for command in
+            ["run-pane.toggle", "session-panel.toggle", "sidebar.attention", "toggle-sidebar"]
+        {
+            manager(cx);
+            run(command, cx);
+            view.read_with(cx, |app, _| {
+                assert!(app.worktree_manager.is_none(), "{command}");
+                assert!(app.run_pane_visible(&worktree), "{command}");
+                assert!(app.session_panel_visible, "{command}");
+                assert!(app.sidebar_visible, "{command}");
+                assert!(app.sidebar_mode == super::super::SidebarMode::Attention, "{command}");
+            });
+        }
+
+        // Behind the manager the Run pane's terminal is not on screen.
+        manager(cx);
+        assert!(view.read_with(cx, |app, _| app.visible_run_terminal().is_none()));
     }
 }

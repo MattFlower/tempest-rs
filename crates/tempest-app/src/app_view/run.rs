@@ -224,7 +224,8 @@ impl AppView {
 
     /// The Run pane terminal currently visible on screen, if any.
     pub(super) fn visible_run_terminal(&self) -> Option<&str> {
-        if self.code_review_open || self.has_blocking_overlay() {
+        // Code Review and the Worktree Manager cover the Run pane.
+        if self.is_window_covered() || self.has_blocking_overlay() {
             return None;
         }
         let path = self.selected.as_deref()?;

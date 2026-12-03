@@ -171,7 +171,9 @@ impl AppView {
     /// agent in front.
     pub(super) fn sync_session_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Not for a folder on a host: what the panel reads is on this machine.
-        if !self.session_panel_visible || self.selected_host().is_some() {
+        // Nor while Code Review or the Worktree Manager covers it.
+        if !self.session_panel_visible || self.is_window_covered() || self.selected_host().is_some()
+        {
             return;
         }
         self.refresh_pr_detail(cx);

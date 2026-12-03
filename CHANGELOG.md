@@ -13,9 +13,13 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **Worktree Manager: when each worktree was created and last committed to.** Two new columns show how long ago the worktree's folder was made and when its latest commit was (for Jujutsu, the newest non-empty change below the working copy), with the date beneath. Click either heading to sort newest first.
+
 ### Fixed
 
 ### Changed
+
+- **The Worktree Manager covers the whole window and lists every repository.** Like Code Review, it now hides the sidebar, Session panel and Run pane rather than only the tabs, and shows the worktrees of all your repositories, grouped by repository with each one's total, and a grand total in the header. Worktree Manager in a repository's right-click menu opens it scrolled to that repository.
 
 ### Removed
 

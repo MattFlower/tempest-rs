@@ -109,6 +109,7 @@ impl AppView {
                                 return false;
                             }
                             let visible = this.sidebar_visible
+                                && !this.is_window_covered()
                                 && this.sidebar_mode == super::SidebarMode::Files
                                 && this.selected.as_deref() == Some(worktree.as_str());
                             let connected =

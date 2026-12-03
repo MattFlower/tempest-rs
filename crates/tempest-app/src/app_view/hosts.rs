@@ -580,28 +580,28 @@ impl AppView {
                         local_bin_dir.as_deref(),
                         &cache_dir,
                     )?;
-                    // Re-verify against herdr-core's live SSH target right
-                    // before writing binaries so an alias swap during download
-                    // or confirmation never installs onto a different machine.
-                    let live = host
-                        .client()
-                        .machines()
-                        .map_err(|error| format!("Could not verify {asked}: {error}"))?;
-                    if !live.iter().any(|m| {
-                        m.name == asked && m.is_connected() && m.target == check_target
-                    }) {
-                        return Err(format!(
-                            "SSH target for {asked} changed or disconnected before installation; aborted."
-                        ));
-                    }
-                    host_fs::install_host_helpers(host.client(), &asked, &home, &resolved, version)
+                    // Re-verify against herdr-core's live SSH target before
+                    // every remote install stage so an alias swap during
+                    // download, confirmation, or upload aborts cleanly.
+                    host_fs::install_host_helpers_for_target(
+                        host.client(),
+                        &asked,
+                        Some(&check_target),
+                        &home,
+                        &resolved,
+                        version,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.machine_target(&machine) != Some(approved_target.as_str()) {
-                    // Alias changed while install was running; do not cache
-                    // stale status under the new target.
-                    this.host_helpers.remove(&machine);
+                    // Alias changed while install was running: discard this
+                    // obsolete completion without clobbering the new target's
+                    // already-probed or in-progress helper state.
+                    if matches!(this.host_helpers.get(&machine), Some(HostHelperUiState::Installing))
+                    {
+                        this.host_helpers.remove(&machine);
+                    }
                     cx.notify();
                     return;
                 }
@@ -3342,6 +3342,9 @@ mod tests {
                 },
                 cx,
             );
+            // Start an old-generation fetch of `stale_uuid`, then replace
+            // `replaced_id` with `addr_new`, overwrite the host file with new
+            // content, and publish a new-generation fetch for the SAME UUID.
             app.enqueue_remote_show(
                 host.machine.clone(),
                 worktree.clone(),
@@ -3350,7 +3353,6 @@ mod tests {
                 stale_uuid.into(),
                 cx,
             );
-            // Replace with a brand-new core address before the fetch completes.
             app.apply_hosted_event(
                 HcEvent {
                     seq: 41,
@@ -3369,16 +3371,60 @@ mod tests {
                 },
                 cx,
             );
+            std::fs::write(
+                remote_pages.join(format!("{stale_uuid}.html")),
+                "<h1>New Surviving</h1>",
+            )
+            .unwrap();
+            app.enqueue_remote_show(
+                host.machine.clone(),
+                worktree.clone(),
+                replaced_id.clone(),
+                2,
+                stale_uuid.into(),
+                cx,
+            );
+        });
+        eventually(cx, "replacement terminal publishes same UUID cleanly", |cx| {
+            view.read_with(cx, |app, _| {
+                app.trees[&worktree].all_panes().into_iter().flat_map(|p| p.tabs.iter()).any(
+                    |tab| tab.browser_url.as_deref().is_some_and(|url| url.contains(stale_uuid)),
+                )
+            })
         });
         cx.background_executor.run_until_parked();
         view.read_with(cx, |app, _| {
-            assert!(
-                !app.trees[&worktree].all_panes().into_iter().flat_map(|p| p.tabs.iter()).any(
-                    |tab| tab.browser_url.as_deref().is_some_and(|url| url.contains(stale_uuid))
-                ),
-                "stale completion from replaced terminal must never open a browser tab"
+            let tab_url = app.trees[&worktree]
+                .all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .find_map(|tab| {
+                    tab.browser_url
+                        .as_deref()
+                        .filter(|url| url.contains(stale_uuid))
+                        .map(str::to_owned)
+                })
+                .expect("new terminal's browser tab must exist");
+            assert!(tab_url.contains("-c2.html"), "expected counter-2 mirror URL, got {tab_url}");
+            let mirror_path = tempest_core::url_utils::file_url_to_path(&tab_url).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&mirror_path).unwrap(),
+                "<h1>New Surviving</h1>",
+                "stale completion must never overwrite replacement mirror bytes"
             );
-            assert!(!app.remote_show.contains_key(&replaced_id));
+            // Verify stale `-c1.html` mirror file was cleaned up and did not linger.
+            let stale_files: Vec<_> = std::fs::read_dir(mirror_path.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.starts_with(stale_uuid) && name.contains("-c1.html")
+                })
+                .collect();
+            assert!(
+                stale_files.is_empty(),
+                "stale mirror file must be cleaned up: {stale_files:?}"
+            );
         });
 
         // 14. Finding 1 & Finding 2: A spoofed remote terminal in `running`
@@ -3468,13 +3514,62 @@ mod tests {
             app.prepared.remove(&host_key);
         });
 
-        // 16. Round 4 Finding 3 & Finding 7: Connected target replacement
-        //     (`A -> B`) invalidates cached `host_helpers` and queues a fresh
-        //     probe, and `apply_machines_update(..., None, cx)` queues
-        //     `pending_editor_retries` which `drain_pending_editor_retries`
-        //     clears once a window is available.
+        // 16. Round 4 Finding 3 & Finding 7:
+        //     - `install_host_helpers_for_target` aborts immediately when the
+        //       live SSH target does not match the approved target.
+        //     - Connected target replacement (`A -> B`) invalidates cached
+        //       `host_helpers` and queues a fresh probe.
+        //     - A real failed remote `EditorView` whose reconnect is observed
+        //       without a `Window` (`apply_machines_update(..., None, cx)`)
+        //       is queued in `pending_editor_retries` and ACTUALLY RELOADS
+        //       its file contents when `drain_pending_editor_retries` runs.
+        let retry_file = far_home.join("retry-via-refresh.txt");
+        let retry_host_path =
+            hosts::host_path(&host.machine, &retry_file.to_string_lossy()).unwrap();
+        // Open before the file exists so the remote EditorView enters Failed state.
+        view.update_in(cx, |app, window, cx| {
+            app.select_worktree(&worktree, window, cx);
+            app.open_file(
+                &retry_host_path,
+                None,
+                Some(tempest_core::pane::EditorType::BuiltIn),
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "remote editor enters failed state", |cx| {
+            view.read_with(cx, |app, cx| app.editors.values().any(|ed| ed.read(cx).is_failed()))
+        });
+        // Now make the file exist on the host, simulate a window-less
+        // `refresh_machines` reconnect (`disconnected -> connected`), and
+        // verify `drain_pending_editor_retries` actually reloads the editor.
+        std::fs::write(&retry_file, "reloaded via refresh_machines").unwrap();
+        let client_for_target_test =
+            view.read_with(cx, |app, _| app.host.as_ref().unwrap().client().clone());
+        let dummy_bin = scratch.config.join("dummy-helper");
+        std::fs::write(&dummy_bin, "#!/bin/sh\necho ok\n").unwrap();
+        let target_mismatch_err = host_fs::install_host_helpers_for_target(
+            &client_for_target_test,
+            &host.machine,
+            Some("wrong@different-host.example"),
+            &far_home_str,
+            &tempest_core::host_helpers::ResolvedHelpers {
+                tempest: dummy_bin.clone(),
+                tempest_hook: dummy_bin,
+                source: tempest_core::host_helpers::HelperSourceKind::LocalApp,
+            },
+            env!("CARGO_PKG_VERSION"),
+        )
+        .unwrap_err();
+        assert!(
+            target_mismatch_err.contains("changed or disconnected"),
+            "expected target mismatch abort, got {target_mismatch_err:?}"
+        );
+
         view.update_in(cx, |app, window, cx| {
             let orig_machines = app.machines.clone();
+            // First verify connected target swap (`A -> B`) invalidates helper
+            // cache and starts a fresh probe.
             assert!(matches!(
                 app.host_helpers.get(&host.machine),
                 Some(HostHelperUiState::Status(_))
@@ -3488,16 +3583,33 @@ mod tests {
             }
             app.pending_editor_retries.clear();
             app.apply_machines_update(swapped, None, cx);
-            // Helper cache was invalidated and a fresh probe started (`Checking`),
-            // and `pending_editor_retries` recorded the machine because `window` was `None`.
             assert!(matches!(
                 app.host_helpers.get(&host.machine),
                 Some(HostHelperUiState::Checking)
             ));
             assert!(app.pending_editor_retries.contains(&host.machine));
+
+            // Now restore original machines and simulate disconnected -> connected
+            // via `apply_machines_update(..., None, cx)` (the `refresh_machines` path).
+            app.machines = orig_machines.clone();
+            for m in &mut app.machines {
+                if m.name == host.machine {
+                    m.state = "disconnected".into();
+                }
+            }
+            app.pending_editor_retries.clear();
+            app.apply_machines_update(orig_machines, None, cx);
+            assert!(app.pending_editor_retries.contains(&host.machine));
             app.drain_pending_editor_retries(window, cx);
             assert!(app.pending_editor_retries.is_empty());
-            app.machines = orig_machines;
+        });
+        eventually(cx, "deferred editor retry actually reloaded the remote file", |cx| {
+            view.read_with(cx, |app, cx| {
+                app.editors.values().any(|ed| {
+                    ed.read(cx).text_for_test(cx).as_deref()
+                        == Some("reloaded via refresh_machines")
+                })
+            })
         });
     }
 }

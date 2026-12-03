@@ -1223,6 +1223,11 @@ impl EditorView {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_failed(&self) -> bool {
+        matches!(self.content, Content::Failed(_))
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply_test_view_state(&self, view_state: &EditorViewState, cx: &mut App) {
         if let Content::Ready(state) = &self.content {
             state.update(cx, |state, cx| apply_view_state(state, view_state, cx));

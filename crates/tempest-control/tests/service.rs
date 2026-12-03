@@ -907,7 +907,136 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
         "exact address stop must kill its real owner"
     );
     let _ = local_ctrl.stop_session(&decoy.address);
-    let _ = local_ctrl.stop_session(&_local_dup.address);
+
+    // Label-based `stop_session(dup_id)` with BOTH a live local terminal and a
+    // live remote terminal kills the local terminal and spares the remote one.
+    let remote_dup_2 = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: Some("/tmp".into()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), dup_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), format!("ssh://{far_machine}/tmp")),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            on: Some(far_machine.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(local_ctrl.stop_session(dup_id).unwrap());
+    let after_label_stop = local_ctrl.sessions().unwrap();
+    assert!(
+        !after_label_stop.iter().any(|t| t.address == _local_dup.address),
+        "label-based stop must kill local terminal"
+    );
+    assert!(
+        after_label_stop.iter().any(|t| t.address == remote_dup_2.address),
+        "label-based stop must spare remote duplicate when local terminal matched"
+    );
+    let _ = local_ctrl.stop_session(&remote_dup_2.address);
+
+    // Ambiguous label-based `stop_session` across two distinct remote hosts
+    // (with no live local terminal) returns `ambiguous_agent_id` and spares
+    // BOTH remote terminals.
+    let fourth_root = tempfile::Builder::new().prefix("tc4").tempdir_in("/tmp").unwrap();
+    let fourth_name = format!("fourth-{}", std::process::id());
+    let started_fourth = std::process::Command::new(&hc_bin)
+        .args(["server", "start"])
+        .env("HC_SESSION", &fourth_name)
+        .env("XDG_STATE_HOME", fourth_root.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("HC_SOCKET")
+        .output()
+        .unwrap();
+    assert!(started_fourth.status.success());
+    let fourth_socket = fourth_root
+        .path()
+        .join("herdr-core")
+        .join(&fourth_name)
+        .join(format!("{fourth_name}.sock"));
+    let fourth_deadline = Instant::now() + Duration::from_secs(10);
+    let fourth_client = loop {
+        match HcClient::connect_socket(&fourth_socket) {
+            Ok(client) => break client,
+            Err(error) => assert!(Instant::now() < fourth_deadline, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let fourth_link = fourth_root.path().join("link.sh");
+    std::fs::write(
+        &fourth_link,
+        format!(
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            fourth_root.path().display(),
+        ),
+    )
+    .unwrap();
+    let fourth_machine = "fourthbox";
+    scratch
+        .client
+        .add_machine_via(
+            &format!("sh {}", fourth_link.display()),
+            fourth_machine,
+            Some(&fourth_name),
+        )
+        .unwrap();
+    let wait_fourth = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_fourth {
+        if scratch
+            .client
+            .machines()
+            .is_ok_and(|ms| ms.iter().any(|m| m.name == fourth_machine && m.is_connected()))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let ambig_id = "ambig-two-remote-hosts";
+    let r1 = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: Some("/tmp".into()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), ambig_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), format!("ssh://{far_machine}/tmp")),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            on: Some(far_machine.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let r2 = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: Some("/tmp".into()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), ambig_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), format!("ssh://{fourth_machine}/tmp")),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            on: Some(fourth_machine.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let ambig_err = local_ctrl.stop_session(ambig_id).unwrap_err();
+    assert_eq!(code(ambig_err), "ambiguous_agent_id");
+    let after_ambig = local_ctrl.sessions().unwrap();
+    assert!(after_ambig.iter().any(|t| t.address == r1.address), "first remote must survive");
+    assert!(after_ambig.iter().any(|t| t.address == r2.address), "second remote must survive");
+    let _ = scratch.client.remove_machine(fourth_machine);
+    let _ = fourth_client.stop_server();
 
     // Finding 9: host-mode `show_page` fails closed (returns false) if its
     // `mcp-pages` directory cannot be created / locked.

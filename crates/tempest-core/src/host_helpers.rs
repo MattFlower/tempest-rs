@@ -408,25 +408,37 @@ h_pair=$(printf '%s\n' "$h_ver" | awk '{print $1 " " $2}')
 [ "$h_pair" = "tempest-hook $expected_ver" ] || { echo "staged tempest-hook version mismatch: $h_ver != tempest-hook $expected_ver" >&2; exit 42; }
 had_tempest=0
 lock="${bin%/}/.install.lock"
-locked=0
+owns_lock=0
 tries=0
 while [ "$tries" -lt 50 ]; do
   if mkdir "$lock" 2>/dev/null; then
-    locked=1
+    owns_lock=1
     break
   fi
   tries=$((tries + 1))
   sleep 0.1 2>/dev/null || sleep 1
 done
-if [ "$locked" -ne 1 ]; then
+if [ "$owns_lock" -ne 1 ]; then
   echo "another helper installation is in progress in $bin" >&2
   exit 43
 fi
-trap 'rmdir "$lock" 2>/dev/null || true' EXIT INT TERM
+release_lock() {
+  if [ "$owns_lock" -eq 1 ]; then
+    owns_lock=0
+    rmdir "$lock" 2>/dev/null || true
+  fi
+}
+trap 'release_lock' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if [ -d "$bin/tempest" ]; then
   echo "cannot overwrite directory at $bin/tempest" >&2
   exit 1
 fi
+# Defer INT/TERM across the backup + two-move + rollback critical section so
+# a signal can never release the lock while publication is half-complete or
+# resume unlocked after a trap handler returns.
+trap '' INT TERM
 if [ -e "$bin/tempest" ] || [ -L "$bin/tempest" ]; then
   cp -pP "$bin/tempest" "$stage/prev-tempest"
   had_tempest=1
@@ -445,7 +457,7 @@ if [ -d "$bin/tempest-hook" ] || ! mv -f -- "$stage/tempest-hook" "$bin/tempest-
   exit 1
 fi
 rm -rf -- "$stage"
-rmdir "$lock" 2>/dev/null || true
+release_lock
 trap - EXIT INT TERM
 printf '%s\n%s\n' "$t_ver" "$h_ver"
 "#;
@@ -1398,5 +1410,101 @@ mod tests {
             t_num, h_num,
             "mixed helper versions after concurrent commits: {t_ver} vs {h_ver}"
         );
+    }
+
+    #[test]
+    fn sigterm_during_helper_commit_never_releases_lock_while_publishing_or_resumes_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().into_owned();
+        let paths = HostHelperPaths::from_home(&home).unwrap();
+        let sha = |b: &[u8]| -> String {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(b).iter().map(|byte| format!("{byte:02x}")).collect()
+        };
+        let token_a = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let token_b = "dddddddd-dddd-dddd-dddd-dddddddddddd";
+        let stage = |token: &str, ver: &str| {
+            let t = format!("#!/bin/sh\necho 'tempest {ver}'\n").into_bytes();
+            let h = format!("#!/bin/sh\necho 'tempest-hook {ver}'\n").into_bytes();
+            assert!(
+                std::process::Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        HELPER_STAGE_INIT_SCRIPT,
+                        "_",
+                        &paths.data_dir(),
+                        &paths.bin_dir(),
+                        token,
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            for (name, bytes) in [("tempest", &t), ("tempest-hook", &h)] {
+                let mut child = std::process::Command::new("/bin/sh")
+                    .args(["-c", HELPER_STAGE_APPEND_SCRIPT, "_", &paths.bin_dir(), token, name])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                use std::io::Write;
+                child.stdin.take().unwrap().write_all(bytes).unwrap();
+                assert!(child.wait().unwrap().success());
+            }
+            (t, h)
+        };
+        let (t_a, h_a) = stage(token_a, "0.30.0");
+        let (t_b, h_b) = stage(token_b, "0.31.0");
+        // Pre-hold the lock, launch commit A so it waits for the lock, then
+        // send SIGTERM to commit A while commit B runs after releasing the lock.
+        let lock_dir = std::path::PathBuf::from(paths.bin_dir()).join(".install.lock");
+        std::fs::create_dir(&lock_dir).unwrap();
+        let mut child_a = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                HELPER_STAGE_COMMIT_SCRIPT,
+                "_",
+                &paths.bin_dir(),
+                token_a,
+                "0.30.0",
+                &sha(&t_a),
+                &crate::hosts::posix_cksum(&t_a),
+                &sha(&h_a),
+                &crate::hosts::posix_cksum(&h_a),
+            ])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        unsafe {
+            libc::kill(child_a.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let status_a = child_a.wait().unwrap();
+        assert!(!status_a.success(), "terminated waiter must not succeed");
+        // Crucially, terminating commit A must NOT have deleted our lock!
+        assert!(lock_dir.is_dir(), "terminated waiter deleted another installer's lock!");
+        std::fs::remove_dir(&lock_dir).unwrap();
+
+        // Now commit B succeeds cleanly and installs matching 0.31.0 pair.
+        let out_b = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                HELPER_STAGE_COMMIT_SCRIPT,
+                "_",
+                &paths.bin_dir(),
+                token_b,
+                "0.31.0",
+                &sha(&t_b),
+                &crate::hosts::posix_cksum(&t_b),
+                &sha(&h_b),
+                &crate::hosts::posix_cksum(&h_b),
+            ])
+            .output()
+            .unwrap();
+        assert!(out_b.status.success(), "{}", String::from_utf8_lossy(&out_b.stderr));
+        assert!(!lock_dir.exists());
+        let t_out = std::process::Command::new(paths.tempest()).arg("--version").output().unwrap();
+        let h_out =
+            std::process::Command::new(paths.tempest_hook()).arg("--version").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&t_out.stdout).trim(), "tempest 0.31.0");
+        assert_eq!(String::from_utf8_lossy(&h_out.stdout).trim(), "tempest-hook 0.31.0");
     }
 }

@@ -597,15 +597,15 @@ impl AppView {
         };
         let known_home =
             self.host_helpers.get(&machine).and_then(|h| h.remote_home()).map(str::to_owned);
-        let mcp_pages_root = self.paths.root().join("mcp-pages");
-        let remote_root = mcp_pages_root.join("remote");
-        let local_dir = remote_root.join(&machine);
-        // Write to an immutable generation+counter-specific filename so a
-        // delayed stale fetch can NEVER overwrite a newer terminal's or newer
-        // counter's published HTML, and create every directory/file with
-        // private 0700/0600 permissions regardless of process umask.
-        let local_file = local_dir.join(format!("{uuid}-g{expected_generation}-c{counter}.html"));
-        let cleanup_file = local_file.clone();
+        let config_root = self.paths.root().to_path_buf();
+        let file_name = format!("{uuid}-g{expected_generation}-c{counter}.html");
+        // Write to an immutable generation+counter-specific filename via
+        // descriptor-relative `openat(O_DIRECTORY | O_NOFOLLOW)` + `mkdirat` +
+        // `fchmod` (`0700`/`0600`) so a delayed stale fetch can NEVER overwrite
+        // a newer terminal's HTML and a preexisting symlink under a shared
+        // config root can NEVER redirect `chmod` or publication.
+        let cleanup_file =
+            config_root.join("mcp-pages").join("remote").join(&machine).join(&file_name);
         let fetch_machine = machine.clone();
         let fetch_uuid = uuid.clone();
         cx.spawn(async move |this, cx| {
@@ -618,19 +618,16 @@ impl AppView {
                         known_home.as_deref(),
                         &fetch_uuid,
                     )?;
-                    for dir in [&mcp_pages_root, &remote_root, &local_dir] {
-                        tempest_core::config::create_private_dir_all(dir).map_err(|error| {
-                            crate::host_fs::RemotePageFetchError {
-                                retryable: false,
-                                message: format!("Could not prepare private page folder: {error}"),
-                            }
-                        })?;
-                    }
-                    tempest_core::config::write_atomic_private(&local_file, html.as_bytes())
-                        .map_err(|error| crate::host_fs::RemotePageFetchError {
-                            retryable: false,
-                            message: format!("Could not save remote page: {error}"),
-                        })?;
+                    let local_file = tempest_core::config::write_atomic_private_under(
+                        &config_root,
+                        &["mcp-pages", "remote", &fetch_machine],
+                        &file_name,
+                        html.as_bytes(),
+                    )
+                    .map_err(|error| crate::host_fs::RemotePageFetchError {
+                        retryable: false,
+                        message: format!("Could not save remote page: {error}"),
+                    })?;
                     Ok::<_, crate::host_fs::RemotePageFetchError>(
                         tempest_core::url_utils::file_url(&local_file.to_string_lossy()),
                     )

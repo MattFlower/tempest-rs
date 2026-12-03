@@ -683,15 +683,47 @@ fn verify_stage_init_reply(machine: &str, expected_stage: &str, reply: &str) -> 
     Ok(())
 }
 
+fn verify_live_machine_target(
+    client: &HcClient,
+    machine: &str,
+    expected_target: Option<&str>,
+) -> Result<(), String> {
+    let Some(want) = expected_target else {
+        return Ok(());
+    };
+    let live = client.machines().map_err(|error| format!("Could not verify {machine}: {error}"))?;
+    if !live.iter().any(|m| m.name == machine && m.is_connected() && m.target == want) {
+        return Err(format!(
+            "SSH target for {machine} changed or disconnected during installation; aborted."
+        ));
+    }
+    Ok(())
+}
+
 /// Upload verified `tempest` and `tempest-hook` binaries to `machine` over
 /// herdr-core in chunks, verify their checksums and `--version` on the host,
 /// move them into `~/.local/share/tempest/bin/` with rollback on failure, and
 /// re-probe to confirm they run.
 ///
 /// Only call after the user has explicitly agreed.
+#[cfg(test)]
 pub fn install_host_helpers(
     client: &HcClient,
     machine: &str,
+    home: &str,
+    helpers: &tempest_core::host_helpers::ResolvedHelpers,
+    expected_version: &str,
+) -> Result<tempest_core::host_helpers::HostHelpersStatus, String> {
+    install_host_helpers_for_target(client, machine, None, home, helpers, expected_version)
+}
+
+/// Same as [`install_host_helpers`], additionally re-verifying `expected_target`
+/// before stage init, before each upload chunk, before commit, and before the
+/// post-install probe so an alias swap aborts immediately.
+pub fn install_host_helpers_for_target(
+    client: &HcClient,
+    machine: &str,
+    expected_target: Option<&str>,
     home: &str,
     helpers: &tempest_core::host_helpers::ResolvedHelpers,
     expected_version: &str,
@@ -718,6 +750,7 @@ pub fn install_host_helpers(
     let bin_dir = paths.bin_dir();
     let expected_stage = expected_helper_stage_dir(&bin_dir, &token)
         .ok_or_else(|| format!("Invalid helper bin directory on {machine}: {bin_dir}"))?;
+    verify_live_machine_target(client, machine, expected_target)?;
     let init = client
         .exec_argv(
             Some(machine),
@@ -744,6 +777,7 @@ pub fn install_host_helpers(
     let upload_result = (|| -> Result<(), String> {
         for (name, bytes) in [("tempest", &tempest_bytes), ("tempest-hook", &hook_bytes)] {
             for chunk in bytes.chunks(UPLOAD_CHUNK_BYTES) {
+                verify_live_machine_target(client, machine, expected_target)?;
                 let appended = client
                     .exec_argv(
                         Some(machine),
@@ -764,6 +798,7 @@ pub fn install_host_helpers(
                 }
             }
         }
+        verify_live_machine_target(client, machine, expected_target)?;
         // Once commit starts, preserve the staging directory by default so a
         // mid-swap timeout, disconnect, or rollback failure (exit 44) can never
         // have its `$stage/prev-tempest` backup deleted by cleanup. Only clear
@@ -806,7 +841,9 @@ pub fn install_host_helpers(
     })();
 
     if let Err(error) = upload_result {
-        if !preserve_stage_for_recovery {
+        if !preserve_stage_for_recovery
+            && verify_live_machine_target(client, machine, expected_target).is_ok()
+        {
             let _ = client.exec_argv(
                 Some(machine),
                 &["/bin/sh", "-c", HELPER_STAGE_CLEANUP_SCRIPT, "_", &bin_dir, &token],
@@ -819,6 +856,7 @@ pub fn install_host_helpers(
         return Err(error);
     }
 
+    verify_live_machine_target(client, machine, expected_target)?;
     clear_codex_host_trust_cache(machine);
     probe_host_helpers(client, machine, expected_version)
 }

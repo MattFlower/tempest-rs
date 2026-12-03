@@ -229,6 +229,15 @@ the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
   passed only in `RunParams.env` (never on the command line or in any file on
   disk), together with `TEMPEST_AGENT_ENV_NAMES` so `tempest` on the host
   strips them before running child tools.
+- **Current `herdr-core` (`hc 0.1.22`) transport limit**: Tempest verifies the
+  live `Machine.target` and atomic launch-epoch guard immediately before
+  dispatching `terminal.run` and before every `machine.exec` stage during helper
+  installation. Because `hc 0.1.22` routes `terminal.run` and `machine.exec`
+  strictly by mutable machine alias (`on`) without an `expected_target` or
+  opaque per-registration `machine_id` parameter, closing the microsecond
+  TOCTOU window if an alias is externally removed and re-added between
+  `machine.list` and `terminal.run`/`machine.exec` requires `herdr-core` to
+  accept an `expected_target` or opaque `machine_id` on those RPCs.
 
 ## What comes back from a host is not trusted with this machine
 

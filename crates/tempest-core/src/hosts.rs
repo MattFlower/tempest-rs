@@ -914,19 +914,33 @@ for d in \"$base\"/*; do
 done
 exit 1";
 
-/// POSIX `/bin/sh` script (`$1` = session_id) exiting 0 if a Codex session
-/// rollout file matching `<id>` exists under `$CODEX_HOME/sessions` /
-/// `$CODEX_HOME/archived_sessions` (defaulting to `~/.codex`).
+/// POSIX `/bin/sh` script (`$1` = session_id) exiting:
+/// - `0` if a Codex session rollout file (`.jsonl` or `.jsonl.zst`) matching
+///   `<id>` exists under `$CODEX_HOME/sessions` or `$CODEX_HOME/archived_sessions`
+///   (defaulting to `~/.codex`),
+/// - `1` ONLY if traversal succeeded without error and no matching rollout exists,
+/// - `2` if any sessions directory or subtree could not be traversed/read
+///   (so callers treat probe errors as transient rather than a confirmed miss).
 pub const REMOTE_CODEX_SESSION_EXISTS_SCRIPT: &str = "\
 id=$1
 case \"$id\" in ''|*[!A-Za-z0-9_-]*) exit 1;; esac
 codex_home=\"${CODEX_HOME:-${HOME}/.codex}\"
+err=0
 for root in \"$codex_home/sessions\" \"$codex_home/archived_sessions\"; do
-  [ -d \"$root\" ] || continue
-  found=$(find \"$root\" -maxdepth 5 -type f \\( -name \"*-${id}.jsonl\" -o -name \"${id}.jsonl\" \\) -print 2>/dev/null | head -n 1)
-  if [ -n \"$found\" ]; then exit 0; fi
+  [ -e \"$root\" ] || continue
+  if [ ! -d \"$root\" ] || [ ! -r \"$root\" ] || [ ! -x \"$root\" ]; then
+    err=2
+    continue
+  fi
+  if found=$(find \"$root\" -maxdepth 5 -type f \\( -name \"*-${id}.jsonl\" -o -name \"${id}.jsonl\" -o -name \"*-${id}.jsonl.zst\" -o -name \"${id}.jsonl.zst\" \\) -print 2>/dev/null); then
+    if [ -n \"$found\" ]; then exit 0; fi
+  else
+    if [ -n \"$found\" ]; then exit 0; fi
+    err=2
+  fi
 done
-exit 1";
+[ \"$err\" -eq 0 ] && exit 1
+exit \"$err\"";
 
 /// POSIX `/bin/sh` script (`$1` = conversation_id) exiting 0 if the Antigravity
 /// conversation exists under `~/.gemini/antigravity-cli`.
@@ -1718,16 +1732,23 @@ mod tests {
     }
 
     #[test]
-    fn remote_codex_session_exists_script_distinguishes_present_and_missing_uuids() {
+    fn remote_codex_session_exists_script_distinguishes_present_missing_zst_and_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let uuid = "12345678-1234-1234-1234-123456789abc";
+        let zst_uuid = "22345678-1234-1234-1234-123456789abc";
         let missing = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
         let sessions_dir = home.join(".codex/sessions/2026/12/03");
         std::fs::create_dir_all(&sessions_dir).unwrap();
         std::fs::write(
             sessions_dir.join(format!("rollout-2026-12-03T12-00-00-{uuid}.jsonl")),
             "{}",
+        )
+        .unwrap();
+        std::fs::write(
+            sessions_dir.join(format!("rollout-2026-12-03T12-00-01-{zst_uuid}.jsonl.zst")),
+            "zst",
         )
         .unwrap();
 
@@ -1739,7 +1760,23 @@ mod tests {
                 .status()
                 .unwrap()
         };
-        assert!(run(uuid).success(), "present Codex session must exit 0");
-        assert_eq!(run(missing).code(), Some(1), "missing Codex session must exit 1");
+        assert!(run(uuid).success(), "present Codex .jsonl session must exit 0");
+        assert!(run(zst_uuid).success(), "present Codex .jsonl.zst session must exit 0");
+        assert_eq!(run(missing).code(), Some(1), "confirmed missing Codex session must exit 1");
+
+        // An unreadable sessions subtree must exit 2 (probe error), NOT 1
+        // (confirmed miss), so callers do not silently start a fresh thread.
+        let blocked = home.join(".codex/sessions/2026/12/unreadable");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = run(missing);
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(
+                res.code(),
+                Some(2),
+                "unreadable sessions subtree must exit 2, not 1 (confirmed miss)"
+            );
+        }
     }
 }

@@ -97,6 +97,7 @@ pub enum InlineDiagram {
 pub struct BriefCallbacks {
     pub on_set_depth: SetDepth,
     pub on_jump_file: JumpFile,
+    pub on_update_interdiff: Action,
     pub on_rebuild: Action,
     /// `block_kind`, `helpful`.
     pub on_rate: Rate,
@@ -503,10 +504,12 @@ pub fn render_orientation_brief(
         .bg(theme::mantle());
 
     if is_stale(guide, current_head_oid) {
+        let on_update = callbacks.on_update_interdiff.clone();
         let on_rebuild = callbacks.on_rebuild.clone();
         brief = brief.child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .px_3()
@@ -528,10 +531,58 @@ pub fn render_orientation_brief(
                         .child("Guide built for earlier commit — PR has new commits"),
                 )
                 .child(
-                    button("guide-rebuild", "Rebuild Guide")
+                    button("guide-update-interdiff", "Update for new commits")
+                        .debug_selector(|| "guide-update-interdiff".to_owned())
+                        .bg(theme::surface1())
+                        .text_color(theme::text())
+                        .on_click(move |_, window, cx| on_update(window, cx)),
+                )
+                .child(
+                    button("guide-rebuild", "Full rebuild")
                         .on_click(move |_, window, cx| on_rebuild(window, cx)),
                 ),
         );
+    }
+
+    if let Some(update) = &guide.interdiff_update {
+        let prev_short: String = update.previous_head_oid.chars().take(7).collect();
+        let mut card = accent_card(theme::blue())
+            .id("guide-interdiff-summary")
+            .debug_selector(|| "guide-interdiff-summary".to_owned())
+            .child(div().flex().items_center().gap_2().child(heading("SINCE LAST GUIDE")).when(
+                !prev_short.is_empty(),
+                |row| {
+                    row.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme::overlay())
+                            .child(format!("from {prev_short}")),
+                    )
+                },
+            ));
+        if !update.headline.trim().is_empty() {
+            card = card.child(body_text(update.headline.clone()).text_color(theme::text()));
+        }
+        if !update.what_changed.is_empty() {
+            card = card.child(bullets(&update.what_changed, theme::subtext1()));
+        }
+        if !update.follow_ups.is_empty() {
+            card = card.child(bullets(&update.follow_ups, theme::yellow()));
+        }
+        if !update.changed_files.is_empty() {
+            card = card.child(chips_row().children(update.changed_files.iter().enumerate().map(
+                |(i, path)| {
+                    file_chip(
+                        format!("guide-interdiff-file-{i}"),
+                        path,
+                        0,
+                        true,
+                        &callbacks.on_jump_file,
+                    )
+                },
+            )));
+        }
+        brief = brief.child(card);
     }
 
     brief = brief.child(brief_header(guide, depth, callbacks));

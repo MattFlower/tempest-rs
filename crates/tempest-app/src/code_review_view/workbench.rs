@@ -103,6 +103,11 @@ pub(super) struct Workbench {
     pub diagram_expanded: bool,
     pub diagram_request: u64,
     pub diagram_task: Option<Task<()>>,
+    /// Background pre-build state (survives switching between PRs).
+    pub prebuild_running: bool,
+    pub prebuild_progress: Option<(usize, usize)>,
+    pub prebuild_gen: u64,
+    pub prebuild_ready: HashSet<(String, String, u64)>,
 }
 
 impl Default for Workbench {
@@ -142,6 +147,10 @@ impl Default for Workbench {
             diagram_expanded: false,
             diagram_request: 0,
             diagram_task: None,
+            prebuild_running: false,
+            prebuild_progress: None,
+            prebuild_gen: 0,
+            prebuild_ready: HashSet::new(),
         }
     }
 }
@@ -161,6 +170,10 @@ impl Workbench {
             diagram_request: self.diagram_request + 1,
             brief_depth: self.brief_depth,
             show_notes: self.show_notes,
+            prebuild_running: self.prebuild_running,
+            prebuild_progress: self.prebuild_progress,
+            prebuild_gen: self.prebuild_gen,
+            prebuild_ready: std::mem::take(&mut self.prebuild_ready),
             ..Self::default()
         };
         *self = fresh;
@@ -344,10 +357,255 @@ impl CodeReviewView {
         {
             self.workbench.selected_chapter = first_chapter;
         }
+        if let Some(selected) = self.selected.clone() {
+            self.workbench.prebuild_ready.insert(selected);
+        }
         self.thread_cache = None;
         self.remeasure_diff_all();
         self.sync_diagram_render(cx);
         cx.notify();
+    }
+
+    /// Incrementally update a stale guide for only the files that changed since
+    /// the previous guide's commit, preserving untouched chapters.
+    pub(super) fn update_guide_interdiff(&mut self, cx: &mut Context<Self>) {
+        if self.workbench.building_guide {
+            return;
+        }
+        let Some(previous) = self.workbench.loaded_guide().map(|g| (**g).clone()) else {
+            return self.build_guide(cx);
+        };
+        let Some(Ok(detail)) = &self.detail else {
+            return self.show_toast("The pull request has not loaded yet.", true, cx);
+        };
+        let Some(paths) = self.paths.clone() else {
+            return self.show_toast("Code Review has no data folder to keep a guide in.", true, cx);
+        };
+        let mut detail = detail.clone();
+        let shown = match &self.diff {
+            Some(Ok(shown)) if !self.workbench.diff_text.is_empty() => {
+                detail.head_ref_oid = shown.head_oid.clone();
+                Some((
+                    self.workbench.diff_text.clone(),
+                    shown.files.iter().map(|f| (**f).clone()).collect::<Vec<DiffFile>>(),
+                    self.digests.clone(),
+                    self.signals.clone(),
+                ))
+            }
+            _ => None,
+        };
+        let changed_paths: HashSet<String> = match &self.diff {
+            Some(Ok(shown)) => shown
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| {
+                    self.interdiff.file_statuses.get(*idx).copied()
+                        == Some(review_state::FileReviewStatus::ChangedSinceLastLook)
+                })
+                .map(|(_, f)| f.path.clone())
+                .collect(),
+            _ => HashSet::new(),
+        };
+        let agent = self.workbench.agent();
+        self.workbench.building_guide = true;
+        self.workbench.guide_request += 1;
+        let request = self.workbench.guide_request;
+        let wanted = self.selected.clone();
+        let (tools, config, runner, cwd) =
+            (self.tools.clone(), self.config.clone(), self.agent_runner.clone(), self.agent_cwd());
+        cx.spawn(async move |this, cx| {
+            let built = cx
+                .background_executor()
+                .spawn(async move {
+                    let (owner, repo, number) =
+                        (detail.owner.clone(), detail.repo.clone(), detail.number);
+                    let (diff_text, files, digests, signals) = match shown {
+                        Some(shown) => shown,
+                        None => {
+                            let head = review::fetch_head_oid(&tools, &owner, &repo, number)?;
+                            let text = review::fetch_diff(&tools, &owner, &repo, number)?;
+                            detail.head_ref_oid = head;
+                            let files = parse_unified_diff_raw(&text);
+                            let digests = files.iter().map(review_state::digest_file).collect();
+                            let signals = signals::analyze_diff(&files);
+                            (Arc::from(text.as_str()), files, digests, signals)
+                        }
+                    };
+                    let commit_messages =
+                        review::fetch_commit_messages(&tools, &owner, &repo, number);
+                    let resolver = PathResolver::default();
+                    let secrets = agent_secrets();
+                    let context = AgentContext {
+                        config: &config,
+                        resolver: &resolver,
+                        secrets: secrets.as_ref().map(|s| s as &dyn SecretStore),
+                        runner: runner.as_ref(),
+                    };
+                    let guide_request = GuideRequest {
+                        detail: &detail,
+                        diff_text: &diff_text,
+                        files: &files,
+                        digests: &digests,
+                        signals: &signals,
+                        commit_messages: &commit_messages,
+                    };
+                    understanding::generate_interdiff_guide(
+                        &context,
+                        agent,
+                        &paths,
+                        &cwd,
+                        &guide_request,
+                        &previous,
+                        &changed_paths,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.workbench.guide_request != request || this.selected != wanted {
+                    return;
+                }
+                this.workbench.building_guide = false;
+                match built {
+                    Ok(guide) => {
+                        this.set_guide(guide, true, cx);
+                        this.show_toast("Guide updated for new commits", false, cx);
+                    }
+                    Err(error) => this.show_toast(error, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Opt-in zero-wait background pre-building for up to 3 triage-ready PRs
+    /// in `Needs my review` that do not yet have a cached guide for their head.
+    pub(super) fn maybe_start_prebuild(&mut self, cx: &mut Context<Self>) {
+        if self.config.pr_guide_prebuild != Some(true) || self.workbench.prebuild_running {
+            return;
+        }
+        let (Some(paths), Some(lists)) = (self.paths.clone(), &self.lists) else {
+            return;
+        };
+        let candidates: Vec<(String, String, u64)> = lists
+            .needs_my_review
+            .iter()
+            .filter(|pr| !pr.is_draft)
+            .map(|pr| (pr.owner.clone(), pr.repo.clone(), pr.number))
+            .filter(|key| {
+                !self.workbench.prebuild_ready.contains(key)
+                    && self.triage.get(key).is_none_or(|triage| triage.is_ready_for_review())
+            })
+            .take(3)
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        self.workbench.prebuild_running = true;
+        self.workbench.prebuild_gen += 1;
+        let gen_id = self.workbench.prebuild_gen;
+        let total = candidates.len();
+        self.workbench.prebuild_progress = Some((0, total));
+        let (tools, repos, config, runner, agent) = (
+            self.tools.clone(),
+            self.repos.clone(),
+            self.config.clone(),
+            self.agent_runner.clone(),
+            self.workbench.agent(),
+        );
+        let fallback_cwd = self.agent_cwd();
+        cx.spawn(async move |this, cx| {
+            for (idx, (owner, repo, number)) in candidates.into_iter().enumerate() {
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.workbench.prebuild_gen != gen_id
+                            || this.config.pr_guide_prebuild != Some(true)
+                        {
+                            return false;
+                        }
+                        this.workbench.prebuild_progress = Some((idx + 1, total));
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+                let (tools, repos, config, runner, paths, fallback_cwd) = (
+                    tools.clone(),
+                    repos.clone(),
+                    config.clone(),
+                    runner.clone(),
+                    paths.clone(),
+                    fallback_cwd.clone(),
+                );
+                let key = (owner.clone(), repo.clone(), number);
+                let built = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let head = review::fetch_head_oid(&tools, &owner, &repo, number).ok()?;
+                        if let Some(existing) =
+                            understanding::load_cached_guide(&paths, &owner, &repo, number, &head)
+                        {
+                            return Some(existing);
+                        }
+                        let mut detail =
+                            review::fetch_detail(&tools, &repos, &owner, &repo, number).ok()?;
+                        detail.head_ref_oid = head;
+                        let diff_text = review::fetch_diff(&tools, &owner, &repo, number).ok()?;
+                        let files = parse_unified_diff_raw(&diff_text);
+                        let digests: Vec<_> = files.iter().map(review_state::digest_file).collect();
+                        let signals = signals::analyze_diff(&files);
+                        let commit_messages =
+                            review::fetch_commit_messages(&tools, &owner, &repo, number);
+                        let cwd = detail
+                            .local
+                            .as_ref()
+                            .and_then(|l| l.worktree_path.as_ref())
+                            .map(PathBuf::from)
+                            .unwrap_or(fallback_cwd);
+                        let resolver = PathResolver::default();
+                        let secrets = agent_secrets();
+                        let context = AgentContext {
+                            config: &config,
+                            resolver: &resolver,
+                            secrets: secrets.as_ref().map(|s| s as &dyn SecretStore),
+                            runner: runner.as_ref(),
+                        };
+                        let req = GuideRequest {
+                            detail: &detail,
+                            diff_text: &diff_text,
+                            files: &files,
+                            digests: &digests,
+                            signals: &signals,
+                            commit_messages: &commit_messages,
+                        };
+                        understanding::generate_guide(&context, agent, &paths, &cwd, &req).ok()
+                    })
+                    .await;
+                if let Some(guide) = built {
+                    let _ = this.update(cx, |this, cx| {
+                        this.workbench.prebuild_ready.insert(key.clone());
+                        if this.selected.as_ref() == Some(&key)
+                            && this.workbench.loaded_guide().is_none()
+                        {
+                            this.set_guide(guide, true, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.workbench.prebuild_gen == gen_id {
+                    this.workbench.prebuild_running = false;
+                    this.workbench.prebuild_progress = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Ensure the active guide's Mermaid diagram is rasterized inline for the
@@ -1248,6 +1506,12 @@ impl CodeReviewView {
                         }
                     }),
                     on_jump_file: self.jump_callback(),
+                    on_update_interdiff: Rc::new({
+                        let view = view.clone();
+                        move |_, cx: &mut App| {
+                            let _ = view.update(cx, |this, cx| this.update_guide_interdiff(cx));
+                        }
+                    }),
                     on_rebuild: Rc::new({
                         let view = view.clone();
                         move |_, cx: &mut App| {

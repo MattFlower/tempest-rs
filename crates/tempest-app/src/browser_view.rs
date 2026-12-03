@@ -117,8 +117,6 @@ pub(crate) enum PageEvent {
         detail: String,
         navigation: u64,
     },
-    /// A page arrived and is being shown.
-    Committed,
     /// A page finished loading, at `url`, for `navigation`.
     Finished {
         url: String,
@@ -166,9 +164,14 @@ pub(crate) enum PageEvent {
     Escape,
     /// A Tempest item chosen from the page's context menu.
     ContextAction(ContextMenuAction),
-    /// A main-frame provisional navigation started (used to raise the GPUI
-    /// provisional-navigation shield while `AgentDriving`).
-    ProvisionalStarted,
+    /// A main-frame provisional navigation started (with its navigation generation).
+    ProvisionalStarted {
+        navigation: u64,
+    },
+    /// A main-frame navigation committed (with its navigation generation).
+    Committed {
+        navigation: u64,
+    },
     /// WebKit navigation delegate blocked an unapproved origin during `AgentDriving`.
     OriginBlocked {
         url: String,
@@ -211,11 +214,20 @@ pub(crate) struct PageOptions {
 
 /// Wipe all isolated agent website data (cookies, localStorage, caches) for `worktree_path`,
 /// invoking `on_done` on the main thread once WebKit finishes removal.
+///
+/// Pass `remove_identifier: false` when open tabs still reference the store (e.g. "Forget
+/// Agent Logins"), and `remove_identifier: true` only after all views using the store have
+/// been dropped (e.g. archiving a worktree).
 pub(crate) fn clear_worktree_agent_logins(
     worktree_path: &str,
+    remove_identifier: bool,
     on_done: impl FnOnce(Result<(), String>) + 'static,
 ) {
-    native::clear_worktree_data_store(worktree_store_uuid(worktree_path), on_done);
+    native::clear_worktree_data_store(
+        worktree_store_uuid(worktree_path),
+        remove_identifier,
+        on_done,
+    );
 }
 
 /// Headless test seam allowing GPUI harness tests to drive `BrowserView` agent
@@ -486,6 +498,9 @@ pub struct BrowserView {
     /// Monotonic epoch incremented on ownership changes, navigation starts,
     /// and tab close so in-flight async operations discard stale work.
     control_epoch: u64,
+    /// Monotonic tab-lifetime element ref counter so refs never alias across
+    /// snapshots, reloads, or cross-document navigations.
+    next_ref_id: u64,
     /// True while a screenshot capture (and possible off-screen host reparent)
     /// is running on this tab; serializes concurrent screenshots.
     capture_in_flight: bool,
@@ -690,6 +705,7 @@ impl BrowserView {
             last_pick_target: None,
             control,
             control_epoch: 1,
+            next_ref_id: 1,
             capture_in_flight: false,
             committed_url: initial_committed,
             nav_gate,
@@ -924,6 +940,7 @@ impl BrowserView {
         }
         // Whatever an earlier navigation has yet to say is not about this one.
         self.navigation.set(self.navigation.get() + 1);
+        self.next_ref_id = self.next_ref_id.saturating_add(1);
         self.bump_control_epoch();
         self.fail_superseded_load_waiters(self.navigation.get());
         if let Some(own) = confined.as_deref()
@@ -1036,18 +1053,28 @@ impl BrowserView {
                 cx.emit(BrowserViewEvent::Changed);
                 cx.notify();
             }
-            PageEvent::ProvisionalStarted => {
+            PageEvent::ProvisionalStarted { navigation } => {
+                if navigation < self.navigation.get() {
+                    return;
+                }
+                self.next_ref_id = self.next_ref_id.saturating_add(1);
+                self.bump_control_epoch();
+                self.fail_superseded_load_waiters(navigation);
                 if !self.provisional_loading {
                     self.provisional_loading = true;
                     cx.notify();
                 }
             }
-            PageEvent::Committed => {
+            PageEvent::Committed { navigation } => {
+                if navigation < self.navigation.get() {
+                    return;
+                }
                 let mut changed = false;
                 if self.provisional_loading {
                     self.provisional_loading = false;
                     changed = true;
                 }
+                self.next_ref_id = self.next_ref_id.saturating_add(1);
                 if let Some(page) = &self.page {
                     let now = page.state();
                     if !now.url.is_empty() {
@@ -1076,34 +1103,33 @@ impl BrowserView {
                 }
             }
             PageEvent::Finished { url, navigation } => {
+                if navigation != self.navigation.get() {
+                    return;
+                }
                 if self.provisional_loading {
                     self.provisional_loading = false;
-                    cx.notify();
                 }
-                if navigation == self.navigation.get() {
-                    if let Some(page) = &self.page {
-                        let now = page.state();
-                        if !now.url.is_empty() {
-                            self.committed_url = now.url.clone();
-                            self.state = now;
-                        } else if !url.is_empty() {
-                            self.committed_url = url.clone();
-                            self.state.url = url.clone();
-                        }
+                if let Some(page) = &self.page {
+                    let now = page.state();
+                    if !now.url.is_empty() {
+                        self.committed_url = now.url.clone();
+                        self.state = now;
                     } else if !url.is_empty() {
                         self.committed_url = url.clone();
                         self.state.url = url.clone();
                     }
-                    self.state.loading = false;
-                    if self.control.is_isolated_agent_tab() {
-                        self.sync_overlay_and_gate();
-                    }
-                    self.resolve_load_waiters_for(navigation, Ok(()));
-                    cx.emit(BrowserViewEvent::Changed);
-                    cx.notify();
+                } else if !url.is_empty() {
+                    self.committed_url = url.clone();
+                    self.state.url = url.clone();
                 }
-                if navigation == self.navigation.get()
-                    && self.is_expected_markdown_preview(&url)
+                self.state.loading = false;
+                if self.control.is_isolated_agent_tab() {
+                    self.sync_overlay_and_gate();
+                }
+                self.resolve_load_waiters_for(navigation, Ok(()));
+                cx.emit(BrowserViewEvent::Changed);
+                cx.notify();
+                if self.is_expected_markdown_preview(&url)
                     && let Some(page) = &self.page
                 {
                     page.run_tempest_script(MARKDOWN_SELECTION_SCRIPT);
@@ -3103,7 +3129,6 @@ impl BrowserView {
         self.provisional_loading = false;
         self.state.loading = false;
         let current_url = self.committed_url().to_owned();
-        let title = self.state.title.clone();
         let check_url = if was_provisional { "" } else { current_url.as_str() };
         if !self.control.cancel_handoff(check_url, self.automation_config.as_ref()) {
             return;
@@ -3112,11 +3137,12 @@ impl BrowserView {
         self.set_console_paused(false);
         self.sync_overlay_and_gate();
         if let Some(waiter) = self.pending_handoff.take() {
+            // Never disclose private page URL/title on Cancel (only on explicit Hand back).
             let _ = waiter.send(RequestUserResponse {
                 outcome: HandoffOutcome::Cancelled,
                 tab_id: String::new(),
-                url: current_url,
-                title,
+                url: String::new(),
+                title: String::new(),
                 allowed_origins_added: Vec::new(),
             });
         }
@@ -3126,8 +3152,6 @@ impl BrowserView {
 
     /// User clicks **Stop**: permanently revokes agent control on this tab.
     pub fn stop_agent(&mut self, cx: &mut Context<Self>) {
-        let current_url = self.committed_url().to_owned();
-        let title = self.state.title.clone();
         if !self.control.stop() {
             return;
         }
@@ -3138,11 +3162,12 @@ impl BrowserView {
         self.resolve_all_load_waiters(Err("tab_revoked".into()));
         self.sync_overlay_and_gate();
         if let Some(waiter) = self.pending_handoff.take() {
+            // Never disclose private page URL/title on Stop.
             let _ = waiter.send(RequestUserResponse {
                 outcome: HandoffOutcome::Cancelled,
                 tab_id: String::new(),
-                url: current_url,
-                title,
+                url: String::new(),
+                title: String::new(),
                 allowed_origins_added: Vec::new(),
             });
         }
@@ -3159,8 +3184,8 @@ impl BrowserView {
             let _ = waiter.send(RequestUserResponse {
                 outcome: HandoffOutcome::TabClosed,
                 tab_id: String::new(),
-                url: self.committed_url().to_owned(),
-                title: self.state.title.clone(),
+                url: String::new(),
+                title: String::new(),
                 allowed_origins_added: Vec::new(),
             });
         }
@@ -3203,8 +3228,8 @@ impl BrowserView {
             let _ = prev.send(RequestUserResponse {
                 outcome: HandoffOutcome::Cancelled,
                 tab_id: String::new(),
-                url: self.committed_url().to_owned(),
-                title: self.state.title.clone(),
+                url: String::new(),
+                title: String::new(),
                 allowed_origins_added: Vec::new(),
             });
         }
@@ -3224,9 +3249,13 @@ impl BrowserView {
     pub fn start_agent_navigation(
         &mut self,
         target: NavigateTarget,
+        expected_epoch: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Option<oneshot::Receiver<Result<(), String>>>, BrowserError> {
+        if self.control_epoch != expected_epoch || !self.control.is_agent_driving() {
+            return Err(self.state_changed_error());
+        }
         self.mark_agent_activity();
         match target {
             NavigateTarget::Url { url } => {
@@ -3388,15 +3417,36 @@ impl BrowserView {
         cx.notify();
     }
 
+    fn state_changed_error(&self) -> BrowserError {
+        match &self.control {
+            ControlState::Revoked { .. } => BrowserError::forbidden(
+                "tab_revoked",
+                "The user stopped agent control on this tab.",
+            ),
+            ControlState::UserDriving { .. } => BrowserError::conflict(
+                "user_driving",
+                "The user took control of this tab before the operation completed.",
+            ),
+            _ => BrowserError::conflict(
+                "operation_superseded",
+                "Tab state or navigation changed before the operation completed.",
+            ),
+        }
+    }
+
     /// Evaluate an arbitrary async JavaScript expression in `pageWorld` (gated
     /// by localhost default / `browserAutomation.evalOnRemoteOrigins`), bound
-    /// strictly to the currently committed document origin.
+    /// strictly to the currently committed document origin and dispatch epoch.
     pub fn call_agent_eval(
         &mut self,
         expression: &str,
+        expected_epoch: u64,
         mcp_config: Option<&McpToolConfig>,
         cx: &mut Context<Self>,
     ) -> Result<oneshot::Receiver<Result<String, BrowserError>>, BrowserError> {
+        if self.control_epoch != expected_epoch || !self.control.is_agent_driving() {
+            return Err(self.state_changed_error());
+        }
         if self.provisional_loading {
             return Err(BrowserError::conflict(
                 "provisional_navigation",
@@ -3790,24 +3840,66 @@ fn verify_still_agent_driving(
     })
 }
 
+/// Maximum CSS dimension (width or height) accepted for a screenshot capture.
+const MAX_CAPTURE_DIM_CSS: f64 = 4096.0;
+/// Maximum CSS pixel area accepted for a screenshot capture (16 MP).
+const MAX_CAPTURE_PIXELS: f64 = 16_000_000.0;
+/// Maximum raw TIFF byte size copied from native WebKit `NSData` (64 MiB).
+const MAX_NATIVE_TIFF_BYTES: usize = 64 * 1024 * 1024;
+
+/// Validate and bound a caller-supplied screenshot rectangle.
+fn validate_caller_capture_rect(r: CaptureRect) -> Result<Rect, BrowserError> {
+    if !r.x.is_finite() || !r.y.is_finite() || !r.width.is_finite() || !r.height.is_finite() {
+        return Err(BrowserError::bad_request("Screenshot rect coordinates must be finite."));
+    }
+    if r.x < 0.0 || r.y < 0.0 || r.width <= 0.0 || r.height <= 0.0 {
+        return Err(BrowserError::bad_request(
+            "Screenshot rect must have non-negative origin and positive width/height.",
+        ));
+    }
+    if r.width > MAX_CAPTURE_DIM_CSS
+        || r.height > MAX_CAPTURE_DIM_CSS
+        || (r.width * r.height) > MAX_CAPTURE_PIXELS
+    {
+        return Err(BrowserError::bad_request(
+            "Screenshot rect exceeds maximum capture budget (4096px side / 16MP area).",
+        ));
+    }
+    Ok(Rect { x: r.x, y: r.y, width: r.width, height: r.height })
+}
+
+/// Clamp an element's bounding box to stay within the native capture pixel budget.
+fn clamp_element_capture_rect(x: f64, y: f64, w: f64, h: f64) -> Result<Rect, BrowserError> {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
+        return Err(BrowserError::bad_request("Target element has zero or non-finite size."));
+    }
+    let width = w.min(MAX_CAPTURE_DIM_CSS);
+    let max_h_by_area = (MAX_CAPTURE_PIXELS / width.max(1.0)).floor().max(1.0);
+    let height = h.min(MAX_CAPTURE_DIM_CSS).min(max_h_by_area);
+    Ok(Rect { x: x.max(0.0), y: y.max(0.0), width, height })
+}
+
 /// Helper to execute a full `BrowserRequest` against an entity `Entity<BrowserView>`
 /// asynchronously from `AppView` without ever blocking the main thread.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_agent_snapshot(
     browser: Entity<BrowserView>,
     tab_id: String,
     selector: Option<String>,
     max_depth: Option<u32>,
     interactive_only: bool,
+    dispatch_epoch: u64,
     cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<SnapshotResponse, BrowserError> {
-    let epoch = browser.read_with(cx, |b, _| b.control_epoch());
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     #[cfg(test)]
     if let Some(driver) =
         browser.read_with(cx, |b, _| b.page.is_none().then(|| b.test_driver.clone()).flatten())
     {
         let raw = driver.snapshot(selector.as_deref(), interactive_only)?;
-        verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
+        verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
         let (tree, clamped) = clamp_snapshot_tree(&raw.tree);
         return Ok(browser.read_with(cx, |b, _| {
             let (unread_err, unread_req) = b.snapshot_unread_counts();
@@ -3827,22 +3919,35 @@ pub(crate) async fn run_agent_snapshot(
     }
 
     let rx = browser.update(cx, |b, cx| {
+        let ref_start = b.next_ref_id;
         b.call_agent_helper(
             "snapshot",
             serde_json::json!({
                 "selector": selector,
                 "maxDepth": max_depth,
                 "interactiveOnly": interactive_only,
+                "refStart": ref_start,
             }),
             Some("Reading page snapshot…".into()),
             cx,
         )
     });
-    let val = await_with_timeout(cx, Duration::from_secs(15), rx).await?;
+    let val = match await_with_timeout(cx, Duration::from_secs(15), rx).await {
+        Ok(val) => val,
+        Err(err) => {
+            browser.update(cx, |b, cx| b.clear_action_verb(cx));
+            verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
+            return Err(err);
+        }
+    };
     browser.update(cx, |b, cx| b.clear_action_verb(cx));
-    verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     let raw: RawDomSnapshot = serde_json::from_value(val)
         .map_err(|err| BrowserError::new(500, "invalid_snapshot", format!("{err}")))?;
+    browser.update(cx, |b, _| {
+        let floor = b.next_ref_id.saturating_add(raw.ref_count as u64).max(b.next_ref_id + 1);
+        b.next_ref_id = b.next_ref_id.max(raw.next_ref_id.unwrap_or(floor)).max(floor);
+    });
     let (tree, clamped) = clamp_snapshot_tree(&raw.tree);
     Ok(browser.read_with(cx, |b, _| {
         let (unread_err, unread_req) = b.snapshot_unread_counts();
@@ -3861,16 +3966,18 @@ pub(crate) async fn run_agent_snapshot(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_agent_action(
     browser: Entity<BrowserView>,
     tab_id: String,
     method: &'static str,
     args: serde_json::Value,
     verb: String,
+    dispatch_epoch: u64,
     cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<ActionResponse, BrowserError> {
-    let epoch = browser.read_with(cx, |b, _| b.control_epoch());
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     #[cfg(test)]
     if let Some(driver) =
         browser.read_with(cx, |b, _| b.page.is_none().then(|| b.test_driver.clone()).flatten())
@@ -3895,7 +4002,7 @@ pub(crate) async fn run_agent_action(
             )?,
             _ => "ok".into(),
         };
-        verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
+        verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
         return Ok(browser.read_with(cx, |b, _| ActionResponse {
             tab_id,
             url: b.committed_url().to_owned(),
@@ -3905,9 +4012,16 @@ pub(crate) async fn run_agent_action(
     }
 
     let rx = browser.update(cx, |b, cx| b.call_agent_helper(method, args, Some(verb), cx));
-    let val = await_with_timeout(cx, Duration::from_secs(15), rx).await?;
+    let val = match await_with_timeout(cx, Duration::from_secs(15), rx).await {
+        Ok(val) => val,
+        Err(err) => {
+            browser.update(cx, |b, cx| b.clear_action_verb(cx));
+            verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
+            return Err(err);
+        }
+    };
     browser.update(cx, |b, cx| b.clear_action_verb(cx));
-    verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     let detail = val.get("detail").and_then(|v| v.as_str()).map(str::to_owned);
     Ok(browser.read_with(cx, |b, _| ActionResponse {
         tab_id,
@@ -3929,9 +4043,11 @@ pub(crate) async fn run_agent_wait(
     browser: Entity<BrowserView>,
     tab_id: String,
     opts: AgentWaitOptions,
+    dispatch_epoch: u64,
     cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<WaitResponse, BrowserError> {
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     let AgentWaitOptions { selector, text, load, network_idle, timeout_ms } = opts;
     let limit_ms = timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS).clamp(100, MAX_WAIT_TIMEOUT_MS);
     let started = Instant::now();
@@ -3947,10 +4063,15 @@ pub(crate) async fn run_agent_wait(
             await_load_or_cancel(cx, Duration::from_millis(limit_ms), rx, &cancelled).await?;
         }
         browser.update(cx, |b, cx| b.clear_action_verb(cx));
+        if cancelled.load(Ordering::Acquire)
+            || !browser.read_with(cx, |b, _| b.control_state().is_agent_driving())
+        {
+            return Err(browser.read_with(cx, |b, _| b.state_changed_error()));
+        }
         if selector.is_none() && text.is_none() && !network_idle {
             return Ok(browser.read_with(cx, |b, _| WaitResponse {
                 tab_id,
-                url: b.current_url().to_owned(),
+                url: b.committed_url().to_owned(),
                 title: b.current_title().to_owned(),
                 matched: "load".into(),
                 elapsed_ms: started.elapsed().as_millis() as u64,
@@ -3958,14 +4079,16 @@ pub(crate) async fn run_agent_wait(
         }
     }
 
+    let post_load_epoch = browser.read_with(cx, |b, _| b.control_epoch());
     #[cfg(test)]
     if let Some(driver) =
         browser.read_with(cx, |b, _| b.page.is_none().then(|| b.test_driver.clone()).flatten())
     {
         let matched = driver.wait(selector.as_deref(), text.as_deref(), network_idle)?;
+        verify_still_agent_driving(&browser, post_load_epoch, &cancelled, cx)?;
         return Ok(browser.read_with(cx, |b, _| WaitResponse {
             tab_id,
-            url: b.current_url().to_owned(),
+            url: b.committed_url().to_owned(),
             title: b.current_title().to_owned(),
             matched,
             elapsed_ms: started.elapsed().as_millis() as u64,
@@ -3986,19 +4109,26 @@ pub(crate) async fn run_agent_wait(
             cx,
         )
     });
-    let val = await_value_or_cancel(cx, Duration::from_millis(remaining + 1000), rx, &cancelled)
-        .await
-        .inspect_err(|_| {
-            browser.update(cx, |b, cx| {
-                if let Some(page) = &b.page {
-                    page.run_tempest_script(
-                        "window.__tempestAgent && window.__tempestAgent.cancelWaits();",
-                    );
-                }
-                b.clear_action_verb(cx);
-            });
-        })?;
+    let val =
+        match await_value_or_cancel(cx, Duration::from_millis(remaining + 1000), rx, &cancelled)
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => {
+                browser.update(cx, |b, cx| {
+                    if let Some(page) = &b.page {
+                        page.run_tempest_script(
+                            "window.__tempestAgent && window.__tempestAgent.cancelWaits();",
+                        );
+                    }
+                    b.clear_action_verb(cx);
+                });
+                verify_still_agent_driving(&browser, post_load_epoch, &cancelled, cx)?;
+                return Err(err);
+            }
+        };
     browser.update(cx, |b, cx| b.clear_action_verb(cx));
+    verify_still_agent_driving(&browser, post_load_epoch, &cancelled, cx)?;
     let matched = val.get("matched").and_then(|v| v.as_str()).unwrap_or("condition").to_owned();
     let elapsed_ms = val
         .get("elapsedMs")
@@ -4006,7 +4136,7 @@ pub(crate) async fn run_agent_wait(
         .unwrap_or(started.elapsed().as_millis() as u64);
     Ok(browser.read_with(cx, |b, _| WaitResponse {
         tab_id,
-        url: b.current_url().to_owned(),
+        url: b.committed_url().to_owned(),
         title: b.current_title().to_owned(),
         matched,
         elapsed_ms,
@@ -4018,14 +4148,24 @@ pub(crate) async fn run_agent_eval(
     tab_id: String,
     expression: String,
     mcp_config: Option<McpToolConfig>,
+    dispatch_epoch: u64,
     cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<EvalResponse, BrowserError> {
-    let epoch = browser.read_with(cx, |b, _| b.control_epoch());
-    let rx = browser.update(cx, |b, cx| b.call_agent_eval(&expression, mcp_config.as_ref(), cx))?;
-    let raw = await_with_timeout(cx, Duration::from_secs(15), rx).await?;
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
+    let rx = browser.update(cx, |b, cx| {
+        b.call_agent_eval(&expression, dispatch_epoch, mcp_config.as_ref(), cx)
+    })?;
+    let raw = match await_with_timeout(cx, Duration::from_secs(15), rx).await {
+        Ok(raw) => raw,
+        Err(err) => {
+            browser.update(cx, |b, cx| b.clear_action_verb(cx));
+            verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
+            return Err(err);
+        }
+    };
     browser.update(cx, |b, cx| b.clear_action_verb(cx));
-    verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     let truncated = raw.len() > MAX_EVAL_RESULT_BYTES;
     let value_json = if truncated {
         let mut end = MAX_EVAL_RESULT_BYTES;
@@ -4055,15 +4195,20 @@ pub(crate) async fn run_agent_screenshot(
     tab_id: String,
     opts: AgentScreenshotOptions,
     config_root: PathBuf,
+    dispatch_epoch: u64,
     cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<ScreenshotResponse, BrowserError> {
     let AgentScreenshotOptions { element_ref, selector, rect } = opts;
-    let epoch = browser.read_with(cx, |b, _| b.control_epoch());
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
+    let epoch = dispatch_epoch;
     #[cfg(test)]
     if let Some(driver) =
         browser.read_with(cx, |b, _| b.page.is_none().then(|| b.test_driver.clone()).flatten())
     {
+        if let Some(r) = rect {
+            validate_caller_capture_rect(r)?;
+        }
         let (png, width, height) = driver.screenshot_png()?;
         verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
         let data_base64 = base64_encode(&png);
@@ -4135,10 +4280,12 @@ async fn run_agent_screenshot_serialized(
     cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<ScreenshotResponse, BrowserError> {
-    // 1. Resolve element/selector rect if requested.
+    // 1. Validate caller rect or resolve element/selector rect within pixel budget.
     let zoom = browser.read_with(cx, |b, _| b.current_zoom()).max(0.01);
-    let mut capture_rect: Option<Rect> =
-        rect.map(|r| Rect { x: r.x, y: r.y, width: r.width, height: r.height });
+    let mut capture_rect: Option<Rect> = match rect {
+        Some(r) => Some(validate_caller_capture_rect(r)?),
+        None => None,
+    };
     let mut css_rect: Option<Rect> = capture_rect;
     let mut doc_rect: Option<Rect> = None;
     if capture_rect.is_none() && (element_ref.is_some() || selector.is_some()) {
@@ -4163,22 +4310,16 @@ async fn run_agent_screenshot_serialized(
         let raw_doc_y = val.get("docY").and_then(|v| v.as_f64()).unwrap_or(raw_y);
         let raw_w = val.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let raw_h = val.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        if raw_w <= 0.0 || raw_h <= 0.0 {
-            return Err(BrowserError::bad_request("Target element has zero size."));
-        }
-        css_rect = Some(Rect { x: raw_x.max(0.0), y: raw_y.max(0.0), width: raw_w, height: raw_h });
-        doc_rect = Some(Rect {
-            x: raw_doc_x.max(0.0),
-            y: raw_doc_y.max(0.0),
-            width: raw_w,
-            height: raw_h,
-        });
-        capture_rect = Some(Rect {
-            x: (raw_x * zoom).max(0.0),
-            y: (raw_y * zoom).max(0.0),
-            width: raw_w * zoom,
-            height: raw_h * zoom,
-        });
+        let bounded_css = clamp_element_capture_rect(raw_x, raw_y, raw_w, raw_h)?;
+        let bounded_doc = clamp_element_capture_rect(raw_doc_x, raw_doc_y, raw_w, raw_h)?;
+        css_rect = Some(bounded_css);
+        doc_rect = Some(bounded_doc);
+        capture_rect = Some(clamp_element_capture_rect(
+            bounded_css.x * zoom,
+            bounded_css.y * zoom,
+            bounded_css.width * zoom,
+            bounded_css.height * zoom,
+        )?);
     }
 
     verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
@@ -4250,6 +4391,9 @@ async fn run_agent_screenshot_serialized(
         browser.read_with(cx, |b, _| b.snapshot_tiff_receiver(capture_rect, Some(1280.0)))
     };
 
+    // Intentional element/rect crops may legitimately be a uniform solid color
+    // (e.g. a colored swatch or button); only reject whole-viewport blank captures.
+    let reject_blank = capture_rect.is_none() && has_content;
     let force_pdf = std::env::var_os("TEMPEST_FORCE_PDF_FALLBACK").is_some();
     let mut pdf_fallback = false;
     let mut encoded: Option<(Vec<u8>, u32, u32)> = None;
@@ -4265,7 +4409,7 @@ async fn run_agent_screenshot_serialized(
                 .background_executor()
                 .spawn(async move { encode_snapshot_tiff_to_png(&tiff, None) })
                 .await
-                && !(blank && has_content)
+                && !(blank && reject_blank)
             {
                 encoded = Some((png, w, h));
             }
@@ -4288,7 +4432,7 @@ async fn run_agent_screenshot_serialized(
                     .background_executor()
                     .spawn(async move { encode_snapshot_tiff_to_png(&tiff, None) })
                     .await
-                && !(blank && has_content)
+                && !(blank && reject_blank)
             {
                 encoded = Some((png, w, h));
             }
@@ -4296,7 +4440,8 @@ async fn run_agent_screenshot_serialized(
     }
 
     // Last-resort fallback: `createPDF` cropped to the requested rect (or viewport)
-    // and rasterized/scaled to PNG (`docs/phase0-spikes.md`).
+    // and rasterized/scaled to PNG (`docs/phase0-spikes.md`). Fails closed if
+    // document/viewport bounds are unknown so we never capture an unbounded full document.
     if encoded.is_none() {
         if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
             cleanup_host(&mut host_restore);
@@ -4304,35 +4449,33 @@ async fn run_agent_screenshot_serialized(
         }
         let pdf_rect = match (doc_rect, css_rect, viewport_metrics) {
             (Some(r), _, _) => Some(r),
-            (None, Some(r), Some((sx, sy, _, _))) => Some(Rect {
-                x: (sx + r.x).max(0.0),
-                y: (sy + r.y).max(0.0),
-                width: r.width,
-                height: r.height,
-            }),
-            (None, Some(r), None) => Some(r),
-            (None, None, Some((sx, sy, iw, ih))) => Some(Rect {
-                x: sx.max(0.0),
-                y: sy.max(0.0),
-                width: iw.max(1.0),
-                height: ih.max(1.0),
-            }),
-            (None, None, None) => None,
-        };
-        let pdf_rx = browser.read_with(cx, |b, _| b.create_pdf_tiff_receiver(pdf_rect));
-        if let Ok(Ok(tiff)) = await_raw_timeout(cx, Duration::from_secs(5), pdf_rx).await {
-            if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
-                cleanup_host(&mut host_restore);
-                return Err(err);
+            (None, Some(r), Some((sx, sy, _, _))) => {
+                clamp_element_capture_rect(sx + r.x, sy + r.y, r.width, r.height).ok()
             }
-            if let Ok((png, w, h, blank)) = cx
-                .background_executor()
-                .spawn(async move { encode_snapshot_tiff_to_png(&tiff, Some(1280)) })
-                .await
-                && !(blank && has_content)
-            {
-                pdf_fallback = true;
-                encoded = Some((png, w, h));
+            (None, None, Some((sx, sy, iw, ih))) => {
+                clamp_element_capture_rect(sx, sy, iw.max(1.0), ih.max(1.0)).ok()
+            }
+            // Fail closed rather than rasterizing an unbounded full scrollable document
+            // or misplacing a scrolled rect.
+            _ => None,
+        };
+        if let Some(bounded_pdf_rect) = pdf_rect {
+            let pdf_rx =
+                browser.read_with(cx, |b, _| b.create_pdf_tiff_receiver(Some(bounded_pdf_rect)));
+            if let Ok(Ok(tiff)) = await_raw_timeout(cx, Duration::from_secs(5), pdf_rx).await {
+                if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
+                    cleanup_host(&mut host_restore);
+                    return Err(err);
+                }
+                if let Ok((png, w, h, blank)) = cx
+                    .background_executor()
+                    .spawn(async move { encode_snapshot_tiff_to_png(&tiff, Some(1280)) })
+                    .await
+                    && !(blank && reject_blank)
+                {
+                    pdf_fallback = true;
+                    encoded = Some((png, w, h));
+                }
             }
         }
     }
@@ -4400,13 +4543,14 @@ pub(crate) async fn run_agent_request_user(
         let now = Instant::now();
         if now >= deadline {
             browser.update(cx, |b, _| b.expire_user_handoff());
-            return Ok(browser.read_with(cx, |b, _| RequestUserResponse {
+            // Never disclose the live login URL/title on timeout while user is still driving.
+            return Ok(RequestUserResponse {
                 outcome: HandoffOutcome::Timeout,
                 tab_id,
-                url: b.current_url().to_owned(),
-                title: b.current_title().to_owned(),
+                url: String::new(),
+                title: String::new(),
                 allowed_origins_added: Vec::new(),
-            }));
+            });
         }
         let step = (deadline - now).min(Duration::from_millis(100));
         let timer = cx.background_executor().timer(step).fuse();
@@ -4418,13 +4562,13 @@ pub(crate) async fn run_agent_request_user(
                         resp.tab_id = tab_id;
                         Ok(resp)
                     }
-                    Err(_) => Ok(browser.read_with(cx, |b, _| RequestUserResponse {
+                    Err(_) => Ok(RequestUserResponse {
                         outcome: HandoffOutcome::TabClosed,
                         tab_id,
-                        url: b.current_url().to_owned(),
-                        title: b.current_title().to_owned(),
+                        url: String::new(),
+                        title: String::new(),
                         allowed_origins_added: Vec::new(),
-                    })),
+                    }),
                 };
             }
             () = timer => {}
@@ -4436,14 +4580,21 @@ pub(crate) async fn run_agent_navigate(
     browser: Entity<BrowserView>,
     tab_id: String,
     target: NavigateTarget,
+    dispatch_epoch: u64,
     cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<NavigateResponse, BrowserError> {
+    verify_still_agent_driving(&browser, dispatch_epoch, &cancelled, cx)?;
     let rx = browser
-        .update_in(cx, |b, window, cx| b.start_agent_navigation(target, window, cx))
+        .update_in(cx, |b, window, cx| b.start_agent_navigation(target, dispatch_epoch, window, cx))
         .map_err(|_| BrowserError::not_found("tab_not_found", "Browser tab closed."))??;
     if let Some(rx) = rx {
         await_load_or_cancel(cx, Duration::from_secs(30), rx, &cancelled).await?;
+    }
+    if cancelled.load(Ordering::Acquire)
+        || !browser.read_with(cx, |b, _| b.control_state().is_agent_driving())
+    {
+        return Err(browser.read_with(cx, |b, _| b.state_changed_error()));
     }
     Ok(browser.read_with(cx, |b, _| NavigateResponse {
         tab_id,
@@ -5268,15 +5419,22 @@ mod native {
             #[unsafe(method(webView:didStartProvisionalNavigation:))]
             fn started(&self, _: *mut AnyObject, navigation: *mut AnyObject) {
                 self.began(navigation);
-                self.tell(PageEvent::ProvisionalStarted);
+                self.tell(PageEvent::ProvisionalStarted {
+                    navigation: self.ivars().navigations.get(),
+                });
             }
 
             #[unsafe(method(webView:didCommitNavigation:))]
-            fn committed(&self, _: *mut AnyObject, _: *mut AnyObject) {
+            fn committed(&self, _: *mut AnyObject, navigation: *mut AnyObject) {
+                if !self.is_latest(navigation) {
+                    return;
+                }
                 if let Ok(mut context) = self.ivars().last_context.try_borrow_mut() {
                     context.take();
                 }
-                self.tell(PageEvent::Committed);
+                self.tell(PageEvent::Committed {
+                    navigation: self.ivars().navigations.get(),
+                });
             }
 
             #[unsafe(method(webView:didFinishNavigation:))]
@@ -5543,7 +5701,9 @@ mod native {
                             completionHandler: &*handler
                         ];
                     } else {
-                        let _: isize = msg_send![&*alert, runModal];
+                        // Never block the app with synchronous `runModal` from an
+                        // unselected/detached web view.
+                        self.tell(PageEvent::JsDialog { kind: "alert", message: text });
                         done.call(());
                     }
                 }
@@ -5593,8 +5753,8 @@ mod native {
                             completionHandler: &*handler
                         ];
                     } else {
-                        let resp: isize = msg_send![&*alert, runModal];
-                        done.call((Bool::new(resp == FIRST_BUTTON),));
+                        self.tell(PageEvent::JsDialog { kind: "confirm", message: text });
+                        done.call((Bool::NO,));
                     }
                 }
             }
@@ -5657,13 +5817,8 @@ mod native {
                             completionHandler: &*handler
                         ];
                     } else {
-                        let resp: isize = msg_send![&*alert, runModal];
-                        if resp == FIRST_BUTTON {
-                            let val: *mut AnyObject = msg_send![&*field, stringValue];
-                            done.call((val,));
-                        } else {
-                            done.call((std::ptr::null_mut(),));
-                        }
+                        self.tell(PageEvent::JsDialog { kind: "prompt", message: text });
+                        done.call((std::ptr::null_mut(),));
                     }
                 }
             }
@@ -6128,17 +6283,22 @@ mod native {
     }
 
     /// Wipe all cookies/storage for a worktree's isolated agent `WKWebsiteDataStore`
-    /// and remove its persistent identifier on macOS 14+, invoking `on_done` on the
-    /// main thread ONLY AFTER WebKit finishes removal.
+    /// and (only when `remove_identifier` is true, after all views using the store
+    /// have been released) remove its persistent identifier on macOS 14+.
     pub(crate) fn clear_worktree_data_store(
         id: uuid::Uuid,
+        remove_identifier: bool,
         on_done: impl FnOnce(Result<(), String>) + 'static,
     ) {
         if MainThreadMarker::new().is_none() {
             on_done(Err("Not on main thread.".into()));
             return;
         }
-        let cached = WORKTREE_STORES.with(|m| m.borrow_mut().remove(&id));
+        let cached = if remove_identifier {
+            WORKTREE_STORES.with(|m| m.borrow_mut().remove(&id))
+        } else {
+            WORKTREE_STORES.with(|m| m.borrow().get(&id).cloned())
+        };
         let finish = Rc::new(RefCell::new(Some(on_done)));
         // SAFETY: WebKit main-thread calls with `respondsToSelector:` guards.
         unsafe {
@@ -6164,7 +6324,8 @@ mod native {
 
             type StoreClearCallback = Rc<RefCell<Option<Box<dyn FnOnce(Result<(), String>)>>>>;
             let run_remove_identifier = move |finish: StoreClearCallback| {
-                if supports_remove.as_bool()
+                if remove_identifier
+                    && supports_remove.as_bool()
                     && let Some(uuid_obj) = ns_uuid(id)
                 {
                     let cb = RcBlock::new(move |err: *mut AnyObject| {
@@ -6713,6 +6874,11 @@ mod native {
                         None
                     } else {
                         let length: usize = msg_send![data, length];
+                        if length > super::MAX_NATIVE_TIFF_BYTES {
+                            return done(Err(
+                                "Snapshot image exceeded 64 MiB memory budget.".into()
+                            ));
+                        }
                         let bytes: *const std::ffi::c_void = msg_send![data, bytes];
                         (!bytes.is_null()).then(|| {
                             std::slice::from_raw_parts(bytes.cast::<u8>(), length).to_vec()
@@ -6814,6 +6980,9 @@ mod native {
                             return None;
                         }
                         let len: usize = msg_send![raw, length];
+                        if len > super::MAX_NATIVE_TIFF_BYTES {
+                            return None;
+                        }
                         let ptr: *const std::ffi::c_void = msg_send![raw, bytes];
                         (!ptr.is_null())
                             .then(|| std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec())
@@ -6921,6 +7090,7 @@ mod native {
 
     pub(crate) fn clear_worktree_data_store(
         _: uuid::Uuid,
+        _: bool,
         on_done: impl FnOnce(Result<(), String>) + 'static,
     ) {
         on_done(Ok(()));

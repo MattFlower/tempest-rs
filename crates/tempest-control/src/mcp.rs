@@ -667,8 +667,17 @@ fn parse_rect_arg(args: &Args<'_>) -> Result<Option<CaptureRect>, ControlError> 
     };
     let rect =
         CaptureRect { x: num("x")?, y: num("y")?, width: num("width")?, height: num("height")? };
+    if rect.x < 0.0 || rect.y < 0.0 {
+        return Err(invalid("Argument 'rect.x' and 'rect.y' must be non-negative".into()));
+    }
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return Err(invalid("Argument 'rect' must have positive width and height".into()));
+    }
+    if rect.width > 4096.0 || rect.height > 4096.0 || (rect.width * rect.height) > 16_000_000.0 {
+        return Err(invalid(
+            "Argument 'rect' exceeds maximum screenshot dimensions (4096px side / 16MP area)"
+                .into(),
+        ));
     }
     Ok(Some(rect))
 }

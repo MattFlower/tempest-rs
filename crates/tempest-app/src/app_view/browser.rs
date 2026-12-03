@@ -949,8 +949,9 @@ impl AppView {
 
     // ---- Agent → Browser RPC dispatcher (browser.sock) ----------------------
 
-    /// Mint a random 256-bit capability token (`TEMPEST_BROWSER_TOKEN`) bound to
-    /// one local terminal and worktree, stored strictly in memory on `AppView`.
+    /// Mint (or reuse for the same live terminal) a random 256-bit capability token
+    /// (`TEMPEST_BROWSER_TOKEN`) bound to one local terminal and worktree, stored
+    /// strictly in memory on `AppView`. Also pins the terminal's trusted worktree.
     pub(super) fn mint_browser_token(
         &mut self,
         worktree: String,
@@ -958,6 +959,17 @@ impl AppView {
         kind: &str,
         tab_label: String,
     ) -> String {
+        self.trusted_terminal_worktrees
+            .entry(terminal_id.clone())
+            .or_insert_with(|| worktree.clone());
+        if let Some((existing_token, _)) = self
+            .browser_tokens
+            .iter()
+            .find(|(_, g)| g.terminal_id == terminal_id && g.worktree == worktree)
+        {
+            return existing_token.clone();
+        }
+        self.browser_tokens.retain(|_, g| g.terminal_id != terminal_id);
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let is_agent = matches!(kind, "claude" | "codex" | "pi" | "antigravity");
         let agent_label =
@@ -972,6 +984,13 @@ impl AppView {
             },
         );
         token
+    }
+
+    /// Revoke all browser capability tokens and trusted worktree pins for a closed
+    /// or finished terminal so surviving child processes lose browser access.
+    pub(super) fn revoke_terminal_browser_grant(&mut self, terminal_id: &str) {
+        self.browser_tokens.retain(|_, grant| grant.terminal_id != terminal_id);
+        self.trusted_terminal_worktrees.remove(terminal_id);
     }
 
     /// Canonicalize known local worktree paths off the main thread so
@@ -1045,7 +1064,9 @@ impl AppView {
             }
         }
         let (store_tx, store_rx) = futures::channel::oneshot::channel();
-        crate::browser_view::clear_worktree_agent_logins(worktree_path, move |res| {
+        // Keep the data store identifier intact because open tabs are reloaded in place;
+        // identifier deletion is reserved for `forget_worktree` after views are dropped.
+        crate::browser_view::clear_worktree_agent_logins(worktree_path, false, move |res| {
             let _ = store_tx.send(res);
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1218,9 +1239,15 @@ impl AppView {
                         return;
                     }
                 };
+                let dispatch_epoch = view.read(cx).control_epoch();
                 cx.spawn_in(window, async move |_, cx| {
                     let res = crate::browser_view::run_agent_navigate(
-                        view, tab_id, target, cancelled, cx,
+                        view,
+                        tab_id,
+                        target,
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
                     )
                     .await
                     .map(|r| serde_json::to_value(r).unwrap_or_default());
@@ -1237,6 +1264,7 @@ impl AppView {
                         return;
                     }
                 };
+                let dispatch_epoch = view.read(cx).control_epoch();
                 cx.spawn_in(window, async move |_, cx| {
                     let res = crate::browser_view::run_agent_snapshot(
                         view,
@@ -1244,6 +1272,7 @@ impl AppView {
                         selector,
                         max_depth,
                         interactive_only,
+                        dispatch_epoch,
                         cancelled,
                         cx,
                     )
@@ -1262,6 +1291,7 @@ impl AppView {
                         return;
                     }
                 };
+                let dispatch_epoch = view.read(cx).control_epoch();
                 let config_root = self.paths.root().to_path_buf();
                 cx.spawn_in(window, async move |_, cx| {
                     let res = crate::browser_view::run_agent_screenshot(
@@ -1269,6 +1299,7 @@ impl AppView {
                         tab_id,
                         crate::browser_view::AgentScreenshotOptions { element_ref, selector, rect },
                         config_root,
+                        dispatch_epoch,
                         cancelled,
                         cx,
                     )
@@ -1299,6 +1330,7 @@ impl AppView {
                         return;
                     }
                 };
+                let dispatch_epoch = view.read(cx).control_epoch();
                 let verb = match (&element_ref, &selector) {
                     (Some(r), _) => format!("Clicking {r}…"),
                     (None, Some(s)) => format!("Clicking {s}…"),
@@ -1312,7 +1344,14 @@ impl AppView {
                 });
                 cx.spawn_in(window, async move |_, cx| {
                     let res = crate::browser_view::run_agent_action(
-                        view, tab_id, "click", args, verb, cancelled, cx,
+                        view,
+                        tab_id,
+                        "click",
+                        args,
+                        verb,
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
                     )
                     .await
                     .map(|r| serde_json::to_value(r).unwrap_or_default());
@@ -1329,6 +1368,7 @@ impl AppView {
                         return;
                     }
                 };
+                let dispatch_epoch = view.read(cx).control_epoch();
                 let verb = match (&element_ref, &selector) {
                     (Some(r), _) => format!("Typing into {r}…"),
                     (None, Some(s)) => format!("Typing into {s}…"),
@@ -1343,7 +1383,14 @@ impl AppView {
                 });
                 cx.spawn_in(window, async move |_, cx| {
                     let res = crate::browser_view::run_agent_action(
-                        view, tab_id, "type", args, verb, cancelled, cx,
+                        view,
+                        tab_id,
+                        "type",
+                        args,
+                        verb,
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
                     )
                     .await
                     .map(|r| serde_json::to_value(r).unwrap_or_default());
@@ -1360,11 +1407,19 @@ impl AppView {
                         return;
                     }
                 };
+                let dispatch_epoch = view.read(cx).control_epoch();
                 let verb = format!("Pressing {key}…");
                 let args = serde_json::json!({ "key": key, "ref": element_ref });
                 cx.spawn_in(window, async move |_, cx| {
                     let res = crate::browser_view::run_agent_action(
-                        view, tab_id, "press", args, verb, cancelled, cx,
+                        view,
+                        tab_id,
+                        "press",
+                        args,
+                        verb,
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
                     )
                     .await
                     .map(|r| serde_json::to_value(r).unwrap_or_default());
@@ -1381,6 +1436,7 @@ impl AppView {
                         return;
                     }
                 };
+                let dispatch_epoch = view.read(cx).control_epoch();
                 cx.spawn_in(window, async move |_, cx| {
                     let res = crate::browser_view::run_agent_wait(
                         view,
@@ -1392,6 +1448,7 @@ impl AppView {
                             network_idle,
                             timeout_ms,
                         },
+                        dispatch_epoch,
                         cancelled,
                         cx,
                     )
@@ -1440,10 +1497,17 @@ impl AppView {
                         return;
                     }
                 };
+                let dispatch_epoch = view.read(cx).control_epoch();
                 let mcp_config = self.config.mcp_tools.clone();
                 cx.spawn_in(window, async move |_, cx| {
                     let res = crate::browser_view::run_agent_eval(
-                        view, tab_id, expression, mcp_config, cancelled, cx,
+                        view,
+                        tab_id,
+                        expression,
+                        mcp_config,
+                        dispatch_epoch,
+                        cancelled,
+                        cx,
                     )
                     .await
                     .map(|r| serde_json::to_value(r).unwrap_or_default());
@@ -1499,13 +1563,27 @@ impl AppView {
         // 1. Kernel-verified `LOCAL_PEERPID` ancestry against live local `herdr-core`
         // terminals: runs FIRST so a process inside a Tempest terminal can NEVER
         // escape its own worktree by dropping env vars or passing an external token.
+        // Uses `trusted_terminal_worktrees` (immutable launch/adoption pin) rather
+        // than mutable `herdr-core` labels so label mutation can never hijack another worktree.
         if !peer_ancestry.is_empty()
             && let Some((tid, hosted)) = self.hosted.iter().find(|(_, h)| {
                 !tempest_term::hosted::is_remote(&h.address)
                     && h.pid.is_some_and(|pid| peer_ancestry.contains(&pid))
             })
         {
-            if tempest_core::hosts::is_host_path(&hosted.worktree) {
+            let Some(pinned_wt) = self.trusted_terminal_worktrees.get(tid) else {
+                return Err(BrowserError::forbidden(
+                    "unauthorized",
+                    "Terminal has no trusted local worktree binding.",
+                ));
+            };
+            if !self.worktree_matches(&hosted.worktree, pinned_wt, None) {
+                return Err(BrowserError::forbidden(
+                    "cross_worktree_forbidden",
+                    "Terminal worktree label changed after launch; refusing browser access.",
+                ));
+            }
+            if tempest_core::hosts::is_host_path(pinned_wt) {
                 return Err(BrowserError::new(
                     400,
                     "unsupported_on_host",
@@ -1514,7 +1592,7 @@ impl AppView {
             }
             if let Some(tok) = caller.auth_token.as_deref()
                 && let Some(grant) = self.browser_tokens.get(tok)
-                && !self.worktree_matches(&grant.worktree, &hosted.worktree, None)
+                && !self.worktree_matches(&grant.worktree, pinned_wt, None)
             {
                 return Err(BrowserError::forbidden(
                     "cross_worktree_forbidden",
@@ -1530,7 +1608,7 @@ impl AppView {
                 ));
             }
             if let Some(claimed_wt) = caller.worktree_path.as_deref()
-                && !self.worktree_matches(claimed_wt, &hosted.worktree, caller_canon_path)
+                && !self.worktree_matches(claimed_wt, pinned_wt, caller_canon_path)
             {
                 return Err(BrowserError::forbidden(
                     "cross_worktree_forbidden",
@@ -1544,7 +1622,7 @@ impl AppView {
             let is_agent =
                 matches!(hosted.kind.as_str(), "claude" | "codex" | "pi" | "antigravity");
             return Ok(ResolvedBrowserCaller {
-                worktree: hosted.worktree.clone(),
+                worktree: pinned_wt.clone(),
                 agent_id: is_agent.then(|| tid.clone()),
                 terminal_id: Some(tid.clone()),
                 agent_label,
@@ -1552,9 +1630,17 @@ impl AppView {
         }
 
         // 2. Cryptographically bound per-terminal capability token minted by `AppView`
-        // (`TEMPEST_BROWSER_TOKEN`, held strictly in memory).
+        // (`TEMPEST_BROWSER_TOKEN`, held strictly in memory and revoked on terminal close).
         if let Some(token) = caller.auth_token.as_deref().filter(|t| !t.is_empty()) {
             if let Some(grant) = self.browser_tokens.get(token) {
+                if let Some(pinned_wt) = self.trusted_terminal_worktrees.get(&grant.terminal_id)
+                    && !self.worktree_matches(&grant.worktree, pinned_wt, None)
+                {
+                    return Err(BrowserError::forbidden(
+                        "cross_worktree_forbidden",
+                        "Browser capability token does not match the terminal's pinned worktree.",
+                    ));
+                }
                 if tempest_core::hosts::is_host_path(&grant.worktree) {
                     return Err(BrowserError::new(
                         400,
@@ -1998,7 +2084,7 @@ mod tests {
         browser.update_in(cx, |browser, window, cx| {
             browser.page_event(failure(browser, address, -1003), window, cx);
             // The page that says so arrives.
-            browser.page_event(PageEvent::Committed, window, cx);
+            browser.page_event(PageEvent::Committed { navigation: u64::MAX }, window, cx);
         });
         let failed = |cx: &mut VisualTestContext| {
             browser.read_with(cx, |browser, _| browser.failed_address().map(str::to_owned))
@@ -2022,8 +2108,8 @@ mod tests {
         // And any other page arriving ends the failure too.
         browser.update_in(cx, |browser, window, cx| {
             browser.page_event(failure(browser, address, -1004), window, cx);
-            browser.page_event(PageEvent::Committed, window, cx);
-            browser.page_event(PageEvent::Committed, window, cx);
+            browser.page_event(PageEvent::Committed { navigation: u64::MAX }, window, cx);
+            browser.page_event(PageEvent::Committed { navigation: u64::MAX }, window, cx);
         });
         assert_eq!(failed(cx), None);
     }
@@ -2214,7 +2300,9 @@ mod tests {
         assert!(!picking(cx));
         // A new page ends it, and so does the user giving up in the page.
         cx.simulate_keystrokes("cmd-shift-e");
-        browser.update_in(cx, |b, window, cx| b.page_event(PageEvent::Committed, window, cx));
+        browser.update_in(cx, |b, window, cx| {
+            b.page_event(PageEvent::Committed { navigation: u64::MAX }, window, cx)
+        });
         assert!(!picking(cx));
         cx.simulate_keystrokes("cmd-shift-e");
         browser.update_in(cx, |b, window, cx| {
@@ -2726,7 +2814,9 @@ mod tests {
         assert_eq!(opened_url.as_deref(), Some("https://example.com/docs"));
 
         // Reloading the page (Committed) clears any stale selection bar.
-        browser.update_in(cx, |b, w, cx| b.page_event(PageEvent::Committed, w, cx));
+        browser.update_in(cx, |b, w, cx| {
+            b.page_event(PageEvent::Committed { navigation: u64::MAX }, w, cx)
+        });
         assert!(browser.read_with(cx, |b, _| b.markdown_ask_state().is_none()));
     }
 
@@ -3287,6 +3377,7 @@ mod tests {
                 viewport_width: 1280,
                 viewport_height: 800,
                 has_visible_content: true,
+                next_ref_id: Some(3),
             })
         }
 
@@ -3961,5 +4052,162 @@ mod tests {
             "Restored isolated agent tab must stay isolated (Revoked), never UserOwned/defaultDataStore"
         );
         assert!(browser.read_with(cx, |b, _| b.control_state().is_isolated_agent_tab()));
+    }
+
+    #[gpui_kit::test]
+    fn mutable_herdr_label_drift_handoff_privacy_pixel_budget_and_revocation(
+        cx: &mut TestAppContext,
+    ) {
+        use std::collections::BTreeMap;
+        use tempest_core::browser::protocol::{
+            BrowserCaller, BrowserRequest, CaptureRect, HandoffOutcome, OpenResponse,
+            RequestUserResponse,
+        };
+        use tempest_hc::HcTerminal;
+        use tempest_hc::labels;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.repo.to_string_lossy().into_owned();
+
+        // 1. Adopt terminal `agent-drift` via herdr-core snapshot pinned to `worktree`.
+        let make_hc = |wt: &str| HcTerminal {
+            address: "t99".into(),
+            state: "live".into(),
+            pid: Some(55100),
+            labels: BTreeMap::from([
+                (labels::OWNER.into(), "1".into()),
+                (labels::TERMINAL.into(), "agent-drift".into()),
+                (labels::WORKTREE.into(), wt.into()),
+                (labels::KIND.into(), "claude".into()),
+            ]),
+            ..Default::default()
+        };
+        view.update(cx, |app, cx| {
+            app.apply_hosted_snapshot(vec![make_hc(&worktree)], cx);
+        });
+        let tok = view.update(cx, |app, _| {
+            app.mint_browser_token(
+                worktree.clone(),
+                "agent-drift".into(),
+                "claude",
+                "Claude".into(),
+            )
+        });
+        let caller = BrowserCaller {
+            agent_id: Some("agent-drift".into()),
+            worktree_path: Some(worktree.clone()),
+            auth_token: Some(tok.clone()),
+            via_mcp: true,
+            ..Default::default()
+        };
+
+        // Open an isolated agent tab on localhost.
+        let opened: OpenResponse = serde_json::from_value(
+            send_browser_rpc_with_peer(
+                &view,
+                cx,
+                caller.clone(),
+                vec![55105, 55100],
+                BrowserRequest::Open {
+                    url: "http://localhost:3000/".into(),
+                    focus: true,
+                    ephemeral: false,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let tab_id = opened.tab_id;
+        let agent_browser = view.read_with(cx, |app, _| app.browsers.get(&tab_id).unwrap().clone());
+        agent_browser.update(cx, |b, _| b.test_driver = Some(Arc::new(MockDriver::new())));
+
+        // 2. Oversized screenshot rect is rejected before native capture.
+        let huge_err = send_browser_rpc_with_peer(
+            &view,
+            cx,
+            caller.clone(),
+            vec![55105, 55100],
+            BrowserRequest::Screenshot {
+                tab_id: tab_id.clone(),
+                element_ref: None,
+                selector: None,
+                rect: Some(CaptureRect { x: 0.0, y: 0.0, width: 5000.0, height: 5000.0 }),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(huge_err.code, "invalid_request");
+
+        // 3. Queued eval/navigate with a stale dispatch epoch after Take over does NOT execute.
+        let stale_epoch = agent_browser.read_with(cx, |b, _| b.control_epoch());
+        agent_browser.update_in(cx, |b, w, cx| b.take_over(w, cx));
+        let stale_eval = agent_browser
+            .update(cx, |b, cx| b.call_agent_eval("1+1", stale_epoch, None, cx))
+            .unwrap_err();
+        assert_eq!(stale_eval.code, "user_driving");
+        agent_browser.update_in(cx, |b, w, cx| {
+            b.navigate("http://localhost:3000/", w, cx);
+            b.hand_back(cx);
+        });
+
+        // 4. Handoff Cancel NEVER discloses live OAuth callback URL or title!
+        let (tx_cancel, mut rx_cancel) = futures::channel::oneshot::channel();
+        view.update_in(cx, |app, window, cx| {
+            app.handle_browser_rpc(
+                crate::browser_server::IncomingBrowserRpc {
+                    caller: caller.clone(),
+                    caller_canon_path: None,
+                    peer_ancestry: vec![55105, 55100],
+                    request: BrowserRequest::RequestUser {
+                        tab_id: tab_id.clone(),
+                        reason: "Sign in".into(),
+                        url: Some("https://accounts.google.com/o/oauth2?code=secret999".into()),
+                        timeout_secs: Some(30),
+                    },
+                    reply: tx_cancel,
+                    cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                },
+                window,
+                cx,
+            );
+        });
+        eventually(cx, "handoff enters UserDriving", |cx| {
+            agent_browser.read_with(cx, |b, _| b.control_state().is_user_driving())
+        });
+        agent_browser.update(cx, |b, cx| b.cancel_handoff(cx));
+        let mut cancel_ans = None;
+        eventually(cx, "cancel handoff resolves", |_| {
+            if let Ok(Some(res)) = rx_cancel.try_recv() {
+                cancel_ans = Some(res);
+            }
+            cancel_ans.is_some()
+        });
+        let cancel_resp: RequestUserResponse =
+            serde_json::from_value(cancel_ans.unwrap().unwrap()).unwrap();
+        assert_eq!(cancel_resp.outcome, HandoffOutcome::Cancelled);
+        assert_eq!(cancel_resp.url, "", "Cancel must not leak private OAuth URL");
+        assert_eq!(cancel_resp.title, "", "Cancel must not leak private title");
+
+        // 5. Simulate mutable herdr-core WORKTREE label mutation across a new snapshot:
+        // caller MUST be rejected with cross_worktree_forbidden instead of pivoting worktrees!
+        view.update(cx, |app, cx| {
+            app.apply_hosted_snapshot(vec![make_hc("/tmp/hijacked-worktree")], cx);
+        });
+        let drift_err = send_browser_rpc_with_peer(
+            &view,
+            cx,
+            BrowserCaller {
+                worktree_path: Some("/tmp/hijacked-worktree".into()),
+                ..Default::default()
+            },
+            vec![55105, 55100],
+            BrowserRequest::Tabs {},
+        )
+        .unwrap_err();
+        assert_eq!(drift_err.code, "cross_worktree_forbidden");
+
+        // 6. Revoking the terminal revokes its capability token!
+        view.update(cx, |app, _| app.revoke_terminal_browser_grant("agent-drift"));
+        let revoked_tok = send_browser_rpc(&view, cx, caller, BrowserRequest::Tabs {}).unwrap_err();
+        assert_eq!(revoked_tok.code, "unauthorized");
     }
 }

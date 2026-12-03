@@ -142,6 +142,8 @@ pub struct RawDomSnapshot {
     pub viewport_height: u32,
     #[serde(default)]
     pub has_visible_content: bool,
+    #[serde(default)]
+    pub next_ref_id: Option<u64>,
 }
 
 /// Truncate a snapshot tree safely to [`MAX_SNAPSHOT_CHARS`] UTF-8 characters.

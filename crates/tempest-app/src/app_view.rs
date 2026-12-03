@@ -541,6 +541,10 @@ pub struct AppView {
     /// In-memory per-terminal capability tokens (`TEMPEST_BROWSER_TOKEN`) minted
     /// when `AppView` launches local terminals/agents. Never written to disk.
     browser_tokens: HashMap<String, browser::BrowserTokenGrant>,
+    /// Immutable worktree pin per live local terminal ID. Populated once at launch
+    /// or initial adoption so subsequent mutable `herdr-core` `WORKTREE` label
+    /// changes can NEVER redirect a terminal's browser authority to another worktree.
+    trusted_terminal_worktrees: HashMap<String, String>,
     /// Optional explicit external CLI capability token (`TEMPEST_BROWSER_CLI_TOKEN`)
     /// for controlled non-terminal CLI automation / smoke runs.
     browser_cli_token: Option<String>,
@@ -879,6 +883,7 @@ impl AppView {
             browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
             browser_server: None,
             browser_tokens: HashMap::new(),
+            trusted_terminal_worktrees: HashMap::new(),
             browser_cli_token,
             worktree_canon_cache: HashMap::new(),
             history_views: HashMap::new(),
@@ -1623,6 +1628,9 @@ impl AppView {
             .cloned()
             .collect();
         if !closed_unique_ids.is_empty() {
+            for id in &closed_unique_ids {
+                self.revoke_terminal_browser_grant(id);
+            }
             self.forget_terminals(&closed_unique_ids, cx);
         }
         // A hosted terminal outlives its view, so closing its tab has to

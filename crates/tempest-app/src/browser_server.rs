@@ -37,9 +37,8 @@ pub struct IncomingBrowserRpc {
 /// Handle owning the background listener thread and the bound `browser.sock` path.
 pub struct BrowserServer {
     shutdown: Arc<AtomicBool>,
-    socket_path: PathBuf,
-    #[cfg(unix)]
-    bound_id: Option<(u64, u64)>,
+    #[cfg(test)]
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl BrowserServer {
@@ -106,19 +105,38 @@ impl BrowserServer {
             let listener = UnixListener::bind(&socket_path)?;
             std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
             let bound_meta = std::fs::symlink_metadata(&socket_path)?;
-            let bound_id = Some((bound_meta.dev(), bound_meta.ino()));
+            let bound_id = (bound_meta.dev(), bound_meta.ino());
             listener.set_nonblocking(true)?;
 
             let (tx, rx) = mpsc::unbounded();
             let shutdown = Arc::new(AtomicBool::new(false));
             let shutdown_bg = shutdown.clone();
             let in_flight = Arc::new(AtomicUsize::new(0));
+            let cleanup_path = socket_path;
 
-            std::thread::Builder::new()
-                .name("tempest-browser-sock".into())
-                .spawn(move || accept_loop(listener, tx, shutdown_bg, in_flight))?;
+            let _handle = std::thread::Builder::new().name("tempest-browser-sock".into()).spawn(
+                move || {
+                    accept_loop(listener, tx, shutdown_bg, in_flight);
+                    // Perform locked, inode-verified socket cleanup strictly on this
+                    // background worker thread so `Drop` never blocks the GUI thread.
+                    if let Ok(_lock) = acquire_socket_lock(&cleanup_path)
+                        && let Ok(meta) = std::fs::symlink_metadata(&cleanup_path)
+                        && meta.file_type().is_socket()
+                        && (meta.dev(), meta.ino()) == bound_id
+                    {
+                        let _ = std::fs::remove_file(&cleanup_path);
+                    }
+                },
+            )?;
 
-            Ok((Self { shutdown, socket_path, bound_id }, rx))
+            Ok((
+                Self {
+                    shutdown,
+                    #[cfg(test)]
+                    worker: Some(_handle),
+                },
+                rx,
+            ))
         }
 
         #[cfg(not(unix))]
@@ -134,19 +152,10 @@ impl BrowserServer {
 
 impl Drop for BrowserServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{FileTypeExt, MetadataExt};
-            let _lock = acquire_socket_lock(&self.socket_path).ok();
-            if let (Some((dev, ino)), Ok(meta)) =
-                (self.bound_id, std::fs::symlink_metadata(&self.socket_path))
-                && meta.file_type().is_socket()
-                && meta.dev() == dev
-                && meta.ino() == ino
-            {
-                let _ = std::fs::remove_file(&self.socket_path);
-            }
+        self.shutdown.store(true, Ordering::Release);
+        #[cfg(test)]
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
         }
     }
 }

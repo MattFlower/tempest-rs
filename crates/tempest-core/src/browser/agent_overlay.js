@@ -290,6 +290,39 @@
     return false;
   };
 
+  const hasRedactedAncestor = (el) => {
+    let cur = el;
+    while (cur && cur instanceof Element) {
+      if (isRedactedControl(cur)) return true;
+      if (cur.parentElement) {
+        cur = cur.parentElement;
+      } else {
+        const root = cur.getRootNode && cur.getRootNode();
+        cur = root && root.host ? root.host : null;
+      }
+    }
+    return false;
+  };
+
+  // Collect text from `node` while skipping any sensitive/redacted descendant
+  // controls (so a wrapping <label> or aria-labelledby container around a
+  // sensitive <textarea>/<select>/<contenteditable> never leaks its value).
+  const safeTextContent = (node) => {
+    if (!node) return "";
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
+    if (!(node instanceof Element)) return "";
+    if (isRedactedControl(node)) return "";
+    let acc = "";
+    for (const child of node.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        acc += " " + child.textContent;
+      } else if (child instanceof Element && !isRedactedControl(child)) {
+        acc += " " + safeTextContent(child);
+      }
+    }
+    return collapse(acc);
+  };
+
   const isVisible = (el) => {
     if (!(el instanceof Element)) return false;
     if (el === hostEl || el.getAttribute("data-tempest-agent-overlay") === "1") return false;
@@ -371,7 +404,7 @@
         .split(/\s+/)
         .map((id) => {
           const ref = document.getElementById(id);
-          return ref ? collapse(ref.textContent) : "";
+          return ref ? safeTextContent(ref) : "";
         })
         .filter(Boolean)
         .join(" ");
@@ -381,7 +414,7 @@
       try {
         const label = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
         if (label) {
-          const t = collapse(label.textContent);
+          const t = safeTextContent(label);
           if (t) return t;
         }
       } catch (_) {}
@@ -389,7 +422,7 @@
     if (el.closest && (el.tagName === "INPUT" || el.tagName === "SELECT" || el.tagName === "TEXTAREA")) {
       const wrapping = el.closest("label");
       if (wrapping) {
-        const t = collapse(wrapping.textContent);
+        const t = safeTextContent(wrapping);
         if (t) return t;
       }
     }
@@ -397,17 +430,17 @@
       const v = el.getAttribute(attr);
       if (v) return collapse(v);
     }
-    if (isRedactedControl(el)) {
+    if (isRedactedControl(el) || hasRedactedAncestor(el)) {
       return "";
     }
     if (el.tagName === "INPUT" && ["button", "submit", "reset"].includes((el.getAttribute("type") || "").toLowerCase())) {
       const v = el.getAttribute("value");
       if (v) return collapse(v);
     }
-    // Direct text only for container-like elements; full text for leaf/interactive elements.
+    // Direct text only for container-like elements; full (redaction-filtered) text for leaf/interactive elements.
     const role = implicitRole(el);
     if (role === "button" || role === "link" || role === "heading" || role === "option" || role === "tab") {
-      return collapse(el.textContent).slice(0, 160);
+      return safeTextContent(el).slice(0, 160);
     }
     let direct = "";
     for (const child of el.childNodes) {
@@ -535,8 +568,12 @@
       return this.viewportMetrics();
     },
 
-    snapshot({ selector, maxDepth, interactiveOnly } = {}) {
+    snapshot({ selector, maxDepth, interactiveOnly, refStart } = {}) {
       refMap.clear();
+      const start = Number(refStart);
+      if (Number.isFinite(start) && start >= 1) {
+        nextRefId = Math.max(nextRefId, Math.floor(start));
+      }
       let snapshotRefCount = 0;
       const limitDepth = typeof maxDepth === "number" && maxDepth > 0 ? Math.min(maxDepth, 40) : 20;
       const root = selector ? document.querySelector(selector) : document.body || document.documentElement;
@@ -545,6 +582,20 @@
           ok: false,
           code: "element_not_found",
           message: selector ? `No element matched selector ${selector}` : "Document has no body.",
+        };
+      }
+      // If a selector targets inside a redacted control (e.g. a span inside a
+      // sensitive contenteditable), redact immediately without emitting descendants.
+      if (hasRedactedAncestor(root)) {
+        return {
+          ok: true,
+          tree: "- textbox [value=[redacted]]",
+          refCount: 0,
+          nextRefId,
+          truncated: false,
+          viewportWidth: Math.round(window.innerWidth || 0),
+          viewportHeight: Math.round(window.innerHeight || 0),
+          hasVisibleContent: true,
         };
       }
 
@@ -645,6 +696,7 @@
         ok: true,
         tree: lines.join("\n"),
         refCount: snapshotRefCount,
+        nextRefId,
         truncated,
         viewportWidth: Math.round(window.innerWidth || 0),
         viewportHeight: Math.round(window.innerHeight || 0),

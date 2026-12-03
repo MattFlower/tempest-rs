@@ -256,6 +256,25 @@ impl AppView {
         self.hosted = hosted;
         self.hosted_addresses =
             self.hosted.iter().map(|(id, hosted)| (hosted.address.clone(), id.clone())).collect();
+        // Pin each newly seen local terminal's initial worktree once; never overwrite
+        // an existing pin if herdr-core labels were later mutated.
+        for (id, entry) in &self.hosted {
+            if !tempest_term::hosted::is_remote(&entry.address) && !entry.worktree.is_empty() {
+                self.trusted_terminal_worktrees
+                    .entry(id.clone())
+                    .or_insert_with(|| entry.worktree.clone());
+            }
+        }
+        // Revoke capability grants and worktree pins for terminals no longer alive.
+        let live_local_ids: std::collections::HashSet<&str> = self
+            .hosted
+            .iter()
+            .filter(|(_, h)| !tempest_term::hosted::is_remote(&h.address))
+            .map(|(id, _)| id.as_str())
+            .chain(self.terminals.keys().map(|(_, id)| id.as_str()))
+            .collect();
+        self.trusted_terminal_worktrees.retain(|id, _| live_local_ids.contains(id.as_str()));
+        self.browser_tokens.retain(|_, grant| live_local_ids.contains(grant.terminal_id.as_str()));
         // Drop any remote-show state whose terminal vanished or was replaced by
         // a different core address under the same terminal id.
         self.remote_show.retain(|id, state| {
@@ -373,6 +392,11 @@ impl AppView {
                 // state so late events or in-flight fetches from an older
                 // terminal address can never route to a newly created Hosted
                 // entry with the same terminal ID.
+                if !incoming_remote && !hosted.worktree.is_empty() {
+                    self.trusted_terminal_worktrees
+                        .entry(id.clone())
+                        .or_insert_with(|| hosted.worktree.clone());
+                }
                 if let Some(previous) = self.hosted.insert(id.clone(), hosted)
                     && previous.address != address
                 {
@@ -412,6 +436,7 @@ impl AppView {
                 let removed = self.hosted.remove(&id);
                 self.hosted_addresses.remove(&address);
                 self.remote_show.remove(&id);
+                self.revoke_terminal_browser_grant(&id);
                 if removed.is_some_and(|h| {
                     self.pending_launch_comments.get(&id).is_some_and(|p| p.worktree == h.worktree)
                 }) {

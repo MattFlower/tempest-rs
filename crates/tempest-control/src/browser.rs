@@ -42,13 +42,15 @@ impl BrowserClient {
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty());
+        let auth_token = env("TEMPEST_BROWSER_TOKEN")
+            .or_else(|| (!via_mcp).then(|| env("TEMPEST_BROWSER_CLI_TOKEN")).flatten());
         let caller = BrowserCaller {
             agent_id: env("TEMPEST_AGENT_ID"),
             terminal_id: env("TEMPEST_TERMINAL_ID"),
             agent_kind: env("TEMPEST_AGENT_KIND"),
             worktree_path,
             cwd,
-            auth_token: env("TEMPEST_BROWSER_TOKEN"),
+            auth_token,
             via_mcp,
         };
         Self::new(paths, caller, on_host)
@@ -70,6 +72,8 @@ impl BrowserClient {
         {
             use std::os::unix::net::UnixStream;
 
+            verify_trusted_socket_path(&self.socket_path)?;
+
             let mut stream = UnixStream::connect(&self.socket_path).map_err(|err| {
                 let kind = err.kind();
                 if matches!(
@@ -89,6 +93,10 @@ impl BrowserClient {
                     )
                 }
             })?;
+
+            // Authenticate the socket server peer UID BEFORE sending any bearer
+            // token or RPC payload.
+            verify_socket_server_uid(&stream)?;
 
             let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
             let _ =
@@ -294,6 +302,119 @@ impl BrowserClient {
     pub fn close(&self, tab_id: String) -> Result<CloseResponse, ControlError> {
         self.call(&BrowserRequest::Close { tab_id })
     }
+}
+
+#[cfg(unix)]
+fn verify_trusted_socket_path(socket_path: &std::path::Path) -> Result<(), ControlError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    // SAFETY: `geteuid()` has no invariants.
+    let uid = unsafe { libc::geteuid() };
+    if let Some(parent) = socket_path.parent() {
+        let pmeta = match std::fs::symlink_metadata(parent) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ControlError::new(
+                    503,
+                    "app_not_running",
+                    "Tempest is not running (browser.sock is unavailable). Open Tempest to drive browser panes.",
+                ));
+            }
+            Err(err) => {
+                return Err(ControlError::new(
+                    503,
+                    "browser_socket_error",
+                    format!("Could not inspect browser.sock parent: {err}"),
+                ));
+            }
+        };
+        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+            return Err(ControlError::new(
+                403,
+                "untrusted_browser_socket",
+                "Refusing to connect: browser.sock parent is not a real directory.",
+            ));
+        }
+        if pmeta.uid() != uid {
+            return Err(ControlError::new(
+                403,
+                "untrusted_browser_socket",
+                "Refusing to connect: browser.sock parent is not owned by the current user.",
+            ));
+        }
+        if pmeta.mode() & 0o022 != 0 {
+            return Err(ControlError::new(
+                403,
+                "untrusted_browser_socket",
+                "Refusing to connect: browser.sock parent directory is group- or world-writable.",
+            ));
+        }
+    }
+    let smeta = match std::fs::symlink_metadata(socket_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ControlError::new(
+                503,
+                "app_not_running",
+                "Tempest is not running (browser.sock is unavailable). Open Tempest to drive browser panes.",
+            ));
+        }
+        Err(err) => {
+            return Err(ControlError::new(
+                503,
+                "browser_socket_error",
+                format!("Could not inspect browser.sock: {err}"),
+            ));
+        }
+    };
+    if smeta.file_type().is_symlink() || !smeta.file_type().is_socket() {
+        return Err(ControlError::new(
+            403,
+            "untrusted_browser_socket",
+            "Refusing to connect: browser.sock path is not a Unix domain socket.",
+        ));
+    }
+    if smeta.uid() != uid {
+        return Err(ControlError::new(
+            403,
+            "untrusted_browser_socket",
+            "Refusing to connect: browser.sock is not owned by the current user.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_socket_server_uid(stream: &std::os::unix::net::UnixStream) -> Result<(), ControlError> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        // SAFETY: `getpeereid` writes into valid stack variables for a live Unix socket fd.
+        let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+        if rc != 0 {
+            return Err(ControlError::new(
+                403,
+                "untrusted_browser_socket",
+                "Could not verify browser.sock server peer UID.",
+            ));
+        }
+        // SAFETY: `geteuid()` has no invariants.
+        let my_uid = unsafe { libc::geteuid() };
+        if euid != my_uid {
+            return Err(ControlError::new(
+                403,
+                "untrusted_browser_socket",
+                "Refusing to send credentials: browser.sock peer UID does not match current user.",
+            ));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = stream;
+    }
+    Ok(())
 }
 
 /// Copy a server-captured screenshot PNG to a CLI-requested destination path
@@ -632,6 +753,46 @@ mod tests {
             export_screenshot_to_path(src.to_str().unwrap(), fresh.to_str().unwrap()).unwrap();
         assert_eq!(saved, fresh.to_string_lossy());
         assert_eq!(std::fs::read(&fresh).unwrap(), b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn client_refuses_writable_parent_or_symlink_without_sending_token() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_dir = dir.path().join("writable");
+        std::fs::create_dir(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let sock = sock_dir.join("browser.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+
+        let client = BrowserClient {
+            socket_path: sock.clone(),
+            caller: BrowserCaller {
+                auth_token: Some("top-secret-token".into()),
+                ..Default::default()
+            },
+            on_host: false,
+        };
+        let err = client.tabs().unwrap_err();
+        assert_eq!(err.code, "untrusted_browser_socket");
+
+        // Also refuse a symlink at the socket path inside a private directory.
+        let priv_dir = dir.path().join("priv");
+        std::fs::create_dir(&priv_dir).unwrap();
+        std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sym = priv_dir.join("browser.sock");
+        std::os::unix::fs::symlink(&sock, &sym).unwrap();
+        let sym_client = BrowserClient {
+            socket_path: sym,
+            caller: BrowserCaller {
+                auth_token: Some("top-secret-token".into()),
+                ..Default::default()
+            },
+            on_host: false,
+        };
+        let err = sym_client.tabs().unwrap_err();
+        assert_eq!(err.code, "untrusted_browser_socket");
     }
 
     #[test]

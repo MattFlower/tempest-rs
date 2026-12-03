@@ -1199,14 +1199,22 @@ impl AppView {
 
     /// Drop everything held for a worktree, ending its terminals.
     fn forget_worktree(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.trees.remove(path);
+        if let Some(tree) = self.trees.remove(path) {
+            for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
+                if tab.kind == tempest_core::types::PaneTabKind::Browser {
+                    self.browsers.remove(&tab.id);
+                }
+            }
+        }
         self.forget_run_pane(path, cx);
         self.focused_panes.remove(path);
         self.maximized_panes.remove(path);
         self.sidebar_info.remove(path);
         self.browser_tokens.retain(|_, grant| grant.worktree != path);
+        self.trusted_terminal_worktrees.retain(|_, wt| wt != path);
         self.worktree_canon_cache.remove(path);
-        crate::browser_view::clear_worktree_agent_logins(path, |_| {});
+        // Views for this worktree have been dropped above, so identifier removal is safe.
+        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
         self.drop_closed_terminals(cx);
     }
 

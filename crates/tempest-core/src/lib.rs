@@ -15,6 +15,7 @@ pub mod files;
 pub mod find_in_files;
 pub mod formatters;
 pub mod fuzzy;
+pub mod host_helpers;
 pub mod hosts;
 pub mod import_links;
 pub mod keystroke;

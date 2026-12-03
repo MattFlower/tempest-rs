@@ -116,6 +116,7 @@ impl Scratch {
             worktree_path: None,
             cwd: self.repo(),
             hc_terminal: None,
+            host: None,
         };
         let client = HcClient::connect_socket(&self.socket).unwrap();
         let mut control = Control::new(client, Paths::new(self.dir.path().join("data")), caller);
@@ -394,6 +395,7 @@ fn stopping_everything_spares_the_terminal_that_asked() {
         worktree_path: None,
         cwd: scratch.repo(),
         hc_terminal: Some(before[0].address.clone()),
+        host: None,
     };
     let client = HcClient::connect_socket(&scratch.socket).unwrap();
     let inside = Control::new(client, Paths::new(scratch.dir.path().join("data")), caller);
@@ -458,4 +460,151 @@ fn a_paste_is_bracketed_and_not_submitted() {
     // Where it would be typed as keys, its newlines would send it.
     assert_eq!(code(shell.paste(&plain, "x\ny").unwrap_err()), "paste_unsupported");
     assert_eq!(code(shell.paste(&pastes, " \n ").unwrap_err()), "bad_request");
+}
+
+#[test]
+fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_ops() {
+    use tempest_control::service::HostContext;
+    use tempest_control::types::CreateWorktreeParams;
+    use tempest_core::host_helpers::parse_remote_show_label;
+
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let folder_dir = tempfile::tempdir().unwrap();
+    let folder = folder_dir.path().canonicalize().unwrap().to_string_lossy().into_owned();
+    // Put a fake `claude` on PATH inside the scratch bin so `launch_on_host` finds it.
+    let bin_dir = scratch.dir.path().join("host-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_claude = bin_dir.join("claude");
+    std::fs::write(&fake_claude, FAKE_AGENT).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_hook = bin_dir.join("tempest-hook");
+    std::fs::write(&fake_hook, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_tempest = bin_dir.join("tempest");
+    std::fs::write(&fake_tempest, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_tempest, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Separate host data directory with NO repos.json.
+    let host_data = tempfile::tempdir().unwrap();
+    let make_host_control = |agent_id: Option<&str>, hc_terminal: Option<String>| {
+        let caller = Caller {
+            agent_id: agent_id.map(str::to_owned),
+            worktree_path: Some(format!("ssh://buildbox{folder}")),
+            cwd: folder.clone(),
+            hc_terminal,
+            host: Some(HostContext { machine: "buildbox".into(), folder: folder.clone() }),
+        };
+        let client = HcClient::connect_socket(&scratch.socket).unwrap();
+        let mut control = Control::new(client, Paths::new(host_data.path()), caller);
+        control.hook_binary = Some(fake_hook.clone());
+        control.mcp_binary = Some(fake_tempest.clone());
+        control.mcp_hint = true;
+        control.wait_slice = Duration::from_secs(2);
+        control.poll = Duration::from_millis(50);
+        control
+    };
+
+    let mut host = make_host_control(None, None);
+    // Repo and worktree management tools are refused cleanly on a host.
+    assert_eq!(code(host.repos_checked().unwrap_err()), "unsupported_on_host");
+    assert_eq!(code(host.worktrees(None).unwrap_err()), "unsupported_on_host");
+    assert_eq!(
+        code(
+            host.create_worktree(CreateWorktreeParams {
+                name: "feat".into(),
+                ..Default::default()
+            })
+            .unwrap_err()
+        ),
+        "unsupported_on_host"
+    );
+    // Cross-host launch and listing are refused cleanly.
+    assert_eq!(
+        code(
+            host.launch(LaunchAgentParams {
+                agent: Some(AgentKind::Claude),
+                worktree: Some("ssh://otherbox/tmp".into()),
+                ..Default::default()
+            })
+            .unwrap_err()
+        ),
+        "cross_host_unsupported"
+    );
+    assert_eq!(
+        code(host.agents(Some("ssh://otherbox/tmp"), false).unwrap_err()),
+        "cross_host_unsupported"
+    );
+
+    // Start two stand-in agents on the "host" core with host labels so we never run a real CLI.
+    let start_standin = |id: &str, parent: Option<&str>| {
+        let mut labels = std::collections::BTreeMap::from([
+            (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+            (tempest_hc::labels::TERMINAL.to_owned(), id.to_owned()),
+            (tempest_hc::labels::WORKTREE.to_owned(), format!("ssh://buildbox{folder}")),
+            (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+            (tempest_hc::labels::LABEL.to_owned(), "Host Claude".to_owned()),
+            (tempest_hc::labels::HOOKS.to_owned(), "1".to_owned()),
+        ]);
+        if let Some(p) = parent {
+            labels.insert(tempest_hc::labels::PARENT.to_owned(), p.to_owned());
+        }
+        scratch
+            .client
+            .run(tempest_hc::RunParams {
+                argv: vec![fake_claude.to_string_lossy().into_owned()],
+                cwd: Some(folder.clone()),
+                labels,
+                cols: 100,
+                rows: 30,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+
+    let t1 = start_standin("host-agent-1", None);
+    let t2 = start_standin("host-agent-2", Some("host-agent-1"));
+
+    // list_agents defaults to the caller's host folder and works without repos.json.
+    let listed = host.agents(None, false).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|a| a.worktree_path == format!("ssh://buildbox{folder}")));
+    assert_eq!(host.agents(Some(&folder), false).unwrap().len(), 2);
+
+    // whoami works in host mode.
+    let mut as_first = make_host_control(Some("host-agent-1"), Some(t1.address.clone()));
+    let me = as_first.whoami().unwrap();
+    assert_eq!(me.agent_id.as_deref(), Some("host-agent-1"));
+    assert_eq!(me.worktree_path.as_deref(), Some(format!("ssh://buildbox{folder}").as_str()));
+    assert_eq!(me.repo_id, None);
+
+    // send, read, wait, reply, inbox all work on the host.
+    as_first.wait("host-agent-2", WaitTarget::Idle, LONG).unwrap();
+    as_first
+        .send(SendMessageParams {
+            target_id: "host-agent-2".into(),
+            message: "ping from host".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    as_first.wait("host-agent-2", WaitTarget::Idle, LONG).unwrap();
+    let out = as_first.read("host-agent-2", 50).unwrap();
+    assert!(out.text.contains("got:") && out.text.contains("ping from host"), "{}", out.text);
+
+    let mut as_second = make_host_control(Some("host-agent-2"), Some(t2.address.clone()));
+    as_second.reply("pong from host".into(), None, false, false).unwrap();
+    let inbox = as_first.messages(None, None, false).unwrap();
+    assert_eq!(inbox.messages.last().unwrap().text, "pong from host");
+
+    // show_page on a host writes `<counter>:id:<uuid>` (never a raw file path).
+    let uuid = "12345678-1234-1234-1234-123456789abc";
+    let page_file = host_data.path().join("mcp-pages").join(format!("{uuid}.html"));
+    assert!(as_first.show_page(&page_file));
+    let shown_label =
+        scratch.client.get(&t1.address).unwrap().labels[tempest_hc::labels::SHOW].clone();
+    let (_, parsed_uuid) = parse_remote_show_label(&shown_label)
+        .unwrap_or_else(|| panic!("expected remote show label, got {shown_label:?}"));
+    assert_eq!(parsed_uuid, uuid);
 }

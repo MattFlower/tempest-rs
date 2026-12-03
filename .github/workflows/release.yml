@@ -17,7 +17,54 @@ permissions:
   contents: write
 
 jobs:
+  helpers-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build static Linux x86_64 host helpers
+        env:
+          TEMPEST_CHANNEL: stable
+        run: |
+          cargo build --release --target x86_64-unknown-linux-musl -p tempest-cli -p tempest-hook
+          strip target/x86_64-unknown-linux-musl/release/tempest target/x86_64-unknown-linux-musl/release/tempest-hook
+          tar -czf tempest-helpers-linux-x86_64.tar.gz \
+            -C target/x86_64-unknown-linux-musl/release tempest tempest-hook
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tempest-helpers-linux-x86_64
+          path: tempest-helpers-linux-x86_64.tar.gz
+
+  helpers-linux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add aarch64-unknown-linux-musl
+      - name: Build static Linux arm64 host helpers
+        env:
+          TEMPEST_CHANNEL: stable
+        run: |
+          cargo build --release --target aarch64-unknown-linux-musl -p tempest-cli -p tempest-hook
+          strip target/aarch64-unknown-linux-musl/release/tempest target/aarch64-unknown-linux-musl/release/tempest-hook
+          tar -czf tempest-helpers-linux-aarch64.tar.gz \
+            -C target/aarch64-unknown-linux-musl/release tempest tempest-hook
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tempest-helpers-linux-aarch64
+          path: tempest-helpers-linux-aarch64.tar.gz
+
   build:
+    needs: [helpers-linux-x86_64, helpers-linux-aarch64]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -99,11 +146,26 @@ jobs:
           xcrun stapler staple "$DMG_PATH"
           cp "$DMG_PATH" Tempest.dmg
           ditto -c -k --keepParent "$APP" Tempest.zip
+          tar -czf tempest-helpers-darwin-aarch64.tar.gz \
+            -C "$APP/Contents/MacOS" tempest tempest-hook
+
+      - name: Download Linux host helper archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tempest-helpers-linux-*
+          merge-multiple: true
 
       - name: Checksums
-        # The install script and the app's updater check Tempest.zip
-        # against this before they use it.
-        run: shasum -a 256 Tempest.dmg Tempest.zip > SHA256SUMS && cat SHA256SUMS
+        # The install script, the app's updater, and the SSH host helper
+        # installer verify downloads against this file before using them.
+        run: |
+          shasum -a 256 \
+            Tempest.dmg \
+            Tempest.zip \
+            tempest-helpers-darwin-aarch64.tar.gz \
+            tempest-helpers-linux-x86_64.tar.gz \
+            tempest-helpers-linux-aarch64.tar.gz > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -112,6 +174,9 @@ jobs:
           path: |
             Tempest.dmg
             Tempest.zip
+            tempest-helpers-darwin-aarch64.tar.gz
+            tempest-helpers-linux-x86_64.tar.gz
+            tempest-helpers-linux-aarch64.tar.gz
             SHA256SUMS
 
       - name: Extract changelog for release
@@ -135,7 +200,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" Tempest.dmg Tempest.zip SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" \
+            Tempest.dmg \
+            Tempest.zip \
+            tempest-helpers-darwin-aarch64.tar.gz \
+            tempest-helpers-linux-x86_64.tar.gz \
+            tempest-helpers-linux-aarch64.tar.gz \
+            SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --notes-file release_notes.md

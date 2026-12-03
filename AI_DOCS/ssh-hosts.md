@@ -12,10 +12,11 @@ and a terminal there is an ordinary hosted terminal whose address is
 | herdr-core (`hc`) | external | Dials the machine over ssh (the user's own `ssh`, config, agent, jump hosts), runs a core there, lists its terminals among ours, carries attach streams, redials when the line drops, resumes a stream that was open. |
 | `tempest-hc` | `Machine`, `machines`, `add_machine`, `connect_machine`, `remove_machine`, `exec`, `exec_argv`, `file_read`, `file_read_range`, `file_write`, `RunParams::on` | The API calls. `add_machine_via` reaches a machine through a command instead of ssh; the tests use it. |
 | `tempest-term::hosted` | `OpenSpec::machine`, `await_machine`, `waiting_line` | A terminal for a machine waits until herdr-core has a line to it before it looks for, or starts, its program. |
-| `tempest-core::hosts` | host paths, `HostFolders` (`hosts.json`), `ssh_config_hosts`, `login_line`, `agent_command`, `remote_editor_command`, `posix_cksum`, POSIX listing/stat/pre-save/create/delete/git-toplevel scripts and parsers | Everything that needs no UI and no core. |
+| `tempest-core::hosts` | host paths, `HostFolders` / `HostSettings` (`hosts.json`), `ssh_config_hosts`, `login_line`, `host_agent_command`, `remote_editor_command`, `posix_cksum`, POSIX listing/stat/pre-save/create/delete/git-toplevel/agent-prep scripts and parsers | Everything that needs no UI and no core. |
+| `tempest-core::host_helpers` | `HostTarget`, `HostHelperPaths`, `HostHelpersStatus`, `PROBE_HOST_HELPERS_SCRIPT`, `resolve_helper_binaries` (local copy / verified release download + SHA-256), chunked staging scripts, remote session-id and `SHOW` label validators | Finding, verifying, and staging `tempest` and `tempest-hook` for remote hosts. |
 | `tempest-core::vcs::git_changes` | `GitHost`, `LocalGit`, `GitChanges::on_host` | Backend-neutral Git operations shared between local worktrees and hosts. |
-| `tempest-app/src/host_fs.rs` | `HostFs`, `RemoteGit` | Remote directory listing, symlink-safe create/delete, paged `file.read`/`file.write` with pre-save checksum checks, stat polling, and Git execution over `HcClient` (rebindable across core reconnects). |
-| `tempest-app/src/app_view/hosts.rs` | sidebar section, toolbar, dialogs, Settings page, `host_terminal_for` | The app's side. |
+| `tempest-app/src/host_fs.rs` | `HostFs`, `RemoteGit`, `probe_host_helpers`, `install_host_helpers`, `fetch_remote_mcp_page`, `prepare_host_agent_launch` | Remote directory listing, symlink-safe create/delete, paged `file.read`/`file.write` with pre-save checksum checks, stat polling, Git execution, helper installation, and host agent preparation over `HcClient` (rebindable across core reconnects). |
+| `tempest-app/src/app_view/hosts.rs` | sidebar section, toolbar, helper banner, dialogs, Settings page (helpers + opt-in Keychain toggle), `host_terminal_for` | The app's side. |
 
 Tempest keeps no list of machines: herdr-core's is the list (`machine.list`,
 asked every three seconds). Tempest keeps only the folders the user added on
@@ -111,28 +112,127 @@ native Windows SSH hosts are not supported yet.
 
 ## What runs there
 
-- A shell tab is the machine's own shell (`argv` empty).
-- An agent tab is the agent as it is installed there, started through the
-  login shell so that its start-up files have set `PATH`
-  (`hosts::agent_command`). The settings' extra arguments are passed.
-  Nothing else of this machine is: no hooks, no MCP server, no keys, no
-  `TEMPEST_*` variables. Those are files and secrets here, and
-  `tempest-hook` and `tempest` are not on the host.
-- The login shell may be fish, which reads quotes its own way. So it is
-  given a fixed line (`exec /bin/sh -c "$TEMPEST_RUN"`) and the command
-  travels in that variable, quoted for `/bin/sh`, which unsets it again
-  (`hosts::login_line`, tested against fish when it is installed).
-- So an agent on a host reports no status (no activity dots, no Attention
-  entry) and its session id is not known; "Continue" resumes its last
-  conversation in the folder.
+- A shell tab is the machine's own shell (`argv` empty), with
+  `TEMPEST_HOST_MACHINE` and `TEMPEST_HOST_FOLDER` set.
+- An agent tab starts through the user's login shell (`hosts::login_line_with_path`,
+  compatible with bash, zsh, fish and sh) so that start-up files set `PATH`.
+- **When matching Tempest helpers (`tempest` and `tempest-hook`) are installed
+  on the host** (`~/.local/share/tempest/bin/`):
+  - `~/.local/share/tempest/bin` is prepended to `PATH` inside the login shell
+    wrapper so `tempest` is also callable from subshells.
+  - Hooks are injected per agent the same way local launches inject them:
+    - **Claude**: `--settings` and `--mcp-config` JSON files written (`0600`)
+      under `~/.local/share/tempest/runtime/`.
+    - **Codex**: hook trust hashes probed remotely via `codex app-server`
+      (`REMOTE_CODEX_PROBE_SCRIPT`, cached per `(machine, hooks_toml)`), then
+      passed with `-c hooks=…` and `-c mcp_servers.tempest=…`.
+    - **Antigravity**: `.agents/hooks.json` and `.agents/mcp_config.json`
+      written (`0700`/`0600`) under `/tmp/tempest-agy/…` (or `/var/tmp/tempest-agy/…`
+      when needed to sort after the remote folder) and passed via `--add-dir`.
+    - **Pi**: `pi-tempest-extension.ts` written under
+      `~/.local/share/tempest/runtime/`, passed with `-e` and `TEMPEST_HOOK`.
+  - `tempest-hook` writes OSC 7501 to `/dev/tty` (falling back to
+    `tempest.status` labels on `HC_TERMINAL_SOCKET`) and sets `tempest.session`
+    / `tempest.transcript` on the remote herdr-core. The existing herdr-core
+    event stream drives activity dots, the Attention list (showing `folder (host)`),
+    notifications, Dock badge, and Next Waiting Agent identically to local agents.
+  - Session ids reach the tab (validated) and remote session existence is
+    checked before passing `--resume`, `--conversation`, or `--session`.
+- **When helpers are missing or their version does not match the app**:
+  - Agents still launch and work as plain remote programs without hooks or MCP.
+  - A slim banner below the host toolbar (when an agent tab is open) and
+    Settings → SSH Hosts report that agents are running without status (or that
+    the installed helper version differs from the app's) and offer **Install
+    Helpers…** / **Update Helpers…**.
+  - Nothing is downloaded or copied to a host until the person explicitly agrees
+    in the confirmation prompt.
+
+## Host helpers: where they come from and where they go
+
+- **Install location on the host**: `~/.local/share/tempest/bin/tempest` and
+  `~/.local/share/tempest/bin/tempest-hook` (`0755`). Runtime hook/MCP files go
+  in `~/.local/share/tempest/runtime/` (`0700`/`0600`), shown pages in
+  `~/.local/share/tempest/mcp-pages/`, and agent inboxes in
+  `~/.local/share/tempest/inbox/`.
+- **Supported targets**: `linux-x86_64` (`x86_64-unknown-linux-musl`),
+  `linux-aarch64` (`aarch64-unknown-linux-musl`), `darwin-aarch64`
+  (`aarch64-apple-darwin`), and `darwin-x86_64` (`x86_64-apple-darwin`).
+- **Binary resolution order** (`tempest-core::host_helpers::resolve_helper_binaries`):
+  1. `TEMPEST_HOST_HELPERS_DIR` override directory (for development and tests).
+  2. This Tempest installation's own `tempest` and `tempest-hook` beside
+     `tempest-app`, when the host has the same OS and architecture as this Mac.
+  3. Bundled helpers under `Contents/Resources/host-helpers/<target>/`, if present.
+  4. Verified local cache under `<config_dir>/host-helpers/<version>/<target>/`.
+  5. GitHub release `v<version>` asset `tempest-helpers-<target>.tar.gz`,
+     downloaded on this Mac (`TEMPEST_HOST_HELPERS_FEED` overrides the URL for
+     tests), verified against `SHA256SUMS` (or the asset's GitHub SHA-256
+     digest; downloads without a SHA-256 are refused), and safely unpacked
+     (rejecting traversal, symlinks, and unexpected entries).
+- **Transfer**: uploaded from the Mac over herdr-core's `machine.exec` in
+  1 MiB chunks (so the remote host needs no outbound internet and no second SSH
+  login), staged in a private `0700` directory, checksum-verified on the host
+  (SHA-256, falling back to POSIX `cksum`), `chmod 755`, and atomically `mv`ed
+  into `~/.local/share/tempest/bin/`.
+- **Version check**: probing runs `tempest --version` and `tempest-hook --version`
+  read-only when a host connects. If either version differs from the app's
+  version, Tempest does not silently overwrite it; agents fall back to hookless
+  mode until the user approves **Update Helpers…**.
+
+## MCP tools on host agents
+
+When `tempest mcp` runs on a host (`TEMPEST_HOST_MACHINE` set), it connects to
+the host's herdr-core via `HC_TERMINAL_SOCKET`, stores its data under
+`~/.local/share/tempest/`, and honors the Mac's `mcpTools` setting passed via
+`TEMPEST_MCP_TOOLS`:
+
+- **Working on the host**:
+  - `show_webpage`, `show_markdown`, `show_mermaid_diagram`: rendered into
+    `~/.local/share/tempest/mcp-pages/<uuid>.html` on the host; `tempest.show`
+    is set to `<timestamp>:id:<uuid>` (never a raw file path). The Mac fetches
+    only that validated UUID from the host via `file.read`, mirrors it into
+    `<config_dir>/mcp-pages/remote/<machine>/<uuid>.html`, and opens or reloads
+    it in a browser pane beside the host agent tab.
+  - `launch_agent`: launches a new coding agent on that same host (defaulting
+    to the caller's folder, or an explicit absolute path / `ssh://<same_machine>/…`
+    directory on that host) with full hooks and MCP tools; the Mac adopts the
+    new terminal as a tab via herdr-core's `created` event.
+  - `list_agents`, `agent_whoami`, `send_agent_message`, `reply_to_agent`,
+    `read_agent_output`, `wait_for_agent`, `get_agent_messages`: operate on
+    agents running on that host in this Tempest session.
+- **Refused with a clear error (`unsupported_on_host`)**:
+  - `list_repos`, `list_worktrees` (`list_workspaces`), `create_worktree`
+    (`create_workspace`): host folders are opened individually and have no
+    managed Tempest repository or worktree creation on the host.
+  - Cross-host targets (`ssh://<other_machine>/…` or replying to an agent on
+    another machine) are refused with `cross_host_unsupported` / clear
+    `agent_not_found` messages.
+
+## Keys (Keychain environment variables)
+
+- By default, **no Keychain value is ever sent to any SSH host**.
+- Settings → SSH Hosts has a per-host checkbox **Send Keychain keys to agents**
+  (stored as `hostSettings.<machine>.forwardKeys` in `hosts.json`, default
+  `false`). Turning it on shows a warning confirmation naming the configured
+  variables; turning it off takes effect immediately. Removing a host deletes
+  its `hostSettings` entry so a later host with the same name never inherits it.
+- When enabled, values are read from the Mac's Keychain in memory at launch and
+  passed only in `RunParams.env` (never on the command line or in any file on
+  disk), together with `TEMPEST_AGENT_ENV_NAMES` so `tempest` on the host
+  strips them before running child tools.
 
 ## What comes back from a host is not trusted with this machine
 
-herdr-core forwards a remote terminal's labels, and the remote machine can
-set them. `Hosted::from_terminal` takes a remote terminal only for a folder
-on its own machine (the machine in its address), and neither a session id,
-a transcript path nor a page to show (`SHOW`) is taken from one: each
-names a file, and the file would be read here.
+herdr-core forwards a remote terminal's labels, and the remote machine can set
+them. `Hosted::from_terminal` takes a remote terminal only for a folder on its
+own machine (the machine in its address):
+- Remote session ids are strictly validated (`validate_remote_session_id`:
+  alphanumeric/dash/underscore for Claude/Codex/Antigravity; absolute path
+  without `..` or control chars for Pi) and are **never** opened on the local
+  Mac (`open-plan` and the Session panel remain disabled on host folders).
+- Remote `tempest.show` labels accept **only** `<counter>:id:<strict-uuid>`.
+  Arbitrary file paths from a host are ignored; the Mac fetches only
+  `$HOME/.local/share/tempest/mcp-pages/<uuid>.html` from that machine and
+  writes it into its own isolated `mcp-pages/remote/<machine>/<uuid>.html`.
 
 ## Quitting, closing, removing
 
@@ -197,8 +297,7 @@ loop --session tempest3-smoke-far`, write a `hosts.json` naming a folder on
 ## Not built
 
 From the design agreed for tempest2's `ssh-remotes` workspace (its
-`AI_DOCS/ssh-hosts.md`): hooks and MCP for agents on hosts, per-host
-switches for keys, managed clones and real worktrees on hosts, Find in
+`AI_DOCS/ssh-hosts.md`): managed clones and real worktrees on hosts, Find in
 Files, jj view, external formatters and LSP over the line, scripts and pull
 requests for host folders, a machine pool with automatic placement, moving
 a session between machines, port forwarding into browser panes, history and

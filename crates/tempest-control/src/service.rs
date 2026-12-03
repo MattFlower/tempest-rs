@@ -16,9 +16,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempest_core::agents::{
-    AgentCommand, AgentLauncher, LaunchParams, probe_codex_hook_trust, terminal_context_env,
+    AgentCommand, AgentLauncher, HOST_AGENT_ARGS_ENV, HOST_FOLDER_ENV, HOST_MACHINE_ENV,
+    HostAgentArgs, LaunchParams, MCP_TOOLS_ENV, probe_codex_hook_trust, terminal_context_env,
 };
-use tempest_core::config::{PathResolver, Paths};
+use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
+use tempest_core::host_helpers::format_remote_show_label;
+use tempest_core::hosts;
 use tempest_core::secrets::MacKeychain;
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::{AttachSink, HcClient, HcError, HcTerminal, RunParams, labels};
@@ -43,6 +46,16 @@ const ROWS: u16 = 36;
 /// minute before it gives its answer.
 const SEND_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Context present when `tempest` / `tempest mcp` runs inside an SSH host
+/// terminal managed by Tempest on another machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostContext {
+    /// herdr-core's name for this machine (`TEMPEST_HOST_MACHINE`).
+    pub machine: String,
+    /// Absolute folder path on this machine (`TEMPEST_HOST_FOLDER`, or `cwd`).
+    pub folder: String,
+}
+
 /// Who is asking, taken from the environment Tempest gives every terminal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Caller {
@@ -56,17 +69,35 @@ pub struct Caller {
     pub cwd: String,
     /// `HC_TERMINAL_ID`: the caller's own terminal in herdr-core.
     pub hc_terminal: Option<String>,
+    /// Set when running on an SSH host managed by Tempest.
+    pub host: Option<HostContext>,
 }
 
 impl Caller {
     pub fn from_env(env: &dyn Fn(&str) -> Option<String>, cwd: String) -> Caller {
         let var =
             |name: &str| env(name).map(|value| value.trim().to_owned()).filter(|v| !v.is_empty());
+        let worktree_path = var("TEMPEST_WORKSPACE_PATH").or_else(|| var("TEMPEST_WORKTREE_PATH"));
+        let host = var(HOST_MACHINE_ENV)
+            .filter(|machine| hosts::host_path(machine, "/").is_some())
+            .map(|machine| {
+                let folder = var(HOST_FOLDER_ENV)
+                    .filter(|p| p.starts_with('/'))
+                    .or_else(|| {
+                        worktree_path
+                            .as_deref()
+                            .and_then(hosts::parse_host_path)
+                            .and_then(|(m, path)| (m == machine).then(|| path.to_owned()))
+                    })
+                    .unwrap_or_else(|| cwd.clone());
+                HostContext { machine, folder }
+            });
         Caller {
             agent_id: var("TEMPEST_AGENT_ID"),
-            worktree_path: var("TEMPEST_WORKSPACE_PATH").or_else(|| var("TEMPEST_WORKTREE_PATH")),
+            worktree_path,
             cwd,
             hc_terminal: var("HC_TERMINAL_ID"),
+            host,
         }
     }
 
@@ -214,6 +245,10 @@ pub struct Control {
     pub wait_slice: Duration,
     /// How often to look again when herdr-core has nothing to wait on.
     pub poll: Duration,
+    /// MCP tool toggles propagated from the Mac when running on an SSH host.
+    pub mcp_tools_override: Option<McpToolConfig>,
+    /// Configured extra agent arguments propagated from the Mac when running on an SSH host.
+    pub host_agent_args: Option<HostAgentArgs>,
     manager: Option<WorktreeManager>,
 }
 
@@ -228,8 +263,20 @@ impl Control {
             mcp_hint: false,
             wait_slice: Duration::from_secs(8),
             poll: Duration::from_millis(500),
+            mcp_tools_override: None,
+            host_agent_args: None,
             manager: None,
         }
+    }
+
+    /// True when this control instance is running inside an SSH host terminal.
+    pub fn is_on_host(&self) -> bool {
+        self.caller.host.is_some()
+    }
+
+    /// Name of the SSH host machine when running in host mode.
+    pub fn host_machine(&self) -> Option<&str> {
+        self.caller.host.as_ref().map(|host| host.machine.as_str())
     }
 
     /// The repositories and worktrees, loaded on first use: finding them
@@ -356,6 +403,22 @@ impl Control {
             .collect()
     }
 
+    /// Like [`Control::repos`], refusing with a clear error when called on an
+    /// SSH host where Tempest repositories are not managed.
+    pub fn repos_checked(&mut self) -> Result<Vec<RepoInfo>, ControlError> {
+        if let Some(host) = &self.caller.host {
+            return Err(ControlError::new(
+                400,
+                "unsupported_on_host",
+                format!(
+                    "list_repos is not supported on SSH host '{}': Tempest repositories are configured on the local Mac, not on this host.",
+                    host.machine
+                ),
+            ));
+        }
+        Ok(self.repos())
+    }
+
     fn worktree_info(repo: &SourceRepo, worktree: &Worktree, agents: &[Agent]) -> WorktreeInfo {
         let activity = agents
             .iter()
@@ -393,6 +456,16 @@ impl Control {
     }
 
     pub fn worktrees(&mut self, repo: Option<&str>) -> Result<Vec<WorktreeInfo>, ControlError> {
+        if let Some(host) = &self.caller.host {
+            return Err(ControlError::new(
+                400,
+                "unsupported_on_host",
+                format!(
+                    "list_worktrees is not supported on SSH host '{}': folders on this host are opened individually rather than as managed Tempest worktrees. Use launch_agent with your current folder or an absolute path on this host.",
+                    host.machine
+                ),
+            ));
+        }
         let (repos, all) = self.repos_and_worktrees();
         let only = match repo.map(str::trim).filter(|repo| !repo.is_empty()) {
             Some(spec) => Some(resolve::repo(&repos, &all, Some(spec), None)?.id.clone()),
@@ -415,6 +488,16 @@ impl Control {
         &mut self,
         params: CreateWorktreeParams,
     ) -> Result<CreateWorktreeResult, ControlError> {
+        if let Some(host) = &self.caller.host {
+            return Err(ControlError::new(
+                400,
+                "unsupported_on_host",
+                format!(
+                    "create_worktree is not supported on SSH host '{}': managed worktrees are not available on remote hosts yet. Create a directory or git worktree directly on this host and pass its path to launch_agent.",
+                    host.machine
+                ),
+            ));
+        }
         let name = params.name.trim().to_owned();
         if name.is_empty() {
             return Err(ControlError::bad_request("Worktree name is required"));
@@ -469,6 +552,61 @@ impl Control {
         worktree: Option<&str>,
         all: bool,
     ) -> Result<Vec<AgentInfo>, ControlError> {
+        if let Some(host) = self.caller.host.clone() {
+            let agents = self.all_agents()?;
+            let only = if all {
+                None
+            } else if let Some(spec) = worktree.map(str::trim).filter(|s| !s.is_empty()) {
+                let target = if let Some((machine, remote)) = hosts::parse_host_path(spec) {
+                    if machine != host.machine {
+                        return Err(ControlError::new(
+                            400,
+                            "cross_host_unsupported",
+                            format!(
+                                "Cannot list agents on host '{machine}' from SSH host '{}'",
+                                host.machine
+                            ),
+                        ));
+                    }
+                    let trimmed =
+                        if remote.len() > 1 { remote.trim_end_matches('/') } else { remote };
+                    hosts::host_path(&host.machine, trimmed)
+                } else if spec.starts_with('/') {
+                    let trimmed = if spec.len() > 1 { spec.trim_end_matches('/') } else { spec };
+                    hosts::host_path(&host.machine, trimmed)
+                } else {
+                    agents
+                        .iter()
+                        .map(Agent::worktree_path)
+                        .find(|path| worktree_name_from_path(path).as_deref() == Some(spec))
+                        .or_else(|| {
+                            (worktree_name_from_path(&host.folder).as_deref() == Some(spec))
+                                .then(|| hosts::host_path(&host.machine, &host.folder))
+                                .flatten()
+                        })
+                };
+                match target {
+                    Some(path) => Some(path),
+                    None => {
+                        return Err(ControlError::not_found(
+                            "workspace_not_found",
+                            format!("Folder not found on SSH host '{}': {spec}", host.machine),
+                        ));
+                    }
+                }
+            } else {
+                self.caller
+                    .worktree_path
+                    .clone()
+                    .filter(|path| hosts::is_host_path(path))
+                    .or_else(|| hosts::host_path(&host.machine, &host.folder))
+            };
+            return Ok(agents
+                .iter()
+                .filter(|agent| only.as_ref().is_none_or(|path| agent.worktree_path() == *path))
+                .map(|agent| self.info(agent, &[]))
+                .collect());
+        }
         let (repos, worktrees) = self.repos_and_worktrees();
         let only = if all {
             None
@@ -494,14 +632,60 @@ impl Control {
         let Some(terminal) = &self.caller.hc_terminal else {
             return false;
         };
-        // The app acts on a change of this label; the time makes showing
-        // the same page again a change.
-        let value = format!("{}:{}", crate::time::now_ms(), file.display());
+        let value = if self.is_on_host() {
+            // On an SSH host, send only the validated UUID (never a file path)
+            // so the Mac fetches the rendered page from this host safely.
+            let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
+                return false;
+            };
+            let Some(formatted) = format_remote_show_label(crate::time::now_ms(), stem) else {
+                return false;
+            };
+            formatted
+        } else {
+            // The app acts on a change of this label; the time makes showing
+            // the same page again a change.
+            format!("{}:{}", crate::time::now_ms(), file.display())
+        };
         let labels = BTreeMap::from([(labels::SHOW.to_owned(), value)]);
         self.hc.label(terminal, &labels).is_ok()
     }
 
     pub fn whoami(&mut self) -> Result<WhoamiResult, ControlError> {
+        if let Some(host) = self.caller.host.clone() {
+            let agent = match self.caller.agent_id.clone() {
+                Some(id) => self.find_agent(&id).ok().flatten(),
+                None => None,
+            };
+            let Some(agent) = agent else {
+                let path = self
+                    .caller
+                    .worktree_path
+                    .clone()
+                    .or_else(|| hosts::host_path(&host.machine, &host.folder));
+                let name = path.as_deref().and_then(worktree_name_from_path);
+                return Ok(WhoamiResult {
+                    agent_id: self.caller.agent_id.clone(),
+                    worktree_path: path,
+                    worktree_name: name,
+                    ..Default::default()
+                });
+            };
+            let info = self.info(&agent, &[]);
+            return Ok(WhoamiResult {
+                agent_id: Some(info.id),
+                kind: Some(info.kind),
+                label: Some(info.label),
+                worktree_path: Some(info.worktree_path),
+                worktree_id: None,
+                worktree_name: info.worktree_name,
+                repo_id: None,
+                parent_agent_id: info.parent_agent_id,
+                last_sender_agent_id: info.last_sender_agent_id,
+                activity_state: Some(info.activity_state),
+                activity_capabilities: Some(info.activity_capabilities),
+            });
+        }
         let (repos, worktrees) = self.repos_and_worktrees();
         let here = resolve::worktree_for_path(&worktrees, self.caller.context_path());
         let repo_id = |worktree: Option<&Worktree>| {
@@ -575,6 +759,204 @@ impl Control {
         })
     }
 
+    fn build_host_command(
+        &self,
+        agent: AgentKind,
+        params: &LaunchParams,
+    ) -> Result<AgentCommand, ControlError> {
+        let mut config = AppConfig::default();
+        if let Some(args) = &self.host_agent_args {
+            args.apply_to(&mut config);
+        }
+        config.mcp_tools = self.mcp_tools_override.clone();
+        let resolver = PathResolver::default();
+        let probe = |codex: &Path, hooks: &str, cwd: &str| {
+            probe_codex_hook_trust(codex, hooks, cwd, resolver.search_path())
+        };
+        let runtime_paths = Paths::new(self.paths.root().join("runtime"));
+        let bin_dir = self.mcp_binary.as_deref().and_then(Path::parent);
+        let launcher = AgentLauncher {
+            hook_binary: self.hook_binary.as_deref(),
+            mcp_binary: self.mcp_binary.as_deref(),
+            secrets: None,
+            codex_trust: Some(&probe),
+            use_posix_login_shell: true,
+            prepend_path: bin_dir,
+            ..AgentLauncher::new(&config, &resolver, &runtime_paths)
+        };
+        match agent {
+            AgentKind::Claude => launcher.claude(params),
+            AgentKind::Codex => launcher.codex(params),
+            AgentKind::Pi => launcher.pi(params),
+            AgentKind::Antigravity => launcher.antigravity(params),
+        }
+        .map_err(|error| {
+            ControlError::new(
+                500,
+                "command_build_failed",
+                format!("Failed to prepare {agent} command on host: {error}"),
+            )
+        })
+    }
+
+    fn launch_on_host(
+        &mut self,
+        host: HostContext,
+        agent: AgentKind,
+        params: LaunchAgentParams,
+    ) -> Result<LaunchAgentResult, ControlError> {
+        let remote_dir = match params.worktree.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => host.folder.clone(),
+            Some(spec) => {
+                if let Some((machine, path)) = hosts::parse_host_path(spec) {
+                    if machine != host.machine {
+                        return Err(ControlError::new(
+                            400,
+                            "cross_host_unsupported",
+                            format!(
+                                "Cannot launch an agent on host '{machine}' from SSH host '{}'.",
+                                host.machine
+                            ),
+                        ));
+                    }
+                    path.to_owned()
+                } else if spec.starts_with('/') {
+                    spec.to_owned()
+                } else {
+                    return Err(ControlError::not_found(
+                        "workspace_not_found",
+                        format!(
+                            "On SSH host '{}', specify an absolute directory path on this host or omit worktree to launch in the current folder: {spec}",
+                            host.machine
+                        ),
+                    ));
+                }
+            }
+        };
+        let remote_dir = if remote_dir.len() > 1 {
+            remote_dir.trim_end_matches('/').to_owned()
+        } else {
+            remote_dir
+        };
+        if !Path::new(&remote_dir).is_dir() {
+            return Err(ControlError::not_found(
+                "workspace_not_found",
+                format!("Directory does not exist on SSH host '{}': {remote_dir}", host.machine),
+            ));
+        }
+        let worktree_path = hosts::host_path(&host.machine, &remote_dir)
+            .ok_or_else(|| ControlError::bad_request(format!("Invalid host path: {remote_dir}")))?;
+        let worktree_name = worktree_name_from_path(&remote_dir);
+
+        let sender = self.sender(params.from_agent_id.as_deref())?;
+        let prompt = params.prompt.filter(|prompt| !prompt.trim().is_empty());
+        let header = sender.as_ref().filter(|_| prompt.is_some() && !params.no_header);
+        let mcp_hint = self.mcp_hint && agent != AgentKind::Pi;
+        let prompt = match (&prompt, header) {
+            (Some(prompt), Some(sender)) => {
+                Some(launch_prompt_with_header(prompt, sender, mcp_hint))
+            }
+            _ => prompt,
+        };
+
+        let terminal_id = uuid::Uuid::new_v4().to_string();
+        let command = self.build_host_command(
+            agent,
+            &LaunchParams {
+                worktree_path: remote_dir.clone(),
+                terminal_id: Some(terminal_id.clone()),
+                plan_mode: params.plan_mode,
+                prompt,
+                model: params.model,
+                effort: params.effort,
+                ..Default::default()
+            },
+        )?;
+        let hooks_active = agent != AgentKind::Pi && command.hooks_active;
+        let label = params
+            .label
+            .map(|label| label.trim().to_owned())
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| agent.default_label().to_owned());
+        let parent = sender.as_ref().map(|sender| sender.id.clone());
+
+        let mut env =
+            terminal_context_env(&terminal_id, &worktree_path, None, None, agent.as_str());
+        if let Some(name) = &worktree_name {
+            env.insert("TEMPEST_WORKTREE_NAME".into(), name.clone());
+            env.insert("TEMPEST_WORKSPACE_NAME".into(), name.clone());
+        }
+        env.insert("TEMPEST_PARENT_AGENT_ID".into(), parent.clone().unwrap_or_default());
+        env.insert(HOST_MACHINE_ENV.into(), host.machine);
+        env.insert(HOST_FOLDER_ENV.into(), remote_dir.clone());
+        if let Some(tools) = &self.mcp_tools_override
+            && let Ok(text) = serde_json::to_string(tools)
+        {
+            env.insert(MCP_TOOLS_ENV.into(), text);
+        }
+        if let Some(args) = &self.host_agent_args
+            && let Ok(text) = serde_json::to_string(args)
+        {
+            env.insert(HOST_AGENT_ARGS_ENV.into(), text);
+        }
+        env.extend([
+            ("TERM".to_owned(), "xterm-256color".to_owned()),
+            ("COLORTERM".to_owned(), "truecolor".to_owned()),
+            ("TERM_PROGRAM".to_owned(), "tempest".to_owned()),
+            ("TERM_PROGRAM_VERSION".to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
+        ]);
+        env.extend(command.env);
+
+        let mut terminal_labels = BTreeMap::from([
+            (labels::OWNER.to_owned(), "1".to_owned()),
+            (labels::TERMINAL.to_owned(), terminal_id.clone()),
+            (labels::WORKTREE.to_owned(), worktree_path.clone()),
+            (labels::KIND.to_owned(), agent.to_string()),
+            (labels::LABEL.to_owned(), label.clone()),
+            (labels::HOOKS.to_owned(), if hooks_active { "1" } else { "0" }.to_owned()),
+        ]);
+        let optional = [
+            (labels::HOOKS_REASON, command.hooks_disabled_reason.clone()),
+            (labels::PARENT, parent.clone()),
+            (labels::FOCUS, params.focus.then(|| "1".to_owned())),
+        ];
+        for (name, value) in optional {
+            if let Some(value) = value {
+                terminal_labels.insert(name.to_owned(), value);
+            }
+        }
+
+        let terminal = self
+            .hc
+            .run(RunParams {
+                argv: command.command,
+                cwd: Some(remote_dir),
+                env,
+                labels: terminal_labels,
+                cols: COLS,
+                rows: ROWS,
+                on: None,
+            })
+            .map_err(|error| ControlError::new(500, "pty_create_failed", error.to_string()))?;
+
+        Ok(LaunchAgentResult {
+            id: terminal_id,
+            kind: agent,
+            label,
+            worktree_path,
+            worktree_id: None,
+            worktree_name,
+            pid: terminal.pid,
+            parent_agent_id: parent,
+            activity_capabilities: ActivityCapabilities::of(
+                agent,
+                Some(hooks_active),
+                command.hooks_disabled_reason.as_deref(),
+            ),
+            header_attached: header.is_some(),
+        })
+    }
+
     /// Start an agent in a new terminal. The app, if it is open, gives the
     /// terminal a tab when it hears of it.
     pub fn launch(&mut self, params: LaunchAgentParams) -> Result<LaunchAgentResult, ControlError> {
@@ -591,6 +973,9 @@ impl Control {
                 "unsupported_option",
                 format!("--plan-mode is only supported for claude (not {agent})"),
             ));
+        }
+        if let Some(host) = self.caller.host.clone() {
+            return self.launch_on_host(host, agent, params);
         }
         let (repos, worktrees) = self.repos_and_worktrees();
         let context =
@@ -905,13 +1290,28 @@ impl Control {
             ));
         };
         self.send(SendMessageParams {
-            target_id: target,
+            target_id: target.clone(),
             message,
             from_agent_id: Some(me.id),
             no_header,
             raw: false,
             now,
             enter: None,
+        })
+        .map_err(|error| {
+            if error.code == "agent_not_found"
+                && let Some(host) = &self.caller.host
+            {
+                ControlError::not_found(
+                    "agent_not_found",
+                    format!(
+                        "Reply target {target} is not running on SSH host '{}' (cross-host replies are not supported)",
+                        host.machine
+                    ),
+                )
+            } else {
+                error
+            }
         })
     }
 

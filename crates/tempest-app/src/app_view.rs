@@ -462,6 +462,8 @@ pub struct AppView {
     /// Pages agents asked to have shown, waiting for the next paint: the
     /// worktree, the terminal that asked, and the address.
     pages_to_show: Vec<(String, String, String)>,
+    /// Last `tempest.show` counter already fetched for each remote terminal id.
+    remote_show_seen: HashMap<String, u64>,
     /// Browser tabs' pages, by tab id.
     browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
     /// The session's browser downloads, shared by every browser tab.
@@ -521,6 +523,8 @@ pub struct AppView {
     ai_panel_ratio: Option<f32>,
     /// The other machines herdr-core has, and whether it has a line to each.
     machines: Vec<tempest_hc::Machine>,
+    /// Status of `tempest` and `tempest-hook` helper binaries on each SSH host.
+    host_helpers: HashMap<String, hosts::HostHelperUiState>,
     /// The offer to install herdr-core was turned down.
     core_install_declined: bool,
     /// Where the updater stands: what it found, downloaded or will install.
@@ -725,6 +729,7 @@ impl AppView {
             history,
             insights_service,
             pages_to_show: Vec::new(),
+            remote_show_seen: HashMap::new(),
             browsers: HashMap::new(),
             browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
             history_views: HashMap::new(),
@@ -757,6 +762,7 @@ impl AppView {
             jj_list_width: None,
             ai_panel_ratio: None,
             machines: Vec::new(),
+            host_helpers: HashMap::new(),
             core_install_declined: false,
             updates: updates::Updates::default(),
             host_folders: Default::default(),
@@ -3552,6 +3558,9 @@ impl AppView {
         else {
             return;
         };
+        if tempest_core::hosts::is_host_path(&worktree) {
+            return;
+        }
         let (PaneTabKind::Claude, Some(session)) = (tab.kind, tab.session_id.clone()) else {
             self.notice = Some("Open Current Plan is for a Claude tab with a session.".to_owned());
             return cx.notify();
@@ -4458,6 +4467,7 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .children(self.render_worktree_toolbar(cx).or_else(|| self.render_host_toolbar(cx)))
+                .children(self.render_host_helpers_banner(cx))
                 .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(main))
                 .children(run_pane),
         )

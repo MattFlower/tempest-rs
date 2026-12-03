@@ -145,6 +145,14 @@ fn it_never_fails_or_blocks_the_agent() {
         assert!(started.elapsed() < Duration::from_secs(2), "{args:?}");
     }
 
+    // `--version` prints the package version and exits cleanly without reading stdin.
+    let output = Command::new(HOOK).arg("--version").stdin(Stdio::null()).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        format!("tempest-hook {}", env!("CARGO_PKG_VERSION"))
+    );
+
     // Antigravity requires a JSON object on stdout from every hook.
     let output =
         Command::new(HOOK).args(["stop", "antigravity"]).stdin(Stdio::null()).output().unwrap();
@@ -162,4 +170,123 @@ fn it_never_fails_or_blocks_the_agent() {
         .unwrap();
     assert!(output.status.success());
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn hooks_on_a_remote_machine_forward_status_turns_and_session_labels() {
+    use std::sync::mpsc;
+    use tempest_hc::HcNotice;
+
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let client = &scratch.client;
+
+    // Stand up a second "far" herdr-core reached through a script, as SSH hosts are.
+    let far_state = tempfile::Builder::new().prefix("thf").tempdir_in("/tmp").unwrap();
+    let far_session = format!("th-far-{}", std::process::id());
+    let link = far_state.path().join("link.sh");
+    std::fs::write(
+        &link,
+        format!(
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            far_state.path().display()
+        ),
+    )
+    .unwrap();
+    let via = format!("sh {}", link.display());
+    client.add_machine_via(&via, "box", Some(&far_session)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !client.machines().unwrap().iter().any(|m| m.name == "box" && m.is_connected()) {
+        assert!(Instant::now() < deadline, "far machine never connected");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (events_tx, events_rx) = mpsc::channel();
+    let ours = BTreeMap::from([("tempest".to_owned(), "1".to_owned())]);
+    client.subscribe(&ours, move |notice| drop(events_tx.send(notice))).unwrap();
+
+    let payload = json!({
+        "session_id": "remote-sess-42",
+        "transcript_path": "/tmp/remote-t.jsonl",
+        "cwd": "/tmp"
+    });
+    let hook = |event: &str| format!("echo '{payload}' | {HOOK} {event} claude");
+    let script = format!(
+        "read a; {}; read a; {}; read a; {}; sleep 30",
+        hook("user_prompt"),
+        hook("permission_request"),
+        hook("stop"),
+    );
+    let terminal = client
+        .run(RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), script],
+            cwd: Some("/tmp".into()),
+            labels: ours,
+            on: Some("box".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(terminal.address.starts_with("box/"), "{}", terminal.address);
+    let address = terminal.address.clone();
+    let press = || {
+        client.call("terminal.keys", json!({ "terminal": address, "keys": ["enter"] })).unwrap();
+    };
+
+    let wait_event = |pred: &dyn Fn(&tempest_hc::HcEvent) -> bool, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match events_rx
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("timed out waiting for event: {what}"))
+            {
+                HcNotice::Event(ev)
+                    if ev.terminal.as_deref() == Some(address.as_str()) && pred(&ev) =>
+                {
+                    return ev;
+                }
+                _ => {}
+            }
+        }
+    };
+
+    press();
+    wait_event(
+        &|ev| ev.kind == "status" && ev.data["status"]["state"] == "working",
+        "remote working status",
+    );
+    let labelled = wait_event(
+        &|ev| ev.kind == "labels" && ev.data["labels"]["tempest.session"] == "remote-sess-42",
+        "remote session label",
+    );
+    assert_eq!(labelled.data["labels"]["tempest.transcript"], "/tmp/remote-t.jsonl");
+
+    press();
+    wait_event(
+        &|ev| ev.kind == "status" && ev.data["status"]["state"] == "blocked",
+        "remote blocked status",
+    );
+
+    press();
+    wait_event(
+        &|ev| ev.kind == "status" && ev.data["status"]["state"] == "done",
+        "remote done status",
+    );
+    let now = wait_until(client, &address, "turn counter >= 1", |t| t.turn >= 1);
+    assert_eq!(now.labels["tempest.session"], "remote-sess-42");
+
+    // Marking seen from the local core writes the label back to the remote terminal.
+    client
+        .label(&address, &BTreeMap::from([("tempest.seen".to_owned(), now.turn.to_string())]))
+        .unwrap();
+    assert_eq!(client.get(&address).unwrap().labels["tempest.seen"], now.turn.to_string());
+
+    // Stop the far scratch core cleanly.
+    let far_socket =
+        far_state.path().join("herdr-core").join(&far_session).join(format!("{far_session}.sock"));
+    if let Ok(far) = HcClient::connect_socket(&far_socket) {
+        let _ = far.stop_server();
+    }
 }

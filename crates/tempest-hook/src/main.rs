@@ -46,6 +46,12 @@ fn set_labels(labels: Vec<(&'static str, String)>) {
 fn run() -> Option<()> {
     let mut args = std::env::args().skip(1);
     let event_type = args.next()?;
+    if matches!(event_type.as_str(), "--version" | "-V") {
+        let _ = std::io::stdout()
+            .write_all(format!("tempest-hook {}\n", env!("CARGO_PKG_VERSION")).as_bytes());
+        let _ = std::io::stdout().flush();
+        return Some(());
+    }
     let agent = args.next().unwrap_or_else(|| "claude".to_owned());
 
     // Antigravity expects every hook to print a JSON object: no decision,

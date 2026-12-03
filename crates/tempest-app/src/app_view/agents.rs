@@ -127,10 +127,16 @@ impl Hosted {
                 return None;
             }
         }
+        let session = if remote {
+            label(session_label(&kind))
+                .and_then(|raw| tempest_core::host_helpers::validate_remote_session_id(&kind, &raw))
+        } else {
+            label(session_label(&kind))
+        };
         let hosted = Hosted {
             address: terminal.address.clone(),
             worktree,
-            session: if remote { None } else { label(session_label(&kind)) },
+            session,
             kind,
             state: terminal.reported_state().map(str::to_owned),
             labelled_at: terminal.labelled_state().map_or(0, |(at, _)| at),
@@ -198,6 +204,7 @@ impl AppView {
             "finished" | "removed" => {
                 self.hosted.remove(&id);
                 self.hosted_addresses.remove(&address);
+                self.remote_show_seen.remove(&id);
             }
             "status" => {
                 if let Some(hosted) = self.hosted.get_mut(&id) {
@@ -226,37 +233,111 @@ impl AppView {
                     }
                     hosted.state = Some(state.to_owned());
                 }
-                // From another machine, neither a session nor a page is
-                // taken: both name files, and the files would be read here.
-                let here = !tempest_term::hosted::is_remote(&hosted.address);
-                let session = event.data["labels"][session_label(&hosted.kind)]
-                    .as_str()
-                    .filter(|_| here)
-                    .map(str::to_owned);
+                // From another machine, session ids are validated before being
+                // remembered (never read as local files), and `tempest.show`
+                // only accepts `<counter>:id:<uuid>` so the Mac fetches the
+                // rendered page strictly from that host's `mcp-pages` folder.
+                let remote = tempest_term::hosted::is_remote(&hosted.address);
+                let session =
+                    event.data["labels"][session_label(&hosted.kind)].as_str().and_then(|raw| {
+                        if remote {
+                            tempest_core::host_helpers::validate_remote_session_id(
+                                &hosted.kind,
+                                raw,
+                            )
+                        } else {
+                            Some(raw.to_owned())
+                        }
+                    });
                 hosted.session = session.clone().or(hosted.session.take());
-                // A page its agent wants shown, named after a counter and a colon.
-                let page = event.data["labels"][labels::SHOW]
-                    .as_str()
-                    .filter(|_| here)
+                let worktree = hosted.worktree.clone();
+                let address = hosted.address.clone();
+                let local_page = (!remote)
+                    .then(|| event.data["labels"][labels::SHOW].as_str())
+                    .flatten()
                     .and_then(|value| value.split_once(':'))
                     .map(|(_, file)| {
-                        (
-                            hosted.worktree.clone(),
-                            id.clone(),
-                            tempest_core::url_utils::file_url(file),
-                        )
+                        (worktree.clone(), id.clone(), tempest_core::url_utils::file_url(file))
                     });
+                let remote_page = remote
+                    .then(|| event.data["labels"][labels::SHOW].as_str())
+                    .flatten()
+                    .and_then(tempest_core::host_helpers::parse_remote_show_label);
                 if let Some(session) = session {
                     self.remember_session(&id, &session, cx);
                 }
-                if let Some(page) = page {
+                if let Some(page) = local_page {
                     self.pages_to_show.push(page);
+                }
+                if let Some((counter, uuid)) = remote_page {
+                    let prev = self.remote_show_seen.get(&id).copied().unwrap_or(0);
+                    if counter > prev {
+                        self.remote_show_seen.insert(id.clone(), counter);
+                        if let Some(machine) = address.split('/').next() {
+                            self.fetch_and_show_remote_page(
+                                machine.to_owned(),
+                                worktree,
+                                id.clone(),
+                                uuid,
+                                cx,
+                            );
+                        }
+                    }
                 }
             }
             _ => return,
         }
         self.sync_attention(cx);
         cx.notify();
+    }
+
+    /// Fetch an HTML page written by `tempest mcp` on `machine` and open (or
+    /// reload) it in a browser pane on this Mac beside the host agent tab.
+    fn fetch_and_show_remote_page(
+        &mut self,
+        machine: String,
+        worktree: String,
+        terminal_id: String,
+        uuid: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let known_home =
+            self.host_helpers.get(&machine).and_then(|h| h.remote_home()).map(str::to_owned);
+        let local_dir = self.paths.root().join("mcp-pages").join("remote").join(&machine);
+        let local_file = local_dir.join(format!("{uuid}.html"));
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_executor()
+                .spawn(async move {
+                    let html = crate::host_fs::fetch_remote_mcp_page(
+                        host.client(),
+                        &machine,
+                        known_home.as_deref(),
+                        &uuid,
+                    )?;
+                    tempest_core::config::write_atomic(&local_file, html.as_bytes())
+                        .map_err(|error| format!("Could not save remote page: {error}"))?;
+                    Ok::<_, String>(tempest_core::url_utils::file_url(
+                        &local_file.to_string_lossy(),
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match fetched {
+                Ok(url) => {
+                    this.pages_to_show.push((worktree, terminal_id, url));
+                    cx.notify();
+                }
+                Err(error) => {
+                    eprintln!("tempest: could not show remote page: {error}");
+                    this.notice = Some(format!("Could not load page from remote host: {error}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn now_ms(&self) -> u64 {
@@ -272,10 +353,25 @@ impl AppView {
         let tab = self.trees.values().flat_map(|tree| tree.all_panes()).find_map(|pane| {
             pane.tabs.iter().find(|tab| tab.terminal_id.as_deref() == Some(terminal_id))
         });
-        let worktree = self.worktrees.values().flatten().find(|ws| ws.path == hosted.worktree);
+        let worktree_name = self
+            .worktrees
+            .values()
+            .flatten()
+            .find(|ws| ws.path == hosted.worktree)
+            .map(|worktree| worktree.name.clone())
+            .or_else(|| {
+                let (machine, path) = tempest_core::hosts::parse_host_path(&hosted.worktree)?;
+                let folder = self
+                    .host_folders
+                    .find(&hosted.worktree)
+                    .map(|folder| folder.name.as_str())
+                    .or_else(|| path.rsplit('/').find(|part| !part.is_empty()))
+                    .unwrap_or("/");
+                Some(format!("{folder} ({machine})"))
+            });
         Subject {
             worktree_path: hosted.worktree.clone(),
-            worktree_name: worktree.map(|worktree| worktree.name.clone()),
+            worktree_name,
             kind: hosted.kind.clone(),
             label: tab.map(|tab| tab.label.clone()),
         }
@@ -634,13 +730,22 @@ impl AppView {
     /// those that need input.
     pub(super) fn go_to_next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let waiting = self.attention.waiting();
-        let next = waiting
+        let Some(next) = waiting
             .iter()
             .find(|agent| !self.attention.is_looking_at(&agent.terminal_id))
-            .or(waiting.first());
-        let Some((path, pane_id, tab_id)) =
-            next.and_then(|agent| self.locate_terminal(&agent.terminal_id))
+            .or(waiting.first())
         else {
+            return;
+        };
+        let terminal_id = next.terminal_id.clone();
+        let mut found = self.locate_terminal(&terminal_id);
+        if found.is_none()
+            && let Some(worktree) = self.hosted.get(&terminal_id).map(|h| h.worktree.clone())
+        {
+            self.ensure_worktree_tree(&worktree, cx);
+            found = self.locate_terminal(&terminal_id);
+        }
+        let Some((path, pane_id, tab_id)) = found else {
             return;
         };
         self.reveal_terminal_tab(&path, &pane_id, &tab_id, window, cx);
@@ -768,8 +873,7 @@ impl AppView {
                 .spawn(async move { host.hosted().unwrap_or_default() })
                 .await;
             // Stopping is for what runs on this machine. What runs on a
-            // host stays, whatever the setting: it is ended by closing its
-            // tab, and an agent there does not say whether it is busy.
+            // host stays, whatever the setting: it is ended by closing its tab.
             let hosted: BTreeMap<String, HcTerminal> = hosted
                 .into_iter()
                 .filter(|(_, terminal)| {

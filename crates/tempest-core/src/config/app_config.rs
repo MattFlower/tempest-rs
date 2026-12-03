@@ -30,7 +30,7 @@ pub enum SessionsOnQuit {
 }
 
 /// Which Tempest MCP tools agents are offered. Unset means enabled.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolConfig {
     #[serde(skip_serializing_if = "Option::is_none")]

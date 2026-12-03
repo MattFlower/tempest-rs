@@ -13,6 +13,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Added
 
+- **First-class coding agents on SSH hosts.** Claude, Codex, Pi and Antigravity running in a folder on an SSH host now get Tempest's hooks, activity dots, Attention list entries (`folder (host)`), notifications, Dock badge, Next Waiting Agent, exact session-id resume, and MCP tools (`show_webpage`, `show_markdown`, `show_mermaid_diagram` opening in a browser pane on your Mac, plus `launch_agent` and the agent-control tools operating on that host). Tempest checks each connected host for its matching `tempest` and `tempest-hook` helpers (installed under `~/.local/share/tempest/bin/` only after you agree, copied from the app for matching Macs or downloaded from the release with SHA-256 verification for Linux x86_64/arm64 and macOS arm64). Hosts without helpers (or with a mismatched version) continue working as before, with a banner and Settings → SSH Hosts offering to install or update them. Forwarding Mac Keychain environment variables to agents on a host is opt-in per host in Settings → SSH Hosts (off by default, with a confirmation listing the variable names).
+
 ### Fixed
 
 ### Changed

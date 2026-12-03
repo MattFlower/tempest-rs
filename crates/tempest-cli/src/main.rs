@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use tempest_control::cli::{self, Io};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::ControlError;
-use tempest_core::config::{PathResolver, Paths};
+use tempest_core::agents::{HOST_AGENT_ARGS_ENV, HOST_MACHINE_ENV, HostAgentArgs, MCP_TOOLS_ENV};
+use tempest_core::config::{CONFIG_DIR_ENV, McpToolConfig, PathResolver, Paths, home_dir};
+use tempest_core::host_helpers::REMOTE_DATA_REL;
+use tempest_core::hosts;
 use tempest_hc::HcClient;
 
 /// Reach the core that hosts Tempest's terminals: the one this terminal
@@ -71,12 +74,27 @@ fn hook_binary() -> Option<PathBuf> {
     beside.is_file().then_some(beside)
 }
 
+/// Data directory for this invocation. On an SSH host (when
+/// `TEMPEST_HOST_MACHINE` is set and `TEMPEST_CONFIG_DIR` is not), everything
+/// lives under `~/.local/share/tempest` beside the helper binaries.
+fn resolved_paths(on_host: bool) -> Paths {
+    if on_host && std::env::var_os(CONFIG_DIR_ENV).filter(|d| !d.is_empty()).is_none() {
+        return Paths::new(home_dir().join(REMOTE_DATA_REL));
+    }
+    Paths::from_env()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let host_machine = std::env::var(HOST_MACHINE_ENV)
+        .ok()
+        .map(|m| m.trim().to_owned())
+        .filter(|m| hosts::host_path(m, "/").is_some());
+    let paths = resolved_paths(host_machine.is_some());
     // Which build this is and where it keeps things; nothing is contacted.
     if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
         println!("tempest {} ({})", env!("CARGO_PKG_VERSION"), tempest_core::config::CHANNEL);
-        println!("data: {}", Paths::from_env().root().display());
+        println!("data: {}", paths.root().display());
         println!("session: {}", tempest_hc::session_name());
         return;
     }
@@ -84,7 +102,7 @@ fn main() {
     // are the agent's alone: what this starts (a prepare script, git, jj)
     // must not see them. An agent launched from here is given its own,
     // from the Keychain.
-    let config = tempest_core::config::AppConfig::load(&Paths::from_env());
+    let config = tempest_core::config::AppConfig::load(&paths);
     let given =
         [&config.pi_env_var_names, &config.codex_env_var_names, &config.antigravity_env_var_names];
     // Those the settings name now, and those the agent was started with,
@@ -104,8 +122,19 @@ fn main() {
         // the program does, before any thread is started.
         unsafe { std::env::remove_var(name) };
     }
+    let mcp_tools_override: Option<McpToolConfig> = host_machine
+        .as_ref()
+        .and_then(|_| std::env::var(MCP_TOOLS_ENV).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let host_agent_args: Option<HostAgentArgs> = host_machine
+        .as_ref()
+        .and_then(|_| std::env::var(HOST_AGENT_ARGS_ENV).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok());
     let cwd =
         std::env::current_dir().map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default();
+    let connect_paths = paths.clone();
+    let connect_mcp_tools = mcp_tools_override.clone();
+    let connect_host_args = host_agent_args.clone();
     let mut connect = || {
         let (hc, own) = connect_core()?;
         // The caller's own terminal is an address in its own core alone.
@@ -113,20 +142,25 @@ fn main() {
             &|name| std::env::var(name).ok().filter(|_| own || name != "HC_TERMINAL_ID"),
             cwd.clone(),
         );
-        let mut control = Control::new(hc, Paths::from_env(), caller);
+        let mut control = Control::new(hc, connect_paths.clone(), caller);
         control.hook_binary = hook_binary();
         // Agents this launches run this same program as their MCP server.
         control.mcp_binary = std::env::current_exe().ok();
         control.mcp_hint = control.mcp_binary.is_some();
+        control.mcp_tools_override = connect_mcp_tools.clone();
+        control.host_agent_args = connect_host_args.clone();
         Ok(control)
     };
     // `tempest mcp`: serve Tempest's tools to the agent that started this.
     if args.first().map(String::as_str) == Some("mcp") {
-        let paths = Paths::from_env();
-        let config = tempest_core::config::AppConfig::load(&paths).mcp_tools;
+        let mcp_config = if host_machine.is_some() { mcp_tools_override } else { config.mcp_tools };
         let pages = paths.root().join("mcp-pages");
-        let mut server =
-            tempest_control::mcp::Server { config, pages: &pages, connect: &mut connect };
+        let mut server = tempest_control::mcp::Server {
+            config: mcp_config,
+            pages: &pages,
+            host_machine,
+            connect: &mut connect,
+        };
         let served = server.serve(std::io::stdin().lock(), std::io::stdout().lock());
         std::process::exit(if served.is_ok() { 0 } else { 1 });
     }

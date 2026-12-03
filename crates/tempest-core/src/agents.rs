@@ -74,7 +74,7 @@ fn toml_string(value: &str) -> String {
     Value::from(value).to_string()
 }
 
-fn short_hash(text: &str) -> String {
+pub fn short_hash(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -499,6 +499,51 @@ fn write_antigravity_injection(
 /// with, with commas between.
 pub const GIVEN_ENV_NAMES: &str = "TEMPEST_AGENT_ENV_NAMES";
 
+/// Set in remote SSH host terminals to herdr-core's name for that machine so
+/// `tempest` and `tempest mcp` running on the host know they are in host mode.
+pub const HOST_MACHINE_ENV: &str = "TEMPEST_HOST_MACHINE";
+/// The absolute folder path on the SSH host (distinct from `TEMPEST_WORKTREE_PATH`,
+/// which holds `ssh://<machine>/<folder>`).
+pub const HOST_FOLDER_ENV: &str = "TEMPEST_HOST_FOLDER";
+/// JSON-encoded [`McpToolConfig`] passed to remote host agents so `tempest mcp`
+/// honours the Mac's MCP tool settings without a remote `config.json`.
+pub const MCP_TOOLS_ENV: &str = "TEMPEST_MCP_TOOLS";
+/// JSON-encoded configured extra agent arguments passed to remote host agents so
+/// `launch_agent` on the host applies the same user args.
+pub const HOST_AGENT_ARGS_ENV: &str = "TEMPEST_HOST_AGENT_ARGS";
+
+/// Subset of `AppConfig` extra arguments propagated to SSH hosts (never secrets).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HostAgentArgs {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<Vec<String>>,
+}
+
+impl HostAgentArgs {
+    pub fn from_config(config: &AppConfig) -> Self {
+        Self {
+            claude: config.claude_args.clone(),
+            codex: config.codex_args.clone(),
+            pi: config.pi_args.clone(),
+            antigravity: config.antigravity_args.clone(),
+        }
+    }
+
+    pub fn apply_to(&self, config: &mut AppConfig) {
+        config.claude_args = self.claude.clone();
+        config.codex_args = self.codex.clone();
+        config.pi_args = self.pi.clone();
+        config.antigravity_args = self.antigravity.clone();
+    }
+}
+
 /// The name agents know Tempest's MCP server by.
 pub const MCP_SERVER_NAME: &str = "tempest";
 /// Longer than the longest `wait_for_agent` (300 s); Codex allows 60 s by default.
@@ -642,6 +687,12 @@ pub struct AgentLauncher<'a> {
     /// Parent of Antigravity's injected directories; the system temporary
     /// directory unless set.
     pub antigravity_root: Option<&'a Path>,
+    /// Wrap the command via POSIX `hosts::login_line_with_path` (works with
+    /// bash, zsh, fish, and sh on Linux and macOS) instead of `/bin/zsh -lic`.
+    pub use_posix_login_shell: bool,
+    /// Directory to prepend to `PATH` inside the login shell wrapper (used on
+    /// SSH hosts so `~/.local/share/tempest/bin` is on `PATH`).
+    pub prepend_path: Option<&'a Path>,
 }
 
 impl<'a> AgentLauncher<'a> {
@@ -655,7 +706,23 @@ impl<'a> AgentLauncher<'a> {
             codex_trust: None,
             mcp_binary: None,
             antigravity_root: None,
+            use_posix_login_shell: false,
+            prepend_path: None,
         }
+    }
+
+    fn wrap_command(&self, parts: &[String]) -> Vec<String> {
+        if (self.use_posix_login_shell || cfg!(not(target_os = "macos")))
+            && let Some((program, args)) = parts.split_first()
+        {
+            let prepend = self.prepend_path.map(|p| p.to_string_lossy().into_owned());
+            return vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                crate::hosts::login_line_with_path(program, args, prepend.as_deref()),
+            ];
+        }
+        through_login_shell(parts)
     }
 
     /// The MCP server to give an agent, unless the user has switched every
@@ -733,7 +800,7 @@ impl<'a> AgentLauncher<'a> {
         }
         Self::push_prompt(&mut parts, "--", &params.prompt);
         Ok(AgentCommand {
-            command: through_login_shell(&parts),
+            command: self.wrap_command(&parts),
             hooks_active: settings.is_some(),
             mcp_active: mcp_config.is_some(),
             ..Default::default()
@@ -797,7 +864,7 @@ impl<'a> AgentLauncher<'a> {
         }
         Self::push_prompt(&mut parts, "--", &params.prompt);
         Ok(AgentCommand {
-            command: through_login_shell(&parts),
+            command: self.wrap_command(&parts),
             env: self.secret_env(&self.config.codex_env_var_names),
             hooks_active,
             hooks_disabled_reason,
@@ -864,7 +931,7 @@ impl<'a> AgentLauncher<'a> {
         }
         Self::push_prompt(&mut parts, "--prompt-interactive", &params.prompt);
         Ok(AgentCommand {
-            command: through_login_shell(&parts),
+            command: self.wrap_command(&parts),
             env: self.secret_env(&self.config.antigravity_env_var_names),
             hooks_active,
             hooks_disabled_reason,
@@ -899,7 +966,7 @@ impl<'a> AgentLauncher<'a> {
             parts.extend(["--thinking".to_owned(), effort.clone()]);
         }
         Self::push_prompt(&mut parts, "--", &params.prompt);
-        Ok(AgentCommand { command: through_login_shell(&parts), env, ..Default::default() })
+        Ok(AgentCommand { command: self.wrap_command(&parts), env, ..Default::default() })
     }
 }
 

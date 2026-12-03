@@ -342,6 +342,7 @@ fn show_page(
     pages: &Path,
     args: &Args,
     shown: Shown,
+    on_host: bool,
     show: &mut dyn FnMut(&Path) -> Option<bool>,
 ) -> Result<String, ControlError> {
     let Shown { id_argument, noun, thing, html } = shown;
@@ -358,6 +359,13 @@ fn show_page(
     // `None` from `show` means: show nothing at all (tests).
     let verb = match (show(&file), existed) {
         (Some(true), true) => "updated",
+        (Some(false), _) if on_host => {
+            return Err(ControlError::new(
+                503,
+                "tempest_not_running",
+                "Could not notify Tempest to display the page (herdr-core terminal context unavailable on this host).",
+            ));
+        }
         (Some(false), false) => {
             let _ = std::process::Command::new("/usr/bin/open").arg(&file).status();
             "displayed"
@@ -383,6 +391,7 @@ fn required(args: &Args, name: &str) -> Result<String, ControlError> {
 fn show_webpage(
     pages: &Path,
     args: &Args,
+    on_host: bool,
     show: &mut dyn FnMut(&Path) -> Option<bool>,
 ) -> Result<String, ControlError> {
     let shown = Shown {
@@ -391,29 +400,31 @@ fn show_webpage(
         thing: "page",
         html: required(args, "html")?,
     };
-    show_page(pages, args, shown, show)
+    show_page(pages, args, shown, on_host, show)
 }
 
 fn show_mermaid_diagram(
     pages: &Path,
     args: &Args,
+    on_host: bool,
     show: &mut dyn FnMut(&Path) -> Option<bool>,
 ) -> Result<String, ControlError> {
     let title = args.text("title")?.unwrap_or_else(|| "Diagram".to_owned());
     let html = tempest_core::markdown::build_mermaid_html(&required(args, "diagram")?, &title);
     let shown = Shown { id_argument: "diagram_id", noun: "Diagram", thing: "diagram", html };
-    show_page(pages, args, shown, show)
+    show_page(pages, args, shown, on_host, show)
 }
 
 fn show_markdown(
     pages: &Path,
     args: &Args,
+    on_host: bool,
     show: &mut dyn FnMut(&Path) -> Option<bool>,
 ) -> Result<String, ControlError> {
     let title = args.text("title")?.unwrap_or_else(|| "Document".to_owned());
     let html = tempest_core::markdown::build_markdown_html(&required(args, "markdown")?, &title);
     let shown = Shown { id_argument: "markdown_id", noun: "Markdown", thing: "document", html };
-    show_page(pages, args, shown, show)
+    show_page(pages, args, shown, on_host, show)
 }
 
 fn call_tool(
@@ -421,6 +432,7 @@ fn call_tool(
     args: &Map<String, Value>,
     connect: &mut dyn FnMut() -> Result<Control, ControlError>,
     pages: &Path,
+    on_host: bool,
 ) -> Result<Value, ControlError> {
     let args = Args(args);
     let done = |value: Value| Ok(value);
@@ -429,13 +441,13 @@ fn call_tool(
             let mut show =
                 |file: &Path| Some(connect().is_ok_and(|control| control.show_page(file)));
             let text = match name {
-                "show_webpage" => show_webpage(pages, &args, &mut show)?,
-                "show_mermaid_diagram" => show_mermaid_diagram(pages, &args, &mut show)?,
-                _ => show_markdown(pages, &args, &mut show)?,
+                "show_webpage" => show_webpage(pages, &args, on_host, &mut show)?,
+                "show_mermaid_diagram" => show_mermaid_diagram(pages, &args, on_host, &mut show)?,
+                _ => show_markdown(pages, &args, on_host, &mut show)?,
             };
             done(Value::String(text))
         }
-        "list_repos" => done(json!({ "repos": connect()?.repos() })),
+        "list_repos" => done(json!({ "repos": connect()?.repos_checked()? })),
         "list_worktrees" => {
             done(json!({ "worktrees": connect()?.worktrees(args.text("repo")?.as_deref())? }))
         }
@@ -537,6 +549,8 @@ pub struct Server<'a> {
     pub config: Option<McpToolConfig>,
     /// Where `show_webpage` keeps its pages.
     pub pages: &'a Path,
+    /// Set when serving an agent running on an SSH host managed by Tempest.
+    pub host_machine: Option<String>,
     pub connect: &'a mut dyn FnMut() -> Result<Control, ControlError>,
 }
 
@@ -552,12 +566,20 @@ impl Server<'_> {
         // A message with no id is a notification and is never answered.
         id.as_ref()?;
         match method {
-            "initialize" => reply(json!({
-                "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "tempest", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": INSTRUCTIONS,
-            })),
+            "initialize" => {
+                let instructions = match &self.host_machine {
+                    Some(machine) => format!(
+                        "{INSTRUCTIONS}\n\nSSH host note: You are running on SSH host '{machine}'. Agent-control tools operate on agents on this host, launch_agent launches in your current folder or an absolute path on this host, and pages shown with show_* open in a pane on the Mac. list_repos, list_worktrees and create_worktree are not available on SSH hosts."
+                    ),
+                    None => INSTRUCTIONS.to_owned(),
+                };
+                reply(json!({
+                    "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "tempest", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": instructions,
+                }))
+            }
             "ping" => reply(json!({})),
             "tools/list" => reply(json!({ "tools": tools(self.config.as_ref()) })),
             "tools/call" => {
@@ -574,7 +596,9 @@ impl Server<'_> {
                 }
                 let none = Map::new();
                 let args = message["params"]["arguments"].as_object().unwrap_or(&none);
-                let (text, failed) = match call_tool(name, args, self.connect, self.pages) {
+                let on_host = self.host_machine.is_some();
+                let (text, failed) = match call_tool(name, args, self.connect, self.pages, on_host)
+                {
                     Ok(Value::String(text)) => (text, false),
                     Ok(value) => (
                         serde_json::to_string_pretty(&old_names::add(value)).unwrap_or_default(),
@@ -632,7 +656,7 @@ mod tests {
         let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
         let mut output = Vec::new();
         let mut connect = || Err(ControlError::not_running());
-        let mut server = Server { config, pages, connect: &mut connect };
+        let mut server = Server { config, pages, host_machine: None, connect: &mut connect };
         server.serve(input.as_bytes(), &mut output).unwrap();
         String::from_utf8(output)
             .unwrap()
@@ -773,7 +797,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let page = |arguments: Value| {
             let arguments = arguments.as_object().unwrap().clone();
-            show_webpage(dir.path(), &Args(&arguments), &mut |_| None).unwrap()
+            show_webpage(dir.path(), &Args(&arguments), false, &mut |_| None).unwrap()
         };
         let first = page(json!({ "html": "<p>one</p>", "title": "T" }));
         let id = first.split("page_id: ").nth(1).unwrap().split(' ').next().unwrap().to_owned();
@@ -787,11 +811,12 @@ mod tests {
         // Diagrams and documents are rendered into pages of their own.
         let arguments = |value: Value| value.as_object().unwrap().clone();
         let diagram = arguments(json!({ "diagram": "graph LR; A-->B", "title": "Flow" }));
-        let shown = show_mermaid_diagram(dir.path(), &Args(&diagram), &mut |_| None).unwrap();
+        let shown =
+            show_mermaid_diagram(dir.path(), &Args(&diagram), false, &mut |_| None).unwrap();
         assert!(shown.starts_with("Diagram displayed. diagram_id: "));
         assert!(shown.ends_with("update the same diagram instead of opening a new one."));
         let document = arguments(json!({ "markdown": "# Plan\n\nText.", "title": "Plan" }));
-        let shown = show_markdown(dir.path(), &Args(&document), &mut |file| {
+        let shown = show_markdown(dir.path(), &Args(&document), false, &mut |file| {
             let page = std::fs::read_to_string(file).unwrap();
             assert!(
                 page.contains("<h1 data-source-line=\"1\">Plan</h1>")
@@ -802,8 +827,13 @@ mod tests {
         .unwrap();
         assert!(shown.starts_with("Markdown displayed. markdown_id: "));
         assert!(
-            show_markdown(dir.path(), &Args(&arguments(json!({ "title": "x" }))), &mut |_| None)
-                .is_err()
+            show_markdown(
+                dir.path(),
+                &Args(&arguments(json!({ "title": "x" }))),
+                false,
+                &mut |_| { None }
+            )
+            .is_err()
         );
         // An id that is not one of ours gets a fresh page; it cannot name a file.
         let third = page(json!({ "html": "x", "title": "T", "page_id": "../../etc/passwd" }));
@@ -813,5 +843,27 @@ mod tests {
             4,
             "two pages, a diagram, a document"
         );
+    }
+
+    #[test]
+    fn host_mode_adds_instructions_and_refuses_open_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut output = Vec::new();
+        let mut connect = || Err(ControlError::not_running());
+        let mut server = Server {
+            config: None,
+            pages: dir.path(),
+            host_machine: Some("buildbox".into()),
+            connect: &mut connect,
+        };
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        server.serve(format!("{init}\n").as_bytes(), &mut output).unwrap();
+        let answer: Value = serde_json::from_slice(&output).unwrap();
+        let instructions = answer["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("SSH host 'buildbox'"), "{instructions}");
+
+        let args = json!({ "html": "<p>remote</p>", "title": "R" }).as_object().unwrap().clone();
+        let err = show_webpage(dir.path(), &Args(&args), true, &mut |_| Some(false)).unwrap_err();
+        assert_eq!(err.code, "tempest_not_running");
     }
 }

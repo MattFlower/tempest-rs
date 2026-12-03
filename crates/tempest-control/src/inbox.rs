@@ -23,17 +23,41 @@ fn file(paths: &Paths, agent_id: &str) -> PathBuf {
     paths.root().join("inbox").join(format!("{name}.jsonl"))
 }
 
-/// A filename-safe inbox key scoped to a concrete hosted recipient
-/// (`agent_id`, `worktree`, `address`) so colliding local and remote agents
-/// (or replaced instances with the same ID) never share an inbox file.
-pub fn scoped_key(agent_id: &str, worktree: &str, address: &str) -> String {
-    let prefix = if address.contains('/') { "remote" } else { "local" };
-    let safe_id: String = agent_id
+/// Immutable identity of a concrete inbox recipient.
+///
+/// For remote agents, `machine_id`, `instance`, and `created_ms` isolate a
+/// replacement host/core reusing the same SSH alias, short address, worktree,
+/// and terminal ID so it can never inherit the previous core's saved batches.
+#[derive(Clone, Copy, Debug)]
+pub struct InboxScope<'a> {
+    pub agent_id: &'a str,
+    pub worktree: &'a str,
+    pub address: &'a str,
+    pub machine_id: Option<&'a str>,
+    pub instance: Option<&'a str>,
+    pub created_ms: u64,
+}
+
+/// A filename-safe inbox key scoped to a concrete recipient's immutable
+/// identity (`agent_id`, `worktree`, `address`, `machine_id`, `instance`,
+/// `created_ms`) so colliding local/remote agents and replacement cores reusing
+/// an alias never share an inbox file.
+pub fn scoped_key(scope: &InboxScope<'_>) -> String {
+    let prefix = if scope.address.contains('/') { "remote" } else { "local" };
+    let safe_id: String = scope
+        .agent_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    let digest =
-        tempest_core::host_helpers::sha256_bytes(format!("{worktree}\0{address}").as_bytes());
+    let payload = format!(
+        "{}\0{}\0{}\0{}\0{}",
+        scope.worktree,
+        scope.address,
+        scope.machine_id.unwrap_or(""),
+        scope.instance.unwrap_or(""),
+        scope.created_ms,
+    );
+    let digest = tempest_core::host_helpers::sha256_bytes(payload.as_bytes());
     format!("{prefix}-{safe_id}-{}", &digest[..16])
 }
 
@@ -47,33 +71,14 @@ pub fn read(paths: &Paths, agent_id: &str) -> Vec<InboxMessage> {
         .collect()
 }
 
-/// Read messages for a concrete recipient `(agent_id, worktree, address)`.
-/// For local agents only, also merges legacy unscoped `<agent_id>.jsonl`
-/// records written before inbox scoping; remote agents never read or share
-/// the unscoped local file.
-pub fn read_scoped(
-    paths: &Paths,
-    agent_id: &str,
-    worktree: &str,
-    address: &str,
-) -> Vec<InboxMessage> {
-    let key = scoped_key(agent_id, worktree, address);
-    let mut messages = read(paths, &key);
-    if !address.contains('/') {
-        let mut seen: std::collections::HashSet<String> =
-            messages.iter().map(|m| m.id.clone()).collect();
-        for legacy in read(paths, agent_id) {
-            if seen.insert(legacy.id.clone()) {
-                messages.push(legacy);
-            }
-        }
-        messages.sort_by(|a, b| a.received_at.cmp(&b.received_at));
-        let skip = messages.len().saturating_sub(MAX_MESSAGES);
-        if skip > 0 {
-            messages.drain(..skip);
-        }
-    }
-    messages
+/// Read messages strictly for a concrete scoped recipient.
+///
+/// Pre-upgrade unscoped `<agent_id>.jsonl` files may contain either local or
+/// remote records written before inbox scoping; they are intentionally kept
+/// separate (still inspectable via [`read`]) rather than automatically
+/// attributed to a local or replacement agent.
+pub fn read_scoped(paths: &Paths, scope: &InboxScope<'_>) -> Vec<InboxMessage> {
+    read(paths, &scoped_key(scope))
 }
 
 /// Tighten directory or file permissions on Unix, returning any error so

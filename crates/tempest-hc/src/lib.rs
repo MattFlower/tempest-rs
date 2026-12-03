@@ -1042,7 +1042,13 @@ pub struct Attachment {
 impl Attachment {
     /// Send bytes to the program, as typed.
     pub fn write(&self, bytes: &[u8]) {
-        let _ = self.inner.send(&wire::frame(self.channel, DATA, bytes));
+        let _ = self.write_checked(bytes);
+    }
+
+    /// Send bytes to the program, returning any transport error instead of
+    /// silently discarding a dropped connection.
+    pub fn write_checked(&self, bytes: &[u8]) -> Result<(), HcError> {
+        self.inner.send(&wire::frame(self.channel, DATA, bytes))
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {

@@ -42,6 +42,136 @@ use crate::{inbox, resolve};
 /// The size a terminal starts at, before any tab shows it.
 const COLS: u16 = 120;
 const ROWS: u16 = 36;
+/// Runs on the remote host inside `machine.exec`, connecting directly to that
+/// remote host's own `herdr-core` via `hc connect` (no mutable SSH alias
+/// involved). Verifies the remote core's permanent `core.id` and the target
+/// terminal's immutable instance/labels on that single local connection before
+/// invoking `terminal.send` (preserving `draft_wait` typing safeguards,
+/// `blocked` permission-prompt refusal, bracketed paste, and synchronous
+/// JSON-RPC acknowledgement).
+///
+/// Exit codes:
+/// - `0`: `terminal.send` acknowledged cleanly
+/// - `41`: core ID or terminal identity mismatch (`target_changed`)
+/// - `42`: terminal is waiting at a permission prompt (`agent_needs_input`)
+/// - `44`: terminal is not found or no longer live (`agent_not_running`)
+/// - `45`: other RPC or helper error (message on stderr)
+const REMOTE_VERIFIED_SEND_PYTHON: &str = r#"import json, os, shutil, subprocess, sys
+
+payload = json.loads(sys.stdin.read())
+expected_core_id = payload.get("expected_core_id") or ""
+short_addr = payload["short_addr"]
+expected_terminal_id = payload["target_id"]
+expected_worktree = payload.get("expected_worktree")
+expected_kind = payload.get("expected_kind")
+expected_instance = payload.get("expected_instance")
+expected_created_ms = payload.get("expected_created_ms")
+text = payload["text"]
+force = bool(payload.get("force", False))
+
+if not expected_core_id:
+    sys.stderr.write("missing expected remote core id\n")
+    sys.exit(41)
+
+hc = shutil.which("hc")
+if not hc:
+    for cand in (
+        os.path.expanduser("~/.local/bin/hc"),
+        "/opt/homebrew/bin/hc",
+        "/usr/local/bin/hc",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            hc = cand
+            break
+if not hc:
+    sys.stderr.write("hc binary not found on remote host\n")
+    sys.exit(45)
+
+env = os.environ.copy()
+env.pop("HC_TERMINAL_SOCKET", None)
+
+proc = subprocess.Popen(
+    [hc, "connect"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    env=env,
+)
+
+def rpc(req_id, method, params):
+    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n")
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    if not line:
+        err = proc.stderr.read().strip()
+        sys.stderr.write(err or "hc connect closed unexpectedly\n")
+        sys.exit(45)
+    return json.loads(line)
+
+try:
+    hello = rpc(1, "hello", {"version": "0.1.0"})
+    if "error" in hello:
+        sys.stderr.write(str(hello["error"].get("message", "hello failed")) + "\n")
+        sys.exit(45)
+    core_id = (hello.get("result") or {}).get("core", {}).get("id") or ""
+    if core_id != expected_core_id:
+        sys.stderr.write("remote core id mismatch\n")
+        sys.exit(41)
+
+    got = rpc(2, "terminal.get", {"terminal": short_addr})
+    if "error" in got:
+        kind = (got["error"].get("data") or {}).get("kind")
+        sys.stderr.write(str(got["error"].get("message", "terminal.get failed")) + "\n")
+        sys.exit(44 if kind in ("not_found", "finished") else 45)
+    term = got.get("result") or {}
+    if term.get("state") != "live":
+        sys.stderr.write("terminal is not live\n")
+        sys.exit(44)
+    labels = term.get("labels") or {}
+    if (
+        term.get("address") != short_addr
+        or labels.get("tempest") != "1"
+        or labels.get("tempest.terminal") != expected_terminal_id
+        or (expected_worktree is not None and labels.get("tempest.workspace") != expected_worktree)
+        or (expected_kind is not None and labels.get("tempest.kind") != expected_kind)
+        or (expected_instance is not None and labels.get("tempest.instance") != expected_instance)
+        or (expected_created_ms is not None and term.get("created_ms") != expected_created_ms)
+    ):
+        sys.stderr.write("remote terminal identity mismatch\n")
+        sys.exit(41)
+
+    sent = rpc(3, "terminal.send", {"terminal": short_addr, "text": text, "force": force})
+    if "error" in sent:
+        kind = (sent["error"].get("data") or {}).get("kind")
+        msg = str(sent["error"].get("message", "terminal.send failed"))
+        sys.stderr.write(msg + "\n")
+        if kind == "blocked":
+            sys.exit(42)
+        if kind in ("not_found", "finished"):
+            sys.exit(44)
+        sys.exit(45)
+finally:
+    try:
+        proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        proc.kill()
+"#;
+
+/// Resolve the live permanent core ID for a remote terminal address (`machine/tN`).
+fn machine_id_for_address(hc: &HcClient, address: &str) -> Option<String> {
+    let (machine_name, _) = address.split_once('/')?;
+    hc.machines()
+        .ok()?
+        .into_iter()
+        .find(|m| m.name == machine_name && !m.id.is_empty())
+        .map(|m| m.id)
+}
+
 /// `terminal.send` waits out a person's unfinished draft for up to a
 /// minute before it gives its answer.
 const SEND_TIMEOUT: Duration = Duration::from_secs(90);
@@ -419,12 +549,12 @@ impl Control {
             .as_deref()
             .and_then(|addr| addr.split_once('/').map(|(m, _)| m));
         if let Some(machine_name) = remote_machine {
-            if params.expected_machine_target.is_none() && params.expected_machine_id.is_none() {
+            if params.expected_machine_id.as_deref().is_none_or(str::is_empty) {
                 return Err(ControlError::new(
                     409,
                     "target_changed",
                     format!(
-                        "Refusing remote send to {machine_name}: missing pinned SSH host identity."
+                        "Refusing remote send to {machine_name}: missing pinned remote core id."
                     ),
                 ));
             }
@@ -498,12 +628,12 @@ impl Control {
         if remote_machine.is_none()
             && let Some((machine_name, _)) = terminal.address.split_once('/')
         {
-            if params.expected_machine_target.is_none() && params.expected_machine_id.is_none() {
+            if params.expected_machine_id.as_deref().is_none_or(str::is_empty) {
                 return Err(ControlError::new(
                     409,
                     "target_changed",
                     format!(
-                        "Refusing remote send to {machine_name}: missing pinned SSH host identity."
+                        "Refusing remote send to {machine_name}: missing pinned remote core id."
                     ),
                 ));
             }
@@ -1428,123 +1558,221 @@ impl Control {
         };
 
         if exact_identity && address.contains('/') {
-            // Deliver to a pinned remote terminal over a channel-bound
-            // `attach_checked` stream rather than alias-routed `terminal.send`
-            // so we verify the bound terminal's immutable instance & host
-            // identity BEFORE writing a single byte, and writes on that
-            // channel can never cross over to a rebound host.
-            let (sink, modes) = ModeSniffer::new();
-            let (stream, bound) = self
-                .hc
-                .attach_checked(
-                    address,
-                    target.terminal.cols.max(1),
-                    target.terminal.rows.max(1),
-                    0,
-                    true,
-                    Box::new(sink),
-                )
-                .map_err(hc_error)?;
-            let reject_bound =
-                |stream: tempest_hc::Attachment, err: ControlError| -> ControlError {
+            let Some((machine_name, short_addr)) = address.split_once('/') else {
+                return Err(ControlError::new(
+                    409,
+                    "target_changed",
+                    format!("Invalid remote terminal address: {address}"),
+                ));
+            };
+            let is_multiline = typed.contains('\n') || typed.contains('\r');
+            if !params.raw && is_multiline {
+                // Verify bracketed-paste mode (`\x1b[?2004h`) on the bound
+                // terminal before submitting a multiline review so embedded
+                // newlines can never submit separate prompts. Zero bytes are
+                // written on this read-only/resumed probe channel.
+                let (sink, modes) = ModeSniffer::new();
+                let (stream, bound) = self
+                    .hc
+                    .attach_checked(
+                        address,
+                        target.terminal.cols.max(1),
+                        target.terminal.rows.max(1),
+                        0,
+                        true,
+                        Box::new(sink),
+                    )
+                    .map_err(hc_error)?;
+                let identity_ok = bound.is_live()
+                    && bound.address == address
+                    && bound.labels.get(labels::TERMINAL).map(String::as_str)
+                        == Some(target.id.as_str())
+                    && params.expected_worktree.as_deref().is_none_or(|wt| {
+                        bound.labels.get(labels::WORKTREE).map(String::as_str) == Some(wt)
+                    })
+                    && params.expected_kind.as_deref().is_none_or(|k| {
+                        bound.labels.get(labels::KIND).map(String::as_str) == Some(k)
+                    })
+                    && params.expected_instance.as_deref().is_none_or(|inst| {
+                        bound.labels.get(labels::INSTANCE).map(String::as_str) == Some(inst)
+                    })
+                    && params.expected_created_ms.is_none_or(|ts| bound.created_ms == ts);
+                if !identity_ok {
                     stream.detach();
-                    err
-                };
-            if !bound.is_live()
-                || bound.address != address
-                || bound.labels.get(labels::TERMINAL).map(String::as_str)
-                    != Some(target.id.as_str())
-                || params.expected_worktree.as_deref().is_some_and(|wt| {
-                    bound.labels.get(labels::WORKTREE).map(String::as_str) != Some(wt)
-                })
-                || params
-                    .expected_kind
-                    .as_deref()
-                    .is_some_and(|k| bound.labels.get(labels::KIND).map(String::as_str) != Some(k))
-                || params.expected_instance.as_deref().is_some_and(|inst| {
-                    bound.labels.get(labels::INSTANCE).map(String::as_str) != Some(inst)
-                })
-                || params.expected_created_ms.is_some_and(|ts| bound.created_ms != ts)
-            {
-                return Err(reject_bound(
-                    stream,
-                    ControlError::new(
+                    return Err(ControlError::new(
                         409,
                         "target_changed",
                         format!(
                             "Remote terminal identity for {} changed; send refused.",
                             target.id
                         ),
-                    ),
-                ));
+                    ));
+                }
+                let mut bracketed = None;
+                if let Ok(first) = modes.recv_timeout(Duration::from_millis(400)) {
+                    bracketed = first.or(bracketed);
+                    while let Ok(more) = modes.recv_timeout(Duration::from_millis(100)) {
+                        bracketed = more.or(bracketed);
+                    }
+                }
+                stream.detach();
+                if bracketed != Some(true) {
+                    return Err(ControlError::new(
+                        409,
+                        "multiline_unsafe",
+                        format!(
+                            "Agent {} does not have bracketed paste enabled, so a multiline batch cannot be submitted safely.",
+                            target.id
+                        ),
+                    ));
+                }
             }
-            let Some(bound_agent) = Agent::of(bound) else {
-                return Err(reject_bound(
-                    stream,
-                    ControlError::new(
-                        403,
-                        "not_an_agent",
-                        format!("Terminal {} is not a coding-agent tab", target.id),
-                    ),
-                ));
-            };
-            if bound_agent.activity() == ActivityLabel::NeedsInput && !params.now {
-                return Err(reject_bound(stream, blocked()));
-            }
-            if let Some((machine_name, _)) = address.split_once('/') {
-                let machines = match self.hc.machines() {
-                    Ok(machines) => machines,
-                    Err(error) => return Err(reject_bound(stream, hc_error(error))),
-                };
-                let ok_machine = machines.iter().any(|m| {
-                    m.name == machine_name
-                        && m.is_connected()
-                        && params
-                            .expected_machine_target
-                            .as_deref()
-                            .is_none_or(|want| m.target == want)
-                        && params
-                            .expected_machine_id
-                            .as_deref()
-                            .is_none_or(|want| !m.id.is_empty() && m.id == want)
-                });
-                if !ok_machine {
+
+            if params.raw || !enter {
+                // Raw / no-Enter exact remote write: verify bound terminal +
+                // host identity and check transport write errors (never
+                // discarding a dropped connection).
+                let (stream, bound) = self
+                    .hc
+                    .attach_checked(
+                        address,
+                        target.terminal.cols.max(1),
+                        target.terminal.rows.max(1),
+                        0,
+                        true,
+                        Box::new(Discard),
+                    )
+                    .map_err(hc_error)?;
+                let reject_bound =
+                    |stream: tempest_hc::Attachment, err: ControlError| -> ControlError {
+                        stream.detach();
+                        err
+                    };
+                if !bound.is_live()
+                    || bound.address != address
+                    || bound.labels.get(labels::TERMINAL).map(String::as_str)
+                        != Some(target.id.as_str())
+                    || params.expected_worktree.as_deref().is_some_and(|wt| {
+                        bound.labels.get(labels::WORKTREE).map(String::as_str) != Some(wt)
+                    })
+                    || params.expected_kind.as_deref().is_some_and(|k| {
+                        bound.labels.get(labels::KIND).map(String::as_str) != Some(k)
+                    })
+                    || params.expected_instance.as_deref().is_some_and(|inst| {
+                        bound.labels.get(labels::INSTANCE).map(String::as_str) != Some(inst)
+                    })
+                    || params.expected_created_ms.is_some_and(|ts| bound.created_ms != ts)
+                {
                     return Err(reject_bound(
                         stream,
                         ControlError::new(
                             409,
                             "target_changed",
-                            format!("SSH target for {machine_name} changed; send refused."),
+                            format!(
+                                "Remote terminal identity for {} changed; send refused.",
+                                target.id
+                            ),
                         ),
                     ));
                 }
-            }
-            if params.raw || !enter {
+                let Some(bound_agent) = Agent::of(bound) else {
+                    return Err(reject_bound(
+                        stream,
+                        ControlError::new(
+                            403,
+                            "not_an_agent",
+                            format!("Terminal {} is not a coding-agent tab", target.id),
+                        ),
+                    ));
+                };
+                if bound_agent.activity() == ActivityLabel::NeedsInput && !params.now {
+                    return Err(reject_bound(stream, blocked()));
+                }
                 let mut bytes = typed.clone().into_bytes();
                 if enter {
                     bytes.push(b'\r');
                 }
-                stream.write(&bytes);
+                if let Err(err) = stream.write_checked(&bytes) {
+                    return Err(reject_bound(stream, hc_error(err)));
+                }
+                if let Err(err) = self.hc.get(address) {
+                    return Err(reject_bound(stream, hc_error(err)));
+                }
+                stream.detach();
             } else {
-                let mut bracketed = None;
-                if let Ok(first) = modes.recv_timeout(Duration::from_millis(150)) {
-                    bracketed = first.or(bracketed);
-                    while let Ok(more) = modes.recv_timeout(Duration::from_millis(30)) {
-                        bracketed = more.or(bracketed);
+                // Execute an identity-bound, synchronously acknowledged
+                // `terminal.send` directly against the remote host's own
+                // `herdr-core` (verifying `core.id` and `terminal.get` on that
+                // same local `hc connect` stream before calling `terminal.send`,
+                // preserving `draft_wait`, `blocked` refusal, and bracketed
+                // paste framing).
+                let payload = json!({
+                    "expected_core_id": params.expected_machine_id.as_deref().unwrap_or(""),
+                    "short_addr": short_addr,
+                    "target_id": target.id,
+                    "expected_worktree": params.expected_worktree,
+                    "expected_kind": params.expected_kind,
+                    "expected_instance": params.expected_instance,
+                    "expected_created_ms": params.expected_created_ms,
+                    "text": typed,
+                    "force": params.now,
+                })
+                .to_string();
+                let exec = self
+                    .hc
+                    .exec_argv(
+                        Some(machine_name),
+                        &["python3", "-c", REMOTE_VERIFIED_SEND_PYTHON],
+                        None,
+                        &BTreeMap::new(),
+                        Some(payload.as_bytes()),
+                        SEND_TIMEOUT,
+                    )
+                    .map_err(hc_error)?;
+                if exec.timed_out {
+                    return Err(ControlError::new(
+                        504,
+                        "send_timeout",
+                        format!("Timed out waiting for {} to accept the message.", target.id),
+                    ));
+                }
+                let stderr = String::from_utf8_lossy(&exec.stderr).trim().to_owned();
+                match exec.code {
+                    Some(0) => {}
+                    Some(41) => {
+                        return Err(ControlError::new(
+                            409,
+                            "target_changed",
+                            format!("SSH target for {machine_name} changed; send refused."),
+                        ));
+                    }
+                    Some(42) => return Err(blocked()),
+                    Some(44) => {
+                        return Err(ControlError::new(
+                            409,
+                            "agent_not_running",
+                            format!("Agent {} is not running", target.id),
+                        ));
+                    }
+                    _ => {
+                        return Err(ControlError::new(
+                            502,
+                            "remote_send_failed",
+                            if stderr.is_empty() {
+                                format!(
+                                    "Could not confirm delivery to {} on {machine_name}.",
+                                    target.id
+                                )
+                            } else {
+                                format!(
+                                    "Could not confirm delivery to {} on {machine_name}: {stderr}",
+                                    target.id
+                                )
+                            },
+                        ));
                     }
                 }
-                if bracketed == Some(true) {
-                    stream.write(format!("\x1b[200~{typed}\x1b[201~").as_bytes());
-                    std::thread::sleep(Duration::from_millis(50));
-                    stream.write(b"\r");
-                } else {
-                    let mut bytes = typed.clone().into_bytes();
-                    bytes.push(b'\r');
-                    stream.write(&bytes);
-                }
             }
-            std::thread::sleep(Duration::from_millis(25));
-            stream.detach();
         } else if params.raw || !enter {
             // Exact keystrokes: typed as they are, with no paste and no wait.
             if target.activity() == ActivityLabel::NeedsInput && !params.now {
@@ -1597,8 +1825,19 @@ impl Control {
                 delivery_method: Delivery::Immediate,
                 delivered_at: Some(now),
             };
-            let inbox_key =
-                inbox::scoped_key(&target.id, &target.worktree_path(), &target.terminal.address);
+            let worktree = target.worktree_path();
+            let machine_id = params
+                .expected_machine_id
+                .clone()
+                .or_else(|| machine_id_for_address(&self.hc, &target.terminal.address));
+            let inbox_key = inbox::scoped_key(&inbox::InboxScope {
+                agent_id: &target.id,
+                worktree: &worktree,
+                address: &target.terminal.address,
+                machine_id: machine_id.as_deref(),
+                instance: target.terminal.labels.get(labels::INSTANCE).map(String::as_str),
+                created_ms: target.terminal.created_ms,
+            });
             let _ = inbox::append(&self.paths, &inbox_key, &message);
         }
         Ok(SendMessageResult {
@@ -1744,11 +1983,18 @@ impl Control {
             ));
         };
         let agent = self.agent(&id)?;
+        let worktree = agent.worktree_path();
+        let machine_id = machine_id_for_address(&self.hc, &agent.terminal.address);
         let mut messages = inbox::read_scoped(
             &self.paths,
-            &agent.id,
-            &agent.worktree_path(),
-            &agent.terminal.address,
+            &inbox::InboxScope {
+                agent_id: &agent.id,
+                worktree: &worktree,
+                address: &agent.terminal.address,
+                machine_id: machine_id.as_deref(),
+                instance: agent.terminal.labels.get(labels::INSTANCE).map(String::as_str),
+                created_ms: agent.terminal.created_ms,
+            },
         );
         if pending_only {
             messages.retain(|message| {
@@ -1844,12 +2090,26 @@ impl Control {
                 && wait_for != WaitTarget::Exit
             {
                 let mine = match self.find_agent(me).ok().flatten() {
-                    Some(self_agent) => inbox::read_scoped(
-                        &self.paths,
-                        &self_agent.id,
-                        &self_agent.worktree_path(),
-                        &self_agent.terminal.address,
-                    ),
+                    Some(self_agent) => {
+                        let worktree = self_agent.worktree_path();
+                        let machine_id =
+                            machine_id_for_address(&self.hc, &self_agent.terminal.address);
+                        inbox::read_scoped(
+                            &self.paths,
+                            &inbox::InboxScope {
+                                agent_id: &self_agent.id,
+                                worktree: &worktree,
+                                address: &self_agent.terminal.address,
+                                machine_id: machine_id.as_deref(),
+                                instance: self_agent
+                                    .terminal
+                                    .labels
+                                    .get(labels::INSTANCE)
+                                    .map(String::as_str),
+                                created_ms: self_agent.terminal.created_ms,
+                            },
+                        )
+                    }
                     None => inbox::read(&self.paths, me),
                 };
                 let from_target = mine

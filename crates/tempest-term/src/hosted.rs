@@ -757,9 +757,15 @@ impl SessionHost {
         };
         let err_wrap = ConnectError::Attach;
         if !terminal.is_live() {
-            // It ended while nobody was looking. Show what it left on screen.
-            let last = self.client.read(&terminal.address, ATTACH_HISTORY).map_err(err_wrap)?;
-            feeder.feed(last.trim_end().replace('\n', "\r\n").as_bytes());
+            // For a local terminal, show what it left on screen. For a remote
+            // terminal, omit alias-routed history retrieval so a concurrent
+            // alias rebind cannot display another host's terminal history.
+            if spec.machine.is_none() {
+                let last = self.client.read(&terminal.address, ATTACH_HISTORY).map_err(err_wrap)?;
+                feeder.feed(last.trim_end().replace('\n', "\r\n").as_bytes());
+            } else {
+                feeder.feed(b"\x1b[90m[Remote terminal ended; history omitted.]\x1b[0m\r\n");
+            }
             feeder.exited(terminal.exit_code.map(|code| code as u32));
             return Ok(if created { ConnectOutcome::Created } else { ConnectOutcome::Reattached });
         }
@@ -852,18 +858,26 @@ impl SessionHost {
                     .to_owned(),
             }));
         };
-        if !terminal.is_live() {
-            let last = self
-                .client
-                .read(&terminal.address, ATTACH_HISTORY)
-                .map_err(ConnectError::Attach)?;
-            feeder.feed(last.trim_end().replace('\n', "\r\n").as_bytes());
-            feeder.exited(terminal.exit_code.map(|code| code as u32));
-            return Ok(ConnectOutcome::Reattached);
-        }
         #[cfg(test)]
         if let Some(hook) = &info.before_attach_hook {
             hook();
+        }
+        if !terminal.is_live() {
+            // For local finished terminals, read history safely from the local
+            // core. For remote finished terminals, omit alias-routed
+            // `client.read(alias/tN)` so a rebind between snapshot and read
+            // can never display another host's terminal history.
+            if info.machine.is_none() {
+                let last = self
+                    .client
+                    .read(&terminal.address, ATTACH_HISTORY)
+                    .map_err(ConnectError::Attach)?;
+                feeder.feed(last.trim_end().replace('\n', "\r\n").as_bytes());
+            } else {
+                feeder.feed(b"\x1b[90m[Remote terminal ended; history omitted.]\x1b[0m\r\n");
+            }
+            feeder.exited(terminal.exit_code.map(|code| code as u32));
+            return Ok(ConnectOutcome::Reattached);
         }
         self.attach_verified_address(info, &terminal.address, size, true, backend, feeder)
     }
@@ -948,22 +962,34 @@ impl SessionHost {
             }
         }
 
-        let mut link = backend.0.lock();
-        if link.released {
+        // Install the verified attachment and preserve input ordering under
+        // `backend.0.lock()`, then RELEASE the lock BEFORE calling
+        // `gate.approve()`: replaying buffered output into `feeder` can
+        // synchronously emit `Event::PtyWrite` (e.g. DSR `\x1b[6n` replies),
+        // which re-enters `HcBackend::write` and locks `backend.0`.
+        let unused = {
+            let mut link = backend.0.lock();
+            if link.released {
+                Some(attachment)
+            } else {
+                if let Some(latest) = link.size.filter(|latest| *latest != size) {
+                    attachment.resize(latest.cols, latest.rows);
+                }
+                let queued = std::mem::take(&mut link.queued);
+                link.overflow_notified = false;
+                if !queued.is_empty() {
+                    attachment.write(&queued);
+                }
+                link.attachment = Some(attachment);
+                None
+            }
+        };
+        if let Some(attachment) = unused {
             gate.reject();
             attachment.detach();
             return Ok(ConnectOutcome::Reattached);
         }
         gate.approve();
-        if let Some(latest) = link.size.filter(|latest| *latest != size) {
-            attachment.resize(latest.cols, latest.rows);
-        }
-        let queued = std::mem::take(&mut link.queued);
-        link.overflow_notified = false;
-        if !queued.is_empty() {
-            attachment.write(&queued);
-        }
-        link.attachment = Some(attachment);
         Ok(ConnectOutcome::Reattached)
     }
 
@@ -2124,6 +2150,190 @@ mod tests {
             !decoy_screen.contains("LEAKED-queued-secret")
                 && !decoy_screen.contains("LEAKED-typed-secret"),
             "no queued or typed input may reach rebound host: {decoy_screen:?}"
+        );
+    }
+
+    #[test]
+    fn attach_approval_replaying_dsr_query_does_not_deadlock_and_input_progresses() {
+        let Some(scratch) = Scratch::start("dsr") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let host = &scratch.host;
+        // Start a process that emits a DSR cursor-position query (`\x1b[6n`) on
+        // startup (causing `alacritty_terminal` to synchronously emit
+        // `Event::PtyWrite("\x1b[1;1R")` -> `HcBackend::write` when buffered
+        // attach output is replayed during `gate.approve()`), then reads a line.
+        let script =
+            r#"printf '\033[6nREADY\n'; while IFS= read -r line; do echo "GOT-$line"; done"#;
+        let (first, _events) = host.open(spec(ID, script), TermSize::new(80, 24));
+        wait_for(&first, "READY");
+        // Verify attach approval completed without deadlocking AND subsequent
+        // user input flows through the installed attachment.
+        first.write(b"after-dsr\n");
+        wait_for(&first, "GOT-after-dsr");
+
+        // Also exercise the gated-sink approval path directly with buffered DSR
+        // bytes sitting in `GatedSink` when `approve()` runs.
+        let (reattached, _events2) = host.open(spec(ID, "echo UNUSED"), TermSize::new(80, 24));
+        wait_for(&reattached, "READY");
+        reattached.write(b"second-input\n");
+        wait_for(&reattached, "GOT-second-input");
+        host.close(ID).unwrap();
+    }
+
+    #[test]
+    fn attach_retry_finished_remote_terminal_omits_unverified_history_across_rebind() {
+        let Some(scratch) = Scratch::start("fin") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let host = &scratch.host;
+        let far1 = Far::new("h1");
+        let far2 = Far::new("h2");
+        let wait_connected = |client: &HcClient, want_target: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !client
+                .machines()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "box" && m.is_connected() && m.target == want_target)
+            {
+                assert!(Instant::now() < deadline, "machine box never connected to {want_target}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+
+        host.client().add_machine_via(&far1.via(), "box", Some(&far1.session)).unwrap();
+        let target1 = far1.via();
+        wait_connected(host.client(), &target1);
+        let target1_id = host
+            .client()
+            .machines()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.name == "box")
+            .map(|m| m.id)
+            .filter(|id| !id.is_empty());
+
+        // Start a remote terminal on `far1` that finishes shortly after printing.
+        let mut remote = spec(ID, "echo ORIG_DONE; sleep 0.3; exit 0");
+        remote.machine = Some("box".into());
+        remote.worktree = "ssh://box/tmp".into();
+        remote.kind = "claude".into();
+        remote.expected_machine_target = Some(target1.clone());
+        let (first, _events) = host.open(remote, TermSize::new(100, 30));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let orig_term = loop {
+            let terms = host
+                .client()
+                .list_all(&BTreeMap::from([(LABEL_TERMINAL.to_owned(), ID.to_owned())]))
+                .unwrap();
+            if let Some(t) = terms.into_iter().find(|t| !t.is_live()) {
+                break t;
+            }
+            assert!(Instant::now() < deadline, "remote terminal never finished");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let original_address = orig_term.address.clone();
+        let original_instance = orig_term.labels.get(LABEL_INSTANCE).cloned();
+        let original_created_ms = orig_term.created_ms;
+        drop(first);
+
+        // Rebind `box` -> `far2` RIGHT AFTER `list_with_machines` observes the
+        // finished `far1` terminal, placing secret output on `far2`'s `box/t1`.
+        let hook_host = host.clone();
+        let target2 = far2.via();
+        let far2_session = far2.session.clone();
+        let rebind_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            hook_host.client().remove_machine("box").unwrap();
+            hook_host.client().add_machine_via(&target2, "box", Some(&far2_session)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !hook_host
+                .client()
+                .machines()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "box" && m.is_connected() && m.target == target2)
+            {
+                assert!(Instant::now() < deadline, "box never connected to far2 in hook");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let decoy = hook_host
+                .client()
+                .run(RunParams {
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "echo SECRET_FAR2_HISTORY; sleep 30".into(),
+                    ],
+                    cwd: Some("/tmp".into()),
+                    env: BTreeMap::new(),
+                    labels: BTreeMap::from([
+                        (LABEL_OWNER.to_owned(), "1".to_owned()),
+                        (LABEL_TERMINAL.to_owned(), ID.to_owned()),
+                        (LABEL_WORKTREE.to_owned(), "ssh://box/tmp".to_owned()),
+                        (LABEL_KIND.to_owned(), "claude".to_owned()),
+                    ]),
+                    cols: 100,
+                    rows: 30,
+                    on: Some("box".into()),
+                })
+                .unwrap();
+            assert_eq!(decoy.address, original_address);
+            std::thread::sleep(Duration::from_millis(100));
+        });
+
+        let backend = HcBackend::default();
+        backend.0.lock().size = Some(TermSize::new(100, 30));
+        backend.0.lock().attached_address = Some(orig_term.address.clone());
+        let (terminal, feeder, mut events) =
+            Terminal::with_backend(TermSize::new(100, 30), 0, Box::new(backend.clone()));
+        backend.0.lock().reconnect = Some(ReconnectInfo {
+            host: host.clone(),
+            feeder: feeder.clone(),
+            terminal_id: ID.to_owned(),
+            worktree: "ssh://box/tmp".to_owned(),
+            kind: "claude".to_owned(),
+            machine: Some("box".to_owned()),
+            expected_machine_target: Some(target1),
+            expected_machine_id: target1_id,
+            expected_instance: original_instance,
+            expected_created_ms: Some(original_created_ms),
+            launch_guard: None,
+            before_attach_hook: Some(rebind_hook),
+        });
+        apply_connect_result(
+            Err(ConnectError::Attach(HcError::Unavailable("initial attach dropped".into()))),
+            &backend,
+            &feeder,
+        );
+
+        terminal.write(b"\r");
+        wait_for(&terminal, "omitted.]");
+        let mut saw_exit_zero = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !saw_exit_zero && Instant::now() < deadline {
+            while let Ok(ev) = events.try_recv() {
+                if matches!(ev, TerminalEvent::Exit(Some(0))) {
+                    saw_exit_zero = true;
+                }
+            }
+            if !saw_exit_zero {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(saw_exit_zero, "finished remote terminal must still report Exit(0)");
+        let text = terminal
+            .snapshot()
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains("SECRET_FAR2_HISTORY"),
+            "finished remote retry must never read/display rebound host history: {text}"
         );
     }
 }

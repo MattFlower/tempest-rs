@@ -230,7 +230,8 @@ impl Model {
         if labelled_is_later { labelled } else { own }.filter(|kind| !kind.is_empty())
     }
 
-    /// The worktrees, each with the most urgent status among its agents.
+    /// The worktrees, each with one status for its agents
+    /// (`AgentStatus::urgency`).
     pub fn worktrees(&self, agents: &BTreeMap<String, Agent>) -> Vec<Worktree> {
         self.worktrees
             .iter()
@@ -243,8 +244,8 @@ impl Model {
                 status: agents
                     .values()
                     .filter(|agent| agent.worktree_path == known.path)
-                    .map(|agent| agent.status)
-                    .min_by_key(|status| status.urgency()),
+                    .min_by_key(|agent| agent.status.urgency(agent.kind))
+                    .map(|agent| agent.status),
             })
             .collect()
     }
@@ -360,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn the_live_terminal_wins_an_id_and_worktrees_take_the_most_urgent_status() {
+    fn the_live_terminal_wins_an_id_and_a_question_decides_a_worktrees_status() {
         let mut model = Model::default();
         let old = terminal("t1", json!({"state": "finished", "created_ms": 50}));
         let live = terminal("t2", json!({"created_ms": 20, "status": {"state": "blocked"}}));
@@ -378,5 +379,36 @@ mod tests {
         assert_eq!(agents["a1"].status, AgentStatus::NeedsInput);
         assert_eq!(agents["a1"].worktree_id.as_deref(), Some("w1"));
         assert_eq!(model.worktrees(&agents)[0].status, Some(AgentStatus::NeedsInput));
+    }
+
+    #[test]
+    fn a_worktree_is_working_while_any_of_its_agents_is() {
+        let mut model = Model::default();
+        let done = terminal("t1", json!({"turn": 2, "status": {"state": "done"}}));
+        let mut busy = terminal("t2", json!({"status": {"state": "working"}}));
+        busy.labels.insert("tempest.terminal".into(), "a2".into());
+        model.replace(vec![done, busy]);
+        model.set_worktrees(vec![KnownWorktree {
+            id: "w1".into(),
+            name: "one".into(),
+            path: "/w/one".into(),
+            repo_id: "r1".into(),
+            repo_name: "repo".into(),
+        }]);
+        let agents = model.agents();
+        assert_eq!(agents["a1"].status, AgentStatus::FinishedUnseen);
+        assert_eq!(agents["a2"].status, AgentStatus::Working);
+        assert_eq!(model.worktrees(&agents)[0].status, Some(AgentStatus::Working));
+
+        // Antigravity cannot say it is at a prompt, so its "working" does
+        // not hide the finished turn.
+        let done = terminal("t1", json!({"turn": 2, "status": {"state": "done"}}));
+        let mut busy = terminal("t2", json!({"status": {"state": "working"}}));
+        busy.labels.insert("tempest.terminal".into(), "a2".into());
+        busy.labels.insert("tempest.kind".into(), "antigravity".into());
+        model.replace(vec![done, busy]);
+        let agents = model.agents();
+        assert_eq!(agents["a2"].status, AgentStatus::Working);
+        assert_eq!(model.worktrees(&agents)[0].status, Some(AgentStatus::FinishedUnseen));
     }
 }

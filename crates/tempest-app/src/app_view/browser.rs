@@ -1476,6 +1476,37 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn markdown_viewer_remembers_where_its_own_page_was_scrolled(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let browser = markdown_tab(&scratch, &view, cx, "notes.md", "# Notes\n\nBody.\n");
+        let preview_url = browser.read_with(cx, |b, _| b.markdown_preview_url()).unwrap();
+        let scrolled = |url: &str, is_main_frame: bool, line: usize| PageEvent::MarkdownScroll {
+            anchor: tempest_core::markdown::ScrollAnchor::parse(&format!(
+                r#"{{"kind":"markdown_scroll","line":{line},"text":"Body.","offset":-8,"y":120}}"#
+            ))
+            .unwrap(),
+            url: url.to_owned(),
+            is_main_frame,
+        };
+        assert_eq!(browser.read_with(cx, |b, _| b.markdown_scroll()), None);
+
+        // Reports from a frame inside the page, or from another page, are not kept.
+        browser.update_in(cx, |b, w, cx| {
+            b.page_event(scrolled(&preview_url, false, 3), w, cx);
+            b.page_event(scrolled("file:///elsewhere.html", true, 3), w, cx);
+        });
+        assert_eq!(browser.read_with(cx, |b, _| b.markdown_scroll()), None);
+
+        // The page's own report is, and the latest one wins.
+        browser.update_in(cx, |b, w, cx| {
+            b.page_event(scrolled(&preview_url, true, 1), w, cx);
+            b.page_event(scrolled(&format!("{preview_url}#notes"), true, 3), w, cx);
+        });
+        let kept = browser.read_with(cx, |b, _| b.markdown_scroll()).unwrap();
+        assert_eq!((kept.line, kept.text.as_str(), kept.y), (Some(3), "Body.", 120.));
+    }
+
+    #[gpui_kit::test]
     fn markdown_selection_asks_agent_with_source_line_and_focuses_it(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let browser = markdown_tab(

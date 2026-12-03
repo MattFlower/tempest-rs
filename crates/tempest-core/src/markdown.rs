@@ -124,6 +124,219 @@ pub const MARKDOWN_SELECTION_SCRIPT: &str = r#"(() => {
 /// resets the selection watcher's deduplication state.
 pub const CLEAR_MARKDOWN_SELECTION_SCRIPT: &str = "if (window.__tempestMdSelection) { window.__tempestMdSelection.clear(); } else if (window.getSelection) { window.getSelection().removeAllRanges(); }";
 
+/// Longest anchor text a [`ScrollAnchor`] carries, in characters.
+const MAX_ANCHOR_TEXT_CHARS: usize = 200;
+
+/// Watches where a rendered markdown document is scrolled to and reports
+/// it, a moment after scrolling stops, through the same isolated content
+/// world as [`MARKDOWN_SELECTION_SCRIPT`]: the topmost visible block
+/// (its `data-source-line`, its opening text and how far its top is from
+/// the top of the view), the scroll offset, and whether the view is at
+/// the end of the document. The viewer keeps the latest report so that
+/// [`restore_scroll_script`] can put the view back after the file changes
+/// and the page is loaded again.
+pub const MARKDOWN_SCROLL_SCRIPT: &str = r#"(() => {
+  if (window.top !== window) {
+    return;
+  }
+  const world = window;
+  if (world.__tempestMdScroll) {
+    world.__tempestMdScroll.stop();
+  }
+  const handler = world.webkit && world.webkit.messageHandlers && world.webkit.messageHandlers.tempestPicker;
+  if (!handler) {
+    return;
+  }
+  const lineOf = (el) => {
+    const parsed = parseInt(el.getAttribute("data-source-line"), 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  };
+  // The innermost block that reaches into the view at its top.
+  const topBlock = () => {
+    let scope = document;
+    let found = null;
+    for (;;) {
+      let next = null;
+      for (const el of scope.querySelectorAll("[data-source-line]")) {
+        if (el.getBoundingClientRect().bottom > 0) {
+          next = el;
+          break;
+        }
+      }
+      if (!next || next === found) {
+        return found;
+      }
+      found = next;
+      scope = next;
+    }
+  };
+  const report = () => {
+    const y = window.scrollY;
+    const root = document.documentElement;
+    const atBottom = y > 0 && y + window.innerHeight >= root.scrollHeight - 2;
+    const el = topBlock();
+    const message = { kind: "markdown_scroll", y, atBottom, line: null, text: "", offset: 0 };
+    if (el) {
+      message.line = lineOf(el);
+      message.text = (el.textContent || "").trim().slice(0, 200);
+      message.offset = el.getBoundingClientRect().top;
+    }
+    try {
+      handler.postMessage(JSON.stringify(message));
+    } catch (_) {}
+  };
+  let timer = null;
+  const onScroll = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      report();
+    }, 150);
+  };
+  window.addEventListener("scroll", onScroll, { passive: true });
+  world.__tempestMdScroll = {
+    report,
+    stop() {
+      window.removeEventListener("scroll", onScroll);
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      delete world.__tempestMdScroll;
+    },
+  };
+})();"#;
+
+/// Where a rendered markdown document was scrolled to, as
+/// [`MARKDOWN_SCROLL_SCRIPT`] reports it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScrollAnchor {
+    /// The `data-source-line` of the topmost visible block.
+    #[serde(default)]
+    pub line: Option<usize>,
+    /// The opening text of that block, to find it again when lines above
+    /// it were added or taken away.
+    #[serde(default)]
+    pub text: String,
+    /// How far the block's top was from the top of the view, in CSS
+    /// pixels (negative when it began above the view).
+    #[serde(default)]
+    pub offset: f64,
+    /// The document's scroll offset, for when no block is found.
+    #[serde(default)]
+    pub y: f64,
+    /// The view was at the end of the document: it stays at the end, so
+    /// text added there comes into view.
+    #[serde(rename = "atBottom", default)]
+    pub at_bottom: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind")]
+enum RawScrollMessage {
+    #[serde(rename = "markdown_scroll")]
+    Scroll(ScrollAnchor),
+}
+
+impl ScrollAnchor {
+    /// Parse a message from [`MARKDOWN_SCROLL_SCRIPT`]; `None` for any
+    /// other message, or one whose numbers are not finite.
+    pub fn parse(json: &str) -> Option<Self> {
+        let RawScrollMessage::Scroll(mut anchor) = serde_json::from_str(json).ok()?;
+        if !anchor.offset.is_finite() || !anchor.y.is_finite() {
+            return None;
+        }
+        anchor.line = anchor.line.filter(|&line| line > 0);
+        anchor.y = anchor.y.max(0.);
+        anchor.text = cap_chars(anchor.text.trim(), MAX_ANCHOR_TEXT_CHARS);
+        Some(anchor)
+    }
+}
+
+/// A script, for the same content world, that puts a freshly loaded
+/// document back where `anchor` says it was: at its end if it was at the
+/// end, else with the same block at the same height (the block found by
+/// its text, nearest its old line, or failing that the last block at or
+/// before its old line), else at the same scroll offset. Pictures and
+/// diagrams that finish later move what is below them, so the place is
+/// kept as the page grows until the user scrolls or a few seconds pass.
+pub fn restore_scroll_script(anchor: &ScrollAnchor) -> String {
+    let anchor = serde_json::to_string(anchor).unwrap_or_else(|_| "null".to_owned());
+    format!(
+        r#"(() => {{
+  const a = {anchor};
+  if (!a || window.top !== window) {{
+    return;
+  }}
+  const lineOf = (el) => {{
+    const parsed = parseInt(el.getAttribute("data-source-line"), 10);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }};
+  const find = () => {{
+    const blocks = Array.from(document.querySelectorAll("[data-source-line]"));
+    if (a.text) {{
+      let best = null;
+      let distance = Infinity;
+      for (const el of blocks) {{
+        if ((el.textContent || "").trim().slice(0, 200) !== a.text) {{
+          continue;
+        }}
+        const d = a.line === null ? 0 : Math.abs(lineOf(el) - a.line);
+        // Ties go to the later, innermost block.
+        if (d <= distance) {{
+          best = el;
+          distance = d;
+        }}
+      }}
+      if (best) {{
+        return best;
+      }}
+    }}
+    if (a.line !== null) {{
+      let best = null;
+      let bestLine = 0;
+      for (const el of blocks) {{
+        const line = lineOf(el);
+        if (line <= a.line && line >= bestLine) {{
+          best = el;
+          bestLine = line;
+        }}
+      }}
+      return best;
+    }}
+    return null;
+  }};
+  const place = () => {{
+    const root = document.documentElement;
+    if (a.atBottom) {{
+      window.scrollTo(0, root.scrollHeight);
+      return;
+    }}
+    const el = find();
+    if (el) {{
+      window.scrollTo(0, window.scrollY + el.getBoundingClientRect().top - a.offset);
+    }} else {{
+      window.scrollTo(0, a.y);
+    }}
+  }};
+  place();
+  const observer = new ResizeObserver(place);
+  observer.observe(document.body);
+  const done = () => {{
+    observer.disconnect();
+    for (const name of ["wheel", "keydown", "mousedown", "touchstart"]) {{
+      window.removeEventListener(name, done, true);
+    }}
+  }};
+  for (const name of ["wheel", "keydown", "mousedown", "touchstart"]) {{
+    window.addEventListener(name, done, true);
+  }}
+  setTimeout(done, 3000);
+}})();"#
+    )
+}
+
 /// Whether `actual` refers to the same document as `expected`, ignoring any
 /// `#fragment` (so in-document heading jumps still match the preview file).
 pub fn is_same_document_url(actual: &str, expected: &str) -> bool {
@@ -899,5 +1112,49 @@ mod tests {
             "<div class=\"mermaid\">graph LR; A[&quot;&lt;b&gt;x&lt;/b&gt;&quot;] --&gt; B</div>"
         ));
         assert!(page.contains("Mermaid render failed"));
+    }
+
+    #[test]
+    fn scroll_messages_parse_and_stay_apart_from_selections() {
+        let anchor = ScrollAnchor::parse(
+            r#"{"kind":"markdown_scroll","line":12,"text":"  Intro  ","offset":-30.5,"y":480,"atBottom":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            anchor,
+            ScrollAnchor {
+                line: Some(12),
+                text: "Intro".into(),
+                offset: -30.5,
+                y: 480.,
+                at_bottom: false
+            }
+        );
+        // A page with no blocks still says where it is.
+        let bare = ScrollAnchor::parse(r#"{"kind":"markdown_scroll","line":null,"y":0}"#).unwrap();
+        assert_eq!((bare.line, bare.y, bare.at_bottom), (None, 0., false));
+        let zero = ScrollAnchor::parse(r#"{"kind":"markdown_scroll","line":0,"y":-4}"#).unwrap();
+        assert_eq!((zero.line, zero.y), (None, 0.));
+        let long = format!(r#"{{"kind":"markdown_scroll","text":"{}"}}"#, "x".repeat(5000));
+        assert!(ScrollAnchor::parse(&long).unwrap().text.chars().count() <= MAX_ANCHOR_TEXT_CHARS);
+        // Each parser takes only its own messages.
+        assert_eq!(ScrollAnchor::parse(r#"{"kind":"markdown_selection","text":"hi"}"#), None);
+        assert_eq!(SelectionMessage::parse(r#"{"kind":"markdown_scroll","y":3}"#), None);
+        assert_eq!(ScrollAnchor::parse("not json"), None);
+    }
+
+    #[test]
+    fn restore_script_carries_the_anchor_as_json() {
+        let anchor = ScrollAnchor {
+            line: Some(7),
+            text: "a \"quoted\" </script> line".into(),
+            offset: 12.,
+            y: 300.,
+            at_bottom: true,
+        };
+        let script = restore_scroll_script(&anchor);
+        let literal = serde_json::to_string(&anchor).unwrap();
+        assert!(script.contains(&format!("const a = {literal};")), "{script}");
+        assert!(script.contains("\"atBottom\":true"));
     }
 }

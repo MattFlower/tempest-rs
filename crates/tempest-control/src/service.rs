@@ -1628,16 +1628,45 @@ impl Control {
             .collect())
     }
 
-    /// Stop one terminal, by its Tempest id or its herdr-core address.
+    /// Stop one terminal, by its exact herdr-core address or its Tempest id.
+    /// Exact core addresses always win over label collisions; label lookups use
+    /// the same local-over-remote priority as `find_agent` and refuse ambiguous
+    /// multi-host remote duplicates.
     pub fn stop_session(&self, id: &str) -> Result<bool, ControlError> {
-        let found = self.sessions()?.into_iter().find(|terminal| {
-            terminal.address == id
-                || terminal.labels.get(labels::TERMINAL).is_some_and(|own| own == id)
-        });
-        match found {
-            Some(terminal) => self.hc.kill(&terminal.address).map(|()| true).map_err(hc_error),
-            None => Ok(false),
+        let sessions = self.sessions()?;
+        if let Some(exact) = sessions.iter().find(|terminal| terminal.address == id) {
+            return self.hc.kill(&exact.address).map(|()| true).map_err(hc_error);
         }
+        let mut by_label: Vec<HcTerminal> = sessions
+            .into_iter()
+            .filter(|terminal| terminal.labels.get(labels::TERMINAL).is_some_and(|own| own == id))
+            .collect();
+        if by_label.is_empty() {
+            return Ok(false);
+        }
+        if by_label.len() > 1 {
+            let live_local_exists =
+                by_label.iter().any(|t| t.is_live() && !t.address.contains('/'));
+            if !live_local_exists {
+                let live_remote_machines: std::collections::BTreeSet<&str> = by_label
+                    .iter()
+                    .filter(|t| t.is_live() && t.address.contains('/'))
+                    .filter_map(|t| t.address.split('/').next())
+                    .collect();
+                if live_remote_machines.len() > 1 {
+                    return Err(ControlError::new(
+                        409,
+                        "ambiguous_agent_id",
+                        format!(
+                            "Multiple live remote sessions share id {id:?} across hosts ({}); pass the exact core address (machine/tN) instead.",
+                            live_remote_machines.into_iter().collect::<Vec<_>>().join(", ")
+                        ),
+                    ));
+                }
+            }
+            by_label.sort_by_key(Self::agent_priority);
+        }
+        self.hc.kill(&by_label[0].address).map(|()| true).map_err(hc_error)
     }
 
     /// Stop every terminal of Tempest's but the caller's own, which would

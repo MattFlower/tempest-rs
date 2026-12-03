@@ -407,6 +407,22 @@ h_pair=$(printf '%s\n' "$h_ver" | awk '{print $1 " " $2}')
 [ "$t_pair" = "tempest $expected_ver" ] || { echo "staged tempest version mismatch: $t_ver != tempest $expected_ver" >&2; exit 42; }
 [ "$h_pair" = "tempest-hook $expected_ver" ] || { echo "staged tempest-hook version mismatch: $h_ver != tempest-hook $expected_ver" >&2; exit 42; }
 had_tempest=0
+lock="${bin%/}/.install.lock"
+locked=0
+tries=0
+while [ "$tries" -lt 50 ]; do
+  if mkdir "$lock" 2>/dev/null; then
+    locked=1
+    break
+  fi
+  tries=$((tries + 1))
+  sleep 0.1 2>/dev/null || sleep 1
+done
+if [ "$locked" -ne 1 ]; then
+  echo "another helper installation is in progress in $bin" >&2
+  exit 43
+fi
+trap 'rmdir "$lock" 2>/dev/null || true' EXIT INT TERM
 if [ -d "$bin/tempest" ]; then
   echo "cannot overwrite directory at $bin/tempest" >&2
   exit 1
@@ -429,6 +445,8 @@ if [ -d "$bin/tempest-hook" ] || ! mv -f -- "$stage/tempest-hook" "$bin/tempest-
   exit 1
 fi
 rm -rf -- "$stage"
+rmdir "$lock" 2>/dev/null || true
+trap - EXIT INT TERM
 printf '%s\n%s\n' "$t_ver" "$h_ver"
 "#;
 
@@ -1293,5 +1311,92 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(out.stdout.is_empty());
+    }
+
+    #[test]
+    fn concurrent_helper_commits_never_leave_a_mixed_version_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().into_owned();
+        let paths = HostHelperPaths::from_home(&home).unwrap();
+        let sha = |b: &[u8]| -> String {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(b).iter().map(|byte| format!("{byte:02x}")).collect()
+        };
+        let stage_version = |token: &str, ver: &str| {
+            let t = format!("#!/bin/sh\necho 'tempest {ver}'\n").into_bytes();
+            let h = format!("#!/bin/sh\necho 'tempest-hook {ver}'\n").into_bytes();
+            let init = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    HELPER_STAGE_INIT_SCRIPT,
+                    "_",
+                    &paths.data_dir(),
+                    &paths.bin_dir(),
+                    token,
+                ])
+                .output()
+                .unwrap();
+            assert!(init.status.success());
+            for (name, bytes) in [("tempest", &t), ("tempest-hook", &h)] {
+                let mut child = std::process::Command::new("/bin/sh")
+                    .args(["-c", HELPER_STAGE_APPEND_SCRIPT, "_", &paths.bin_dir(), token, name])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                use std::io::Write;
+                child.stdin.take().unwrap().write_all(bytes).unwrap();
+                assert!(child.wait().unwrap().success());
+            }
+            (t, h)
+        };
+
+        let token_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let token_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let (t_a, h_a) = stage_version(token_a, "0.30.0");
+        let (t_b, h_b) = stage_version(token_b, "0.31.0");
+        let bin = paths.bin_dir();
+
+        let run_commit =
+            |bin: String, token: String, ver: String, t_bytes: Vec<u8>, h_bytes: Vec<u8>| {
+                let t_sha = sha(&t_bytes);
+                let t_ck = crate::hosts::posix_cksum(&t_bytes);
+                let h_sha = sha(&h_bytes);
+                let h_ck = crate::hosts::posix_cksum(&h_bytes);
+                std::thread::spawn(move || {
+                    std::process::Command::new("/bin/sh")
+                        .args([
+                            "-c",
+                            HELPER_STAGE_COMMIT_SCRIPT,
+                            "_",
+                            &bin,
+                            &token,
+                            &ver,
+                            &t_sha,
+                            &t_ck,
+                            &h_sha,
+                            &h_ck,
+                        ])
+                        .output()
+                        .unwrap()
+                })
+            };
+        let th_a = run_commit(bin.clone(), token_a.into(), "0.30.0".into(), t_a, h_a);
+        let th_b = run_commit(bin.clone(), token_b.into(), "0.31.0".into(), t_b, h_b);
+        let out_a = th_a.join().unwrap();
+        let out_b = th_b.join().unwrap();
+        assert!(out_a.status.success(), "{}", String::from_utf8_lossy(&out_a.stderr));
+        assert!(out_b.status.success(), "{}", String::from_utf8_lossy(&out_b.stderr));
+
+        let t_out = std::process::Command::new(paths.tempest()).arg("--version").output().unwrap();
+        let h_out =
+            std::process::Command::new(paths.tempest_hook()).arg("--version").output().unwrap();
+        let t_ver = String::from_utf8_lossy(&t_out.stdout).trim().to_owned();
+        let h_ver = String::from_utf8_lossy(&h_out.stdout).trim().to_owned();
+        let t_num = t_ver.split_whitespace().nth(1).unwrap();
+        let h_num = h_ver.split_whitespace().nth(1).unwrap();
+        assert_eq!(
+            t_num, h_num,
+            "mixed helper versions after concurrent commits: {t_ver} vs {h_ver}"
+        );
     }
 }

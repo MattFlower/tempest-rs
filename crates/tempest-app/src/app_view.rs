@@ -405,10 +405,14 @@ pub struct AppView {
     seen_visibility: Option<(bool, Vec<String>)>,
     /// The zero of the attention system's clock.
     started: Instant,
-    /// Terminals whose command is being worked out in the background.
-    launching: HashSet<String>,
-    /// Commands worked out and not yet started, by terminal id.
-    prepared: HashMap<String, AgentCommand>,
+    /// Terminals whose command is being worked out in the background, scoped
+    /// to `(worktree_path, terminal_id)`.
+    launching: HashSet<(String, String)>,
+    /// Commands worked out and not yet started, scoped to
+    /// `(worktree_path, terminal_id)` with the exact agent `kind` so a host
+    /// command can never be consumed by a local tab (or different agent kind)
+    /// sharing the same terminal id.
+    prepared: HashMap<(String, String), (String, AgentCommand)>,
     repos: Vec<SourceRepo>,
     worktrees: HashMap<String, Vec<Worktree>>,
     sidebar_info: HashMap<String, SidebarInfo>,
@@ -487,18 +491,28 @@ pub struct AppView {
     /// Serialized per-terminal state for fetching remote `tempest.show` pages.
     remote_show: HashMap<String, agents::RemoteShowState>,
     /// Per-host launch generation bumped whenever Keychain forwarding consent,
-    /// helper installation, or host membership changes so stale prepared
+    /// helper installation, or host membership/target changes so stale prepared
     /// commands (and any secrets they captured) are discarded before dispatch.
     host_launch_epoch: HashMap<String, u64>,
-    /// Per-host helper probe generation bumped ONLY on helper install/update or
-    /// host removal (never on Keychain consent toggles) so in-flight helper
-    /// probes are not abandoned when unrelated host settings change.
+    /// Shared atomic mirror of `host_launch_epoch` passed to `OpenSpec::launch_guard`
+    /// so revoking Keychain consent or changing SSH target after `host.open()`
+    /// still aborts the background `hc.run()` before credentials are dispatched.
+    host_launch_epoch_atoms: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
+    /// Per-host helper probe generation bumped ONLY on helper install/update,
+    /// SSH target change, or host removal (never on Keychain consent toggles)
+    /// so in-flight helper probes are not abandoned when unrelated host settings
+    /// change.
     host_probe_gen: HashMap<String, u64>,
-    /// `(machine, epoch)` recorded for each host entry in `self.prepared`.
-    prepared_epochs: HashMap<String, (String, u64)>,
-    /// Host terminal IDs confirmed still alive on their host and ready to
-    /// reattach without re-preparing a new launch command.
-    host_reattach_ready: HashSet<String>,
+    /// Hosts whose reconnect was observed without a `Window` (e.g. via
+    /// `refresh_machines`) and still owe failed remote editors a retry on the
+    /// next window-backed render pass.
+    pending_editor_retries: HashSet<String>,
+    /// `(machine, epoch)` recorded for each host entry in `self.prepared`,
+    /// keyed by `(worktree_path, terminal_id)`.
+    prepared_epochs: HashMap<(String, String), (String, u64)>,
+    /// Host `(worktree_path, terminal_id)` entries confirmed still alive on
+    /// their host and ready to reattach without re-preparing a new launch command.
+    host_reattach_ready: HashSet<(String, String)>,
     /// Browser tabs' pages, by tab id.
     browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
     /// The session's browser downloads, shared by every browser tab.
@@ -545,8 +559,8 @@ pub struct AppView {
     layout_snapshot: u64,
     layout_written: Arc<parking_lot::Mutex<u64>>,
     layout_unwritten: Option<(u64, layout::Layout, Arc<Vec<u8>>)>,
-    /// What agents about to be started are to be told first, by terminal.
-    first_prompts: HashMap<String, String>,
+    /// What agents about to be started are to be told first, scoped to `(worktree_path, terminal_id)`.
+    first_prompts: HashMap<(String, String), String>,
     /// Each repository's settings, as last read or saved.
     repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
     /// The settings are being written; and they changed again meanwhile.
@@ -766,7 +780,9 @@ impl AppView {
             pages_to_show: Vec::new(),
             remote_show: HashMap::new(),
             host_launch_epoch: HashMap::new(),
+            host_launch_epoch_atoms: HashMap::new(),
             host_probe_gen: HashMap::new(),
+            pending_editor_retries: HashSet::new(),
             prepared_epochs: HashMap::new(),
             host_reattach_ready: HashSet::new(),
             browsers: HashMap::new(),
@@ -1854,6 +1870,8 @@ impl AppView {
                     // the first launch after an earlier Tempest.
                     restored: tab.scrollback_content.clone(),
                     attach_only: false,
+                    expected_machine_target: None,
+                    launch_guard: None,
                 };
                 host.open(spec, size)
             }
@@ -4488,8 +4506,9 @@ impl AppView {
                     .child(if self.reconnecting {
                         "Reconnecting to herdr-core…".to_owned()
                     } else {
-                        let launching =
-                            tab.terminal_id.as_ref().is_some_and(|id| self.launching.contains(id));
+                        let launching = tab.terminal_id.as_ref().is_some_and(|id| {
+                            self.launching.contains(&(worktree_path.to_owned(), id.clone()))
+                        });
                         match self.tab_errors.get(&tab.id) {
                             Some(error) => error.clone(),
                             None if launching => format!("Starting {}…", tab.label),
@@ -4726,6 +4745,7 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.answer_focus_request(window, cx);
         self.sync_editors(window, cx);
+        self.drain_pending_editor_retries(window, cx);
         self.sync_browsers(window, cx);
         self.sync_history(window, cx);
         self.sync_session_panel(window, cx);

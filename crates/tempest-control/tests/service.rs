@@ -873,6 +873,42 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     assert!(dup_text.contains("LOCAL_DUP_MARKER"), "read targeted wrong terminal: {dup_text:?}");
     assert!(!dup_text.contains("REMOTE_DUP_MARKER"));
 
+    // Finding 8: `sessions stop` prefers an exact core address over a colliding
+    // `tempest.terminal` label, and applies local-over-remote precedence for
+    // label-only stops.
+    let decoy_labels = std::collections::BTreeMap::from([
+        (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+        // Label deliberately collides with `_remote_dup.address`!
+        (tempest_hc::labels::TERMINAL.to_owned(), _remote_dup.address.clone()),
+        (tempest_hc::labels::WORKTREE.to_owned(), folder.clone()),
+        (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+        (tempest_hc::labels::LABEL.to_owned(), "Address Collision Decoy".to_owned()),
+    ]);
+    let decoy = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: Some(folder.clone()),
+            labels: decoy_labels,
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .unwrap();
+    // Stopping by exact core address kills `_remote_dup`, NOT `decoy`.
+    assert!(local_ctrl.stop_session(&_remote_dup.address).unwrap());
+    let still_alive = local_ctrl.sessions().unwrap();
+    assert!(
+        still_alive.iter().any(|t| t.address == decoy.address),
+        "exact address stop must not kill decoy terminal whose label matched the address"
+    );
+    assert!(
+        !still_alive.iter().any(|t| t.address == _remote_dup.address),
+        "exact address stop must kill its real owner"
+    );
+    let _ = local_ctrl.stop_session(&decoy.address);
+    let _ = local_ctrl.stop_session(&_local_dup.address);
+
     // Finding 9: host-mode `show_page` fails closed (returns false) if its
     // `mcp-pages` directory cannot be created / locked.
     let blocked_root = scratch.dir.path().join("blocked-host-data");

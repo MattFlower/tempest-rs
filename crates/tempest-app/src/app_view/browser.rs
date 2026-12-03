@@ -572,8 +572,10 @@ impl AppView {
                     let mut tab = PaneTab::new(PaneTabKind::Claude, "Claude");
                     tab.terminal_id = default_worktree_tab(Some(PaneTabKind::Claude)).terminal_id;
                     tab.resume = true;
-                    if let Some(terminal) = &tab.terminal_id {
-                        this.first_prompts.insert(terminal.clone(), prompt);
+                    if let (Some(worktree), Some(terminal)) =
+                        (this.selected.clone(), tab.terminal_id.clone())
+                    {
+                        this.first_prompts.insert((worktree, terminal), prompt);
                     }
                     view.update(cx, |view, cx| {
                         view.markdown_ask_sent(request_id, None, Ok(()), cx)
@@ -745,16 +747,55 @@ impl AppView {
             return;
         };
         let panes = tree.all_panes();
-        let existing = panes
-            .iter()
-            .flat_map(|pane| &pane.tabs)
-            .find(|tab| tab.kind == PaneTabKind::Browser && tab.browser_url.as_deref() == Some(url))
-            .map(|tab| tab.id.clone());
-        if let Some(tab_id) = existing {
+        let remote_root = self.paths.root().join("mcp-pages").join("remote");
+        let remote_mirror_key = |candidate: &str| -> Option<(String, String)> {
+            let path = tempest_core::url_utils::file_url_to_path(candidate)?;
+            let rel = path.strip_prefix(&remote_root).ok()?;
+            let mut comps = rel.components();
+            let machine = comps.next()?.as_os_str().to_str()?.to_owned();
+            let file_name = comps.next()?.as_os_str().to_str()?;
+            if comps.next().is_some() {
+                return None;
+            }
+            let stem = file_name.strip_suffix(".html")?;
+            let uuid = stem.split("-g").next()?;
+            tempest_core::host_helpers::is_strict_uuid(uuid).then(|| (machine, uuid.to_owned()))
+        };
+        let incoming_remote_key = remote_mirror_key(url);
+        let existing = panes.iter().find_map(|pane| {
+            let tab = pane.tabs.iter().find(|tab| {
+                tab.kind == PaneTabKind::Browser
+                    && tab.browser_url.as_deref().is_some_and(|existing_url| {
+                        existing_url == url
+                            || (incoming_remote_key.is_some()
+                                && remote_mirror_key(existing_url) == incoming_remote_key)
+                    })
+            })?;
+            Some((pane.id.clone(), tab.id.clone()))
+        });
+        if let Some((pane_id, tab_id)) = existing {
+            if incoming_remote_key.is_some() {
+                let updated = tree.updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                        tab.browser_url = Some(url.to_owned());
+                    }
+                    pane
+                });
+                self.trees.insert(worktree.to_owned(), updated);
+                self.save_tree(worktree, cx);
+            }
             // A tab whose page has not been made yet loads the new contents when it is.
             if let Some(view) = self.browsers.get(&tab_id).cloned() {
-                view.update(cx, |view, cx| view.navigate(url, window, cx));
+                if incoming_remote_key.is_some()
+                    && let Some(file) = tempest_core::url_utils::file_url_to_path(url)
+                {
+                    view.update(cx, |view, cx| view.update_confined_remote(url, file, window, cx));
+                } else {
+                    view.update(cx, |view, cx| view.navigate(url, window, cx));
+                }
             }
+            cx.notify();
             return;
         }
         let holds_agent = |pane: &&&tempest_core::pane::Pane| {

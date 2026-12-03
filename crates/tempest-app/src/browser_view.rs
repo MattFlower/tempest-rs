@@ -504,6 +504,20 @@ impl BrowserView {
         view
     }
 
+    /// Update a confined remote MCP page tab to a newer immutable mirrored HTML
+    /// snapshot while keeping opaque-origin confinement intact.
+    pub fn update_confined_remote(
+        &mut self,
+        url: &str,
+        file: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        *self.confined_file_url.borrow_mut() = Some(url.to_owned());
+        self.confined_remote_file = Some(file);
+        self.navigate(url, window, cx);
+    }
+
     fn load_confined_remote_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(file) = self.confined_remote_file.clone() else {
             return;

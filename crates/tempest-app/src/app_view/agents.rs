@@ -597,8 +597,15 @@ impl AppView {
         };
         let known_home =
             self.host_helpers.get(&machine).and_then(|h| h.remote_home()).map(str::to_owned);
-        let local_dir = self.paths.root().join("mcp-pages").join("remote").join(&machine);
-        let local_file = local_dir.join(format!("{uuid}.html"));
+        let mcp_pages_root = self.paths.root().join("mcp-pages");
+        let remote_root = mcp_pages_root.join("remote");
+        let local_dir = remote_root.join(&machine);
+        // Write to an immutable generation+counter-specific filename so a
+        // delayed stale fetch can NEVER overwrite a newer terminal's or newer
+        // counter's published HTML, and create every directory/file with
+        // private 0700/0600 permissions regardless of process umask.
+        let local_file = local_dir.join(format!("{uuid}-g{expected_generation}-c{counter}.html"));
+        let cleanup_file = local_file.clone();
         let fetch_machine = machine.clone();
         let fetch_uuid = uuid.clone();
         cx.spawn(async move |this, cx| {
@@ -611,12 +618,19 @@ impl AppView {
                         known_home.as_deref(),
                         &fetch_uuid,
                     )?;
-                    tempest_core::config::write_atomic(&local_file, html.as_bytes()).map_err(
-                        |error| crate::host_fs::RemotePageFetchError {
+                    for dir in [&mcp_pages_root, &remote_root, &local_dir] {
+                        tempest_core::config::create_private_dir_all(dir).map_err(|error| {
+                            crate::host_fs::RemotePageFetchError {
+                                retryable: false,
+                                message: format!("Could not prepare private page folder: {error}"),
+                            }
+                        })?;
+                    }
+                    tempest_core::config::write_atomic_private(&local_file, html.as_bytes())
+                        .map_err(|error| crate::host_fs::RemotePageFetchError {
                             retryable: false,
                             message: format!("Could not save remote page: {error}"),
-                        },
-                    )?;
+                        })?;
                     Ok::<_, crate::host_fs::RemotePageFetchError>(
                         tempest_core::url_utils::file_url(&local_file.to_string_lossy()),
                     )
@@ -636,10 +650,20 @@ impl AppView {
                     }) {
                         this.remote_show.remove(&terminal_id);
                     }
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = std::fs::remove_file(&cleanup_file);
+                        })
+                        .detach();
                     return;
                 }
                 let next = {
                     let Some(state) = this.remote_show.get_mut(&terminal_id) else {
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = std::fs::remove_file(&cleanup_file);
+                            })
+                            .detach();
                         return;
                     };
                     let matches_in_flight = state.address == expected_address
@@ -651,6 +675,11 @@ impl AppView {
                                 && *g == expected_generation
                         });
                     if !matches_in_flight {
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = std::fs::remove_file(&cleanup_file);
+                            })
+                            .detach();
                         return;
                     }
                     state.in_flight = None;
@@ -1548,14 +1577,23 @@ impl AppView {
             }
             _ => return None,
         };
-        // Already running in the core: it is attached to, not started.
-        if self.hosted.contains_key(terminal_id) {
+        // Already running locally in the core for this exact worktree and kind:
+        // attach instead of starting anew (never matched against a colliding
+        // remote terminal with the same id).
+        if self.hosted.get(terminal_id).is_some_and(|hosted| {
+            !tempest_term::hosted::is_remote(&hosted.address)
+                && hosted.worktree == worktree_path
+                && hosted.kind == kind
+        }) {
             return Some((AgentCommand::default(), kind));
         }
-        if let Some(command) = self.prepared.remove(terminal_id) {
+        let launch_key = (worktree_path.to_owned(), terminal_id.to_owned());
+        if let Some((prepared_kind, command)) = self.prepared.remove(&launch_key)
+            && prepared_kind == kind
+        {
             return Some((command, kind));
         }
-        if self.tab_errors.contains_key(&tab.id) || !self.launching.insert(terminal_id.to_owned()) {
+        if self.tab_errors.contains_key(&tab.id) || !self.launching.insert(launch_key.clone()) {
             return None;
         }
 
@@ -1572,10 +1610,10 @@ impl AppView {
             resume: tab.resume || tab.session_id.is_some(),
             session_id: tab.session_id.clone(),
             // What the agent was started to do, if anything.
-            prompt: self.first_prompts.remove(terminal_id),
+            prompt: self.first_prompts.remove(&launch_key),
             ..Default::default()
         };
-        let (terminal_id, tab_id) = (terminal_id.to_owned(), tab.id.clone());
+        let tab_id = tab.id.clone();
         cx.spawn(async move |this, cx| {
             let built =
                 cx.background_executor()
@@ -1584,13 +1622,13 @@ impl AppView {
                     })
                     .await;
             let _ = this.update(cx, |this, cx| {
-                this.launching.remove(&terminal_id);
+                this.launching.remove(&launch_key);
                 match built {
                     Ok(command) => {
                         if let Some(reason) = &command.hooks_disabled_reason {
                             eprintln!("tempest: {kind} is running without hooks: {reason}");
                         }
-                        this.prepared.insert(terminal_id, command);
+                        this.prepared.insert(launch_key, (kind.to_owned(), command));
                     }
                     Err(error) => {
                         eprintln!("tempest: could not start {kind}: {error}");

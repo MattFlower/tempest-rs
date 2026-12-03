@@ -250,14 +250,27 @@ impl AppView {
             }
             return;
         }
+        let mut target_changed = Vec::new();
+        for now in &machines {
+            if self.machines.iter().any(|prev| prev.name == now.name && prev.target != now.target) {
+                target_changed.push(now.name.clone());
+            }
+        }
+        for machine in &target_changed {
+            self.host_helpers.remove(machine);
+            host_fs::clear_codex_host_trust_cache(machine);
+            self.bump_host_probe_gen(machine);
+            self.bump_host_launch_epoch(machine);
+        }
         let newly_connected: Vec<String> = machines
             .iter()
             .filter(|now| {
                 now.is_connected()
-                    && !self
-                        .machines
-                        .iter()
-                        .any(|prev| prev.name == now.name && prev.is_connected())
+                    && (target_changed.contains(&now.name)
+                        || !self
+                            .machines
+                            .iter()
+                            .any(|prev| prev.name == now.name && prev.is_connected()))
             })
             .map(|m| m.name.clone())
             .collect();
@@ -342,9 +355,31 @@ impl AppView {
             view.update(cx, |view, cx| view.refresh(cx));
         }
         if let Some(window) = window {
+            self.pending_editor_retries.remove(machine);
             let editors: Vec<_> = self.editors.values().cloned().collect();
             for editor in editors {
                 editor.update(cx, |editor, cx| editor.retry_if_failed_on(machine, window, cx));
+            }
+        } else {
+            self.pending_editor_retries.insert(machine.to_owned());
+        }
+    }
+
+    /// Retry failed remote editors for any host whose reconnect was observed
+    /// without a `Window` (e.g. through `refresh_machines`).
+    pub(super) fn drain_pending_editor_retries(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_editor_retries.is_empty() {
+            return;
+        }
+        let pending: Vec<String> = self.pending_editor_retries.drain().collect();
+        let editors: Vec<_> = self.editors.values().cloned().collect();
+        for machine in pending {
+            for editor in &editors {
+                editor.update(cx, |editor, cx| editor.retry_if_failed_on(&machine, window, cx));
             }
         }
     }
@@ -386,6 +421,7 @@ impl AppView {
             return;
         }
         let machine = machine.to_owned();
+        let expected_target = self.machine_target(&machine).map(str::to_owned);
         let probe_gen = self.host_probe_gen.get(&machine).copied().unwrap_or(0);
         let prev_status =
             self.host_helpers.get(&machine).and_then(HostHelperUiState::status).cloned();
@@ -404,8 +440,11 @@ impl AppView {
                     return;
                 }
                 let now_gen = this.host_probe_gen.get(&machine).copied().unwrap_or(0);
-                if now_gen != probe_gen {
-                    // A helper install/update or host removal superseded this probe.
+                if now_gen != probe_gen
+                    || this.machine_target(&machine) != expected_target.as_deref()
+                {
+                    // A helper install/update, SSH target change, or host removal
+                    // superseded this probe.
                     return;
                 }
                 match probed {
@@ -455,6 +494,12 @@ impl AppView {
             cx.notify();
             return;
         };
+        let Some(approved_target) = self.machine_target(machine).map(str::to_owned) else {
+            self.notice =
+                Some(format!("Cannot install helpers on {machine}: SSH target is unknown."));
+            cx.notify();
+            return;
+        };
         let home = status.home().to_owned();
         let is_update = matches!(status, HostHelpersStatus::VersionMismatch { .. });
         let version = env!("CARGO_PKG_VERSION");
@@ -487,7 +532,7 @@ impl AppView {
             };
             let verb = if is_update { "Update" } else { "Install" };
             let detail = format!(
-                "Tempest will place `tempest` and `tempest-hook` (v{version}, {}) into ~/.local/share/tempest/bin/ on {machine}, {source_desc}.\n\nThis enables activity dots, notifications, session resume, and Tempest's MCP tools for coding agents on {machine}. Agents already running keep running; new agent tabs will use the helpers.",
+                "Tempest will place `tempest` and `tempest-hook` (v{version}, {}) into ~/.local/share/tempest/bin/ on {machine} ({approved_target}), {source_desc}.\n\nThis enables activity dots, notifications, session resume, and Tempest's MCP tools for coding agents on {machine}. Agents already running keep running; new agent tabs will use the helpers.",
                 target.display_name(),
             );
             let answer = match cx.update(|window, cx| {
@@ -505,13 +550,27 @@ impl AppView {
             if answer.await != Ok(0) {
                 return;
             }
-            let _ = this.update(cx, |this, cx| {
-                this.bump_host_probe_gen(&machine);
-                this.host_helpers.insert(machine.clone(), HostHelperUiState::Installing);
-                this.notice = Some(format!("Installing Tempest helpers on {machine}…"));
-                cx.notify();
-            });
+            let still_approved = this
+                .update(cx, |this, cx| {
+                    if this.machine_target(&machine) != Some(approved_target.as_str()) {
+                        this.notice = Some(format!(
+                            "Cancelled helper installation for {machine}: its SSH target changed."
+                        ));
+                        cx.notify();
+                        return false;
+                    }
+                    this.bump_host_probe_gen(&machine);
+                    this.host_helpers.insert(machine.clone(), HostHelperUiState::Installing);
+                    this.notice = Some(format!("Installing Tempest helpers on {machine}…"));
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !still_approved {
+                return;
+            }
             let asked = machine.clone();
+            let check_target = approved_target.clone();
             let installed = cx
                 .background_executor()
                 .spawn(async move {
@@ -521,32 +580,69 @@ impl AppView {
                         local_bin_dir.as_deref(),
                         &cache_dir,
                     )?;
+                    // Re-verify against herdr-core's live SSH target right
+                    // before writing binaries so an alias swap during download
+                    // or confirmation never installs onto a different machine.
+                    let live = host
+                        .client()
+                        .machines()
+                        .map_err(|error| format!("Could not verify {asked}: {error}"))?;
+                    if !live.iter().any(|m| {
+                        m.name == asked && m.is_connected() && m.target == check_target
+                    }) {
+                        return Err(format!(
+                            "SSH target for {asked} changed or disconnected before installation; aborted."
+                        ));
+                    }
                     host_fs::install_host_helpers(host.client(), &asked, &home, &resolved, version)
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| match installed {
-                Ok(status) => {
-                    let ready = status.is_ready();
-                    this.host_helpers.insert(machine.clone(), HostHelperUiState::Status(status));
-                    this.bump_host_probe_gen(&machine);
-                    this.bump_host_launch_epoch(&machine);
-                    this.notice = Some(if ready {
-                        format!(
-                            "Installed Tempest helpers (v{version}) on {machine}. New agent tabs on {machine} will report status and have MCP tools."
-                        )
-                    } else {
-                        format!("Helpers were copied to {machine}, but the version check did not match v{version}.")
-                    });
+            let _ = this.update(cx, |this, cx| {
+                if this.machine_target(&machine) != Some(approved_target.as_str()) {
+                    // Alias changed while install was running; do not cache
+                    // stale status under the new target.
+                    this.host_helpers.remove(&machine);
                     cx.notify();
+                    return;
                 }
-                Err(error) => {
-                    this.host_helpers.insert(machine.clone(), HostHelperUiState::Error(error.clone()));
-                    this.notice = Some(format!("Could not install helpers on {machine}: {error}"));
-                    cx.notify();
+                match installed {
+                    Ok(status) => {
+                        let ready = status.is_ready();
+                        this.host_helpers
+                            .insert(machine.clone(), HostHelperUiState::Status(status));
+                        this.bump_host_probe_gen(&machine);
+                        this.bump_host_launch_epoch(&machine);
+                        this.notice = Some(if ready {
+                            format!(
+                                "Installed Tempest helpers (v{version}) on {machine}. New agent tabs on {machine} will report status and have MCP tools."
+                            )
+                        } else {
+                            format!("Helpers were copied to {machine}, but the version check did not match v{version}.")
+                        });
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.host_helpers
+                            .insert(machine.clone(), HostHelperUiState::Error(error.clone()));
+                        this.notice =
+                            Some(format!("Could not install helpers on {machine}: {error}"));
+                        cx.notify();
+                    }
                 }
             });
         })
         .detach();
+    }
+
+    /// Shared atomic generation counter for `machine`, mirrored with
+    /// `host_launch_epoch` so in-flight `SessionHost::open` threads can abort
+    /// credential-bearing runs if consent is revoked after `open()`.
+    fn host_launch_epoch_atom(&mut self, machine: &str) -> std::sync::Arc<AtomicU64> {
+        let current = self.host_launch_epoch.get(machine).copied().unwrap_or(0);
+        self.host_launch_epoch_atoms
+            .entry(machine.to_owned())
+            .or_insert_with(|| std::sync::Arc::new(AtomicU64::new(current)))
+            .clone()
     }
 
     /// Invalidate any cached or in-flight host agent launch commands for
@@ -555,15 +651,19 @@ impl AppView {
     pub(super) fn bump_host_launch_epoch(&mut self, machine: &str) {
         let entry = self.host_launch_epoch.entry(machine.to_owned()).or_insert(0);
         *entry = entry.wrapping_add(1);
-        let stale: Vec<String> = self
+        let next = *entry;
+        if let Some(atom) = self.host_launch_epoch_atoms.get(machine) {
+            atom.store(next, Ordering::SeqCst);
+        }
+        let stale: Vec<(String, String)> = self
             .prepared_epochs
             .iter()
             .filter(|(_, (m, _))| m == machine)
-            .map(|(id, _)| id.clone())
+            .map(|(key, _)| key.clone())
             .collect();
-        for id in stale {
-            self.prepared.remove(&id);
-            self.prepared_epochs.remove(&id);
+        for key in stale {
+            self.prepared.remove(&key);
+            self.prepared_epochs.remove(&key);
         }
     }
 
@@ -719,6 +819,9 @@ impl AppView {
         // Where the shell last was, if it said; else the folder.
         let cwd = tab.shell_cwd.clone().unwrap_or_else(|| there.to_owned());
         let mut attach_only = false;
+        let mut expected_machine_target: Option<String> = None;
+        let mut launch_guard: Option<(std::sync::Arc<AtomicU64>, u64)> = None;
+        let launch_key = (worktree_path.to_owned(), id.to_owned());
         let (kind, command, env, labels) = match tab.kind {
             PaneTabKind::Shell => {
                 let mut env = BTreeMap::from([
@@ -751,16 +854,19 @@ impl AppView {
                 let current_epoch = self.host_launch_epoch.get(machine).copied().unwrap_or(0);
                 // Confirmed alive on the host by an authoritative lookup: attach
                 // only, never spawning a fresh empty-argv shell if it vanishes.
-                if self.host_reattach_ready.remove(id) {
+                if self.host_reattach_ready.remove(&launch_key) {
                     attach_only = true;
                     (kind, Vec::new(), BTreeMap::new(), BTreeMap::new())
-                } else if let Some(mut launch) = self.prepared.remove(id) {
-                    let meta = self.prepared_epochs.remove(id);
-                    let valid_epoch =
-                        meta.as_ref().is_some_and(|(m, ep)| m == machine && *ep == current_epoch);
+                } else if let Some((prepared_kind, mut launch)) = self.prepared.remove(&launch_key)
+                {
+                    let meta = self.prepared_epochs.remove(&launch_key);
+                    let valid_epoch = prepared_kind == kind
+                        && meta
+                            .as_ref()
+                            .is_some_and(|(m, ep)| m == machine && *ep == current_epoch);
                     if !valid_epoch {
-                        // Consent, helpers, or host state changed since this
-                        // command was prepared: drop it and re-prepare cleanly.
+                        // Consent, helpers, kind, or host state changed since
+                        // this command was prepared: drop it and re-prepare cleanly.
                         cx.notify();
                         return None;
                     }
@@ -774,7 +880,13 @@ impl AppView {
                             launch.env.remove(var);
                         }
                     }
-                    self.first_prompts.remove(id);
+                    // Bind the `OpenSpec` itself to the exact approved SSH
+                    // target and launch epoch atomic so revoking consent or
+                    // replacing the alias after `open()` still aborts before
+                    // `hc.run()` dispatches credentials.
+                    expected_machine_target = self.machine_target(machine).map(str::to_owned);
+                    launch_guard = Some((self.host_launch_epoch_atom(machine), current_epoch));
+                    self.first_prompts.remove(&launch_key);
                     let labels = agents::launch_labels(tab, kind, &launch);
                     (kind, launch.command, launch.env, labels)
                 } else {
@@ -787,7 +899,7 @@ impl AppView {
                         return None;
                     }
                     if self.tab_errors.contains_key(&tab.id)
-                        || !self.launching.insert(id.to_owned())
+                        || !self.launching.insert(launch_key.clone())
                     {
                         return None;
                     }
@@ -810,7 +922,7 @@ impl AppView {
                     let tab_id = tab.id.clone();
                     let resume = tab.resume || tab.session_id.is_some();
                     let session_id = tab.session_id.clone();
-                    let prompt = self.first_prompts.get(id).cloned();
+                    let prompt = self.first_prompts.get(&launch_key).cloned();
                     let config = self.config.clone();
                     let approved_target = self.machine_target(machine).map(str::to_owned);
                     let forward_keys = self.forward_keys_allowed(machine);
@@ -827,6 +939,7 @@ impl AppView {
                     cx.spawn(async move |this, cx| {
                         let prep_machine = machine_owned.clone();
                         let prep_id = terminal_id.clone();
+                        let prep_worktree = worktree_owned.clone();
                         let built = cx
                             .background_executor()
                             .spawn(async move {
@@ -870,7 +983,7 @@ impl AppView {
                                         && t.labels
                                             .get(tempest_hc::labels::WORKTREE)
                                             .map(String::as_str)
-                                            == Some(worktree_owned.as_str())
+                                            == Some(prep_worktree.as_str())
                                         && t.labels
                                             .get(tempest_hc::labels::KIND)
                                             .map(String::as_str)
@@ -896,7 +1009,7 @@ impl AppView {
                                     machine: &prep_machine,
                                     remote_folder: &remote_folder,
                                     remote_cwd: &remote_cwd,
-                                    worktree_path: &worktree_owned,
+                                    worktree_path: &prep_worktree,
                                     folder_name: &folder_name,
                                     terminal_id: &prep_id,
                                     kind,
@@ -915,10 +1028,10 @@ impl AppView {
                             })
                             .await;
                         let _ = this.update(cx, |this, cx| {
-                            this.launching.remove(&terminal_id);
+                            this.launching.remove(&launch_key);
                             match built {
                                 Ok(PrepOutcome::Reattach) => {
-                                    this.host_reattach_ready.insert(terminal_id);
+                                    this.host_reattach_ready.insert(launch_key);
                                 }
                                 Ok(PrepOutcome::Disconnected) => {
                                     // Transient disconnect between poll and lookup: leave
@@ -960,8 +1073,9 @@ impl AppView {
                                         );
                                     }
                                     this.prepared_epochs
-                                        .insert(terminal_id.clone(), (machine_owned, launch_epoch));
-                                    this.prepared.insert(terminal_id, prepared.command);
+                                        .insert(launch_key.clone(), (machine_owned, launch_epoch));
+                                    this.prepared
+                                        .insert(launch_key, (kind.to_owned(), prepared.command));
                                 }
                                 Err(error) => {
                                     eprintln!("tempest: could not start host {kind}: {error}");
@@ -1010,6 +1124,8 @@ impl AppView {
             machine: Some(machine.to_owned()),
             restored: None,
             attach_only,
+            expected_machine_target,
+            launch_guard,
         };
         let (terminal, events): (_, futures::channel::mpsc::UnboundedReceiver<TerminalEvent>) =
             host.open(spec, size);
@@ -2767,13 +2883,31 @@ mod tests {
                 })
             })
         });
-        let local_mirror = scratch
-            .config
-            .join("mcp-pages")
-            .join("remote")
-            .join(&host.machine)
-            .join(format!("{page_uuid}.html"));
+        let local_mirror = view.read_with(cx, |app, _| {
+            let url = app.trees[&worktree]
+                .all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .find_map(|tab| {
+                    tab.browser_url
+                        .as_deref()
+                        .filter(|url| url.contains(page_uuid))
+                        .map(str::to_owned)
+                })
+                .expect("remote page browser tab url");
+            tempest_core::url_utils::file_url_to_path(&url).expect("file path for mirror")
+        });
         assert_eq!(std::fs::read_to_string(&local_mirror).unwrap(), "<h1>From Host</h1>");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&local_mirror).unwrap().permissions().mode() & 0o777;
+            let dir_mode =
+                std::fs::metadata(local_mirror.parent().unwrap()).unwrap().permissions().mode()
+                    & 0o777;
+            assert_eq!(file_mode, 0o600, "mirrored remote page must be 0600, got {file_mode:o}");
+            assert_eq!(dir_mode, 0o700, "mirrored remote dir must be 0700, got {dir_mode:o}");
+        }
 
         // 6. Remote terminal id collision NEVER overwrites a local Pi tab's session id
         //    (neither via event nor via snapshot).
@@ -2841,20 +2975,24 @@ mod tests {
             let mut secret_env = BTreeMap::new();
             secret_env.insert("OPENAI_API_KEY".into(), "sk-secret".into());
             secret_env.insert(GIVEN_ENV_NAMES.into(), "OPENAI_API_KEY".into());
+            let secret_key = (worktree.clone(), "cached-secret-term".to_owned());
             app.prepared.insert(
-                "cached-secret-term".into(),
-                tempest_core::agents::AgentCommand {
-                    command: vec!["codex".into()],
-                    env: secret_env,
-                    hooks_active: true,
-                    hooks_disabled_reason: None,
-                    mcp_active: true,
-                },
+                secret_key.clone(),
+                (
+                    "codex".into(),
+                    tempest_core::agents::AgentCommand {
+                        command: vec!["codex".into()],
+                        env: secret_env,
+                        hooks_active: true,
+                        hooks_disabled_reason: None,
+                        mcp_active: true,
+                    },
+                ),
             );
-            app.prepared_epochs.insert("cached-secret-term".into(), (host.machine.clone(), epoch));
+            app.prepared_epochs.insert(secret_key.clone(), (host.machine.clone(), epoch));
             app.toggle_host_forward_keys(&host.machine, window, cx);
             assert!(!app.host_folders.forward_keys(&host.machine));
-            assert!(!app.prepared.contains_key("cached-secret-term"));
+            assert!(!app.prepared.contains_key(&secret_key));
             assert!(app.host_launch_epoch[&host.machine] > epoch);
         });
 
@@ -3297,6 +3435,69 @@ mod tests {
                 !app.closed_terminals.contains(&dup_id),
                 "closing remote duplicate must not mark still-open local id closed"
             );
+        });
+
+        // 15. Round 4 Finding 2: A host-prepared command keyed to `(worktree, id)`
+        //     can NEVER be consumed by a local tab in `local_wt` sharing the
+        //     same terminal ID.
+        view.update(cx, |app, cx| {
+            let shared_id = "shared-host-local-prep-id".to_owned();
+            let host_key = (worktree.clone(), shared_id.clone());
+            app.prepared.insert(
+                host_key.clone(),
+                (
+                    "claude".into(),
+                    tempest_core::agents::AgentCommand {
+                        command: vec!["/bin/sh".into(), "-c".into(), "echo HOST_CMD".into()],
+                        env: BTreeMap::from([(HOST_MACHINE_ENV.into(), host.machine.clone())]),
+                        hooks_active: true,
+                        hooks_disabled_reason: None,
+                        mcp_active: true,
+                    },
+                ),
+            );
+            let mut local_tab = tempest_core::pane::PaneTab::new(PaneTabKind::Claude, "Claude");
+            local_tab.terminal_id = Some(shared_id.clone());
+            // Asking the local launcher for `shared_id` must NOT consume the host's prepared entry.
+            let local_launch = app.launch_for_tab(&local_tab, &shared_id, &local_wt, cx);
+            assert!(local_launch.is_none(), "local tab must not consume a host-prepared command");
+            assert!(
+                app.prepared.contains_key(&host_key),
+                "host-prepared command must remain intact for the host tab"
+            );
+            app.prepared.remove(&host_key);
+        });
+
+        // 16. Round 4 Finding 3 & Finding 7: Connected target replacement
+        //     (`A -> B`) invalidates cached `host_helpers` and queues a fresh
+        //     probe, and `apply_machines_update(..., None, cx)` queues
+        //     `pending_editor_retries` which `drain_pending_editor_retries`
+        //     clears once a window is available.
+        view.update_in(cx, |app, window, cx| {
+            let orig_machines = app.machines.clone();
+            assert!(matches!(
+                app.host_helpers.get(&host.machine),
+                Some(HostHelperUiState::Status(_))
+            ));
+            let mut swapped = orig_machines.clone();
+            for m in &mut swapped {
+                if m.name == host.machine {
+                    m.target = "rebound@other-host.example".into();
+                    m.state = "connected".into();
+                }
+            }
+            app.pending_editor_retries.clear();
+            app.apply_machines_update(swapped, None, cx);
+            // Helper cache was invalidated and a fresh probe started (`Checking`),
+            // and `pending_editor_retries` recorded the machine because `window` was `None`.
+            assert!(matches!(
+                app.host_helpers.get(&host.machine),
+                Some(HostHelperUiState::Checking)
+            ));
+            assert!(app.pending_editor_retries.contains(&host.machine));
+            app.drain_pending_editor_retries(window, cx);
+            assert!(app.pending_editor_retries.is_empty());
+            app.machines = orig_machines;
         });
     }
 }

@@ -440,7 +440,8 @@ impl AppView {
                             let mut tab = PaneTab::new(*kind, label.clone());
                             tab.terminal_id = default_worktree_tab(Some(*kind)).terminal_id;
                             if let Some(terminal) = &tab.terminal_id {
-                                this.first_prompts.insert(terminal.clone(), prompt.clone());
+                                this.first_prompts
+                                    .insert((worktree.clone(), terminal.clone()), prompt.clone());
                             }
                             this.add_tab(&pane_id, tab, window, cx);
                         }

@@ -792,7 +792,7 @@ pub fn install_host_helpers(
             )
             .map_err(|error| hc_error(machine, error))?;
         if !committed.succeeded() {
-            if !committed.timed_out && matches!(committed.code, Some(1 | 18 | 22 | 41 | 42)) {
+            if !committed.timed_out && matches!(committed.code, Some(1 | 18 | 22 | 41 | 42 | 43)) {
                 preserve_stage_for_recovery = false;
             }
             let reason = String::from_utf8_lossy(&committed.stderr).trim().to_owned();
@@ -1019,8 +1019,7 @@ fn remote_session_exists(
         ),
         "antigravity" => (hosts::REMOTE_AGY_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         "pi" => (hosts::REMOTE_FILE_EXISTS_SCRIPT, vec![session_id.to_owned()]),
-        // Codex accepts its session id directly without a filesystem check.
-        "codex" => return Ok(true),
+        "codex" => (hosts::REMOTE_CODEX_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         _ => return Ok(false),
     };
     let mut argv = vec!["/bin/sh", "-c", script, "_"];

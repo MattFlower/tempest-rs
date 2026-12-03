@@ -49,6 +49,16 @@ pub struct OpenSpec {
     /// a new process (preventing an empty `command` from spawning a shell
     /// labeled as an agent if the terminal vanished before attach).
     pub attach_only: bool,
+    /// When set on a remote launch (`machine: Some(_)`), `connect_terminal`
+    /// requires the connected machine's `target` to still equal this exact
+    /// string right before calling `client.run`, aborting if the SSH alias was
+    /// reassigned while waiting or reconnecting.
+    pub expected_machine_target: Option<String>,
+    /// Optional `(generation_counter, expected_generation)` checked both while
+    /// waiting for a machine and right before calling `client.run`, so revoking
+    /// Keychain consent or changing host state after `open` aborts a
+    /// credential-bearing launch before it can dispatch.
+    pub launch_guard: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
 }
 
 #[derive(Default)]
@@ -330,7 +340,13 @@ impl SessionHost {
             Some(machine) => loop {
                 // Until the machine answers, nothing is known about what
                 // runs there: starting the program now could start it twice.
-                if !self.await_machine(machine, backend, feeder)? {
+                if !self.await_machine(
+                    machine,
+                    spec.expected_machine_target.as_deref(),
+                    spec.launch_guard.as_ref(),
+                    backend,
+                    feeder,
+                )? {
                     return Ok(());
                 }
                 let starting = lock.lock();
@@ -340,7 +356,19 @@ impl SessionHost {
                 let labels =
                     BTreeMap::from([(LABEL_TERMINAL.to_owned(), spec.terminal_id.clone())]);
                 let (mut found, machines) = self.client.list_with_machines(&labels)?;
-                if machines.iter().any(|known| known.name == *machine && known.is_connected()) {
+                if let Some(known) =
+                    machines.iter().find(|known| known.name == *machine && known.is_connected())
+                {
+                    if let Some(want_target) = spec.expected_machine_target.as_deref()
+                        && known.target != want_target
+                    {
+                        return Err(HcError::Refused {
+                            kind: "target_changed".to_owned(),
+                            message: format!(
+                                "SSH target for {machine} changed before launch; aborted."
+                            ),
+                        });
+                    }
                     found.retain(|terminal| {
                         Self::matches_target(
                             terminal,
@@ -362,6 +390,15 @@ impl SessionHost {
                     return Err(HcError::Refused {
                         kind: "not_found".to_owned(),
                         message: "terminal ended before it could be attached".to_owned(),
+                    });
+                }
+                if let Some((counter, expected)) = &spec.launch_guard
+                    && counter.load(std::sync::atomic::Ordering::SeqCst) != *expected
+                {
+                    return Err(HcError::Refused {
+                        kind: "launch_invalidated".to_owned(),
+                        message: "launch cancelled because host settings or credentials changed"
+                            .to_owned(),
                     });
                 }
                 // The tab was hidden or closed while this was under way:
@@ -428,6 +465,8 @@ impl SessionHost {
     fn await_machine(
         &self,
         machine: &str,
+        expected_target: Option<&str>,
+        launch_guard: Option<&(Arc<std::sync::atomic::AtomicU64>, u64)>,
         backend: &HcBackend,
         feeder: &Feeder,
     ) -> Result<bool, HcError> {
@@ -436,6 +475,14 @@ impl SessionHost {
             // A view gone already asks nothing more.
             if backend.0.lock().released {
                 return Ok(false);
+            }
+            if let Some((counter, expected)) = launch_guard
+                && counter.load(std::sync::atomic::Ordering::SeqCst) != *expected
+            {
+                return Err(HcError::Refused {
+                    kind: "launch_invalidated".into(),
+                    message: "launch cancelled because host settings or credentials changed".into(),
+                });
             }
             let machines = self.client.machines()?;
             let Some(found) = machines.into_iter().find(|known| known.name == machine) else {
@@ -446,6 +493,14 @@ impl SessionHost {
                     ),
                 });
             };
+            if let Some(want_target) = expected_target
+                && found.target != want_target
+            {
+                return Err(HcError::Refused {
+                    kind: "target_changed".into(),
+                    message: format!("SSH target for {machine} changed before launch; aborted."),
+                });
+            }
             if found.is_connected() {
                 if said.is_some() {
                     // Take the waiting line away again.
@@ -587,6 +642,8 @@ mod tests {
             machine: None,
             restored: None,
             attach_only: false,
+            expected_machine_target: None,
+            launch_guard: None,
         }
     }
 
@@ -952,5 +1009,67 @@ mod tests {
         assert!(SessionHost::valid_remote_ownership(&remote_a));
         assert!(!SessionHost::valid_remote_ownership(&spoofed_local));
         assert!(!SessionHost::valid_remote_ownership(&spoofed_other_host));
+    }
+
+    #[test]
+    fn remote_launch_aborts_before_run_on_target_change_or_revoked_guard() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let Some(scratch) = Scratch::start("guard") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let host = &scratch.host;
+        let far = Far::new("guard");
+        host.client().add_machine_via(&far.via(), "box", Some(&far.session)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !host
+            .client()
+            .machines()
+            .unwrap()
+            .first()
+            .is_some_and(tempest_hc::Machine::is_connected)
+        {
+            assert!(Instant::now() < deadline, "machine never connected");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // 1. Wrong expected_machine_target aborts without spawning anything on the host.
+        let mut wrong_target = spec("guard-target-id", "echo SHOULD_NOT_RUN; sleep 30");
+        wrong_target.machine = Some("box".into());
+        wrong_target.worktree = "ssh://box/tmp".into();
+        wrong_target.expected_machine_target = Some("wrong@other-host".into());
+        let (t1, _e1) = host.open(wrong_target, TermSize::new(100, 30));
+        wait_for(&t1, "aborted.");
+        assert!(host.hosted().unwrap().is_empty());
+
+        // 2. Bumping launch_guard while waiting on a disconnected machine aborts
+        //    before run even after the machine comes back.
+        let actual_target = host.client().machines().unwrap()[0].target.clone();
+        far.reachable(false);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while host
+            .client()
+            .machines()
+            .unwrap()
+            .first()
+            .is_some_and(tempest_hc::Machine::is_connected)
+        {
+            assert!(Instant::now() < deadline, "machine never disconnected");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let guard = Arc::new(AtomicU64::new(7));
+        let mut guarded = spec("guard-revoke-id", "echo SHOULD_NOT_RUN_2; sleep 30");
+        guarded.machine = Some("box".into());
+        guarded.worktree = "ssh://box/tmp".into();
+        guarded.expected_machine_target = Some(actual_target);
+        guarded.launch_guard = Some((guard.clone(), 7));
+        let (t2, _e2) = host.open(guarded, TermSize::new(100, 30));
+        wait_for(&t2, "Waiting");
+        // Revoke consent while disconnected.
+        guard.store(8, Ordering::SeqCst);
+        wait_for(&t2, "cancelled");
+        far.reachable(true);
+        let _ = host.client().connect_machine("box");
+        assert!(host.hosted().unwrap().is_empty());
     }
 }

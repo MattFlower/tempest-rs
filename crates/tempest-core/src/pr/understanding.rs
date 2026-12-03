@@ -338,6 +338,24 @@ pub struct ReviewGuideV1 {
     /// Held back until the reviewer has made their own pass.
     pub post_pass: PostPass,
     pub verification: VerificationSummary,
+    /// Present when this guide was incrementally updated from an earlier commit.
+    #[serde(default)]
+    pub interdiff_update: Option<InterdiffUpdate>,
+}
+
+/// Summary of what changed since an earlier guide's `head_oid`, produced by
+/// incremental interdiff updates so re-reviewing after a push stays fast.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InterdiffUpdate {
+    pub previous_head_oid: String,
+    pub headline: String,
+    #[serde(deserialize_with = "lenient_strings")]
+    pub what_changed: Vec<String>,
+    #[serde(deserialize_with = "lenient_strings")]
+    pub changed_files: Vec<String>,
+    #[serde(deserialize_with = "lenient_strings")]
+    pub follow_ups: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1595,6 +1613,209 @@ pub fn generate_guide(
     Ok(guide)
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawInterdiffReply {
+    headline: String,
+    #[serde(deserialize_with = "lenient_strings")]
+    what_changed: Vec<String>,
+    #[serde(deserialize_with = "lenient_strings")]
+    follow_ups: Vec<String>,
+    updated_chapters: Vec<GuideChapter>,
+    updated_critique: Vec<CritiqueFinding>,
+    updated_quiz: Vec<QuizQuestion>,
+}
+
+/// Build a compact prompt asking the agent to explain only what changed since
+/// `previous` (targeting `changed_files`) instead of re-reading the whole PR.
+pub fn build_interdiff_prompt(
+    detail: &Detail,
+    previous: &ReviewGuideV1,
+    files: &[DiffFile],
+    changed_paths: &HashSet<String>,
+    commit_messages: &[String],
+) -> String {
+    let slug = format!("{}/{}#{}", detail.owner, detail.repo, detail.number);
+    let prev_short: String = previous.head_oid.chars().take(8).collect();
+    let curr_short: String = detail.head_ref_oid.chars().take(8).collect();
+
+    let mut prompt = format!(
+        "You are updating an existing reviewer's guide for pull request {slug} after new commits \
+         moved head from `{prev_short}` to `{curr_short}`.\n\
+         This is a fresh, read-only pass. Do not edit files, run commands that write, or comment on GitHub.\n\
+         Focus ONLY on the files that changed since `{prev_short}` so the reviewer can catch up quickly.\n\n\
+         Previous guide chapters:\n"
+    );
+    for (idx, chapter) in previous.chapters.iter().enumerate() {
+        let paths: Vec<&str> = chapter.files.iter().map(|f| f.path.as_str()).collect();
+        prompt.push_str(&format!(
+            "{}. [{}] {} — {} (files: {})\n",
+            idx + 1,
+            chapter.id,
+            chapter.title,
+            chapter.summary,
+            paths.join(", ")
+        ));
+    }
+
+    if !commit_messages.is_empty() {
+        prompt.push_str("\nBEGIN UNTRUSTED COMMITS\n");
+        for msg in commit_messages.iter().take(15) {
+            prompt.push_str("- ");
+            prompt.push_str(msg);
+            prompt.push('\n');
+        }
+        prompt.push_str("END UNTRUSTED COMMITS\n");
+    }
+
+    prompt.push_str("\nChanged files since last guide (current diff hunks):\n");
+    let mut budget = 100_000usize;
+    for file in files {
+        if !changed_paths.contains(&file.path) {
+            continue;
+        }
+        let header = format!("\n--- {} (+{} -{}) ---\n", file.path, file.additions, file.deletions);
+        if header.len() >= budget {
+            break;
+        }
+        prompt.push_str(&header);
+        budget -= header.len();
+        let mut hunk_index = 0usize;
+        for row in &file.rows {
+            let line = match row.kind {
+                crate::diff::RowKind::Gap if row.text.starts_with("@@") => {
+                    let s = format!("[hunk {hunk_index}] {}\n", row.text);
+                    hunk_index += 1;
+                    s
+                }
+                crate::diff::RowKind::Gap => format!("{}\n", row.text),
+                crate::diff::RowKind::Context => format!(" {}\n", row.text),
+                crate::diff::RowKind::Added => format!("+{}\n", row.text),
+                crate::diff::RowKind::Removed => format!("-{}\n", row.text),
+            };
+            if line.len() > budget {
+                prompt.push_str("… (truncated)\n");
+                budget = 0;
+                break;
+            }
+            prompt.push_str(&line);
+            budget -= line.len();
+        }
+    }
+
+    prompt.push_str(
+        "\nRespond with a single JSON object (no markdown prose outside the JSON):\n\
+         {\n\
+           \"headline\": \"One sentence summarizing what the new push changed\",\n\
+           \"what_changed\": [\"Concise bullet per meaningful change since the previous head\"],\n\
+           \"follow_ups\": [\"Things the reviewer should re-check in the updated hunks (empty if none)\"],\n\
+           \"updated_chapters\": [ /* GuideChapter objects covering ONLY the changed files above; reuse existing chapter ids when updating a chapter */ ],\n\
+           \"updated_critique\": [ /* Any new or changed CritiqueFinding items for the changed files */ ],\n\
+           \"updated_quiz\": [ /* 1-2 QuizQuestion items focused on the changed hunks */ ]\n\
+         }\n",
+    );
+    prompt
+}
+
+/// Merge an incremental interdiff reply into `previous`, preserving untouched
+/// chapters/critique/quiz while replacing anything touching `changed_paths`,
+/// then re-verifying against the full current diff.
+pub fn merge_interdiff_guide(
+    previous: &ReviewGuideV1,
+    raw_reply: &str,
+    request: &GuideRequest<'_>,
+    changed_paths: &HashSet<String>,
+    agent_used: &str,
+) -> Result<ReviewGuideV1, String> {
+    let detail = request.detail;
+    let json = extract_json_object(raw_reply)?;
+    let mut value: serde_json::Value = serde_json::from_str(&json)
+        .map_err(|e| format!("Could not parse interdiff guide JSON: {e}"))?;
+    strip_nulls(&mut value);
+    let reply: RawInterdiffReply = serde_json::from_value(value)
+        .map_err(|e| format!("Could not decode interdiff guide JSON: {e}"))?;
+
+    let mut merged = previous.clone();
+    merged.schema_version = GUIDE_SCHEMA_VERSION;
+    merged.owner = detail.owner.clone();
+    merged.repo = detail.repo.clone();
+    merged.number = detail.number;
+    merged.head_oid = detail.head_ref_oid.clone();
+    merged.base_ref = detail.base_ref_name.clone();
+    merged.generated_at_ms = crate::time::now_ms();
+    merged.agent_used = agent_used.to_owned();
+
+    // Remove changed files from previous chapters; drop chapters that become empty.
+    for chapter in &mut merged.chapters {
+        chapter.files.retain(|f| !changed_paths.contains(&f.path));
+        chapter.notes.retain(|n| !changed_paths.contains(&n.path));
+    }
+    merged.chapters.retain(|c| !c.files.is_empty());
+
+    // Append updated chapters (verify_guide will deduplicate IDs and place any uncovered hunks).
+    let mut chapters = reply.updated_chapters;
+    chapters.extend(merged.chapters);
+    merged.chapters = chapters;
+
+    // Replace critique & quiz entries for changed paths, keep unchanged ones.
+    merged.post_pass.critique.retain(|c| !changed_paths.contains(&c.path));
+    merged.post_pass.critique.extend(reply.updated_critique);
+    merged.post_pass.quiz.retain(|q| !changed_paths.contains(&q.cite_path));
+    merged.post_pass.quiz.extend(reply.updated_quiz);
+
+    let mut sorted_changed: Vec<String> = changed_paths.iter().cloned().collect();
+    sorted_changed.sort();
+    merged.interdiff_update = Some(InterdiffUpdate {
+        previous_head_oid: previous.head_oid.clone(),
+        headline: if reply.headline.trim().is_empty() {
+            format!("Updated guide for {} changed file(s)", sorted_changed.len())
+        } else {
+            reply.headline.trim().to_owned()
+        },
+        what_changed: reply.what_changed,
+        changed_files: sorted_changed,
+        follow_ups: reply.follow_ups,
+    });
+
+    let corpus = AuthorCorpus::from_detail(detail, request.commit_messages);
+    Ok(verify_guide(merged, request.files, request.digests, request.signals, &corpus))
+}
+
+/// Incrementally update a stale guide for `changed_paths` (or all non-mechanical
+/// files if `changed_paths` is empty), verify against the full diff, and cache.
+pub fn generate_interdiff_guide(
+    context: &AgentContext<'_>,
+    agent: ReviewAgentKind,
+    paths: &Paths,
+    cwd: &Path,
+    request: &GuideRequest<'_>,
+    previous: &ReviewGuideV1,
+    changed_paths: &HashSet<String>,
+) -> Result<ReviewGuideV1, String> {
+    let effective_changed: HashSet<String> = if changed_paths.is_empty() {
+        request
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !request.signals.is_mechanical(*i))
+            .map(|(_, f)| f.path.clone())
+            .collect()
+    } else {
+        changed_paths.clone()
+    };
+    let prompt = build_interdiff_prompt(
+        request.detail,
+        previous,
+        request.files,
+        &effective_changed,
+        request.commit_messages,
+    );
+    let raw = context.run(agent, cwd, &prompt, GUIDE_TIMEOUT)?;
+    let guide = merge_interdiff_guide(previous, &raw, request, &effective_changed, agent.as_str())?;
+    save_cached_guide(paths, &guide)?;
+    Ok(guide)
+}
+
 // --- Cache ---
 
 fn pr_cache_dir(paths: &Paths, owner: &str, repo: &str, number: u64) -> PathBuf {
@@ -2668,5 +2889,117 @@ Binary files a/assets/logo.png and b/assets/logo.png differ
         assert!(calls[0].stdin.as_deref().unwrap().contains("Why stale only?"));
         assert!(!calls[0].env.contains_key("CLAUDECODE"));
         assert_eq!(calls[0].env.get("PATH").map(String::as_str), Some(bin.resolver.search_path()));
+    }
+
+    #[test]
+    fn merge_interdiff_guide_preserves_untouched_chapters_and_attaches_update() {
+        let diff = "\
+diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ a/src/a.rs
+@@ -1,2 +1,3 @@
+ fn a() {}
++fn a_new() {}
+ fn a_end() {}
+diff --git a/src/b.rs b/src/b.rs
+--- a/src/b.rs
++++ b/src/b.rs
+@@ -1,2 +1,3 @@
+ fn b() {}
++fn b_v2() {}
+ fn b_end() {}
+";
+        let files = parse_unified_diff_raw(diff);
+        let digests: Vec<_> = files.iter().map(digest_file).collect();
+        let signals = analyze_diff(&files);
+        let detail = Detail {
+            owner: "o".into(),
+            repo: "r".into(),
+            number: 7,
+            title: "Add a and b".into(),
+            body: String::new(),
+            url: String::new(),
+            state: DetailState::Open,
+            author: "alice".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            head_ref_name: "feat".into(),
+            base_ref_name: "main".into(),
+            head_ref_oid: "head-v2".into(),
+            is_cross_repository: false,
+            additions: 2,
+            deletions: 0,
+            changed_files: 2,
+            mergeable: Mergeable::Mergeable,
+            review_decision: None,
+            reviewers: Vec::new(),
+            checks: Vec::new(),
+            labels: Vec::new(),
+            viewer_login: None,
+            local: None,
+        };
+        let previous = ReviewGuideV1 {
+            schema_version: GUIDE_SCHEMA_VERSION,
+            owner: "o".into(),
+            repo: "r".into(),
+            number: 7,
+            head_oid: "head-v1".into(),
+            base_ref: "main".into(),
+            chapters: vec![
+                GuideChapter {
+                    id: "ch-a".into(),
+                    title: "Keep A".into(),
+                    files: vec![ChapterFile { path: "src/a.rs".into(), ..Default::default() }],
+                    ..Default::default()
+                },
+                GuideChapter {
+                    id: "ch-b".into(),
+                    title: "Old B".into(),
+                    files: vec![ChapterFile { path: "src/b.rs".into(), ..Default::default() }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let reply = serde_json::json!({
+            "headline": "Updated b() with b_v2() helper",
+            "what_changed": ["Added b_v2() in src/b.rs"],
+            "follow_ups": ["Check b_v2() edge cases"],
+            "updated_chapters": [{
+                "id": "ch-b",
+                "title": "Updated B",
+                "summary": "Now includes b_v2",
+                "files": [{ "path": "src/b.rs" }],
+                "notes": [{
+                    "path": "src/b.rs",
+                    "line": 2,
+                    "side": "RIGHT",
+                    "body": "Handles v2 path",
+                    "provenance": "verified"
+                }]
+            }]
+        })
+        .to_string();
+
+        let changed: HashSet<String> = ["src/b.rs".to_owned()].into();
+        let req = GuideRequest {
+            detail: &detail,
+            diff_text: diff,
+            files: &files,
+            digests: &digests,
+            signals: &signals,
+            commit_messages: &[],
+        };
+        let updated = merge_interdiff_guide(&previous, &reply, &req, &changed, "claude").unwrap();
+
+        assert_eq!(updated.head_oid, "head-v2");
+        let titles: Vec<&str> = updated.chapters.iter().map(|c| c.title.as_str()).collect();
+        assert!(titles.contains(&"Keep A"), "untouched chapter preserved: {titles:?}");
+        assert!(titles.contains(&"Updated B"), "changed chapter replaced: {titles:?}");
+        assert!(!titles.contains(&"Old B"));
+        let update = updated.interdiff_update.expect("interdiff summary attached");
+        assert_eq!(update.previous_head_oid, "head-v1");
+        assert_eq!(update.headline, "Updated b() with b_v2() helper");
+        assert_eq!(update.changed_files, vec!["src/b.rs"]);
     }
 }

@@ -502,6 +502,10 @@ impl AppView {
                             })
                             .detach();
                         }
+                        CodeReviewEvent::SetGuidePrebuild(enabled) => {
+                            this.config.pr_guide_prebuild = Some(*enabled);
+                            this.save_config(cx);
+                        }
                     }
                 })
                 .detach();

@@ -1001,9 +1001,9 @@ impl AppView {
         }
         self.apply_layout(layout);
         // Seed trusted terminal->worktree bindings strictly from Tempest's own
-        // persisted layout BEFORE adopting any herdr-core snapshot so mutable
-        // herdr-core labels mutated before restart can never establish trust.
-        self.seed_trusted_terminal_worktrees_from_layout();
+        // persisted `session-state.json` pane trees BEFORE adopting any herdr-core
+        // snapshot so mutable herdr-core labels can never establish trust.
+        self.seed_trusted_terminal_worktrees_from_session(&session);
         self.host = host;
         // Known before anything is drawn, so a tab whose terminal is still
         // running attaches to it rather than preparing to start it. When the
@@ -1981,11 +1981,21 @@ impl AppView {
             repo.map(|repo| repo.id.as_str()),
             kind,
         ));
-        // Mint a worktree-scoped capability token for `browser.sock` auth so
-        // processes inside this terminal are cryptographically bound to this worktree.
-        let browser_token =
-            self.mint_browser_token(worktree_path.to_owned(), id.clone(), kind, tab.label.clone());
-        launch.env.insert("TEMPEST_BROWSER_TOKEN".to_owned(), browser_token);
+        // Mint a worktree-scoped capability token and pin `trusted_terminal_worktrees`
+        // ONLY when Tempest GUI is launching a brand-new terminal process. Attaching
+        // a view to an already-running / adopted `herdr-core` terminal must never
+        // upgrade its mutable labels into trusted browser authority.
+        let attaching_existing =
+            self.hosted.contains_key(&id) || tab.reattach || tab.adopted_terminal;
+        if !attaching_existing {
+            let browser_token = self.mint_browser_token(
+                worktree_path.to_owned(),
+                id.clone(),
+                kind,
+                tab.label.clone(),
+            );
+            launch.env.insert("TEMPEST_BROWSER_TOKEN".to_owned(), browser_token);
+        }
         // So the `tempest` command line inside finds the same data.
         launch.env.insert(
             "TEMPEST_CONFIG_DIR".to_owned(),

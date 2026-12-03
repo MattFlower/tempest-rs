@@ -950,20 +950,25 @@ impl AppView {
     // ---- Agent → Browser RPC dispatcher (browser.sock) ----------------------
 
     /// Seed trusted `(terminal_id -> worktree)` bindings strictly from Tempest's
-    /// own persisted local pane trees (`session-state.json`). Never trusts
-    /// mutable `herdr-core` labels for initial ownership.
-    pub(super) fn seed_trusted_terminal_worktrees_from_layout(&mut self) {
-        for (wt, tree) in &self.trees {
+    /// own persisted `session-state.json` pane trees, skipping any tab previously
+    /// adopted from an external `herdr-core` terminal. Never trusts mutable
+    /// `herdr-core` labels for initial ownership.
+    pub(super) fn seed_trusted_terminal_worktrees_from_session(
+        &mut self,
+        session: &tempest_core::session_state::SessionStateStore,
+    ) {
+        for (wt, state) in session.all_pane_states() {
             if tempest_core::hosts::is_host_path(wt) {
                 continue;
             }
-            for pane in tree.all_panes() {
-                for tab in &pane.tabs {
-                    if let Some(tid) = tab.terminal_id.as_deref() {
-                        self.trusted_terminal_worktrees
-                            .entry(tid.to_owned())
-                            .or_insert_with(|| wt.clone());
-                    }
+            for tab in state.tabs() {
+                if tab.adopted_terminal == Some(true) {
+                    continue;
+                }
+                if let Some(tid) = tab.terminal_id.as_deref() {
+                    self.trusted_terminal_worktrees
+                        .entry(tid.to_owned())
+                        .or_insert_with(|| wt.to_owned());
                 }
             }
         }
@@ -4158,7 +4163,8 @@ mod tests {
         assert_eq!(huge_err.code, "invalid_request");
 
         // 3. Running eval taints the document; Take over disposes of the evaluated
-        // document via reload AND rejects stale-epoch evals.
+        // document AND rejects stale-epoch evals. Also verify that an explicit
+        // same-document `#fragment` handoff still disposes of an eval-tainted document!
         send_browser_rpc_with_peer(
             &view,
             cx,
@@ -4168,17 +4174,48 @@ mod tests {
         )
         .unwrap();
         let stale_epoch = agent_browser.read_with(cx, |b, _| b.control_epoch());
-        assert_eq!(agent_browser.read_with(cx, |b, _| b.eval_disposal_reloads()), 0);
+        assert_eq!(
+            agent_browser.read_with(cx, |b, _| b.last_disposed_eval_target().map(str::to_owned)),
+            None
+        );
         agent_browser.update_in(cx, |b, w, cx| b.take_over(w, cx));
         assert_eq!(
-            agent_browser.read_with(cx, |b, _| b.eval_disposal_reloads()),
-            1,
+            agent_browser.read_with(cx, |b, _| b.last_disposed_eval_target().map(str::to_owned)),
+            Some("http://localhost:3000/".to_owned()),
             "Take over after browser_eval must dispose of the evaluated document"
         );
         let stale_eval = agent_browser
             .update(cx, |b, cx| b.call_agent_eval("1+1", stale_epoch, None, cx))
             .unwrap_err();
         assert_eq!(stale_eval.code, "user_driving");
+        agent_browser.update_in(cx, |b, w, cx| {
+            b.navigate("http://localhost:3000/", w, cx);
+            b.hand_back(cx);
+        });
+        // Eval again, then hand off to a same-document `#fragment` URL: must STILL dispose!
+        send_browser_rpc_with_peer(
+            &view,
+            cx,
+            caller.clone(),
+            vec![55105, 55100],
+            BrowserRequest::Eval { tab_id: tab_id.clone(), expression: "2 + 2".into() },
+        )
+        .unwrap();
+        let _frag_rx = agent_browser
+            .update_in(cx, |b, w, cx| {
+                b.begin_user_handoff(
+                    "Jump to anchor".into(),
+                    Some("http://localhost:3000/#same-doc-fragment".into()),
+                    w,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            agent_browser.read_with(cx, |b, _| b.last_disposed_eval_target().map(str::to_owned)),
+            Some("http://localhost:3000/#same-doc-fragment".to_owned()),
+            "Same-document fragment handoff must still dispose of an eval-tainted document"
+        );
         agent_browser.update_in(cx, |b, w, cx| {
             b.navigate("http://localhost:3000/", w, cx);
             b.hand_back(cx);
@@ -4252,10 +4289,16 @@ mod tests {
             send_browser_rpc(&view, cx, caller, BrowserRequest::Tabs {}).unwrap_err();
         assert_eq!(replaced_tok.code, "unauthorized");
 
-        // 7. Restart scenario: persisted layout binds `agent-restart` to `worktree`,
-        // but the VERY FIRST snapshot after restart already carries a mutated WORKTREE
-        // label -> rejected with cross_worktree_forbidden; and an unverified terminal
-        // `agent-stranger` absent from Tempest's layout/launches -> rejected `unauthorized`!
+        // 7. Full restart + adoption + render scenario:
+        // - Persist `agent-restart` (Tempest-launched) into `SessionStore`, clear
+        //   in-memory `trees` and `trusted_terminal_worktrees` (matching real startup
+        //   before `ensure_worktree_tree`), then seed strictly from `SessionStore`
+        //   BEFORE `apply_hosted_snapshot`!
+        // - `agent-restart` arrives with a mutated WORKTREE label -> cross_worktree_forbidden.
+        // - `agent-stranger` arrives unverified, is adopted into a tab (`adopt_created`,
+        //   saved to `SessionStore`), AND its tab is rendered/attached (`terminal_for`)
+        //   -> MUST STILL NOT mint a browser pin or gain browser authority, even after
+        //   a subsequent restart!
         view.update(cx, |app, cx| {
             let pane_id = app.current_pane().unwrap().id.clone();
             let mut saved_tab = PaneTab::new(PaneTabKind::Claude, "Claude");
@@ -4266,14 +4309,46 @@ mod tests {
                 p
             });
             app.trees.insert(worktree.clone(), updated);
+            app.save_tree(&worktree, cx);
+
+            // Simulate fresh startup: `self.trees` is empty before `ensure_worktree_tree`.
+            app.trees.clear();
             app.trusted_terminal_worktrees.clear();
-            app.seed_trusted_terminal_worktrees_from_layout();
+            app.browser_tokens.clear();
+            if let Some(session) = app.session.take() {
+                app.seed_trusted_terminal_worktrees_from_session(&session);
+                app.session = Some(session);
+            }
+            let stranger_hc = make_hc("t201", "agent-stranger", 56200, &worktree);
             app.apply_hosted_snapshot(
                 vec![
                     make_hc("t200", "agent-restart", 56100, "/tmp/hijacked-before-restart"),
-                    make_hc("t201", "agent-stranger", 56200, &worktree),
+                    stranger_hc.clone(),
                 ],
                 cx,
+            );
+            // Now adopt `agent-stranger` into a tab under its advertised worktree,
+            // save it to `SessionStore`, and render/attach it via `terminal_for`!
+            app.ensure_worktree_tree(&worktree, cx);
+            app.adopt_created("agent-stranger", stranger_hc, cx);
+            let adopted_tab = app
+                .trees
+                .get(&worktree)
+                .unwrap()
+                .all_panes()
+                .into_iter()
+                .flat_map(|p| p.tabs.iter())
+                .find(|t| t.terminal_id.as_deref() == Some("agent-stranger"))
+                .cloned()
+                .expect("stranger tab should be adopted");
+            assert!(
+                adopted_tab.adopted_terminal,
+                "adopted tab must carry adopted_terminal provenance"
+            );
+            let _ = app.terminal_for(&adopted_tab, &worktree, cx);
+            assert!(
+                !app.trusted_terminal_worktrees.contains_key("agent-stranger"),
+                "rendering/attaching an adopted tab must NEVER mint a trusted worktree pin"
             );
         });
         let restart_mismatch = send_browser_rpc_with_peer(
@@ -4292,11 +4367,35 @@ mod tests {
         let unverified_adoption = send_browser_rpc_with_peer(
             &view,
             cx,
-            BrowserCaller { worktree_path: Some(worktree), ..Default::default() },
+            BrowserCaller { worktree_path: Some(worktree.clone()), ..Default::default() },
             vec![56205, 56200],
             BrowserRequest::Tabs {},
         )
         .unwrap_err();
         assert_eq!(unverified_adoption.code, "unauthorized");
+
+        // 8. Second restart after the adopted stranger tab was saved to `SessionStore`:
+        // `adopted_terminal: Some(true)` prevents it from becoming trusted on reload!
+        view.update(cx, |app, cx| {
+            app.trees.clear();
+            app.trusted_terminal_worktrees.clear();
+            if let Some(session) = app.session.take() {
+                app.seed_trusted_terminal_worktrees_from_session(&session);
+                app.session = Some(session);
+            }
+            app.apply_hosted_snapshot(
+                vec![make_hc("t201", "agent-stranger", 56200, &worktree)],
+                cx,
+            );
+        });
+        let post_restart_stranger = send_browser_rpc_with_peer(
+            &view,
+            cx,
+            BrowserCaller { worktree_path: Some(worktree), ..Default::default() },
+            vec![56205, 56200],
+            BrowserRequest::Tabs {},
+        )
+        .unwrap_err();
+        assert_eq!(post_restart_stranger.code, "unauthorized");
     }
 }

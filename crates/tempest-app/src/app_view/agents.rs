@@ -68,6 +68,7 @@ pub(super) fn tab_for_stray(terminal_id: &str, terminal: &HcTerminal) -> PaneTab
     }
     tab.terminal_id = Some(terminal_id.to_owned());
     tab.reattach = true;
+    tab.adopted_terminal = true;
     tab
 }
 
@@ -1499,7 +1500,12 @@ impl AppView {
     /// A terminal appeared that this window did not start: the `tempest`
     /// command line launched an agent. Give it a tab, so nothing runs out
     /// of sight.
-    fn adopt_created(&mut self, terminal_id: &str, terminal: HcTerminal, cx: &mut Context<Self>) {
+    pub(super) fn adopt_created(
+        &mut self,
+        terminal_id: &str,
+        terminal: HcTerminal,
+        cx: &mut Context<Self>,
+    ) {
         if self.locate_terminal(terminal_id).is_some() {
             return;
         }

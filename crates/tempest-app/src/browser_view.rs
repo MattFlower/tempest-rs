@@ -502,11 +502,16 @@ pub struct BrowserView {
     /// snapshots, reloads, or cross-document navigations.
     next_ref_id: u64,
     /// True once `browser_eval` has submitted page-world JavaScript to the current
-    /// committed document. Disposed via document reload on Take over / Stop / handoff
-    /// so no pending eval continuation or timer can mutate the human's document.
+    /// committed document. Disposed by synchronously detaching & replacing the
+    /// `WKWebView` on Take over / Stop / handoff so no pending eval continuation
+    /// or timer can mutate the human's document.
     eval_tainted_document: bool,
+    /// Pending destination URL when an eval-tainted `WKWebView` was synchronously
+    /// destroyed without a `Window` (or if replacement creation failed); recreated
+    /// on the next `render` (fail closed until replaced).
+    pending_disposed_reload: Option<String>,
     #[cfg(test)]
-    eval_disposal_reloads: u64,
+    last_disposed_eval_target: Option<String>,
     /// True while a screenshot capture (and possible off-screen host reparent)
     /// is running on this tab; serializes concurrent screenshots.
     capture_in_flight: bool,
@@ -612,17 +617,8 @@ impl BrowserView {
         let markdown_preview_url = Rc::new(RefCell::new(None));
         let confined_file_url = Rc::new(RefCell::new(None));
         let agent_tab = control.is_isolated_agent_tab();
-        let data_store = match (&control, worktree_path.as_deref()) {
-            (ControlState::AgentDriving(session), _) if session.ephemeral => {
-                DataStoreKind::Ephemeral
-            }
-            (ControlState::AgentDriving(session), _) => {
-                DataStoreKind::Persistent(worktree_store_uuid(&session.worktree))
-            }
-            (_, Some(wt)) if agent_tab => DataStoreKind::Persistent(worktree_store_uuid(wt)),
-            _ => DataStoreKind::Default,
-        };
-        let is_ephemeral_store = matches!(data_store, DataStoreKind::Ephemeral);
+        let is_ephemeral_store =
+            matches!(&control, ControlState::AgentDriving(session) if session.ephemeral);
         let nav_gate = Rc::new(RefCell::new(NavigationGate {
             agent_driving: control.is_agent_driving(),
             allowed_origins: control.allowed_origins().cloned().unwrap_or_default(),
@@ -630,17 +626,98 @@ impl BrowserView {
         }));
         let console_paused = Rc::new(Cell::new(control.is_user_driving()));
         let console_dropped_native = Rc::new(Cell::new(0));
+        // TEMPEST_DOWNLOADS_DIR is for smoke runs, to keep out of ~/Downloads.
+        let downloads_dir = std::env::var_os("TEMPEST_DOWNLOADS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| tempest_core::config::home_dir().join("Downloads"));
+        let download_history = cx.new(|_| DownloadHistory::default());
+        let downloads_observer = Some(cx.observe(&download_history, |_, _, cx| cx.notify()));
+        let mut view = Self {
+            page: None,
+            address,
+            state: PageState::default(),
+            refused: None,
+            failure: None,
+            navigation,
+            downloads_dir,
+            downloads: HashMap::new(),
+            download_history,
+            downloads_observer,
+            downloads_open: false,
+            viewer: None,
+            zoom: 1.,
+            find: None,
+            bookmarks: Vec::new(),
+            bookmark_store: None,
+            bookmark_change: 0,
+            renaming: None,
+            picking: false,
+            pick_bar: None,
+            markdown_ask: None,
+            next_markdown_ask_id: 0,
+            markdown_preview_url,
+            confined_file_url,
+            confined_remote_file: None,
+            captures_dir: None,
+            last_pick_target: None,
+            control,
+            control_epoch: 1,
+            next_ref_id: 1,
+            eval_tainted_document: false,
+            pending_disposed_reload: None,
+            #[cfg(test)]
+            last_disposed_eval_target: None,
+            capture_in_flight: false,
+            committed_url: String::new(),
+            nav_gate,
+            console_paused,
+            console_dropped_native,
+            console: ConsoleBuffer::new(),
+            provisional_loading: false,
+            last_agent_activity: agent_tab.then(Instant::now),
+            load_waiters: Vec::new(),
+            pending_handoff: None,
+            automation_config,
+            worktree_path,
+            is_ephemeral_store,
+            revoked_notice_dismissed: false,
+            #[cfg(test)]
+            test_driver: None,
+        };
+        view.page = view.spawn_page(window, cx);
+        if view.page.is_none() {
+            view.committed_url = url.to_owned();
+        }
+        if !url.is_empty() {
+            view.navigate(url, window, cx);
+        }
+        view
+    }
+
+    /// Construct a fresh native `WKWebView` wired to this tab's isolated store,
+    /// navigation gate, and console channel. Used both on initial open and when
+    /// synchronously replacing an eval-tainted `WKWebView` before human input.
+    fn spawn_page(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<native::Page> {
+        let agent_tab = self.control.is_isolated_agent_tab();
+        let data_store = match (&self.control, self.worktree_path.as_deref()) {
+            _ if self.is_ephemeral_store => DataStoreKind::Ephemeral,
+            (ControlState::AgentDriving(session), _) => {
+                DataStoreKind::Persistent(worktree_store_uuid(&session.worktree))
+            }
+            (_, Some(wt)) if agent_tab => DataStoreKind::Persistent(worktree_store_uuid(wt)),
+            _ => DataStoreKind::Default,
+        };
         let options = PageOptions {
             data_store,
             agent_tab,
-            nav_gate: nav_gate.clone(),
-            console_paused: console_paused.clone(),
-            console_dropped_native: console_dropped_native.clone(),
+            nav_gate: self.nav_gate.clone(),
+            console_paused: self.console_paused.clone(),
+            console_dropped_native: self.console_dropped_native.clone(),
         };
-        let page = native::Page::new(
-            navigation.clone(),
-            markdown_preview_url.clone(),
-            confined_file_url.clone(),
+        native::Page::new(
+            self.navigation.clone(),
+            self.markdown_preview_url.clone(),
+            self.confined_file_url.clone(),
             options,
             window,
             cx,
@@ -673,69 +750,7 @@ impl BrowserView {
                 .detach();
             }
             page
-        });
-        // TEMPEST_DOWNLOADS_DIR is for smoke runs, to keep out of ~/Downloads.
-        let downloads_dir = std::env::var_os("TEMPEST_DOWNLOADS_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| tempest_core::config::home_dir().join("Downloads"));
-        let download_history = cx.new(|_| DownloadHistory::default());
-        let downloads_observer = Some(cx.observe(&download_history, |_, _, cx| cx.notify()));
-        let initial_committed = if page.is_none() { url.to_owned() } else { String::new() };
-        let mut view = Self {
-            page,
-            address,
-            state: PageState::default(),
-            refused: None,
-            failure: None,
-            navigation,
-            downloads_dir,
-            downloads: HashMap::new(),
-            download_history,
-            downloads_observer,
-            downloads_open: false,
-            viewer: None,
-            zoom: 1.,
-            find: None,
-            bookmarks: Vec::new(),
-            bookmark_store: None,
-            bookmark_change: 0,
-            renaming: None,
-            picking: false,
-            pick_bar: None,
-            markdown_ask: None,
-            next_markdown_ask_id: 0,
-            markdown_preview_url,
-            confined_file_url,
-            confined_remote_file: None,
-            captures_dir: None,
-            last_pick_target: None,
-            control,
-            control_epoch: 1,
-            next_ref_id: 1,
-            eval_tainted_document: false,
-            #[cfg(test)]
-            eval_disposal_reloads: 0,
-            capture_in_flight: false,
-            committed_url: initial_committed,
-            nav_gate,
-            console_paused,
-            console_dropped_native,
-            console: ConsoleBuffer::new(),
-            provisional_loading: false,
-            last_agent_activity: agent_tab.then(Instant::now),
-            load_waiters: Vec::new(),
-            pending_handoff: None,
-            automation_config,
-            worktree_path,
-            is_ephemeral_store,
-            revoked_notice_dismissed: false,
-            #[cfg(test)]
-            test_driver: None,
-        };
-        if !url.is_empty() {
-            view.navigate(url, window, cx);
-        }
-        view
+        })
     }
 
     /// A viewer of a markdown file (rendered) or an image, which follows
@@ -2106,7 +2121,18 @@ pub(crate) fn pick_text(
 }
 
 impl Render for BrowserView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.page.is_none()
+            && let Some(dest) = self.pending_disposed_reload.take()
+        {
+            self.page = self.spawn_page(window, cx);
+            if self.page.is_some() {
+                self.sync_overlay_and_gate();
+                self.navigate(&dest, window, cx);
+            } else {
+                self.pending_disposed_reload = Some(dest);
+            }
+        }
         let tool = |id: &'static str, icon: IconName, tip: &'static str| {
             Button::new(id).ghost().small().icon(icon).tooltip(tip)
         };
@@ -3074,11 +3100,13 @@ impl BrowserView {
         self.load_waiters = remaining;
     }
 
-    /// Dispose of the current document's JS execution context if `browser_eval`
-    /// previously ran on it, preventing any pending async continuation or timer
-    /// from mutating the page after the user takes control or stops the agent.
+    /// Synchronously dispose of the evaluated `WKWebView` if `browser_eval`
+    /// previously ran on the current document, detaching and dropping the old
+    /// view BEFORE enabling human input so pending JS timers/promises can never
+    /// run during a slow reload or same-document fragment navigation.
     fn dispose_eval_tainted_document(
         &mut self,
+        target_url: Option<&str>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
@@ -3086,33 +3114,63 @@ impl BrowserView {
             return;
         }
         self.eval_tainted_document = false;
+        let dest = target_url.filter(|u| !u.is_empty()).map(str::to_owned).unwrap_or_else(|| {
+            let cur = self.committed_url().to_owned();
+            if !cur.is_empty() && !cur.eq_ignore_ascii_case("about:blank") {
+                cur
+            } else {
+                "about:blank".to_owned()
+            }
+        });
+        // Bump navigation generation & clear document state so late callbacks
+        // from the disposed view are ignored.
+        self.navigation.set(self.navigation.get().wrapping_add(1));
+        self.provisional_loading = false;
+        self.committed_url.clear();
+        self.state.loading = false;
+        self.next_ref_id = self.next_ref_id.saturating_add(1);
+
+        // Synchronously detach and drop the old WKWebView before enabling input.
+        let disposed_page = self.page.take();
+        let had_page = disposed_page.is_some();
+        drop(disposed_page);
+
         #[cfg(test)]
         {
-            self.eval_disposal_reloads += 1;
+            self.last_disposed_eval_target = Some(dest.clone());
         }
-        if let Some(page) = &self.page {
-            page.stop();
-            let current = self.committed_url().to_owned();
-            if !current.is_empty() && !current.eq_ignore_ascii_case("about:blank") {
-                page.reload();
+        if had_page {
+            if let Some(window) = window {
+                self.page = self.spawn_page(window, cx);
+                if self.page.is_some() {
+                    self.pending_disposed_reload = None;
+                    self.sync_overlay_and_gate();
+                    self.navigate(&dest, window, cx);
+                } else {
+                    // Fail closed if the replacement WebView could not be created.
+                    self.pending_disposed_reload = Some(dest);
+                }
             } else {
-                page.load("about:blank");
+                // Old WebView is already detached & dropped; spawn clean replacement on next render.
+                self.pending_disposed_reload = Some(dest);
             }
+        } else if let Some(window) = window {
+            // Headless test without a native WKWebView: clear committed state and navigate.
+            self.navigate(&dest, window, cx);
         }
-        let _ = window;
         cx.emit(BrowserViewEvent::Notice(
-            "Reloaded page to clear agent script state before human control.".into(),
+            "Replaced browser view to clear agent script state before human control.".into(),
         ));
     }
 
     #[cfg(test)]
-    pub(crate) fn eval_disposal_reloads(&self) -> u64 {
-        self.eval_disposal_reloads
+    pub(crate) fn last_disposed_eval_target(&self) -> Option<&str> {
+        self.last_disposed_eval_target.as_deref()
     }
 
-    /// Unilateral user takeover: lifts overlay + input lock, pauses console
-    /// capture, cancels in-flight waits/operations, disposes of any eval-tainted
-    /// document so pending JS cannot mutate the human's page, and gives focus.
+    /// Unilateral user takeover: synchronously disposes of any eval-tainted
+    /// `WKWebView` before lifting the input lock or focusing, pauses console
+    /// capture, cancels in-flight waits/operations, and gives focus to the clean view.
     pub fn take_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.control.take_over() {
             return;
@@ -3121,9 +3179,11 @@ impl BrowserView {
         self.provisional_loading = false;
         self.set_console_paused(true);
         self.resolve_all_load_waiters(Err("user_driving".into()));
+        self.dispose_eval_tainted_document(None, Some(window), cx);
         self.sync_overlay_and_gate();
-        self.dispose_eval_tainted_document(Some(window), cx);
-        self.focus(window, cx);
+        if self.page.is_some() {
+            self.focus(window, cx);
+        }
         cx.emit(BrowserViewEvent::ControlStateChanged);
         cx.notify();
     }
@@ -3133,7 +3193,7 @@ impl BrowserView {
     /// (never intermediate OAuth origins), resumes console capture, re-engages
     /// overlay/input lock, and resolves any waiting `browser_request_user`.
     pub fn hand_back(&mut self, cx: &mut Context<Self>) {
-        if self.provisional_loading {
+        if self.provisional_loading || self.pending_disposed_reload.is_some() {
             cx.emit(BrowserViewEvent::Notice(
                 "Wait for the page to finish loading before handing control back.".into(),
             ));
@@ -3208,8 +3268,8 @@ impl BrowserView {
         self.revoked_notice_dismissed = false;
         self.set_console_paused(false);
         self.resolve_all_load_waiters(Err("tab_revoked".into()));
+        self.dispose_eval_tainted_document(None, None, cx);
         self.sync_overlay_and_gate();
-        self.dispose_eval_tainted_document(None, cx);
         if let Some(waiter) = self.pending_handoff.take() {
             // Never disclose private page URL/title on Stop.
             let _ = waiter.send(RequestUserResponse {
@@ -3267,14 +3327,17 @@ impl BrowserView {
         self.provisional_loading = false;
         self.set_console_paused(true);
         self.resolve_all_load_waiters(Err("user_driving".into()));
-        self.sync_overlay_and_gate();
-        if let Some(target) = url {
-            self.eval_tainted_document = false;
+        if self.eval_tainted_document {
+            // Even for an explicit URL (including a same-document #fragment),
+            // synchronously replace the evaluated WKWebView before enabling input.
+            self.dispose_eval_tainted_document(url.as_deref(), Some(window), cx);
+        } else if let Some(target) = url {
             self.navigate(&target, window, cx);
-        } else {
-            self.dispose_eval_tainted_document(Some(window), cx);
         }
-        self.focus(window, cx);
+        self.sync_overlay_and_gate();
+        if self.page.is_some() {
+            self.focus(window, cx);
+        }
         let (tx, rx) = oneshot::channel();
         if let Some(prev) = self.pending_handoff.replace(tx) {
             let _ = prev.send(RequestUserResponse {
@@ -7120,31 +7183,45 @@ mod native {
                 actions.clear();
             }
             // SAFETY: WebKit calls on the main thread, on the page's own
-            // configuration.
+            // configuration and web view. Disconnect delegates, remove from
+            // superview, stop loading, clear the document, and close the view
+            // synchronously so pending JS timers/promises cannot outlive drop.
             unsafe {
+                let nil: *mut AnyObject = std::ptr::null_mut();
+                let _: () = msg_send![&*self.web_view, setNavigationDelegate: nil];
+                let _: () = msg_send![&*self.web_view, setUIDelegate: nil];
+                let _: () = msg_send![&*self.web_view, stopLoading];
+                let _: () = msg_send![&*self.web_view, removeFromSuperview];
                 let configuration: *mut AnyObject = msg_send![&*self.web_view, configuration];
-                if configuration.is_null() {
-                    return;
-                }
-                let content: *mut AnyObject = msg_send![configuration, userContentController];
-                if let Some(name) = ns_string(MESSAGE_HANDLER) {
-                    let _: () = msg_send![
-                        content,
-                        removeScriptMessageHandlerForName: &*name,
-                        contentWorld: &*self.world
-                    ];
-                }
-                if self.console_delegate.is_some()
-                    && let Some(c_name) = ns_string(CONSOLE_MESSAGE_HANDLER)
-                {
-                    let page_world: *mut AnyObject = msg_send![class!(WKContentWorld), pageWorld];
-                    if !page_world.is_null() {
+                if !configuration.is_null() {
+                    let content: *mut AnyObject = msg_send![configuration, userContentController];
+                    if let Some(name) = ns_string(MESSAGE_HANDLER) {
                         let _: () = msg_send![
                             content,
-                            removeScriptMessageHandlerForName: &*c_name,
-                            contentWorld: page_world
+                            removeScriptMessageHandlerForName: &*name,
+                            contentWorld: &*self.world
                         ];
                     }
+                    if self.console_delegate.is_some()
+                        && let Some(c_name) = ns_string(CONSOLE_MESSAGE_HANDLER)
+                    {
+                        let page_world: *mut AnyObject =
+                            msg_send![class!(WKContentWorld), pageWorld];
+                        if !page_world.is_null() {
+                            let _: () = msg_send![
+                                content,
+                                removeScriptMessageHandlerForName: &*c_name,
+                                contentWorld: page_world
+                            ];
+                        }
+                    }
+                }
+                if let Some(empty) = ns_string("") {
+                    let _: *mut AnyObject =
+                        msg_send![&*self.web_view, loadHTMLString: &*empty, baseURL: nil];
+                }
+                if responds(&self.web_view, sel!(_close)) {
+                    let _: () = msg_send![&*self.web_view, _close];
                 }
             }
         }

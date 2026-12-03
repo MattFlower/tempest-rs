@@ -598,13 +598,180 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     let inbox = as_first.messages(None, None, false).unwrap();
     assert_eq!(inbox.messages.last().unwrap().text, "pong from host");
 
-    // show_page on a host writes `<counter>:id:<uuid>` (never a raw file path).
+    // show_page on a host writes `<counter>:id:<uuid>` (never a raw file path),
+    // and rapid back-to-back calls strictly increment the counter even within
+    // the same millisecond.
     let uuid = "12345678-1234-1234-1234-123456789abc";
     let page_file = host_data.path().join("mcp-pages").join(format!("{uuid}.html"));
     assert!(as_first.show_page(&page_file));
-    let shown_label =
-        scratch.client.get(&t1.address).unwrap().labels[tempest_hc::labels::SHOW].clone();
-    let (_, parsed_uuid) = parse_remote_show_label(&shown_label)
-        .unwrap_or_else(|| panic!("expected remote show label, got {shown_label:?}"));
+    let shown_1 = scratch.client.get(&t1.address).unwrap().labels[tempest_hc::labels::SHOW].clone();
+    let (c1, parsed_uuid) = parse_remote_show_label(&shown_1)
+        .unwrap_or_else(|| panic!("expected remote show label, got {shown_1:?}"));
     assert_eq!(parsed_uuid, uuid);
+    assert!(as_first.show_page(&page_file));
+    let shown_2 = scratch.client.get(&t1.address).unwrap().labels[tempest_hc::labels::SHOW].clone();
+    let (c2, _) = parse_remote_show_label(&shown_2).unwrap();
+    assert!(c2 > c1, "expected strictly monotonic show counter: {c2} > {c1}");
+
+    // Disabled agent_control in host policy refuses launch, agents, send, read, wait, whoami.
+    let mut disabled = make_host_control(Some("host-agent-1"), Some(t1.address.clone()));
+    disabled.mcp_tools_override = Some(tempest_core::config::McpToolConfig::all_disabled());
+    assert_eq!(code(disabled.agents(None, false).unwrap_err()), "tool_disabled");
+    assert_eq!(code(disabled.whoami().unwrap_err()), "tool_disabled");
+    assert_eq!(code(disabled.read("host-agent-2", 10).unwrap_err()), "tool_disabled");
+    assert_eq!(
+        code(
+            disabled
+                .launch(LaunchAgentParams { agent: Some(AgentKind::Claude), ..Default::default() })
+                .unwrap_err()
+        ),
+        "tool_disabled"
+    );
+
+    // Real host-mode `launch` with explicit empty `claude_args` does NOT add
+    // `--dangerously-skip-permissions` and tags the terminal with ssh:// worktree.
+    let fake_bin_dir = tempfile::tempdir().unwrap();
+    let fake_claude_bin = fake_bin_dir.path().join("claude");
+    std::fs::write(
+        &fake_claude_bin,
+        "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\nwhile IFS= read -r line; do printf 'got: %s\\n' \"$line\"; done\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut launcher_ctrl = make_host_control(Some("host-agent-1"), Some(t1.address.clone()));
+    launcher_ctrl.mcp_tools_override = Some(tempest_core::config::McpToolConfig::resolved(None));
+    launcher_ctrl.host_agent_args = Some(tempest_core::agents::HostAgentArgs {
+        claude: Vec::new(),
+        codex: None,
+        pi: None,
+        antigravity: None,
+    });
+    // Put fake_claude_bin into the host helper bin dir via mcp_binary so
+    // `prepend_path` resolves our harmless fake `claude` before anything else.
+    let fake_tempest = fake_bin_dir.path().join("tempest");
+    std::fs::write(&fake_tempest, "#!/bin/sh\necho 'tempest 0.30.0'\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_tempest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    launcher_ctrl.mcp_binary = Some(fake_tempest);
+    launcher_ctrl.host_path_resolver = Some(tempest_core::config::PathResolver::with_search_path(
+        fake_bin_dir.path().to_string_lossy().into_owned(),
+    ));
+    let launched = launcher_ctrl
+        .launch(LaunchAgentParams {
+            agent: Some(AgentKind::Claude),
+            label: Some("Launched On Host".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(launched.worktree_path, format!("ssh://buildbox{folder}"));
+    // Wait briefly for the fake claude to print its args and verify no
+    // `--dangerously-skip-permissions` was injected.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen_args = String::new();
+    while Instant::now() < deadline {
+        if let Ok(read) = launcher_ctrl.read(&launched.id, 50)
+            && read.text.contains("ARGS:")
+        {
+            seen_args = read.text;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(seen_args.contains("ARGS:"), "fake claude on host never printed ARGS: {seen_args:?}");
+    assert!(
+        !seen_args.contains("--dangerously-skip-permissions"),
+        "explicit empty claude_args must not inherit --dangerously-skip-permissions: {seen_args:?}"
+    );
+
+    // A second federated machine attached to this host's core is invisible to
+    // host-mode `agents --all`, `send`, `read`, `sessions`, and `stop_session`.
+    let far_root = tempfile::Builder::new().prefix("tc3").tempdir_in("/tmp").unwrap();
+    let far_name = format!("far-{}", std::process::id());
+    let hc_bin = find_hc(&std::env::var("PATH").unwrap_or_default()).unwrap();
+    let started_far = std::process::Command::new(&hc_bin)
+        .args(["server", "start"])
+        .env("HC_SESSION", &far_name)
+        .env("XDG_STATE_HOME", far_root.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("HC_SOCKET")
+        .output()
+        .unwrap();
+    assert!(started_far.status.success());
+    let far_socket =
+        far_root.path().join("herdr-core").join(&far_name).join(format!("{far_name}.sock"));
+    let far_deadline = Instant::now() + Duration::from_secs(10);
+    let far_client = loop {
+        match HcClient::connect_socket(&far_socket) {
+            Ok(client) => break client,
+            Err(error) => assert!(Instant::now() < far_deadline, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let link_script = far_root.path().join("link.sh");
+    std::fs::write(
+        &link_script,
+        format!(
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            far_root.path().display(),
+        ),
+    )
+    .unwrap();
+    let via = format!("sh {}", link_script.display());
+    let far_machine = "thirdbox";
+    scratch.client.add_machine_via(&via, far_machine, Some(&far_name)).unwrap();
+    let wait_connect = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_connect {
+        if scratch
+            .client
+            .machines()
+            .is_ok_and(|ms| ms.iter().any(|m| m.name == far_machine && m.is_connected()))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let far_labels = std::collections::BTreeMap::from([
+        (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+        (tempest_hc::labels::TERMINAL.to_owned(), "thirdbox-agent".to_owned()),
+        (tempest_hc::labels::WORKTREE.to_owned(), format!("ssh://{far_machine}/tmp")),
+        (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+        (tempest_hc::labels::LABEL.to_owned(), "Thirdbox Agent".to_owned()),
+    ]);
+    let _far_t = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec![fake_claude.to_string_lossy().into_owned()],
+            cwd: Some("/tmp".into()),
+            labels: far_labels,
+            cols: 80,
+            rows: 24,
+            on: Some(far_machine.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let all_visible = launcher_ctrl.agents(None, true).unwrap();
+    assert!(
+        all_visible.iter().all(|a| a.id != "thirdbox-agent"),
+        "federated thirdbox agent leaked into host-mode list --all: {all_visible:?}"
+    );
+    assert!(launcher_ctrl.read("thirdbox-agent", 10).is_err());
+    assert!(
+        launcher_ctrl
+            .send(SendMessageParams {
+                target_id: "thirdbox-agent".into(),
+                message: "nope".into(),
+                ..Default::default()
+            })
+            .is_err()
+    );
+    assert!(!launcher_ctrl.stop_session("thirdbox-agent").unwrap());
+    let _ = scratch.client.remove_machine(far_machine);
+    let _ = far_client.stop_server();
 }

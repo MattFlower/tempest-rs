@@ -792,35 +792,61 @@ pub fn agent_command(
 }
 
 /// POSIX `/bin/sh` script (`$1` = dir, `$2` = filename) that ensures `$1`
-/// exists with mode `0700` and atomically writes stdin to `$1/$2` with mode `0600`.
+/// exists as a non-symlink directory with mode `0700` (and its parent data dir
+/// with mode `0700`) and atomically writes stdin to `$1/$2` with mode `0600`.
 pub const REMOTE_WRITE_PRIVATE_FILE_SCRIPT: &str = "\
 set -eu
 dir=$1 name=$2
 case \"$dir\" in /*) ;; *) exit 22;; esac
 case \"$name\" in ''|*/*|*..*) exit 22;; esac
+parent=$(dirname -- \"$dir\")
+[ ! -L \"$parent\" ] || exit 18
+[ ! -L \"$dir\" ] || exit 18
 mkdir -p -- \"$dir\"
-chmod 700 \"$dir\"
+chmod 700 \"$parent\" \"$dir\"
+[ ! -L \"$dir/$name\" ] || exit 18
 tmp=\"$dir/.tmp-$name-$$\"
 (umask 077 && cat > \"$tmp\")
 chmod 600 \"$tmp\"
 mv -f -- \"$tmp\" \"$dir/$name\"";
 
-/// POSIX `/bin/sh` script (`$1` = injection_dir, `$2` = hooks_json, `$3` = mcp_json)
-/// that writes `$1/.agents/hooks.json` and `$1/.agents/mcp_config.json` with
-/// `0700`/`0600` permissions.
-pub const REMOTE_AGY_INJECT_SCRIPT: &str = "\
-set -eu
-dir=$1 hooks=$2 mcp=$3
-case \"$dir\" in /*) ;; *) exit 22;; esac
-agents=\"$dir/.agents\"
-mkdir -p -- \"$agents\"
-chmod 700 \"$dir\" \"$agents\"
-tmp_h=\"$agents/.tmp-hooks-$$\"
-tmp_m=\"$agents/.tmp-mcp-$$\"
-(umask 077 && printf '%s' \"$hooks\" > \"$tmp_h\" && printf '%s' \"$mcp\" > \"$tmp_m\")
-chmod 600 \"$tmp_h\" \"$tmp_m\"
-mv -f -- \"$tmp_h\" \"$agents/hooks.json\"
-mv -f -- \"$tmp_m\" \"$agents/mcp_config.json\"";
+/// POSIX `/bin/sh` script (`$1` = raw_cwd, `$2` = canonical_cwd,
+/// `$3` = hooks_json, `$4` = mcp_json) that securely allocates a private
+/// `0700` directory directly inside sticky `/tmp` or `/var/tmp` via `mktemp -d`
+/// (with no shared intermediate parent), verifies that both its spelling and
+/// its canonical `pwd -P` path sort strictly after `$1` and `$2` in byte order,
+/// writes `.agents/hooks.json` and `.agents/mcp_config.json` (`0600`), and
+/// prints the canonical injection directory path to stdout.
+pub const REMOTE_AGY_INJECT_SCRIPT: &str = r#"set -eu
+raw_cwd=$1 canon_cwd=$2 hooks=$3 mcp=$4
+chosen=''
+for root in /tmp /var/tmp; do
+  [ -d "$root" ] || continue
+  dir=$(umask 077 && mktemp -d "$root/tempest-agy-XXXXXX") || continue
+  chmod 700 "$dir"
+  canon=$(cd -- "$dir" && pwd -P) || { rmdir -- "$dir" 2>/dev/null || true; continue; }
+  if A="$dir" B="$canon" C="$raw_cwd" D="$canon_cwd" LC_ALL=C awk \
+      'BEGIN { exit !(ENVIRON["A"] > ENVIRON["C"] && ENVIRON["A"] > ENVIRON["D"] && ENVIRON["B"] > ENVIRON["C"] && ENVIRON["B"] > ENVIRON["D"]) }'; then
+    chosen=$canon
+    break
+  fi
+  rmdir -- "$dir" 2>/dev/null || true
+done
+[ -n "$chosen" ] || exit 43
+agents="$chosen/.agents"
+if ! (
+  umask 077
+  mkdir -- "$agents"
+  chmod 700 "$agents"
+  printf '%s' "$hooks" > "$agents/hooks.json"
+  printf '%s' "$mcp" > "$agents/mcp_config.json"
+  chmod 600 "$agents/hooks.json" "$agents/mcp_config.json"
+); then
+  rm -rf -- "$chosen" 2>/dev/null || true
+  exit 1
+fi
+printf '%s\n' "$chosen"
+"#;
 
 /// POSIX `/bin/sh` script (`$1` = dir) that prints its canonical physical path
 /// (`pwd -P`), falling back to `$1`.

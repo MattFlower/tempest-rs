@@ -113,7 +113,9 @@ native Windows SSH hosts are not supported yet.
 ## What runs there
 
 - A shell tab is the machine's own shell (`argv` empty), with
-  `TEMPEST_HOST_MACHINE` and `TEMPEST_HOST_FOLDER` set.
+  `TEMPEST_HOST_MACHINE`, `TEMPEST_HOST_FOLDER`, `TEMPEST_MCP_TOOLS`, and
+  `TEMPEST_HOST_AGENT_ARGS` set so `tempest agent launch` from a host shell
+  honours the Mac's effective agent arguments and MCP policy.
 - An agent tab starts through the user's login shell (`hosts::login_line_with_path`,
   compatible with bash, zsh, fish and sh) so that start-up files set `PATH`.
 - **When matching Tempest helpers (`tempest` and `tempest-hook`) are installed
@@ -127,8 +129,10 @@ native Windows SSH hosts are not supported yet.
       (`REMOTE_CODEX_PROBE_SCRIPT`, cached per `(machine, hooks_toml)`), then
       passed with `-c hooks=…` and `-c mcp_servers.tempest=…`.
     - **Antigravity**: `.agents/hooks.json` and `.agents/mcp_config.json`
-      written (`0700`/`0600`) under `/tmp/tempest-agy/…` (or `/var/tmp/tempest-agy/…`
-      when needed to sort after the remote folder) and passed via `--add-dir`.
+      written (`0700`/`0600`) inside a private per-launch `mktemp -d` directory
+      directly under `/tmp/tempest-agy-XXXXXX` (or `/var/tmp/tempest-agy-XXXXXX`,
+      verified so both raw and canonical paths sort after the remote folder) and
+      passed via `--add-dir`.
     - **Pi**: `pi-tempest-extension.ts` written under
       `~/.local/share/tempest/runtime/`, passed with `-e` and `TEMPEST_HOOK`.
   - `tempest-hook` writes OSC 7501 to `/dev/tty` (falling back to

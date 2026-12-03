@@ -45,6 +45,10 @@ pub struct OpenSpec {
     /// started anew. Not used when the program is found still running:
     /// the core has its history.
     pub restored: Option<String>,
+    /// When true, only attach to an already-existing terminal and never start
+    /// a new process (preventing an empty `command` from spawning a shell
+    /// labeled as an agent if the terminal vanished before attach).
+    pub attach_only: bool,
 }
 
 #[derive(Default)]
@@ -261,6 +265,12 @@ impl SessionHost {
         let terminal = match existing {
             Some(terminal) => terminal,
             None => {
+                if spec.attach_only {
+                    return Err(HcError::Refused {
+                        kind: "not_found".to_owned(),
+                        message: "terminal ended before it could be attached".to_owned(),
+                    });
+                }
                 // The tab was hidden or closed while this was under way:
                 // nothing is started for a view that is gone.
                 if backend.0.lock().released {
@@ -468,6 +478,7 @@ mod tests {
             labels: BTreeMap::new(),
             machine: None,
             restored: None,
+            attach_only: false,
         }
     }
 

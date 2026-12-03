@@ -189,11 +189,34 @@ pub fn page_may_go_to(url: &str) -> bool {
 /// is the address of the frame that asked, not of the page around it),
 /// and never to a script or another program's address.
 pub fn opens_in_pane(target: &str, from: &str) -> bool {
+    opens_in_pane_confined(target, from, None)
+}
+
+/// Like [`opens_in_pane`], except when `confined_file_url` is set (for HTML
+/// mirrored from an SSH host), no `file:` new-window target is ever allowed —
+/// only `http:` / `https:` links may open.
+pub fn opens_in_pane_confined(target: &str, from: &str, confined_file_url: Option<&str>) -> bool {
     match scheme_of(target).as_deref() {
         Some("http" | "https") => true,
-        Some("file") => scheme_of(from).as_deref() == Some("file"),
+        Some("file") => confined_file_url.is_none() && scheme_of(from).as_deref() == Some("file"),
         _ => false,
     }
+}
+
+/// Whether a navigation inside a browser pane (main frame or subframe) may
+/// proceed. When `confined_file_url` is set (for HTML mirrored from an SSH
+/// host), any `file:` address other than that exact document is refused so
+/// host-authored HTML cannot navigate to or embed arbitrary local Mac files.
+pub fn page_may_go_to_confined(target: &str, confined_file_url: Option<&str>) -> bool {
+    if !page_may_go_to(target) {
+        return false;
+    }
+    if let Some(own) = confined_file_url
+        && scheme_of(target).as_deref() == Some("file")
+    {
+        return crate::markdown::is_same_document_url(target, own);
+    }
+    true
 }
 
 /// Whether a response is saved rather than shown: one its server says is
@@ -1306,5 +1329,22 @@ mod tests {
         assert!(plan.remove_identifiers.contains(&WK_RELOAD));
         assert!(plan.image_items.is_empty());
         assert!(plan.tail_items.is_empty());
+    }
+
+    #[test]
+    fn confined_remote_pages_cannot_navigate_or_open_other_local_files() {
+        let own = "file:///Users/me/.config/tempest/mcp-pages/remote/devbox/11111111-2222-3333-4444-555555555555.html";
+        let other = "file:///etc/passwd";
+        // Same-document (and fragment) allowed; any other file:// blocked.
+        assert!(page_may_go_to_confined(own, Some(own)));
+        assert!(page_may_go_to_confined(&format!("{own}#section"), Some(own)));
+        assert!(!page_may_go_to_confined(other, Some(own)));
+        assert!(page_may_go_to_confined("https://example.com/", Some(own)));
+        // New-window requests from a confined remote page never open file:// URLs.
+        assert!(!opens_in_pane_confined(other, own, Some(own)));
+        assert!(!opens_in_pane_confined(own, own, Some(own)));
+        assert!(opens_in_pane_confined("https://example.com/", own, Some(own)));
+        // Unconfined local file pages preserve existing behaviour.
+        assert!(opens_in_pane_confined(other, own, None));
     }
 }

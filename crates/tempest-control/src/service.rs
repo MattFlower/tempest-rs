@@ -249,6 +249,9 @@ pub struct Control {
     pub mcp_tools_override: Option<McpToolConfig>,
     /// Configured extra agent arguments propagated from the Mac when running on an SSH host.
     pub host_agent_args: Option<HostAgentArgs>,
+    /// Optional binary resolver override for host launches (used in tests so
+    /// host launches never invoke the real system agent CLIs).
+    pub host_path_resolver: Option<PathResolver>,
     manager: Option<WorktreeManager>,
 }
 
@@ -265,6 +268,7 @@ impl Control {
             poll: Duration::from_millis(500),
             mcp_tools_override: None,
             host_agent_args: None,
+            host_path_resolver: None,
             manager: None,
         }
     }
@@ -295,11 +299,39 @@ impl Control {
 
     // --- Agents in herdr-core ---
 
+    /// In host mode, ignore terminals federated from other machines attached
+    /// to this host's herdr-core (their addresses contain `machine/id`).
+    fn visible_in_this_core(&self, terminal: &HcTerminal) -> bool {
+        !self.is_on_host() || !terminal.address.contains('/')
+    }
+
+    fn ensure_host_agent_control_enabled(&self) -> Result<(), ControlError> {
+        if self.is_on_host()
+            && self
+                .mcp_tools_override
+                .as_ref()
+                .is_some_and(|tools| tools.agent_control == Some(false))
+        {
+            return Err(ControlError::new(
+                403,
+                "tool_disabled",
+                "Agent control is disabled in Tempest settings.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Every agent terminal, live ones first where an id appears twice.
     fn all_agents(&self) -> Result<Vec<Agent>, ControlError> {
         let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
-        let mut agents: Vec<Agent> =
-            self.hc.list_all(&ours).map_err(hc_error)?.into_iter().filter_map(Agent::of).collect();
+        let mut agents: Vec<Agent> = self
+            .hc
+            .list_all(&ours)
+            .map_err(hc_error)?
+            .into_iter()
+            .filter(|terminal| self.visible_in_this_core(terminal))
+            .filter_map(Agent::of)
+            .collect();
         agents.sort_by_key(|agent| (!agent.terminal.is_live(), agent.terminal.created_ms));
         let mut seen = std::collections::HashSet::new();
         agents.retain(|agent| seen.insert(agent.id.clone()));
@@ -312,7 +344,13 @@ impl Control {
             (labels::OWNER.to_owned(), "1".to_owned()),
             (labels::TERMINAL.to_owned(), id.to_owned()),
         ]);
-        let mut found = self.hc.list_all(&wanted).map_err(hc_error)?;
+        let mut found: Vec<HcTerminal> = self
+            .hc
+            .list_all(&wanted)
+            .map_err(hc_error)?
+            .into_iter()
+            .filter(|terminal| self.visible_in_this_core(terminal))
+            .collect();
         found.sort_by_key(|terminal| (!terminal.is_live(), std::cmp::Reverse(terminal.created_ms)));
         let Some(terminal) = found.into_iter().next() else {
             return Ok(None);
@@ -553,6 +591,7 @@ impl Control {
         all: bool,
     ) -> Result<Vec<AgentInfo>, ControlError> {
         if let Some(host) = self.caller.host.clone() {
+            self.ensure_host_agent_control_enabled()?;
             let agents = self.all_agents()?;
             let only = if all {
                 None
@@ -634,11 +673,21 @@ impl Control {
         };
         let value = if self.is_on_host() {
             // On an SSH host, send only the validated UUID (never a file path)
-            // so the Mac fetches the rendered page from this host safely.
+            // so the Mac fetches the rendered page from this host safely. Use a
+            // strictly monotonic counter over any previous label value so rapid
+            // same-millisecond calls or backward clock steps are never dropped.
             let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
                 return false;
             };
-            let Some(formatted) = format_remote_show_label(crate::time::now_ms(), stem) else {
+            let prev = self
+                .hc
+                .get(terminal)
+                .ok()
+                .and_then(|t| t.labels.get(labels::SHOW).cloned())
+                .and_then(|raw| tempest_core::host_helpers::parse_remote_show_label(&raw))
+                .map_or(0, |(counter, _)| counter);
+            let counter = crate::time::now_ms().max(prev.saturating_add(1));
+            let Some(formatted) = format_remote_show_label(counter, stem) else {
                 return false;
             };
             formatted
@@ -652,6 +701,7 @@ impl Control {
     }
 
     pub fn whoami(&mut self) -> Result<WhoamiResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
         if let Some(host) = self.caller.host.clone() {
             let agent = match self.caller.agent_id.clone() {
                 Some(id) => self.find_agent(&id).ok().flatten(),
@@ -731,7 +781,7 @@ impl Control {
         params: &LaunchParams,
     ) -> Result<AgentCommand, ControlError> {
         let config = self.manager().config().clone();
-        let resolver = PathResolver::default();
+        let resolver = self.host_path_resolver.clone().unwrap_or_default();
         let keychain = MacKeychain::from_env()
             .map_err(|error| ControlError::new(500, "KEYCHAIN_CONFIG", error.to_string()))?;
         let probe = |codex: &Path, hooks: &str, cwd: &str| {
@@ -764,16 +814,30 @@ impl Control {
         agent: AgentKind,
         params: &LaunchParams,
     ) -> Result<AgentCommand, ControlError> {
-        let mut config = AppConfig::default();
+        // Never inherit `--dangerously-skip-permissions` when the Mac did not
+        // supply explicit host agent arguments.
+        let mut config = AppConfig { claude_args: Vec::new(), ..AppConfig::default() };
         if let Some(args) = &self.host_agent_args {
             args.apply_to(&mut config);
         }
-        config.mcp_tools = self.mcp_tools_override.clone();
-        let resolver = PathResolver::default();
+        config.mcp_tools =
+            Some(self.mcp_tools_override.clone().unwrap_or_else(McpToolConfig::all_disabled));
+        let resolver = self.host_path_resolver.clone().unwrap_or_default();
         let probe = |codex: &Path, hooks: &str, cwd: &str| {
             probe_codex_hook_trust(codex, hooks, cwd, resolver.search_path())
         };
         let runtime_paths = Paths::new(self.paths.root().join("runtime"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::create_dir_all(runtime_paths.root());
+            let _ =
+                std::fs::set_permissions(self.paths.root(), std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(
+                runtime_paths.root(),
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
         let bin_dir = self.mcp_binary.as_deref().and_then(Path::parent);
         let launcher = AgentLauncher {
             hook_binary: self.hook_binary.as_deref(),
@@ -805,6 +869,7 @@ impl Control {
         agent: AgentKind,
         params: LaunchAgentParams,
     ) -> Result<LaunchAgentResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
         let remote_dir = match params.worktree.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => host.folder.clone(),
             Some(spec) => {
@@ -1094,6 +1159,7 @@ impl Control {
     /// person's unsent draft to clear first, and refuses an agent that is
     /// waiting at a prompt unless `now` is set.
     pub fn send(&mut self, params: SendMessageParams) -> Result<SendMessageResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
         let target = self.agent(&params.target_id)?;
         if !target.terminal.is_live() {
             return Err(ControlError::new(
@@ -1276,6 +1342,7 @@ impl Control {
         no_header: bool,
         now: bool,
     ) -> Result<SendMessageResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
         let Some(me) = from.clone().or(self.caller.agent_id.clone()) else {
             return Err(ControlError::bad_request(
                 "tempest agent reply must be run from an agent tab (TEMPEST_AGENT_ID is not set); use tempest agent send <id> instead",
@@ -1322,6 +1389,7 @@ impl Control {
         limit: Option<usize>,
         pending_only: bool,
     ) -> Result<AgentMessagesResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
         let Some(id) = target.map(str::to_owned).or(self.caller.agent_id.clone()) else {
             return Err(ControlError::bad_request(
                 "Specify an agent id (this is not an agent tab, so there is no inbox of its own)",
@@ -1348,6 +1416,7 @@ impl Control {
 
     /// The last `lines` lines of an agent's terminal, as plain text.
     pub fn read(&mut self, target: &str, lines: usize) -> Result<ReadOutputResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
         let agent = self.agent(target)?;
         let lines = lines.clamp(1, 10_000);
         let text = self.hc.read(&agent.terminal.address, lines as u32).map_err(hc_error)?;
@@ -1389,6 +1458,7 @@ impl Control {
         wait_for: WaitTarget,
         timeout: Option<Duration>,
     ) -> Result<WaitResult, ControlError> {
+        self.ensure_host_agent_control_enabled()?;
         let mut agent = self.agent(target)?;
         if self.caller.agent_id.as_deref() == Some(agent.id.as_str()) {
             return Err(ControlError::new(
@@ -1487,7 +1557,13 @@ impl Control {
     /// Every terminal Tempest has running in herdr-core, agents and shells.
     pub fn sessions(&self) -> Result<Vec<HcTerminal>, ControlError> {
         let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
-        self.hc.list(&ours).map_err(hc_error)
+        Ok(self
+            .hc
+            .list(&ours)
+            .map_err(hc_error)?
+            .into_iter()
+            .filter(|terminal| self.visible_in_this_core(terminal))
+            .collect())
     }
 
     /// Stop one terminal, by its Tempest id or its herdr-core address.

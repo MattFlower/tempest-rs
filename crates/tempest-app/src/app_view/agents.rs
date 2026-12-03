@@ -105,9 +105,43 @@ pub(super) struct Hosted {
     pub session: Option<String>,
 }
 
+/// Serialized per-terminal state for fetching remote `tempest.show` pages.
+#[derive(Clone, Debug, Default)]
+pub(super) struct RemoteShowState {
+    /// Highest counter successfully mirrored and queued to show.
+    pub(super) applied_counter: u64,
+    /// Currently fetching `(counter, uuid)` for this terminal, if any.
+    pub(super) in_flight: Option<(u64, String)>,
+    /// Latest queued `(counter, uuid, machine, worktree)` waiting to run after
+    /// `in_flight` completes.
+    pub(super) pending: Option<(u64, String, String, String)>,
+}
+
+fn tab_matches_agent_kind(tab_kind: PaneTabKind, kind: &str) -> bool {
+    matches!(
+        (tab_kind, kind),
+        (PaneTabKind::Claude, "claude")
+            | (PaneTabKind::Codex, "codex")
+            | (PaneTabKind::Pi, "pi")
+            | (PaneTabKind::Antigravity, "antigravity")
+    )
+}
+
 /// The terminals of a listing that are Tempest's, by their tab's terminal id.
+/// Local terminals always take precedence over remote ones on an id collision.
 pub(super) fn hosted_of(terminals: &[HcTerminal]) -> HashMap<String, Hosted> {
-    terminals.iter().filter_map(Hosted::from_terminal).collect()
+    let mut map: HashMap<String, Hosted> = HashMap::new();
+    for (id, hosted) in terminals.iter().filter_map(Hosted::from_terminal) {
+        let incoming_remote = tempest_term::hosted::is_remote(&hosted.address);
+        if let Some(existing) = map.get(&id)
+            && !tempest_term::hosted::is_remote(&existing.address)
+            && incoming_remote
+        {
+            continue;
+        }
+        map.insert(id, hosted);
+    }
+    map
 }
 
 impl Hosted {
@@ -159,17 +193,32 @@ impl AppView {
         terminals: Vec<HcTerminal>,
         cx: &mut Context<Self>,
     ) {
-        self.hosted = hosted_of(&terminals);
+        let mut hosted = hosted_of(&terminals);
+        // Never let a remote terminal shadow a local tab that holds the same
+        // terminal id.
+        hosted.retain(|id, entry| {
+            !tempest_term::hosted::is_remote(&entry.address)
+                || !self.has_local_tab_with_terminal(id)
+        });
+        self.hosted = hosted;
         self.hosted_addresses =
             self.hosted.iter().map(|(id, hosted)| (hosted.address.clone(), id.clone())).collect();
-        // A session that started while the app was away.
-        let sessions: Vec<(String, String)> = self
+        // A session that started while the app was away, bound strictly to the
+        // terminal's own worktree and agent kind.
+        let sessions: Vec<(String, String, String, String)> = self
             .hosted
             .iter()
-            .filter_map(|(id, hosted)| Some((id.clone(), hosted.session.clone()?)))
+            .filter_map(|(id, hosted)| {
+                Some((
+                    id.clone(),
+                    hosted.worktree.clone(),
+                    hosted.kind.clone(),
+                    hosted.session.clone()?,
+                ))
+            })
             .collect();
-        for (id, session) in sessions {
-            self.remember_session(&id, &session, cx);
+        for (id, worktree, kind, session) in sessions {
+            self.remember_session(&id, &worktree, &kind, &session, cx);
         }
         self.hosted_snapshot_ready = true;
         self.sync_attention(cx);
@@ -177,6 +226,15 @@ impl AppView {
             self.reconcile_delivered_notifications(pending, cx);
         }
         cx.notify();
+    }
+
+    fn has_local_tab_with_terminal(&self, terminal_id: &str) -> bool {
+        self.trees.iter().any(|(path, tree)| {
+            !tempest_core::hosts::is_host_path(path)
+                && tree.all_panes().into_iter().any(|pane| {
+                    pane.tabs.iter().any(|tab| tab.terminal_id.as_deref() == Some(terminal_id))
+                })
+        })
     }
 
     /// Apply one change the core announced.
@@ -187,6 +245,14 @@ impl AppView {
         if event.kind == "created" {
             let record = serde_json::from_value::<HcTerminal>(event.data).ok();
             if let Some((id, hosted)) = record.as_ref().and_then(Hosted::from_terminal) {
+                let incoming_remote = tempest_term::hosted::is_remote(&hosted.address);
+                if incoming_remote
+                    && (self.hosted.get(&id).is_some_and(|existing| {
+                        !tempest_term::hosted::is_remote(&existing.address)
+                    }) || self.has_local_tab_with_terminal(&id))
+                {
+                    return;
+                }
                 self.hosted_addresses.insert(address, id.clone());
                 self.hosted.insert(id.clone(), hosted);
                 if let Some(terminal) = record {
@@ -204,7 +270,7 @@ impl AppView {
             "finished" | "removed" => {
                 self.hosted.remove(&id);
                 self.hosted_addresses.remove(&address);
-                self.remote_show_seen.remove(&id);
+                self.remote_show.remove(&id);
             }
             "status" => {
                 if let Some(hosted) = self.hosted.get_mut(&id) {
@@ -251,6 +317,7 @@ impl AppView {
                     });
                 hosted.session = session.clone().or(hosted.session.take());
                 let worktree = hosted.worktree.clone();
+                let kind = hosted.kind.clone();
                 let address = hosted.address.clone();
                 let local_page = (!remote)
                     .then(|| event.data["labels"][labels::SHOW].as_str())
@@ -264,31 +331,57 @@ impl AppView {
                     .flatten()
                     .and_then(tempest_core::host_helpers::parse_remote_show_label);
                 if let Some(session) = session {
-                    self.remember_session(&id, &session, cx);
+                    self.remember_session(&id, &worktree, &kind, &session, cx);
                 }
                 if let Some(page) = local_page {
                     self.pages_to_show.push(page);
                 }
-                if let Some((counter, uuid)) = remote_page {
-                    let prev = self.remote_show_seen.get(&id).copied().unwrap_or(0);
-                    if counter > prev {
-                        self.remote_show_seen.insert(id.clone(), counter);
-                        if let Some(machine) = address.split('/').next() {
-                            self.fetch_and_show_remote_page(
-                                machine.to_owned(),
-                                worktree,
-                                id.clone(),
-                                uuid,
-                                cx,
-                            );
-                        }
-                    }
+                if let Some((counter, uuid)) = remote_page
+                    && let Some(machine) = address.split('/').next()
+                {
+                    self.enqueue_remote_show(
+                        machine.to_owned(),
+                        worktree,
+                        id.clone(),
+                        counter,
+                        uuid,
+                        cx,
+                    );
                 }
             }
             _ => return,
         }
         self.sync_attention(cx);
         cx.notify();
+    }
+
+    /// Queue a remote `tempest.show` fetch, serialized per terminal so rapid
+    /// updates never race or overwrite newer renderings, failed fetches can
+    /// retry, and completions for closed terminals are dropped.
+    pub(super) fn enqueue_remote_show(
+        &mut self,
+        machine: String,
+        worktree: String,
+        terminal_id: String,
+        counter: u64,
+        uuid: String,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.remote_show.entry(terminal_id.clone()).or_default();
+        if counter <= state.applied_counter {
+            return;
+        }
+        if state.in_flight.as_ref().is_some_and(|(c, _)| counter <= *c) {
+            return;
+        }
+        if state.in_flight.is_some() {
+            if state.pending.as_ref().is_none_or(|(c, _, _, _)| counter > *c) {
+                state.pending = Some((counter, uuid, machine, worktree));
+            }
+            return;
+        }
+        state.in_flight = Some((counter, uuid.clone()));
+        self.fetch_and_show_remote_page(machine, worktree, terminal_id, counter, uuid, cx);
     }
 
     /// Fetch an HTML page written by `tempest mcp` on `machine` and open (or
@@ -298,10 +391,14 @@ impl AppView {
         machine: String,
         worktree: String,
         terminal_id: String,
+        counter: u64,
         uuid: String,
         cx: &mut Context<Self>,
     ) {
         let Some(host) = self.host.clone() else {
+            if let Some(state) = self.remote_show.get_mut(&terminal_id) {
+                state.in_flight = None;
+            }
             return;
         };
         let known_home =
@@ -325,16 +422,53 @@ impl AppView {
                     ))
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| match fetched {
-                Ok(url) => {
-                    this.pages_to_show.push((worktree, terminal_id, url));
-                    cx.notify();
+            let _ = this.update(cx, |this, cx| {
+                let next = {
+                    let Some(state) = this.remote_show.get_mut(&terminal_id) else {
+                        return;
+                    };
+                    state.in_flight = None;
+                    // Drop completions if the terminal ended or its tab closed while fetching.
+                    let still_alive = this.hosted.contains_key(&terminal_id);
+                    if !still_alive {
+                        this.remote_show.remove(&terminal_id);
+                        return;
+                    }
+                    let pending = state.pending.take();
+                    match fetched {
+                        Ok(url) => {
+                            if counter > state.applied_counter {
+                                state.applied_counter = counter;
+                                // Only queue this rendering if no newer request for the same
+                                // terminal is already pending to supersede it.
+                                let superseded = pending
+                                    .as_ref()
+                                    .is_some_and(|(next_c, _, _, _)| *next_c > counter);
+                                if !superseded {
+                                    this.pages_to_show.push((worktree, terminal_id.clone(), url));
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            // Do NOT advance `applied_counter` on failure so a retry can succeed.
+                            eprintln!("tempest: could not show remote page: {error}");
+                            this.notice =
+                                Some(format!("Could not load page from remote host: {error}"));
+                        }
+                    }
+                    pending
+                };
+                if let Some((next_counter, next_uuid, next_machine, next_worktree)) = next {
+                    this.enqueue_remote_show(
+                        next_machine,
+                        next_worktree,
+                        terminal_id,
+                        next_counter,
+                        next_uuid,
+                        cx,
+                    );
                 }
-                Err(error) => {
-                    eprintln!("tempest: could not show remote page: {error}");
-                    this.notice = Some(format!("Could not load page from remote host: {error}"));
-                    cx.notify();
-                }
+                cx.notify();
             });
         })
         .detach();
@@ -1045,13 +1179,29 @@ impl AppView {
         }
     }
 
-    /// Store an agent's session id on its tab, so a later launch can resume
-    /// the session even if the terminal itself is gone by then.
-    fn remember_session(&mut self, terminal_id: &str, session: &str, cx: &mut Context<Self>) {
-        let Some((path, pane_id, tab_id)) = self.locate_terminal(terminal_id) else {
+    /// Store an agent's session id on its tab, bound strictly to the terminal's
+    /// expected worktree and agent kind so a remote terminal can never overwrite
+    /// a local tab (or a tab of a different kind/host) on an id collision.
+    fn remember_session(
+        &mut self,
+        terminal_id: &str,
+        expected_worktree: &str,
+        expected_kind: &str,
+        session: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tree) = self.trees.get(expected_worktree) else {
             return;
         };
-        let Some(tree) = self.trees.get(&path) else {
+        let Some((pane_id, tab_id)) = tree.all_panes().into_iter().find_map(|pane| {
+            pane.tabs
+                .iter()
+                .find(|tab| {
+                    tab.terminal_id.as_deref() == Some(terminal_id)
+                        && tab_matches_agent_kind(tab.kind, expected_kind)
+                })
+                .map(|tab| (pane.id.clone(), tab.id.clone()))
+        }) else {
             return;
         };
         let already = tree.find_pane(&pane_id).is_some_and(|pane| {
@@ -1069,8 +1219,8 @@ impl AppView {
             }
             pane
         });
-        self.trees.insert(path.clone(), tree);
-        self.save_tree(&path, cx);
+        self.trees.insert(expected_worktree.to_owned(), tree);
+        self.save_tree(expected_worktree, cx);
     }
 
     pub(super) fn tab_activity(&self, tab: &PaneTab) -> Option<Activity> {

@@ -674,9 +674,19 @@ pub fn probe_host_helpers(
     )
 }
 
+fn verify_stage_init_reply(machine: &str, expected_stage: &str, reply: &str) -> Result<(), String> {
+    if reply != expected_stage {
+        return Err(format!(
+            "Unexpected staging directory reply from {machine}: got {reply:?}, expected {expected_stage:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Upload verified `tempest` and `tempest-hook` binaries to `machine` over
-/// herdr-core in chunks, verify their checksums on the host, atomically move
-/// them into `~/.local/share/tempest/bin/`, and re-probe to confirm they run.
+/// herdr-core in chunks, verify their checksums and `--version` on the host,
+/// move them into `~/.local/share/tempest/bin/` with rollback on failure, and
+/// re-probe to confirm they run.
 ///
 /// Only call after the user has explicitly agreed.
 pub fn install_host_helpers(
@@ -688,7 +698,8 @@ pub fn install_host_helpers(
 ) -> Result<tempest_core::host_helpers::HostHelpersStatus, String> {
     use tempest_core::host_helpers::{
         HELPER_STAGE_APPEND_SCRIPT, HELPER_STAGE_CLEANUP_SCRIPT, HELPER_STAGE_COMMIT_SCRIPT,
-        HELPER_STAGE_INIT_SCRIPT, HostHelperPaths, UPLOAD_CHUNK_BYTES, sha256_bytes,
+        HELPER_STAGE_INIT_SCRIPT, HostHelperPaths, UPLOAD_CHUNK_BYTES, expected_helper_stage_dir,
+        sha256_bytes,
     };
 
     let paths = HostHelperPaths::from_home(home)
@@ -703,10 +714,14 @@ pub fn install_host_helpers(
     let hook_ck = hosts::posix_cksum(&hook_bytes);
 
     let token = uuid::Uuid::new_v4().simple().to_string();
+    let data_dir = paths.data_dir();
+    let bin_dir = paths.bin_dir();
+    let expected_stage = expected_helper_stage_dir(&bin_dir, &token)
+        .ok_or_else(|| format!("Invalid helper bin directory on {machine}: {bin_dir}"))?;
     let init = client
         .exec_argv(
             Some(machine),
-            &["/bin/sh", "-c", HELPER_STAGE_INIT_SCRIPT, "_", &paths.bin_dir(), &token],
+            &["/bin/sh", "-c", HELPER_STAGE_INIT_SCRIPT, "_", &data_dir, &bin_dir, &token],
             None,
             &BTreeMap::new(),
             None,
@@ -721,10 +736,9 @@ pub fn install_host_helpers(
             reason
         });
     }
-    let stage = init.text();
-    if stage.is_empty() || !stage.starts_with('/') {
-        return Err(format!("Unexpected staging directory on {machine}: {stage:?}"));
-    }
+    // Never trust a staging path returned by the host; verify it matches our
+    // locally derived path before dispatching any append or cleanup command.
+    verify_stage_init_reply(machine, &expected_stage, &init.text())?;
 
     let upload_result = (|| -> Result<(), String> {
         for (name, bytes) in [("tempest", &tempest_bytes), ("tempest-hook", &hook_bytes)] {
@@ -732,7 +746,7 @@ pub fn install_host_helpers(
                 let appended = client
                     .exec_argv(
                         Some(machine),
-                        &["/bin/sh", "-c", HELPER_STAGE_APPEND_SCRIPT, "_", &stage, name],
+                        &["/bin/sh", "-c", HELPER_STAGE_APPEND_SCRIPT, "_", &bin_dir, &token, name],
                         None,
                         &BTreeMap::new(),
                         Some(chunk),
@@ -757,8 +771,9 @@ pub fn install_host_helpers(
                     "-c",
                     HELPER_STAGE_COMMIT_SCRIPT,
                     "_",
-                    &paths.bin_dir(),
-                    &stage,
+                    &bin_dir,
+                    &token,
+                    expected_version,
                     &tempest_sha,
                     &tempest_ck,
                     &hook_sha,
@@ -784,7 +799,7 @@ pub fn install_host_helpers(
     if let Err(error) = upload_result {
         let _ = client.exec_argv(
             Some(machine),
-            &["/bin/sh", "-c", HELPER_STAGE_CLEANUP_SCRIPT, "_", &stage],
+            &["/bin/sh", "-c", HELPER_STAGE_CLEANUP_SCRIPT, "_", &bin_dir, &token],
             None,
             &BTreeMap::new(),
             None,
@@ -799,14 +814,17 @@ pub fn install_host_helpers(
 
 /// Fetch an HTML page rendered by `tempest mcp` (`show_webpage`, `show_markdown`,
 /// `show_mermaid_diagram`) on `machine`, strictly under
-/// `$HOME/.local/share/tempest/mcp-pages/<uuid>.html`.
+/// `$HOME/.local/share/tempest/mcp-pages/<uuid>.html` with symlink checks on
+/// every Tempest-managed directory and the file itself.
 pub fn fetch_remote_mcp_page(
     client: &HcClient,
     machine: &str,
     known_home: Option<&str>,
     uuid: &str,
 ) -> Result<String, String> {
-    use tempest_core::host_helpers::{HostHelperPaths, is_strict_uuid};
+    use tempest_core::host_helpers::{
+        HostHelperPaths, REMOTE_READ_MCP_PAGE_SCRIPT, is_strict_uuid,
+    };
     if !is_strict_uuid(uuid) {
         return Err("Invalid remote page id".to_owned());
     }
@@ -823,9 +841,30 @@ pub fn fetch_remote_mcp_page(
                 .ok_or_else(|| format!("Invalid home directory on {machine}."))?
         }
     };
-    let remote_file =
-        home.mcp_page_file(uuid).ok_or_else(|| "Invalid remote page id".to_owned())?;
-    read_text_paged(client, machine, &remote_file)
+    let out = client
+        .exec_argv(
+            Some(machine),
+            &["/bin/sh", "-c", REMOTE_READ_MCP_PAGE_SCRIPT, "_", home.home(), uuid],
+            None,
+            &BTreeMap::new(),
+            None,
+            FS_TIMEOUT,
+        )
+        .map_err(|error| hc_error(machine, error))?;
+    if out.truncated {
+        return Err(format!("Remote page {uuid} on {machine} was truncated during transfer"));
+    }
+    if !out.succeeded() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(match out.code {
+            Some(18) => format!("Refused symlink while reading remote page on {machine}"),
+            Some(2) => format!("Remote page {uuid} not found on {machine}"),
+            _ if !detail.is_empty() => detail,
+            _ => format!("Could not read remote page {uuid} on {machine}"),
+        });
+    }
+    String::from_utf8(out.stdout)
+        .map_err(|_| format!("Remote page {uuid} on {machine} was not valid UTF-8"))
 }
 
 static CODEX_HOST_TRUST_CACHE: std::sync::OnceLock<
@@ -901,7 +940,7 @@ fn remote_session_exists(
     kind: &str,
     session_id: &str,
     remote_cwd: &str,
-) -> bool {
+) -> Result<bool, String> {
     let (script, args): (&str, Vec<String>) = match kind {
         "claude" => (
             hosts::REMOTE_CLAUDE_SESSION_EXISTS_SCRIPT,
@@ -910,16 +949,30 @@ fn remote_session_exists(
         "antigravity" => (hosts::REMOTE_AGY_SESSION_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         "pi" => (hosts::REMOTE_FILE_EXISTS_SCRIPT, vec![session_id.to_owned()]),
         // Codex accepts its session id directly without a filesystem check.
-        "codex" => return true,
-        _ => return false,
+        "codex" => return Ok(true),
+        _ => return Ok(false),
     };
     let mut argv = vec!["/bin/sh", "-c", script, "_"];
     for arg in &args {
         argv.push(arg.as_str());
     }
-    client
+    let out = client
         .exec_argv(Some(machine), &argv, None, &BTreeMap::new(), None, FS_TIMEOUT)
-        .is_ok_and(|out| out.succeeded())
+        .map_err(|error| hc_error(machine, error))?;
+    if out.succeeded() {
+        Ok(true)
+    } else if !out.timed_out && out.code == Some(1) {
+        Ok(false)
+    } else {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(if out.timed_out {
+            format!("Session check timed out on {machine}")
+        } else if detail.is_empty() {
+            format!("Session check failed on {machine} (exit {:?})", out.code)
+        } else {
+            detail
+        })
+    }
 }
 
 fn probe_remote_codex_trust(
@@ -972,7 +1025,7 @@ pub fn prepare_host_agent_launch(
     };
     use tempest_core::config::McpToolConfig;
     use tempest_core::host_helpers::{
-        HostHelperPaths, HostHelpersStatus, is_strict_uuid, validate_remote_session_id,
+        HostHelperPaths, HostHelpersStatus, validate_remote_session_id,
     };
     use tempest_core::hosts::{HostAgentInjection, HostAgentSpec, host_agent_command};
 
@@ -1001,9 +1054,8 @@ pub fn prepare_host_agent_launch(
     env.insert("TEMPEST_WORKSPACE_NAME".to_owned(), req.folder_name.to_owned());
     env.insert(HOST_MACHINE_ENV.to_owned(), req.machine.to_owned());
     env.insert(HOST_FOLDER_ENV.to_owned(), req.remote_folder.to_owned());
-    if let Some(mcp_tools) = &req.config.mcp_tools
-        && let Ok(text) = serde_json::to_string(mcp_tools)
-    {
+    let resolved_mcp = McpToolConfig::resolved(req.config.mcp_tools.as_ref());
+    if let Ok(text) = serde_json::to_string(&resolved_mcp) {
         env.insert(MCP_TOOLS_ENV.to_owned(), text);
     }
     if let Ok(text) = serde_json::to_string(&HostAgentArgs::from_config(req.config)) {
@@ -1040,12 +1092,25 @@ pub fn prepare_host_agent_launch(
         }
     }
 
-    // Validate and check remote session existence so `--resume` / `--session`
-    // never fails on a deleted conversation.
-    let valid_session = req
-        .session_id
-        .and_then(|id| validate_remote_session_id(req.kind, id))
-        .filter(|id| remote_session_exists(client, req.machine, req.kind, id, req.remote_cwd));
+    // Preserve exact-session vs generic-continue semantics:
+    // - If a specific saved `session_id` was requested, verify it exists on the
+    //   host; if confirmed missing (or invalid), start a fresh session rather
+    //   than silently resuming a different conversation with `-c`/`--continue`.
+    // - If checking the remote session fails due to a transient transport or
+    //   probe error, surface that error instead of opening the wrong session.
+    let (effective_resume, valid_session) = match req.session_id {
+        Some(raw) => match validate_remote_session_id(req.kind, raw) {
+            Some(id) => {
+                if remote_session_exists(client, req.machine, req.kind, &id, req.remote_cwd)? {
+                    (true, Some(id))
+                } else {
+                    (false, None)
+                }
+            }
+            None => (false, None),
+        },
+        None => (req.resume, None),
+    };
 
     let mcp_enabled = McpToolConfig::any_enabled(req.config.mcp_tools.as_ref());
     let mut injection = HostAgentInjection::default();
@@ -1148,63 +1213,54 @@ pub fn prepare_host_agent_launch(
                             .filter(|p| !p.is_empty())
                             .unwrap_or_else(|| req.remote_cwd.to_owned());
 
-                        let hash = short_hash(req.remote_cwd);
-                        let suffix = if is_strict_uuid(req.terminal_id) {
-                            format!("tempest-agy/{hash}/{}", req.terminal_id)
+                        let hooks_json = antigravity_hooks_json(Path::new(&hook_bin));
+                        let mcp_json = if mcp_enabled {
+                            mcp_servers_json(Path::new(&tempest_bin))
                         } else {
-                            format!("tempest-agy/{hash}")
+                            r#"{"mcpServers":{}}"#.to_owned()
                         };
-                        let candidate = format!("/tmp/{suffix}");
-                        let sorts_after = |dir: &str| {
-                            dir.as_bytes() > req.remote_cwd.as_bytes()
-                                && dir.as_bytes() > canonical_cwd.as_bytes()
-                        };
-                        let chosen = if sorts_after(&candidate) {
-                            Some(candidate)
-                        } else {
-                            let alt = format!("/var/tmp/{suffix}");
-                            sorts_after(&alt).then_some(alt)
-                        };
-                        if let Some(add_dir) = chosen {
-                            let hooks_json = antigravity_hooks_json(Path::new(&hook_bin));
-                            let mcp_json = if mcp_enabled {
-                                mcp_servers_json(Path::new(&tempest_bin))
-                            } else {
-                                r#"{"mcpServers":{}}"#.to_owned()
-                            };
-                            let wrote = client
-                                .exec_argv(
-                                    Some(req.machine),
-                                    &[
-                                        "/bin/sh",
-                                        "-c",
-                                        hosts::REMOTE_AGY_INJECT_SCRIPT,
-                                        "_",
-                                        &add_dir,
-                                        &hooks_json,
-                                        &mcp_json,
-                                    ],
-                                    None,
-                                    &BTreeMap::new(),
-                                    None,
-                                    FS_TIMEOUT,
-                                )
-                                .is_ok_and(|out| out.succeeded());
-                            if wrote {
-                                injection.antigravity_add_dir = Some(add_dir);
-                                hooks_active = true;
-                                mcp_active = mcp_enabled;
-                            } else {
+                        match client.exec_argv(
+                            Some(req.machine),
+                            &[
+                                "/bin/sh",
+                                "-c",
+                                hosts::REMOTE_AGY_INJECT_SCRIPT,
+                                "_",
+                                req.remote_cwd,
+                                &canonical_cwd,
+                                &hooks_json,
+                                &mcp_json,
+                            ],
+                            None,
+                            &BTreeMap::new(),
+                            None,
+                            FS_TIMEOUT,
+                        ) {
+                            Ok(out) if out.succeeded() => {
+                                let add_dir = out.text();
+                                if add_dir.starts_with('/') {
+                                    injection.antigravity_add_dir = Some(add_dir);
+                                    hooks_active = true;
+                                    mcp_active = mcp_enabled;
+                                } else {
+                                    hooks_disabled_reason = Some(format!(
+                                        "Unexpected Antigravity hook directory returned by {}",
+                                        req.machine
+                                    ));
+                                }
+                            }
+                            Ok(out) if out.code == Some(43) => {
+                                hooks_disabled_reason = Some(
+                                    "Antigravity hook directory sorts before host folder; hooks were not injected"
+                                        .to_owned(),
+                                );
+                            }
+                            _ => {
                                 hooks_disabled_reason = Some(format!(
                                     "Failed to write Antigravity hook directory on {}",
                                     req.machine
                                 ));
                             }
-                        } else {
-                            hooks_disabled_reason = Some(
-                                "Antigravity hook directory sorts before host folder; hooks were not injected"
-                                    .to_owned(),
-                            );
                         }
                     }
                     "pi" => {
@@ -1248,7 +1304,7 @@ pub fn prepare_host_agent_launch(
     let has_injection = injection != HostAgentInjection::default();
     let command = host_agent_command(&HostAgentSpec {
         kind: req.kind,
-        resume: req.resume,
+        resume: effective_resume,
         session_id: valid_session.as_deref(),
         plan_mode: false,
         configured,
@@ -1760,6 +1816,162 @@ mod tests {
                 "../etc/passwd"
             )
             .is_err()
+        );
+
+        // 8. Symlinked remote page file and symlinked mcp-pages dir are refused.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let secret_outside = far_home.join("secret.txt");
+            std::fs::write(&secret_outside, "top-secret").unwrap();
+            let linked_id = "33333333-4444-5555-6666-777777777777";
+            symlink(&secret_outside, pages_dir.join(format!("{linked_id}.html"))).unwrap();
+            assert!(
+                fetch_remote_mcp_page(&host.client, &host.machine, Some(&far_home_str), linked_id)
+                    .is_err()
+            );
+            let backup_pages = far_home.join("pages-real");
+            std::fs::rename(&pages_dir, &backup_pages).unwrap();
+            symlink(&backup_pages, &pages_dir).unwrap();
+            assert!(
+                fetch_remote_mcp_page(&host.client, &host.machine, Some(&far_home_str), page_id)
+                    .is_err()
+            );
+            std::fs::remove_file(&pages_dir).unwrap();
+            std::fs::rename(&backup_pages, &pages_dir).unwrap();
+        }
+
+        // 9. Confirmed missing exact session starts fresh (no -c / --resume).
+        let missing_claude = prepare_host_agent_launch(
+            &host.client,
+            &HostAgentLaunchRequest {
+                machine: &host.machine,
+                remote_folder: &project_str,
+                remote_cwd: &project_str,
+                worktree_path: &worktree,
+                folder_name: "proj",
+                terminal_id: "11111111-2222-3333-4444-555555555555",
+                kind: "claude",
+                resume: true,
+                session_id: Some("00000000-0000-0000-0000-000000000000"),
+                prompt: None,
+                config: &config,
+                forward_keys: false,
+                secrets: None,
+                known_helpers: Some(ready.clone()),
+            },
+        )
+        .unwrap();
+        assert!(!missing_claude.command.command[2].contains("--resume"));
+        assert!(!missing_claude.command.command[2].contains("claude '-c'"));
+        assert!(!missing_claude.command.command[2].contains("claude -c"));
+
+        // 10. Antigravity hook injection uses a private leaf dir (no shared parent)
+        //     under /tmp or /var/tmp whose canonical path sorts after the project dir.
+        let agy_proj = far_home.join("a-proj");
+        std::fs::create_dir_all(&agy_proj).unwrap();
+        let agy_proj_str = agy_proj.to_string_lossy().into_owned();
+        let agy = prepare_host_agent_launch(
+            &host.client,
+            &HostAgentLaunchRequest {
+                machine: &host.machine,
+                remote_folder: &agy_proj_str,
+                remote_cwd: &agy_proj_str,
+                worktree_path: &format!("ssh://{}{agy_proj_str}", host.machine),
+                folder_name: "a-proj",
+                terminal_id: "11111111-2222-3333-4444-555555555555",
+                kind: "antigravity",
+                resume: false,
+                session_id: None,
+                prompt: None,
+                config: &config,
+                forward_keys: false,
+                secrets: None,
+                known_helpers: Some(ready.clone()),
+            },
+        )
+        .unwrap();
+        if agy.command.hooks_active {
+            assert!(!agy.command.command[2].contains("/tempest-agy/"));
+            assert!(agy.command.command[2].contains("--add-dir"));
+        }
+
+        // 11. Wrong-version checksum-valid helper pair fails BEFORE overwriting
+        //     the existing working binaries on the host.
+        let bad_dir = tempfile::tempdir().unwrap();
+        let bad_tempest = bad_dir.path().join("tempest");
+        let bad_hook = bad_dir.path().join("tempest-hook");
+        std::fs::write(&bad_tempest, "#!/bin/sh\necho 'tempest 0.0.1'\n").unwrap();
+        std::fs::write(&bad_hook, "#!/bin/sh\necho 'tempest-hook 0.0.1'\n").unwrap();
+        let bad_resolved = ResolvedHelpers {
+            tempest: bad_tempest,
+            tempest_hook: bad_hook,
+            source: HelperSourceKind::LocalApp,
+        };
+        assert!(
+            install_host_helpers(
+                &host.client,
+                &host.machine,
+                &far_home_str,
+                &bad_resolved,
+                version
+            )
+            .is_err()
+        );
+        let still_ready = probe_host_helpers(&host.client, &host.machine, version).unwrap();
+        assert!(
+            still_ready.is_ready(),
+            "wrong-version update clobbered working helpers: {still_ready:?}"
+        );
+
+        // 12. Second-move failure rolls back the first binary so working helpers stay intact.
+        let bin_dir = far_home.join(".local/share/tempest/bin");
+        let orig_tempest_contents = std::fs::read_to_string(bin_dir.join("tempest")).unwrap();
+        std::fs::remove_file(bin_dir.join("tempest-hook")).unwrap();
+        let blocker = bin_dir.join("tempest-hook");
+        std::fs::create_dir_all(blocker.join("nonempty")).unwrap();
+        let updated_dir = tempfile::tempdir().unwrap();
+        let upd_tempest = updated_dir.path().join("tempest");
+        let upd_hook = updated_dir.path().join("tempest-hook");
+        std::fs::write(
+            &upd_tempest,
+            format!("#!/bin/sh\n# marker-new\necho 'tempest {version}'\n"),
+        )
+        .unwrap();
+        std::fs::write(&upd_hook, format!("#!/bin/sh\necho 'tempest-hook {version}'\n")).unwrap();
+        let upd_resolved = ResolvedHelpers {
+            tempest: upd_tempest,
+            tempest_hook: upd_hook,
+            source: HelperSourceKind::LocalApp,
+        };
+        assert!(
+            install_host_helpers(
+                &host.client,
+                &host.machine,
+                &far_home_str,
+                &upd_resolved,
+                version
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(bin_dir.join("tempest")).unwrap(),
+            orig_tempest_contents,
+            "second-move failure must roll back tempest to its previous copy"
+        );
+        std::fs::remove_dir_all(&blocker).unwrap();
+    }
+
+    #[test]
+    fn mismatched_or_truncated_stage_init_reply_is_rejected() {
+        let expected = "/home/me/.local/share/tempest/bin/.staging-abc123";
+        assert!(verify_stage_init_reply("box", expected, expected).is_ok());
+        assert!(verify_stage_init_reply("box", expected, "/").is_err());
+        assert!(verify_stage_init_reply("box", expected, "/home/me").is_err());
+        assert!(verify_stage_init_reply("box", expected, "").is_err());
+        assert!(
+            verify_stage_init_reply("box", expected, "/home/me/.local/share/tempest/bin/.staging")
+                .is_err()
         );
     }
 }

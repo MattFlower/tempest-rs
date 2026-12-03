@@ -292,7 +292,20 @@ impl AppView {
                 }
                 _ => {
                     let url = tab.browser_url.clone().unwrap_or_default();
-                    cx.new(|cx| BrowserView::new(&url, window, cx))
+                    let remote_root = self.paths.root().join("mcp-pages").join("remote");
+                    let remote_file =
+                        tempest_core::url_utils::file_url_to_path(&url).filter(|path| {
+                            path.starts_with(&remote_root)
+                                && !path
+                                    .components()
+                                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                        });
+                    match remote_file {
+                        Some(file) => {
+                            cx.new(|cx| BrowserView::new_confined_remote(&url, file, window, cx))
+                        }
+                        None => cx.new(|cx| BrowserView::new(&url, window, cx)),
+                    }
                 }
             };
             let is_browser = tab.kind == PaneTabKind::Browser;

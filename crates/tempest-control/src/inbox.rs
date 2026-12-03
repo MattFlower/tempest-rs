@@ -33,20 +33,33 @@ pub fn read(paths: &Paths, agent_id: &str) -> Vec<InboxMessage> {
         .collect()
 }
 
+/// Tighten directory or file permissions on Unix so shared hosts do not
+/// expose inbox contents to other local users.
+fn set_private_mode(path: &std::path::Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
 /// Add a message, dropping the oldest beyond [`MAX_MESSAGES`].
 pub fn append(paths: &Paths, agent_id: &str, message: &InboxMessage) -> std::io::Result<()> {
     let path = file(paths, agent_id);
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
+        set_private_mode(paths.root(), 0o700);
+        set_private_mode(folder, 0o700);
     }
     // Two senders at once would each write back what they read plus their
     // own message, losing the other's. A lock file beside the inbox is
     // held from the read to the write; it is let go when it is closed.
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
+    let lock_path = path.with_extension("lock");
+    let lock =
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+    set_private_mode(&lock_path, 0o600);
     // Not for ever: a sender stuck with the lock must not stop every
     // other. After two seconds this one gives up on the record (the
     // message itself has been typed into the terminal by then) rather
@@ -70,7 +83,9 @@ pub fn append(paths: &Paths, agent_id: &str, message: &InboxMessage) -> std::io:
         .filter_map(|message| serde_json::to_string(&old_names::add(message)).ok())
         .map(|line| line + "\n")
         .collect();
-    write_atomic(&path, text.as_bytes())
+    write_atomic(&path, text.as_bytes())?;
+    set_private_mode(&path, 0o600);
+    Ok(())
 }
 
 #[cfg(test)]

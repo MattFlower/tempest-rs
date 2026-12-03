@@ -52,6 +52,27 @@ impl McpToolConfig {
                 .any(|tool| *tool != Some(false))
         })
     }
+
+    /// Explicit policy with every tool disabled (fail-closed fallback when a
+    /// propagated host policy cannot be parsed).
+    pub fn all_disabled() -> Self {
+        Self {
+            show_webpage: Some(false),
+            show_mermaid_diagram: Some(false),
+            show_markdown: Some(false),
+            agent_control: Some(false),
+        }
+    }
+
+    /// Explicit booleans for every tool, suitable for propagating to a host.
+    pub fn resolved(config: Option<&McpToolConfig>) -> Self {
+        Self {
+            show_webpage: Some(config.and_then(|c| c.show_webpage) != Some(false)),
+            show_mermaid_diagram: Some(config.and_then(|c| c.show_mermaid_diagram) != Some(false)),
+            show_markdown: Some(config.and_then(|c| c.show_markdown) != Some(false)),
+            agent_control: Some(config.and_then(|c| c.agent_control) != Some(false)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]

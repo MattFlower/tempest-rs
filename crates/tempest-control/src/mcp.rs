@@ -354,7 +354,24 @@ fn show_page(
     let file = pages.join(format!("{id}.html"));
     let existed = file.is_file();
     std::fs::create_dir_all(pages)
-        .and_then(|()| std::fs::write(&file, html))
+        .and_then(|()| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Some(parent) = pages.parent() {
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+                let _ = std::fs::set_permissions(pages, std::fs::Permissions::from_mode(0o700));
+            }
+            tempest_core::config::write_atomic(&file, html.as_bytes())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(())
+        })
         .map_err(|error| ControlError::new(500, "page_write_failed", error.to_string()))?;
     // `None` from `show` means: show nothing at all (tests).
     let verb = match (show(&file), existed) {

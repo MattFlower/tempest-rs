@@ -17,8 +17,10 @@
 //!
 //! Nothing is ever downloaded or copied to a host until the user agrees.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -314,34 +316,71 @@ pub fn parse_probe_output(
     }
 }
 
-/// POSIX `/bin/sh` script (`$1` = bin_dir, `$2` = staging_token) that creates
-/// `$1` and a private staging directory `$1/.staging-$2` with empty binary files.
+/// Validate a staging token (non-empty hex/hyphen, <= 64 chars) and derive the
+/// exact staging directory path locally so the client never trusts an arbitrary
+/// path echoed by a remote host.
+pub fn expected_helper_stage_dir(bin_dir: &str, token: &str) -> Option<String> {
+    if !bin_dir.starts_with('/') || bin_dir.chars().any(char::is_control) {
+        return None;
+    }
+    if token.is_empty()
+        || token.len() > 64
+        || !token.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return None;
+    }
+    let trimmed = bin_dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("{trimmed}/.staging-{token}"))
+}
+
+/// POSIX `/bin/sh` script (`$1` = data_dir, `$2` = bin_dir, `$3` = staging_token)
+/// that ensures `$1` exists with mode `0700`, `$2` exists (neither a symlink),
+/// and atomically creates a fresh private staging directory `$2/.staging-$3`.
 pub const HELPER_STAGE_INIT_SCRIPT: &str = "\
 set -eu
-bin=$1 token=$2
-case \"$token\" in ''|*/*|*..*) exit 22;; esac
-mkdir -p -- \"$bin\"
-stage=\"$bin/.staging-$token\"
-rm -rf -- \"$stage\"
+data=$1 bin=$2 token=$3
+case \"$data\" in /*) ;; *) exit 22;; esac
+case \"$bin\" in /*) ;; *) exit 22;; esac
+case \"$token\" in ''|*[!0-9a-fA-F-]*) exit 22;; esac
+[ ! -L \"$data\" ] || exit 18
+[ ! -L \"$bin\" ] || exit 18
+mkdir -p -- \"$data\" \"$bin\"
+chmod 700 \"$data\"
+stage=\"${bin%/}/.staging-$token\"
 (umask 077 && mkdir -- \"$stage\" && : > \"$stage/tempest\" && : > \"$stage/tempest-hook\")
 printf '%s\\n' \"$stage\"";
 
-/// POSIX `/bin/sh` script (`$1` = stage_dir, `$2` = filename) that appends stdin
-/// to `$1/$2`.
+/// POSIX `/bin/sh` script (`$1` = bin_dir, `$2` = staging_token, `$3` = filename)
+/// that appends stdin to `$1/.staging-$2/$3` after verifying no symlink.
 pub const HELPER_STAGE_APPEND_SCRIPT: &str = "\
 set -eu
-case \"$2\" in tempest|tempest-hook) ;; *) exit 22;; esac
-cat >> \"$1/$2\"";
+bin=$1 token=$2 name=$3
+case \"$bin\" in /*) ;; *) exit 22;; esac
+case \"$token\" in ''|*[!0-9a-fA-F-]*) exit 22;; esac
+case \"$name\" in tempest|tempest-hook) ;; *) exit 22;; esac
+stage=\"${bin%/}/.staging-$token\"
+[ -d \"$stage\" ] && [ ! -L \"$stage\" ] || exit 18
+[ -f \"$stage/$name\" ] && [ ! -L \"$stage/$name\" ] || exit 18
+cat >> \"$stage/$name\"";
 
 /// POSIX `/bin/sh` script that verifies integrity (SHA-256 when available, else
-/// POSIX `cksum`), marks both binaries executable, atomically moves them into
-/// `$1`, removes the staging directory, and prints both `--version` lines.
+/// POSIX `cksum`), validates `--version` on both staged binaries *before*
+/// modifying `$1`, swaps both into `$1` with rollback if the second move fails,
+/// removes the staging directory, and prints both `--version` lines.
 ///
-/// Args: `$1` = bin_dir, `$2` = stage_dir,
-///       `$3` = tempest sha256, `$4` = tempest cksum,
-///       `$5` = hook sha256, `$6` = hook cksum.
+/// Args: `$1` = bin_dir, `$2` = staging_token, `$3` = expected_version,
+///       `$4` = tempest sha256, `$5` = tempest cksum,
+///       `$6` = hook sha256, `$7` = hook cksum.
 pub const HELPER_STAGE_COMMIT_SCRIPT: &str = r#"set -eu
-bin=$1 stage=$2 t_sha=$3 t_ck=$4 h_sha=$5 h_ck=$6
+bin=$1 token=$2 expected_ver=$3 t_sha=$4 t_ck=$5 h_sha=$6 h_ck=$7
+case "$bin" in /*) ;; *) exit 22;; esac
+case "$token" in ''|*[!0-9a-fA-F-]*) exit 22;; esac
+[ -n "$expected_ver" ] || exit 22
+stage="${bin%/}/.staging-$token"
+[ -d "$stage" ] && [ ! -L "$stage" ] || exit 18
 verify() {
   file=$1 want_sha=$2 want_ck=$3
   if command -v sha256sum >/dev/null 2>&1; then
@@ -361,16 +400,71 @@ verify() {
 verify "$stage/tempest" "$t_sha" "$t_ck"
 verify "$stage/tempest-hook" "$h_sha" "$h_ck"
 chmod 755 "$stage/tempest" "$stage/tempest-hook"
+t_ver=$("$stage/tempest" --version 2>/dev/null | head -n 1) || { echo "staged tempest failed --version" >&2; exit 42; }
+h_ver=$("$stage/tempest-hook" --version 2>/dev/null | head -n 1) || { echo "staged tempest-hook failed --version" >&2; exit 42; }
+t_pair=$(printf '%s\n' "$t_ver" | awk '{print $1 " " $2}')
+h_pair=$(printf '%s\n' "$h_ver" | awk '{print $1 " " $2}')
+[ "$t_pair" = "tempest $expected_ver" ] || { echo "staged tempest version mismatch: $t_ver != tempest $expected_ver" >&2; exit 42; }
+[ "$h_pair" = "tempest-hook $expected_ver" ] || { echo "staged tempest-hook version mismatch: $h_ver != tempest-hook $expected_ver" >&2; exit 42; }
+had_tempest=0
+if [ -d "$bin/tempest" ]; then
+  echo "cannot overwrite directory at $bin/tempest" >&2
+  exit 1
+fi
+if [ -e "$bin/tempest" ] || [ -L "$bin/tempest" ]; then
+  cp -pP "$bin/tempest" "$stage/prev-tempest" && had_tempest=1
+fi
 mv -f -- "$stage/tempest" "$bin/tempest"
-mv -f -- "$stage/tempest-hook" "$bin/tempest-hook"
-rmdir -- "$stage" 2>/dev/null || rm -rf -- "$stage"
-"$bin/tempest" --version | head -n 1
-"$bin/tempest-hook" --version | head -n 1
+if [ -d "$bin/tempest-hook" ] || ! mv -f -- "$stage/tempest-hook" "$bin/tempest-hook"; then
+  if [ "$had_tempest" -eq 1 ]; then
+    mv -f -- "$stage/prev-tempest" "$bin/tempest" 2>/dev/null || true
+  else
+    rm -f -- "$bin/tempest" 2>/dev/null || true
+  fi
+  echo "failed installing tempest-hook; rolled back tempest" >&2
+  exit 1
+fi
+rm -rf -- "$stage"
+printf '%s\n%s\n' "$t_ver" "$h_ver"
 "#;
 
-/// POSIX `/bin/sh` script (`$1` = stage_dir) to clean up a failed staging dir.
+/// POSIX `/bin/sh` script (`$1` = bin_dir, `$2` = staging_token) to clean up
+/// only the exact staging child `$1/.staging-$2` derived from validated inputs.
 pub const HELPER_STAGE_CLEANUP_SCRIPT: &str = "\
-[ -n \"$1\" ] && rm -rf -- \"$1\"";
+set -eu
+bin=$1 token=$2
+case \"$bin\" in /*) ;; *) exit 22;; esac
+case \"$token\" in ''|*[!0-9a-fA-F-]*) exit 22;; esac
+stage=\"${bin%/}/.staging-$token\"
+[ ! -L \"$stage\" ] || exit 18
+rm -rf -- \"$stage\"";
+
+/// POSIX `/bin/sh` script (`$1` = home, `$2` = strict uuid) that reads
+/// `$1/.local/share/tempest/mcp-pages/$2.html` only after verifying that no
+/// Tempest-managed directory or the target file itself is a symlink, and that
+/// the file is a regular file within the 8 MiB page limit.
+pub const REMOTE_READ_MCP_PAGE_SCRIPT: &str = r#"set -eu
+home=$1 id=$2
+case "$home" in /*) ;; *) exit 22;; esac
+case "$id" in
+  ????????-????-????-????-????????????) ;;
+  *) exit 22;;
+esac
+case "$id" in *[!0-9a-fA-F-]*) exit 22;; esac
+base="${home%/}"
+[ ! -L "$base/.local" ] || exit 18
+[ ! -L "$base/.local/share" ] || exit 18
+data="$base/.local/share/tempest"
+[ -d "$data" ] && [ ! -L "$data" ] || exit 18
+pages="$data/mcp-pages"
+[ -d "$pages" ] && [ ! -L "$pages" ] || exit 18
+file="$pages/$id.html"
+[ ! -L "$file" ] || exit 18
+[ -f "$file" ] || exit 2
+size=$(wc -c < "$file" | tr -d '[:space:]')
+[ "$size" -le 8388608 ] || { echo "remote page exceeds 8 MiB limit" >&2; exit 27; }
+cat < "$file"
+"#;
 
 /// Where a pair of helper binaries came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,6 +555,13 @@ fn write_cache_manifest(dir: &Path, tempest: &Path, hook: &Path) -> Result<(), S
         .map_err(|e| format!("could not write helper cache manifest: {e}"))
 }
 
+fn cache_lock(dest: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(Default::default);
+    let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(dest.to_path_buf()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+}
+
 /// Obtain verified helper binaries for `target` and `version` on this Mac.
 /// May download from GitHub when no local copy or verified cache is available;
 /// call off the main thread, and only after the user has agreed.
@@ -525,17 +626,20 @@ pub fn resolve_helper_binaries(
         }
     }
 
-    // 4. Verified local cache.
+    // 4 & 5. Verified local cache or SHA-256-checked GitHub release download,
+    // serialized per cache destination so concurrent installs for two hosts of
+    // the same target share one verified publication and never delete each
+    // other's staging or active cache files.
     let cached_dir = cache_dir.join(version).join(target.id());
+    let lock = cache_lock(&cached_dir);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((tempest, tempest_hook)) = cached_helpers_valid(&cached_dir) {
         return Ok(ResolvedHelpers { tempest, tempest_hook, source: HelperSourceKind::Cache });
     }
-
-    // 5. Download from GitHub release `v<version>` with SHA-256 verification.
     let feed = std::env::var(HELPERS_FEED_ENV).unwrap_or_else(|_| {
         format!("https://api.github.com/repos/{REPOSITORY}/releases/tags/v{version}")
     });
-    download_release_helpers(&feed, target, version, &cached_dir)
+    download_release_helpers_locked(&feed, target, version, &cached_dir)
 }
 
 fn run_tool(command: &[&str], timeout: Duration) -> Result<crate::process::Ran, String> {
@@ -594,6 +698,20 @@ pub fn download_release_helpers(
     expected_version: &str,
     dest: &Path,
 ) -> Result<ResolvedHelpers, String> {
+    let lock = cache_lock(dest);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((tempest, tempest_hook)) = cached_helpers_valid(dest) {
+        return Ok(ResolvedHelpers { tempest, tempest_hook, source: HelperSourceKind::Cache });
+    }
+    download_release_helpers_locked(feed_url, target, expected_version, dest)
+}
+
+fn download_release_helpers_locked(
+    feed_url: &str,
+    target: HostTarget,
+    expected_version: &str,
+    dest: &Path,
+) -> Result<ResolvedHelpers, String> {
     let release_json = curl_fetch(feed_url, None, CHECK_TIMEOUT)?;
     let release = update::parse_release(&release_json)?;
     if let Some(want) = Version::parse(expected_version)
@@ -624,9 +742,8 @@ pub fn download_release_helpers(
     let staging = dest.parent().unwrap_or_else(|| Path::new("/tmp")).join(format!(
         ".staging-{}-{}",
         target.id(),
-        std::process::id()
+        uuid::Uuid::new_v4().simple()
     ));
-    let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|e| format!("could not create staging dir: {e}"))?;
 
     let result = (|| {
@@ -639,7 +756,7 @@ pub fn download_release_helpers(
                 "SHA-256 mismatch for {asset_name}: got {actual}, expected {expected_sha256}"
             ));
         }
-        let (tempest, tempest_hook) = unpack_helpers_tarball(&tarball, dest)?;
+        let (tempest, tempest_hook) = unpack_helpers_tarball_locked(&tarball, dest)?;
         Ok(ResolvedHelpers { tempest, tempest_hook, source: HelperSourceKind::GitHubRelease })
     })();
     let _ = std::fs::remove_dir_all(&staging);
@@ -649,6 +766,15 @@ pub fn download_release_helpers(
 /// Safely unpack a helper tarball containing only `tempest` and `tempest-hook`.
 /// Rejects path traversal, absolute paths, symlinks, and unexpected entries.
 pub fn unpack_helpers_tarball(tarball: &Path, dest: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let lock = cache_lock(dest);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    unpack_helpers_tarball_locked(tarball, dest)
+}
+
+fn unpack_helpers_tarball_locked(
+    tarball: &Path,
+    dest: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
     let tar_path = tarball.to_string_lossy().into_owned();
     let list = run_tool(&["/usr/bin/tar", "-tzf", &tar_path], TOOL_TIMEOUT)?;
     if list.exit_code != Some(0) {
@@ -692,6 +818,18 @@ pub fn unpack_helpers_tarball(tarball: &Path, dest: &Path) -> Result<(PathBuf, P
                 return Err(format!("refusing non-regular file {name} in helper archive"));
             }
         }
+        // Write the manifest before publishing so `dest` is never observed
+        // half-written, and never delete a valid existing cache entry out from
+        // under another reader.
+        write_cache_manifest(
+            &tmp_unpack,
+            &tmp_unpack.join("tempest"),
+            &tmp_unpack.join("tempest-hook"),
+        )?;
+        if let Some(existing) = cached_helpers_valid(dest) {
+            let _ = std::fs::remove_dir_all(&tmp_unpack);
+            return Ok(existing);
+        }
         let _ = std::fs::remove_dir_all(dest);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)
@@ -699,10 +837,7 @@ pub fn unpack_helpers_tarball(tarball: &Path, dest: &Path) -> Result<(PathBuf, P
         }
         std::fs::rename(&tmp_unpack, dest)
             .map_err(|e| format!("could not move unpacked helpers into cache: {e}"))?;
-        let tempest = dest.join("tempest");
-        let hook = dest.join("tempest-hook");
-        write_cache_manifest(dest, &tempest, &hook)?;
-        Ok((tempest, hook))
+        Ok((dest.join("tempest"), dest.join("tempest-hook")))
     })();
     if unpacked.is_err() {
         let _ = std::fs::remove_dir_all(&tmp_unpack);
@@ -982,23 +1117,41 @@ mod tests {
         let status = parse_probe_output(&String::from_utf8_lossy(&out.stdout), "0.30.0").unwrap();
         assert!(matches!(status, HostHelpersStatus::Missing { .. }), "{status:?}");
 
-        // Stage, append, commit with checksum verification.
+        // Stage, append, commit with checksum and version verification.
         let paths = HostHelperPaths::from_home(&home.to_string_lossy()).unwrap();
-        let init = run(HELPER_STAGE_INIT_SCRIPT, &[&paths.bin_dir(), "tok1"], None);
+        let token = "abcdef1234";
+        let expected_stage = expected_helper_stage_dir(&paths.bin_dir(), token).unwrap();
+        let init =
+            run(HELPER_STAGE_INIT_SCRIPT, &[&paths.data_dir(), &paths.bin_dir(), token], None);
         assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
         let stage = String::from_utf8_lossy(&init.stdout).trim().to_owned();
+        assert_eq!(stage, expected_stage);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(paths.data_dir()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "data dir must be private 0700");
+        }
 
         let tempest_bytes = b"#!/bin/sh\necho 'tempest 0.30.0 (dev)'\n";
         let hook_bytes = b"#!/bin/sh\necho 'tempest-hook 0.30.0'\n";
         assert!(
-            run(HELPER_STAGE_APPEND_SCRIPT, &[&stage, "tempest"], Some(tempest_bytes))
-                .status
-                .success()
+            run(
+                HELPER_STAGE_APPEND_SCRIPT,
+                &[&paths.bin_dir(), token, "tempest"],
+                Some(tempest_bytes)
+            )
+            .status
+            .success()
         );
         assert!(
-            run(HELPER_STAGE_APPEND_SCRIPT, &[&stage, "tempest-hook"], Some(hook_bytes))
-                .status
-                .success()
+            run(
+                HELPER_STAGE_APPEND_SCRIPT,
+                &[&paths.bin_dir(), token, "tempest-hook"],
+                Some(hook_bytes)
+            )
+            .status
+            .success()
         );
 
         let sha = |b: &[u8]| -> String {
@@ -1009,7 +1162,8 @@ mod tests {
             HELPER_STAGE_COMMIT_SCRIPT,
             &[
                 &paths.bin_dir(),
-                &stage,
+                token,
+                "0.30.0",
                 &sha(tempest_bytes),
                 &crate::hosts::posix_cksum(tempest_bytes),
                 &sha(hook_bytes),

@@ -462,8 +462,17 @@ pub struct AppView {
     /// Pages agents asked to have shown, waiting for the next paint: the
     /// worktree, the terminal that asked, and the address.
     pages_to_show: Vec<(String, String, String)>,
-    /// Last `tempest.show` counter already fetched for each remote terminal id.
-    remote_show_seen: HashMap<String, u64>,
+    /// Serialized per-terminal state for fetching remote `tempest.show` pages.
+    remote_show: HashMap<String, agents::RemoteShowState>,
+    /// Per-host launch generation bumped whenever Keychain forwarding consent,
+    /// helper installation, or host membership changes so stale prepared
+    /// commands (and any secrets they captured) are discarded before dispatch.
+    host_launch_epoch: HashMap<String, u64>,
+    /// `(machine, epoch)` recorded for each host entry in `self.prepared`.
+    prepared_epochs: HashMap<String, (String, u64)>,
+    /// Host terminal IDs confirmed still alive on their host and ready to
+    /// reattach without re-preparing a new launch command.
+    host_reattach_ready: HashSet<String>,
     /// Browser tabs' pages, by tab id.
     browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
     /// The session's browser downloads, shared by every browser tab.
@@ -729,7 +738,10 @@ impl AppView {
             history,
             insights_service,
             pages_to_show: Vec::new(),
-            remote_show_seen: HashMap::new(),
+            remote_show: HashMap::new(),
+            host_launch_epoch: HashMap::new(),
+            prepared_epochs: HashMap::new(),
+            host_reattach_ready: HashSet::new(),
             browsers: HashMap::new(),
             browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
             history_views: HashMap::new(),
@@ -1770,6 +1782,7 @@ impl AppView {
                     // found running: after a restart of the machine, or
                     // the first launch after an earlier Tempest.
                     restored: tab.scrollback_content.clone(),
+                    attach_only: false,
                 };
                 host.open(spec, size)
             }

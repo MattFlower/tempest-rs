@@ -8,7 +8,7 @@ use tempest_control::cli::{self, Io};
 use tempest_control::service::{Caller, Control};
 use tempest_control::types::ControlError;
 use tempest_core::agents::{HOST_AGENT_ARGS_ENV, HOST_MACHINE_ENV, HostAgentArgs, MCP_TOOLS_ENV};
-use tempest_core::config::{CONFIG_DIR_ENV, McpToolConfig, PathResolver, Paths, home_dir};
+use tempest_core::config::{McpToolConfig, PathResolver, Paths, home_dir};
 use tempest_core::host_helpers::REMOTE_DATA_REL;
 use tempest_core::hosts;
 use tempest_hc::HcClient;
@@ -74,14 +74,23 @@ fn hook_binary() -> Option<PathBuf> {
     beside.is_file().then_some(beside)
 }
 
-/// Data directory for this invocation. On an SSH host (when
-/// `TEMPEST_HOST_MACHINE` is set and `TEMPEST_CONFIG_DIR` is not), everything
-/// lives under `~/.local/share/tempest` beside the helper binaries.
+/// Data directory for this invocation. On an SSH host (`TEMPEST_HOST_MACHINE`
+/// is set), everything always lives under the protocol-defined
+/// `~/.local/share/tempest` directory beside the helper binaries, regardless of
+/// `TEMPEST_CONFIG_DIR`, so host `tempest mcp` (`show_*`) and the Mac consumer
+/// always agree on the exact remote `mcp-pages` location.
 fn resolved_paths(on_host: bool) -> Paths {
-    if on_host && std::env::var_os(CONFIG_DIR_ENV).filter(|d| !d.is_empty()).is_none() {
+    if on_host {
         return Paths::new(home_dir().join(REMOTE_DATA_REL));
     }
     Paths::from_env()
+}
+
+fn parse_host_mcp_tools(raw: Option<&str>) -> McpToolConfig {
+    match raw {
+        Some(text) => serde_json::from_str(text).unwrap_or_else(|_| McpToolConfig::all_disabled()),
+        None => McpToolConfig::all_disabled(),
+    }
 }
 
 fn main() {
@@ -124,8 +133,7 @@ fn main() {
     }
     let mcp_tools_override: Option<McpToolConfig> = host_machine
         .as_ref()
-        .and_then(|_| std::env::var(MCP_TOOLS_ENV).ok())
-        .and_then(|raw| serde_json::from_str(&raw).ok());
+        .map(|_| parse_host_mcp_tools(std::env::var(MCP_TOOLS_ENV).ok().as_deref()));
     let host_agent_args: Option<HostAgentArgs> = host_machine
         .as_ref()
         .and_then(|_| std::env::var(HOST_AGENT_ARGS_ENV).ok())
@@ -185,5 +193,25 @@ mod tests {
         assert_eq!(own_core(Some(&own), Some("tempest3-smoke")), None);
         // Not in a terminal at all.
         assert_eq!(own_core(None, Some("tempest")), None);
+    }
+
+    #[test]
+    fn host_mode_uses_protocol_data_dir_and_fails_closed_on_missing_or_bad_mcp_policy() {
+        // Host mode always uses $HOME/.local/share/tempest regardless of TEMPEST_CONFIG_DIR.
+        let expected = home_dir().join(REMOTE_DATA_REL);
+        assert_eq!(resolved_paths(true).root(), expected.as_path());
+
+        // Missing or malformed TEMPEST_MCP_TOOLS fails closed (all tools off).
+        assert_eq!(parse_host_mcp_tools(None), McpToolConfig::all_disabled());
+        assert_eq!(parse_host_mcp_tools(Some("{not json")), McpToolConfig::all_disabled());
+
+        // Explicit propagated policy is preserved.
+        let parsed = parse_host_mcp_tools(Some(
+            r#"{"showWebpage":true,"showMermaidDiagram":false,"showMarkdown":true,"agentControl":false}"#,
+        ));
+        assert_eq!(parsed.show_webpage, Some(true));
+        assert_eq!(parsed.show_mermaid_diagram, Some(false));
+        assert_eq!(parsed.show_markdown, Some(true));
+        assert_eq!(parsed.agent_control, Some(false));
     }
 }

@@ -149,6 +149,13 @@ jobs:
           tar -czf tempest-helpers-darwin-aarch64.tar.gz \
             -C "$APP/Contents/MacOS" tempest tempest-hook
 
+      - name: Build Intel macOS host helpers (x86_64)
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin -p tempest-cli -p tempest-hook
+          tar -czf tempest-helpers-darwin-x86_64.tar.gz \
+            -C target/x86_64-apple-darwin/release tempest tempest-hook
+
       - name: Download Linux host helper archives
         uses: actions/download-artifact@v4
         with:
@@ -163,6 +170,7 @@ jobs:
             Tempest.dmg \
             Tempest.zip \
             tempest-helpers-darwin-aarch64.tar.gz \
+            tempest-helpers-darwin-x86_64.tar.gz \
             tempest-helpers-linux-x86_64.tar.gz \
             tempest-helpers-linux-aarch64.tar.gz > SHA256SUMS
           cat SHA256SUMS
@@ -175,6 +183,7 @@ jobs:
             Tempest.dmg
             Tempest.zip
             tempest-helpers-darwin-aarch64.tar.gz
+            tempest-helpers-darwin-x86_64.tar.gz
             tempest-helpers-linux-x86_64.tar.gz
             tempest-helpers-linux-aarch64.tar.gz
             SHA256SUMS
@@ -204,6 +213,7 @@ jobs:
             Tempest.dmg \
             Tempest.zip \
             tempest-helpers-darwin-aarch64.tar.gz \
+            tempest-helpers-darwin-x86_64.tar.gz \
             tempest-helpers-linux-x86_64.tar.gz \
             tempest-helpers-linux-aarch64.tar.gz \
             SHA256SUMS \

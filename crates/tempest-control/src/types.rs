@@ -336,6 +336,19 @@ pub struct SendMessageParams {
     /// Optional expected agent kind label (`claude`, `codex`, `pi`, `antigravity`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_kind: Option<String>,
+    /// Optional expected SSH machine target (`user@host` or `via` command)
+    /// when targeting a remote hosted agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_machine_target: Option<String>,
+    /// Optional expected permanent remote herdr-core id (`Machine.id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_machine_id: Option<String>,
+    /// Optional expected per-terminal instance nonce (`tempest.instance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_instance: Option<String>,
+    /// Optional expected terminal creation timestamp (`HcTerminal.created_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_created_ms: Option<u64>,
 }
 
 /// How a message reached, or will reach, its target.

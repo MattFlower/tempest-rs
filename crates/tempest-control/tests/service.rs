@@ -1142,6 +1142,7 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
         })
         .unwrap();
     let remote_worktree = format!("ssh://{far_machine}/tmp");
+    let remote_instance = "inst-far1-original";
     let remote_term = scratch
         .client
         .run(tempest_hc::RunParams {
@@ -1156,6 +1157,7 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
                 (tempest_hc::labels::TERMINAL.to_owned(), dup_id.to_owned()),
                 (tempest_hc::labels::WORKTREE.to_owned(), remote_worktree.clone()),
                 (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+                (tempest_hc::labels::INSTANCE.to_owned(), remote_instance.to_owned()),
             ]),
             cols: 80,
             rows: 24,
@@ -1163,11 +1165,33 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
             ..Default::default()
         })
         .unwrap();
+    let far1_machine =
+        scratch.client.machines().unwrap().into_iter().find(|m| m.name == far_machine).unwrap();
 
-    let mut ctrl =
-        Control::new(scratch.client.clone(), Paths::new(scratch.dir.path()), Caller::default());
+    // Seed a legacy unscoped local inbox record for `dup_id` so we verify
+    // local reads preserve legacy records while never receiving remote sends.
+    let paths = Paths::new(scratch.dir.path());
+    tempest_control::inbox::append(
+        &paths,
+        dup_id,
+        &tempest_control::types::InboxMessage {
+            id: "legacy-local-msg".to_owned(),
+            from_agent_id: None,
+            from_kind: None,
+            from_worktree_name: None,
+            text: "legacy-local-note".to_owned(),
+            received_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            status: tempest_control::types::InboxStatus::Delivered,
+            delivery_method: tempest_control::types::Delivery::Immediate,
+            delivered_at: Some("2026-01-01T00:00:00.000Z".to_owned()),
+        },
+    )
+    .unwrap();
+
+    let mut ctrl = Control::new(scratch.client.clone(), paths, Caller::default());
     // 1. Targeted send with concrete remote identity delivers to the remote
-    //    terminal instead of the colliding local terminal.
+    //    terminal instead of the colliding local terminal, AND keeps the
+    //    colliding local agent's inbox completely free of the remote batch.
     ctrl.send(SendMessageParams {
         target_id: dup_id.to_owned(),
         message: "hello-remote".to_owned(),
@@ -1175,6 +1199,10 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
         expected_address: Some(remote_term.address.clone()),
         expected_worktree: Some(remote_worktree.clone()),
         expected_kind: Some("claude".to_owned()),
+        expected_machine_target: Some(far1_machine.target.clone()),
+        expected_machine_id: Some(far1_machine.id.clone()),
+        expected_instance: Some(remote_instance.to_owned()),
+        expected_created_ms: Some(remote_term.created_ms),
         ..Default::default()
     })
     .unwrap();
@@ -1192,9 +1220,21 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
         !local_out.contains("hello-remote"),
         "colliding local terminal must never receive remote-targeted message: {local_out:?}"
     );
+    let local_inbox = ctrl.messages(Some(dup_id), None, false).unwrap();
+    assert!(
+        local_inbox.messages.iter().any(|m| m.text == "legacy-local-note"),
+        "local agent must still see its legacy unscoped inbox record: {:?}",
+        local_inbox.messages
+    );
+    assert!(
+        !local_inbox.messages.iter().any(|m| m.text.contains("hello-remote")),
+        "colliding local agent inbox must never contain remote-targeted batch: {:?}",
+        local_inbox.messages
+    );
 
-    // 2. Once the remote terminal exits, targeted send MUST fail closed with
-    //    `agent_not_running` instead of falling back to the still-live local terminal.
+    // 2. Once the original remote terminal exits on the original host (while
+    //    the colliding local terminal is still live), targeted send MUST fail
+    //    closed with `agent_not_running` instead of falling back to local.
     scratch.client.kill(&remote_term.address).unwrap();
     let err = ctrl
         .send(SendMessageParams {
@@ -1202,8 +1242,12 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
             message: "must-not-hit-local".to_owned(),
             no_header: true,
             expected_address: Some(remote_term.address.clone()),
-            expected_worktree: Some(remote_worktree),
+            expected_worktree: Some(remote_worktree.clone()),
             expected_kind: Some("claude".to_owned()),
+            expected_machine_target: Some(far1_machine.target.clone()),
+            expected_machine_id: Some(far1_machine.id.clone()),
+            expected_instance: Some(remote_instance.to_owned()),
+            expected_created_ms: Some(remote_term.created_ms),
             ..Default::default()
         })
         .unwrap_err();
@@ -1215,7 +1259,114 @@ fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_loca
         "fallback to colliding local terminal must never happen: {local_out:?}"
     );
 
+    // 3. Same-address, same-label host replacement after recipient selection:
+    //    rebind `sendbox` to a second remote core `far2` and create a decoy
+    //    terminal with the EXACT SAME short address and identical labels.
+    //    Targeted send must fail closed and deliver ZERO bytes to `far2`.
+    let far2_root = tempfile::Builder::new().prefix("tc2").tempdir_in("/tmp").unwrap();
+    let far2_name = format!("far2-send-{}", std::process::id());
+    let started_far2 = std::process::Command::new(&hc_bin)
+        .args(["server", "start"])
+        .env("HC_SESSION", &far2_name)
+        .env("XDG_STATE_HOME", far2_root.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("HC_SOCKET")
+        .output()
+        .unwrap();
+    assert!(started_far2.status.success());
+    let far2_socket =
+        far2_root.path().join("herdr-core").join(&far2_name).join(format!("{far2_name}.sock"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let far2_client = loop {
+        match HcClient::connect_socket(&far2_socket) {
+            Ok(client) => break client,
+            Err(error) => assert!(Instant::now() < deadline, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let link2 = far2_root.path().join("link.sh");
+    std::fs::write(
+        &link2,
+        format!(
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            far2_root.path().display(),
+        ),
+    )
+    .unwrap();
+    scratch.client.remove_machine(far_machine).unwrap();
+    scratch
+        .client
+        .add_machine_via(&format!("sh {}", link2.display()), far_machine, Some(&far2_name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if scratch
+            .client
+            .machines()
+            .is_ok_and(|ms| ms.iter().any(|m| m.name == far_machine && m.is_connected()))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let decoy_term = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "stty -echo; read line; echo \"DECOY:$line\"; sleep 30".into(),
+            ],
+            cwd: Some("/tmp".into()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), dup_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), remote_worktree.clone()),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            on: Some(far_machine.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        decoy_term.address, remote_term.address,
+        "regression requires replacement host to reuse the same short address"
+    );
+    let err = ctrl
+        .send(SendMessageParams {
+            target_id: dup_id.to_owned(),
+            message: "must-not-hit-decoy".to_owned(),
+            no_header: true,
+            expected_address: Some(remote_term.address.clone()),
+            expected_worktree: Some(remote_worktree.clone()),
+            expected_kind: Some("claude".to_owned()),
+            expected_machine_target: Some(far1_machine.target.clone()),
+            expected_machine_id: Some(far1_machine.id.clone()),
+            expected_instance: Some(remote_instance.to_owned()),
+            expected_created_ms: Some(remote_term.created_ms),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "target_changed", "unexpected error on rebound host: {err:?}");
+    std::thread::sleep(Duration::from_millis(100));
+    let decoy_out = scratch.client.read(&decoy_term.address, 20).unwrap_or_default();
+    assert!(
+        !decoy_out.contains("must-not-hit-decoy"),
+        "replacement host decoy must never receive remote-targeted batch: {decoy_out:?}"
+    );
+    let local_out = scratch.client.read(&local_term.address, 20).unwrap_or_default();
+    assert!(
+        !local_out.contains("must-not-hit-decoy"),
+        "colliding local terminal must never receive failed remote batch: {local_out:?}"
+    );
+
+    // 3. Once the remote terminal is gone on the expected host (with local
+    //    still live), targeted send fails closed and never falls back to local.
+    let _ = scratch.client.kill(&decoy_term.address);
     let _ = scratch.client.kill(&local_term.address);
     let _ = scratch.client.remove_machine(far_machine);
     let _ = far_client.stop_server();
+    let _ = far2_client.stop_server();
 }

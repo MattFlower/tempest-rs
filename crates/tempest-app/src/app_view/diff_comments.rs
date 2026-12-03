@@ -656,6 +656,7 @@ pub(super) fn worktree_agent_candidates(
     focused_pane: Option<&str>,
     hosted: &std::collections::HashMap<String, super::agents::Hosted>,
     local_alive: &HashSet<String>,
+    remote_machine: Option<(String, Option<String>)>,
 ) -> Vec<(PickAgent, Candidate)> {
     let panes = tree.all_panes();
     let here = focused_pane.and_then(|id| panes.iter().position(|pane| pane.id == id)).unwrap_or(0);
@@ -674,28 +675,44 @@ pub(super) fn worktree_agent_candidates(
             if !seen.insert(terminal.to_owned()) {
                 continue;
             }
-            let (label, remote, address) = if let Some(running) =
-                hosted.get(terminal).filter(|running| {
+            let (label, remote, address, machine_target, machine_id, instance, created_ms) =
+                if let Some(running) = hosted.get(terminal).filter(|running| {
                     hosted_matches_worktree_agent(running, worktree, Some(expected_kind), None)
                 }) {
-                let mut label = tab.label.trim().to_owned();
-                if label.is_empty() {
-                    label = running.kind.clone();
-                }
-                if running.state.as_deref() == Some("blocked") {
-                    label.push_str(" (waiting at a prompt)");
-                }
-                let remote = tempest_term::hosted::is_remote(&running.address);
-                (label, remote, Some(running.address.clone()))
-            } else if !hosts::is_host_path(worktree) && local_alive.contains(terminal) {
-                let mut label = tab.label.trim().to_owned();
-                if label.is_empty() {
-                    label = agent_kind_label(tab.kind).to_owned();
-                }
-                (label, false, None)
-            } else {
-                continue;
-            };
+                    let mut label = tab.label.trim().to_owned();
+                    if label.is_empty() {
+                        label = running.kind.clone();
+                    }
+                    if running.state.as_deref() == Some("blocked") {
+                        label.push_str(" (waiting at a prompt)");
+                    }
+                    let remote = tempest_term::hosted::is_remote(&running.address);
+                    let (machine_target, machine_id) = if remote {
+                        let Some((target, id)) = remote_machine.clone() else {
+                            continue;
+                        };
+                        (Some(target), id)
+                    } else {
+                        (None, None)
+                    };
+                    (
+                        label,
+                        remote,
+                        Some(running.address.clone()),
+                        machine_target,
+                        machine_id,
+                        running.instance.clone(),
+                        Some(running.created_ms),
+                    )
+                } else if !hosts::is_host_path(worktree) && local_alive.contains(terminal) {
+                    let mut label = tab.label.trim().to_owned();
+                    if label.is_empty() {
+                        label = agent_kind_label(tab.kind).to_owned();
+                    }
+                    (label, false, None, None, None, None, None)
+                } else {
+                    continue;
+                };
             let beside = (shown == Some(tab.id.as_str())).then(|| here.abs_diff(index));
             found.push((
                 PickAgent {
@@ -705,6 +722,10 @@ pub(super) fn worktree_agent_candidates(
                     worktree: Some(worktree.to_owned()),
                     kind: Some(expected_kind.to_owned()),
                     address,
+                    machine_target,
+                    machine_id,
+                    instance,
+                    created_ms,
                 },
                 Candidate { id: terminal.to_owned(), beside },
             ));
@@ -738,7 +759,19 @@ impl AppView {
             }
         }
         let focused = self.focused_panes.get(worktree).map(String::as_str);
-        let found = worktree_agent_candidates(worktree, tree, focused, &self.hosted, &local_alive);
+        let remote_machine = hosts::parse_host_path(worktree).and_then(|(machine, _)| {
+            let target = self.machine_target(machine)?.to_owned();
+            let id = self.machine_id(machine).map(str::to_owned);
+            Some((target, id))
+        });
+        let found = worktree_agent_candidates(
+            worktree,
+            tree,
+            focused,
+            &self.hosted,
+            &local_alive,
+            remote_machine,
+        );
         let candidates: Vec<Candidate> = found.iter().map(|(_, c)| c.clone()).collect();
         let last = self.diff_comments.last_agent_id(worktree);
         let default_id = default_target(&candidates, last).map(str::to_owned);
@@ -1380,7 +1413,11 @@ impl AppView {
                                 &worktree,
                                 agent.kind.as_deref(),
                                 agent.address.as_deref(),
-                            )
+                            ) && agent
+                                .instance
+                                .as_deref()
+                                .is_none_or(|inst| running.instance.as_deref() == Some(inst))
+                                && agent.created_ms.is_none_or(|ts| running.created_ms == ts)
                         }) else {
                             fail_running(
                                 this,
@@ -1389,9 +1426,48 @@ impl AppView {
                             );
                             return;
                         };
+                        let (live_machine_target, live_machine_id) =
+                            if let Some((machine, _)) = hosts::parse_host_path(&worktree) {
+                                let Some(live_target) =
+                                    this.machine_target(machine).map(str::to_owned)
+                                else {
+                                    fail_running(
+                                        this,
+                                        format!("SSH host {machine} is not connected."),
+                                        cx,
+                                    );
+                                    return;
+                                };
+                                let live_id = this.machine_id(machine).map(str::to_owned);
+                                if agent
+                                    .machine_target
+                                    .as_deref()
+                                    .is_some_and(|want| want != live_target)
+                                    || agent
+                                        .machine_id
+                                        .as_deref()
+                                        .is_some_and(|want| live_id.as_deref() != Some(want))
+                                {
+                                    fail_running(
+                                        this,
+                                        format!(
+                                            "SSH target for {machine} changed; send refused."
+                                        ),
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                (Some(live_target), live_id)
+                            } else {
+                                (None, None)
+                            };
                         agent.worktree = Some(running.worktree.clone());
                         agent.kind = Some(running.kind.clone());
                         agent.address = Some(running.address.clone());
+                        agent.machine_target = live_machine_target;
+                        agent.machine_id = live_machine_id;
+                        agent.instance = running.instance.clone();
+                        agent.created_ms = Some(running.created_ms);
                         cx.spawn_in(window, async move |this, cx| {
                             let (id, label) = (agent.id.clone(), agent.label.clone());
                             let posted = cx
@@ -1591,6 +1667,8 @@ mod tests {
             turn: 0,
             seen_turn: 0,
             session: None,
+            instance: None,
+            created_ms: 1,
         }
     }
 
@@ -2576,6 +2654,7 @@ mod tests {
                 worktree: Some(scratch.worktree.clone()),
                 kind: Some("codex".into()),
                 address: Some("t-agent-codex".into()),
+                ..Default::default()
             }));
             cx.notify();
         });
@@ -3211,6 +3290,7 @@ mod tests {
                     worktree: Some(remote.clone()),
                     kind: Some("claude".into()),
                     address: Some("devbox/t-agent-claude".into()),
+                    ..Default::default()
                 }),
                 window,
                 cx,
@@ -4647,5 +4727,70 @@ mod tests {
             "comments must stay Pending when selected agent was replaced"
         );
         assert_eq!(view.read_with(cx, |app, _| app.diff_comments.sent_count(&scratch.worktree)), 0);
+
+        // 3. Same-address, same-label remote host replacement after recipient
+        //    selection (SSH alias rebound to a new host/core ID while address,
+        //    worktree, kind, and terminal ID all stay identical) must drop the
+        //    stale explicit selection and refuse delivery.
+        let remote_id = "remote-same-addr";
+        let remote_wt = "ssh://rebindbox/srv/app".to_owned();
+        view.update(cx, |app, _| {
+            app.machines.push(tempest_hc::Machine {
+                name: "rebindbox".to_owned(),
+                target: "me@host-1".to_owned(),
+                id: "core-uuid-1".to_owned(),
+                state: "connected".to_owned(),
+                ..Default::default()
+            });
+            let mut tab = PaneTab::new(PaneTabKind::Claude, "Remote Claude");
+            tab.terminal_id = Some(remote_id.to_owned());
+            app.trees.insert(
+                remote_wt.clone(),
+                PaneNode::Leaf(tempest_core::pane::Pane::new(Some(tab))),
+            );
+            let mut h = hosted_agent("rebindbox/t1", "claude", "idle");
+            h.worktree = remote_wt.clone();
+            h.instance = Some("inst-original-1".to_owned());
+            h.created_ms = 1000;
+            app.hosted.insert(remote_id.to_owned(), h);
+        });
+        let (remote_list, _, _) =
+            view.read_with(cx, |app, cx| app.resolve_worktree_agents(&remote_wt, cx));
+        assert_eq!(remote_list.len(), 1);
+        let remote_picked = remote_list[0].clone();
+        assert_eq!(remote_picked.machine_target.as_deref(), Some("me@host-1"));
+        assert_eq!(remote_picked.machine_id.as_deref(), Some("core-uuid-1"));
+        assert_eq!(remote_picked.instance.as_deref(), Some("inst-original-1"));
+        assert_eq!(remote_picked.created_ms, Some(1000));
+
+        // Rebind `rebindbox` to `me@host-2` (`core-uuid-2`) with the EXACT SAME
+        // short address `rebindbox/t1` and identical worktree/kind/id!
+        view.update(cx, |app, _| {
+            app.machines.retain(|m| m.name != "rebindbox");
+            app.machines.push(tempest_hc::Machine {
+                name: "rebindbox".to_owned(),
+                target: "me@host-2".to_owned(),
+                id: "core-uuid-2".to_owned(),
+                state: "connected".to_owned(),
+                ..Default::default()
+            });
+            let mut decoy = hosted_agent("rebindbox/t1", "claude", "idle");
+            decoy.worktree = remote_wt.clone();
+            decoy.instance = Some("inst-decoy-2".to_owned());
+            decoy.created_ms = 2000;
+            app.hosted.insert(remote_id.to_owned(), decoy);
+        });
+        let (rebound_list, _, _) =
+            view.read_with(cx, |app, cx| app.resolve_worktree_agents(&remote_wt, cx));
+        view.update_in(cx, |_, window, cx| {
+            let mut comments_ui = crate::diff_comments_ui::LocalDiffComments::new(window, cx);
+            comments_ui.select_recipient(CommentRecipient::Running(remote_picked));
+            comments_ui.set_agents(rebound_list, None, PaneTabKind::Claude);
+            assert_eq!(
+                comments_ui.recipient_for_test(),
+                None,
+                "explicit selection must not silently rebind to a replacement host with same address"
+            );
+        });
     }
 }

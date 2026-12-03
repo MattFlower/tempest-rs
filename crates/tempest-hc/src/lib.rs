@@ -172,6 +172,9 @@ pub struct Machine {
     pub name: String,
     /// How it is reached: an ssh target, or (`via`) a command.
     pub target: String,
+    /// The remote core's permanent random id.
+    #[serde(default)]
+    pub id: String,
     /// What that machine calls itself.
     #[serde(default)]
     pub host: String,
@@ -746,6 +749,48 @@ impl HcClient {
         )?;
         let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
         Ok(Attachment { inner: self.inner.clone(), channel, detached: AtomicBool::new(false) })
+    }
+
+    /// Open a terminal's stream and return both the bound channel
+    /// [`Attachment`] and the exact [`HcTerminal`] metadata that `herdr-core`
+    /// atomically bound to that channel. When `resumed` is true, `herdr-core`
+    /// does not resize the PTY until the viewer becomes active.
+    pub fn attach_checked(
+        &self,
+        terminal: &str,
+        cols: u16,
+        rows: u16,
+        history: u32,
+        resumed: bool,
+        sink: Box<dyn AttachSink>,
+    ) -> Result<(Attachment, HcTerminal), HcError> {
+        let mut params =
+            json!({ "terminal": terminal, "cols": cols, "rows": rows, "history": history });
+        if resumed {
+            params["resumed"] = Value::Bool(true);
+        }
+        let result = self.start_call(
+            "terminal.attach",
+            params,
+            |reply| Pending::Attach(reply, sink),
+            CALL_TIMEOUT,
+        )?;
+        let channel = result["channel"].as_u64().ok_or(HcError::Disconnected)? as u32;
+        let attachment =
+            Attachment { inner: self.inner.clone(), channel, detached: AtomicBool::new(false) };
+        let bound = match result
+            .get("terminal")
+            .cloned()
+            .ok_or(HcError::Disconnected)
+            .and_then(Self::terminal)
+        {
+            Ok(bound) => bound,
+            Err(err) => {
+                attachment.detach();
+                return Err(err);
+            }
+        };
+        Ok((attachment, bound))
     }
 
     /// Hear about every change to terminals carrying all of `labels`.

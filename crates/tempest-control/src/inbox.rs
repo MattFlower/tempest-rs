@@ -23,6 +23,20 @@ fn file(paths: &Paths, agent_id: &str) -> PathBuf {
     paths.root().join("inbox").join(format!("{name}.jsonl"))
 }
 
+/// A filename-safe inbox key scoped to a concrete hosted recipient
+/// (`agent_id`, `worktree`, `address`) so colliding local and remote agents
+/// (or replaced instances with the same ID) never share an inbox file.
+pub fn scoped_key(agent_id: &str, worktree: &str, address: &str) -> String {
+    let prefix = if address.contains('/') { "remote" } else { "local" };
+    let safe_id: String = agent_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let digest =
+        tempest_core::host_helpers::sha256_bytes(format!("{worktree}\0{address}").as_bytes());
+    format!("{prefix}-{safe_id}-{}", &digest[..16])
+}
+
 /// The agent's messages, oldest first. Lines that cannot be read are skipped.
 pub fn read(paths: &Paths, agent_id: &str) -> Vec<InboxMessage> {
     std::fs::read_to_string(file(paths, agent_id))
@@ -31,6 +45,35 @@ pub fn read(paths: &Paths, agent_id: &str) -> Vec<InboxMessage> {
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter_map(|line| serde_json::from_value(old_names::drop(line)).ok())
         .collect()
+}
+
+/// Read messages for a concrete recipient `(agent_id, worktree, address)`.
+/// For local agents only, also merges legacy unscoped `<agent_id>.jsonl`
+/// records written before inbox scoping; remote agents never read or share
+/// the unscoped local file.
+pub fn read_scoped(
+    paths: &Paths,
+    agent_id: &str,
+    worktree: &str,
+    address: &str,
+) -> Vec<InboxMessage> {
+    let key = scoped_key(agent_id, worktree, address);
+    let mut messages = read(paths, &key);
+    if !address.contains('/') {
+        let mut seen: std::collections::HashSet<String> =
+            messages.iter().map(|m| m.id.clone()).collect();
+        for legacy in read(paths, agent_id) {
+            if seen.insert(legacy.id.clone()) {
+                messages.push(legacy);
+            }
+        }
+        messages.sort_by(|a, b| a.received_at.cmp(&b.received_at));
+        let skip = messages.len().saturating_sub(MAX_MESSAGES);
+        if skip > 0 {
+            messages.drain(..skip);
+        }
+    }
+    messages
 }
 
 /// Tighten directory or file permissions on Unix, returning any error so

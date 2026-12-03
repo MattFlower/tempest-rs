@@ -395,18 +395,13 @@ impl Control {
         }
     }
 
-    /// Resolve an agent requiring exact match on any supplied concrete
-    /// identity (`address`, `worktree`, `kind`). Unlike [`find_agent`], this
+    /// Resolve an agent requiring exact match on supplied concrete identity
+    /// (`address`, `worktree`, `kind`, and for remote targets `machine_target` /
+    /// `machine_id` + `instance` / `created_ms`). Unlike [`find_agent`], this
     /// never falls back to a colliding local/other-host terminal when the
     /// expected live instance has disappeared or been replaced.
-    fn find_agent_exact(
-        &self,
-        id: &str,
-        expected_address: Option<&str>,
-        expected_worktree: Option<&str>,
-        expected_kind: Option<&str>,
-    ) -> Result<Agent, ControlError> {
-        let id = id.trim();
+    fn find_agent_exact(&self, params: &SendMessageParams) -> Result<Agent, ControlError> {
+        let id = params.target_id.trim();
         if id.is_empty() {
             return Err(ControlError::bad_request("Agent id is required"));
         }
@@ -414,20 +409,72 @@ impl Control {
             (labels::OWNER.to_owned(), "1".to_owned()),
             (labels::TERMINAL.to_owned(), id.to_owned()),
         ]);
-        let mut live: Vec<HcTerminal> = self
-            .hc
-            .list_all(&wanted)
-            .map_err(hc_error)?
+        let (found, machines) = self.hc.list_with_machines(&wanted).map_err(hc_error)?;
+
+        // For remote targets, verify the pinned SSH host identity up front so
+        // a host replacement reusing the same short address and labels fails
+        // closed with `target_changed`.
+        let remote_machine = params
+            .expected_address
+            .as_deref()
+            .and_then(|addr| addr.split_once('/').map(|(m, _)| m));
+        if let Some(machine_name) = remote_machine {
+            if params.expected_machine_target.is_none() && params.expected_machine_id.is_none() {
+                return Err(ControlError::new(
+                    409,
+                    "target_changed",
+                    format!(
+                        "Refusing remote send to {machine_name}: missing pinned SSH host identity."
+                    ),
+                ));
+            }
+            if params.expected_instance.is_none() && params.expected_created_ms.is_none() {
+                return Err(ControlError::new(
+                    409,
+                    "target_changed",
+                    format!(
+                        "Refusing remote send to {machine_name}: missing pinned terminal instance identity."
+                    ),
+                ));
+            }
+            let Some(machine) =
+                machines.iter().find(|m| m.name == machine_name && m.is_connected())
+            else {
+                return Err(ControlError::new(
+                    409,
+                    "agent_not_running",
+                    format!("SSH host {machine_name} is not connected"),
+                ));
+            };
+            if params.expected_machine_target.as_deref().is_some_and(|want| machine.target != want)
+                || params
+                    .expected_machine_id
+                    .as_deref()
+                    .is_some_and(|want| machine.id.is_empty() || machine.id != want)
+            {
+                return Err(ControlError::new(
+                    409,
+                    "target_changed",
+                    format!("SSH target for {machine_name} changed; send refused."),
+                ));
+            }
+        }
+
+        let mut live: Vec<HcTerminal> = found
             .into_iter()
             .filter(|terminal| self.visible_in_this_core(terminal) && terminal.is_live())
             .filter(|terminal| {
-                expected_address.is_none_or(|addr| terminal.address == addr)
-                    && expected_worktree.is_none_or(|wt| {
+                params.expected_address.as_deref().is_none_or(|addr| terminal.address == addr)
+                    && params.expected_worktree.as_deref().is_none_or(|wt| {
                         terminal.labels.get(labels::WORKTREE).map(String::as_str) == Some(wt)
                     })
-                    && expected_kind.is_none_or(|kind| {
+                    && params.expected_kind.as_deref().is_none_or(|kind| {
                         terminal.labels.get(labels::KIND).map(String::as_str) == Some(kind)
                     })
+                    && params.expected_instance.as_deref().is_none_or(|inst| {
+                        terminal.labels.get(labels::INSTANCE).map(String::as_str) == Some(inst)
+                    })
+                    && params.expected_created_ms.is_none_or(|ts| terminal.created_ms == ts)
             })
             .collect();
         if live.len() > 1 {
@@ -446,6 +493,51 @@ impl Control {
                 format!("Agent {id} is not running"),
             ));
         };
+        // If `expected_address` wasn't explicitly set but the matched live
+        // terminal is remote, still verify any pinned remote host constraints.
+        if remote_machine.is_none()
+            && let Some((machine_name, _)) = terminal.address.split_once('/')
+        {
+            if params.expected_machine_target.is_none() && params.expected_machine_id.is_none() {
+                return Err(ControlError::new(
+                    409,
+                    "target_changed",
+                    format!(
+                        "Refusing remote send to {machine_name}: missing pinned SSH host identity."
+                    ),
+                ));
+            }
+            if params.expected_instance.is_none() && params.expected_created_ms.is_none() {
+                return Err(ControlError::new(
+                    409,
+                    "target_changed",
+                    format!(
+                        "Refusing remote send to {machine_name}: missing pinned terminal instance identity."
+                    ),
+                ));
+            }
+            let Some(machine) =
+                machines.iter().find(|m| m.name == machine_name && m.is_connected())
+            else {
+                return Err(ControlError::new(
+                    409,
+                    "agent_not_running",
+                    format!("SSH host {machine_name} is not connected"),
+                ));
+            };
+            if params.expected_machine_target.as_deref().is_some_and(|want| machine.target != want)
+                || params
+                    .expected_machine_id
+                    .as_deref()
+                    .is_some_and(|want| machine.id.is_empty() || machine.id != want)
+            {
+                return Err(ControlError::new(
+                    409,
+                    "target_changed",
+                    format!("SSH target for {machine_name} changed; send refused."),
+                ));
+            }
+        }
         Agent::of(terminal).ok_or_else(|| {
             ControlError::new(
                 403,
@@ -1284,16 +1376,15 @@ impl Control {
     /// waiting at a prompt unless `now` is set.
     pub fn send(&mut self, params: SendMessageParams) -> Result<SendMessageResult, ControlError> {
         self.ensure_host_agent_control_enabled()?;
-        let target = if params.expected_address.is_some()
+        let exact_identity = params.expected_address.is_some()
             || params.expected_worktree.is_some()
             || params.expected_kind.is_some()
-        {
-            self.find_agent_exact(
-                &params.target_id,
-                params.expected_address.as_deref(),
-                params.expected_worktree.as_deref(),
-                params.expected_kind.as_deref(),
-            )?
+            || params.expected_machine_target.is_some()
+            || params.expected_machine_id.is_some()
+            || params.expected_instance.is_some()
+            || params.expected_created_ms.is_some();
+        let target = if exact_identity {
+            self.find_agent_exact(&params)?
         } else {
             self.agent(&params.target_id)?
         };
@@ -1336,7 +1427,125 @@ impl Control {
             )
         };
 
-        if params.raw || !enter {
+        if exact_identity && address.contains('/') {
+            // Deliver to a pinned remote terminal over a channel-bound
+            // `attach_checked` stream rather than alias-routed `terminal.send`
+            // so we verify the bound terminal's immutable instance & host
+            // identity BEFORE writing a single byte, and writes on that
+            // channel can never cross over to a rebound host.
+            let (sink, modes) = ModeSniffer::new();
+            let (stream, bound) = self
+                .hc
+                .attach_checked(
+                    address,
+                    target.terminal.cols.max(1),
+                    target.terminal.rows.max(1),
+                    0,
+                    true,
+                    Box::new(sink),
+                )
+                .map_err(hc_error)?;
+            let reject_bound =
+                |stream: tempest_hc::Attachment, err: ControlError| -> ControlError {
+                    stream.detach();
+                    err
+                };
+            if !bound.is_live()
+                || bound.address != address
+                || bound.labels.get(labels::TERMINAL).map(String::as_str)
+                    != Some(target.id.as_str())
+                || params.expected_worktree.as_deref().is_some_and(|wt| {
+                    bound.labels.get(labels::WORKTREE).map(String::as_str) != Some(wt)
+                })
+                || params
+                    .expected_kind
+                    .as_deref()
+                    .is_some_and(|k| bound.labels.get(labels::KIND).map(String::as_str) != Some(k))
+                || params.expected_instance.as_deref().is_some_and(|inst| {
+                    bound.labels.get(labels::INSTANCE).map(String::as_str) != Some(inst)
+                })
+                || params.expected_created_ms.is_some_and(|ts| bound.created_ms != ts)
+            {
+                return Err(reject_bound(
+                    stream,
+                    ControlError::new(
+                        409,
+                        "target_changed",
+                        format!(
+                            "Remote terminal identity for {} changed; send refused.",
+                            target.id
+                        ),
+                    ),
+                ));
+            }
+            let Some(bound_agent) = Agent::of(bound) else {
+                return Err(reject_bound(
+                    stream,
+                    ControlError::new(
+                        403,
+                        "not_an_agent",
+                        format!("Terminal {} is not a coding-agent tab", target.id),
+                    ),
+                ));
+            };
+            if bound_agent.activity() == ActivityLabel::NeedsInput && !params.now {
+                return Err(reject_bound(stream, blocked()));
+            }
+            if let Some((machine_name, _)) = address.split_once('/') {
+                let machines = match self.hc.machines() {
+                    Ok(machines) => machines,
+                    Err(error) => return Err(reject_bound(stream, hc_error(error))),
+                };
+                let ok_machine = machines.iter().any(|m| {
+                    m.name == machine_name
+                        && m.is_connected()
+                        && params
+                            .expected_machine_target
+                            .as_deref()
+                            .is_none_or(|want| m.target == want)
+                        && params
+                            .expected_machine_id
+                            .as_deref()
+                            .is_none_or(|want| !m.id.is_empty() && m.id == want)
+                });
+                if !ok_machine {
+                    return Err(reject_bound(
+                        stream,
+                        ControlError::new(
+                            409,
+                            "target_changed",
+                            format!("SSH target for {machine_name} changed; send refused."),
+                        ),
+                    ));
+                }
+            }
+            if params.raw || !enter {
+                let mut bytes = typed.clone().into_bytes();
+                if enter {
+                    bytes.push(b'\r');
+                }
+                stream.write(&bytes);
+            } else {
+                let mut bracketed = None;
+                if let Ok(first) = modes.recv_timeout(Duration::from_millis(150)) {
+                    bracketed = first.or(bracketed);
+                    while let Ok(more) = modes.recv_timeout(Duration::from_millis(30)) {
+                        bracketed = more.or(bracketed);
+                    }
+                }
+                if bracketed == Some(true) {
+                    stream.write(format!("\x1b[200~{typed}\x1b[201~").as_bytes());
+                    std::thread::sleep(Duration::from_millis(50));
+                    stream.write(b"\r");
+                } else {
+                    let mut bytes = typed.clone().into_bytes();
+                    bytes.push(b'\r');
+                    stream.write(&bytes);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            stream.detach();
+        } else if params.raw || !enter {
             // Exact keystrokes: typed as they are, with no paste and no wait.
             if target.activity() == ActivityLabel::NeedsInput && !params.now {
                 return Err(blocked());
@@ -1388,7 +1597,9 @@ impl Control {
                 delivery_method: Delivery::Immediate,
                 delivered_at: Some(now),
             };
-            let _ = inbox::append(&self.paths, &target.id, &message);
+            let inbox_key =
+                inbox::scoped_key(&target.id, &target.worktree_path(), &target.terminal.address);
+            let _ = inbox::append(&self.paths, &inbox_key, &message);
         }
         Ok(SendMessageResult {
             target_id: target.id,
@@ -1533,7 +1744,12 @@ impl Control {
             ));
         };
         let agent = self.agent(&id)?;
-        let mut messages = inbox::read(&self.paths, &agent.id);
+        let mut messages = inbox::read_scoped(
+            &self.paths,
+            &agent.id,
+            &agent.worktree_path(),
+            &agent.terminal.address,
+        );
         if pending_only {
             messages.retain(|message| {
                 matches!(message.status, InboxStatus::Queued | InboxStatus::Held)
@@ -1627,7 +1843,15 @@ impl Control {
             if let Some(me) = &me
                 && wait_for != WaitTarget::Exit
             {
-                let mine = inbox::read(&self.paths, me);
+                let mine = match self.find_agent(me).ok().flatten() {
+                    Some(self_agent) => inbox::read_scoped(
+                        &self.paths,
+                        &self_agent.id,
+                        &self_agent.worktree_path(),
+                        &self_agent.terminal.address,
+                    ),
+                    None => inbox::read(&self.paths, me),
+                };
                 let from_target = mine
                     .iter()
                     .filter(|message| message.received_at >= started)

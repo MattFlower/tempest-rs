@@ -207,6 +207,14 @@ impl AppView {
         self.machines.iter().find(|m| m.name == machine).map(|m| m.target.as_str())
     }
 
+    pub(super) fn machine_id(&self, machine: &str) -> Option<&str> {
+        self.machines
+            .iter()
+            .find(|m| m.name == machine)
+            .map(|m| m.id.as_str())
+            .filter(|id| !id.is_empty())
+    }
+
     /// Whether Keychain forwarding is currently enabled for `machine` and bound
     /// to its exact live SSH target.
     pub(super) fn forward_keys_allowed(&self, machine: &str) -> bool {

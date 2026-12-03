@@ -17,9 +17,28 @@ use tempest_hc::{AttachSink, Attachment, HcClient, HcError, HcTerminal, RunParam
 use crate::{Backend, Feeder, TermSize, Terminal, TerminalEvent};
 
 pub use tempest_hc::labels::{
-    KIND as LABEL_KIND, OWNER as LABEL_OWNER, TERMINAL as LABEL_TERMINAL,
-    WORKTREE as LABEL_WORKTREE,
+    INSTANCE as LABEL_INSTANCE, KIND as LABEL_KIND, OWNER as LABEL_OWNER,
+    TERMINAL as LABEL_TERMINAL, WORKTREE as LABEL_WORKTREE,
 };
+
+fn new_instance_nonce() -> String {
+    let mut bytes = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .is_ok();
+    if !filled {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = u64::from(std::process::id());
+        bytes[..8].copy_from_slice(&(now ^ (pid << 32)).to_le_bytes());
+        bytes[8..].copy_from_slice(&seq.to_le_bytes());
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// Lines of history the core replays above the screen on attach.
 const ATTACH_HISTORY: u32 = 5_000;
@@ -123,7 +142,16 @@ struct ReconnectInfo {
     /// Exact SSH target bound to this hosted terminal when opened or observed,
     /// so attach retries fail closed if the SSH alias is rebound to another host.
     expected_machine_target: Option<String>,
+    /// Permanent remote herdr-core id (`Machine.id`) observed when opened.
+    expected_machine_id: Option<String>,
+    /// Per-terminal random instance nonce (`tempest.instance`) observed on the
+    /// original terminal.
+    expected_instance: Option<String>,
+    /// Original terminal creation timestamp (`HcTerminal.created_ms`).
+    expected_created_ms: Option<u64>,
     launch_guard: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
+    #[cfg(test)]
+    before_attach_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -201,7 +229,7 @@ impl Backend for HcBackend {
     fn write(&self, bytes: &[u8]) {
         enum Action {
             None,
-            Reconnect { info: ReconnectInfo, address: String, size: TermSize },
+            Reconnect { info: Box<ReconnectInfo>, address: String, size: TermSize },
             NotifyOverflow(Feeder),
         }
         let action = {
@@ -218,7 +246,7 @@ impl Backend for HcBackend {
                         link.attach_failed = false;
                         link.overflow_notified = false;
                         let size = link.size.unwrap_or_else(|| TermSize::new(80, 24));
-                        Action::Reconnect { info, address, size }
+                        Action::Reconnect { info: Box::new(info), address, size }
                     } else {
                         Action::None
                     }
@@ -242,7 +270,7 @@ impl Backend for HcBackend {
             Action::None => {}
             Action::Reconnect { info, address, size } => {
                 info.feeder.feed(b"\x1b[90mReconnecting...\x1b[0m\r\n");
-                spawn_reattach_worker(info, address, size, self.clone());
+                spawn_reattach_worker(*info, address, size, self.clone());
             }
             Action::NotifyOverflow(feeder) => {
                 feeder.feed(
@@ -274,19 +302,96 @@ impl Backend for HcBackend {
 
 struct Sink(Feeder);
 
+impl Sink {
+    fn deliver_closed(feeder: &Feeder, reason: Value) {
+        match reason.get("reason").and_then(Value::as_str) {
+            Some(_) => {
+                let code = reason.get("exit_code").and_then(Value::as_u64).map(|code| code as u32);
+                feeder.exited(code);
+            }
+            // The connection dropped; the program may well still be running.
+            None => feeder.feed(b"\r\n\x1b[33m[Lost the connection to herdr-core.]\x1b[0m\r\n"),
+        }
+    }
+}
+
 impl AttachSink for Sink {
     fn data(&mut self, bytes: &[u8]) {
         self.0.feed(bytes);
     }
 
     fn closed(&mut self, reason: Value) {
-        match reason.get("reason").and_then(Value::as_str) {
-            Some(_) => {
-                let code = reason.get("exit_code").and_then(Value::as_u64).map(|code| code as u32);
-                self.0.exited(code);
+        Self::deliver_closed(&self.0, reason);
+    }
+}
+
+enum GatedSinkState {
+    Pending { buffered: Vec<Vec<u8>>, closed: Option<Value> },
+    Approved,
+    Rejected,
+}
+
+/// Buffers all incoming stream bytes from `terminal.attach` until the caller
+/// verifies the atomically returned `AttachResult.terminal` and approves the
+/// channel; on mismatch, `reject()` drops all buffered bytes so nothing from a
+/// wrong host ever paints into the terminal view.
+struct GatedSink {
+    feeder: Feeder,
+    state: Arc<Mutex<GatedSinkState>>,
+}
+
+struct GatedSinkHandle {
+    feeder: Feeder,
+    state: Arc<Mutex<GatedSinkState>>,
+}
+
+impl GatedSink {
+    fn new(feeder: Feeder) -> (Self, GatedSinkHandle) {
+        let state =
+            Arc::new(Mutex::new(GatedSinkState::Pending { buffered: Vec::new(), closed: None }));
+        (
+            Self { feeder: feeder.clone(), state: Arc::clone(&state) },
+            GatedSinkHandle { feeder, state },
+        )
+    }
+}
+
+impl GatedSinkHandle {
+    fn approve(&self) {
+        let mut state = self.state.lock();
+        if let GatedSinkState::Pending { buffered, closed } =
+            std::mem::replace(&mut *state, GatedSinkState::Approved)
+        {
+            for chunk in buffered {
+                self.feeder.feed(&chunk);
             }
-            // The connection dropped; the program may well still be running.
-            None => self.0.feed(b"\r\n\x1b[33m[Lost the connection to herdr-core.]\x1b[0m\r\n"),
+            if let Some(reason) = closed {
+                Sink::deliver_closed(&self.feeder, reason);
+            }
+        }
+    }
+
+    fn reject(&self) {
+        *self.state.lock() = GatedSinkState::Rejected;
+    }
+}
+
+impl AttachSink for GatedSink {
+    fn data(&mut self, bytes: &[u8]) {
+        let mut state = self.state.lock();
+        match &mut *state {
+            GatedSinkState::Pending { buffered, .. } => buffered.push(bytes.to_vec()),
+            GatedSinkState::Approved => self.feeder.feed(bytes),
+            GatedSinkState::Rejected => {}
+        }
+    }
+
+    fn closed(&mut self, reason: Value) {
+        let mut state = self.state.lock();
+        match &mut *state {
+            GatedSinkState::Pending { closed, .. } => *closed = Some(reason),
+            GatedSinkState::Approved => Sink::deliver_closed(&self.feeder, reason),
+            GatedSinkState::Rejected => {}
         }
     }
 }
@@ -484,7 +589,12 @@ impl SessionHost {
                 kind: spec.kind.clone(),
                 machine: spec.machine.clone(),
                 expected_machine_target: spec.expected_machine_target.clone(),
+                expected_machine_id: None,
+                expected_instance: None,
+                expected_created_ms: None,
                 launch_guard: spec.launch_guard.clone(),
+                #[cfg(test)]
+                before_attach_hook: None,
             });
         }
         spawn_connect_worker(self.clone(), spec, size, backend, feeder);
@@ -502,13 +612,15 @@ impl SessionHost {
         // and not while waiting for a machine: a view waiting behind
         // another waits only for one look and one start.
         let lock = start_lock(&spec.terminal_id);
-        let (existing, starting, observed_machine_target) = match &spec.machine {
+        let (existing, starting, observed_machine_target, observed_machine_id) = match &spec.machine
+        {
             None => {
                 let starting = lock.lock();
                 (
                     self.find(&spec.terminal_id, None, Some(&spec.worktree), Some(&spec.kind))
                         .map_err(ConnectError::Launch)?,
                     starting,
+                    None,
                     None,
                 )
             }
@@ -557,7 +669,13 @@ impl SessionHost {
                         )
                     });
                     found.sort_by_key(|terminal| !terminal.is_live());
-                    break (found.into_iter().next(), starting, Some(known.target.clone()));
+                    let machine_id = (!known.id.is_empty()).then(|| known.id.clone());
+                    break (
+                        found.into_iter().next(),
+                        starting,
+                        Some(known.target.clone()),
+                        machine_id,
+                    );
                 }
                 drop(starting);
             },
@@ -597,6 +715,7 @@ impl SessionHost {
                 labels.insert(LABEL_TERMINAL.to_owned(), spec.terminal_id.clone());
                 labels.insert(LABEL_WORKTREE.to_owned(), spec.worktree.clone());
                 labels.insert(LABEL_KIND.to_owned(), spec.kind.clone());
+                labels.entry(LABEL_INSTANCE.to_owned()).or_insert_with(new_instance_nonce);
                 let term = self
                     .client
                     .run(RunParams {
@@ -617,16 +736,25 @@ impl SessionHost {
             }
         };
         drop(starting);
-        {
+        let attach_info = {
             let mut link = backend.0.lock();
             link.attached_address = Some(terminal.address.clone());
-            if let (Some(target), Some(reconnect)) =
-                (observed_machine_target, link.reconnect.as_mut())
-                && reconnect.expected_machine_target.is_none()
-            {
-                reconnect.expected_machine_target = Some(target);
+            if let Some(reconnect) = link.reconnect.as_mut() {
+                if let Some(target) = observed_machine_target
+                    && reconnect.expected_machine_target.is_none()
+                {
+                    reconnect.expected_machine_target = Some(target);
+                }
+                if let Some(id) = observed_machine_id
+                    && reconnect.expected_machine_id.is_none()
+                {
+                    reconnect.expected_machine_id = Some(id);
+                }
+                reconnect.expected_instance = terminal.labels.get(LABEL_INSTANCE).cloned();
+                reconnect.expected_created_ms = Some(terminal.created_ms);
             }
-        }
+            link.reconnect.clone()
+        };
         let err_wrap = ConnectError::Attach;
         if !terminal.is_live() {
             // It ended while nobody was looking. Show what it left on screen.
@@ -635,12 +763,25 @@ impl SessionHost {
             feeder.exited(terminal.exit_code.map(|code| code as u32));
             return Ok(if created { ConnectOutcome::Created } else { ConnectOutcome::Reattached });
         }
-        self.attach_existing_address(&terminal.address, size, backend, feeder)
-            .map(|_| if created { ConnectOutcome::Created } else { ConnectOutcome::Reattached })
+        let outcome = match attach_info {
+            Some(info) => self.attach_verified_address(
+                &info,
+                &terminal.address,
+                size,
+                false,
+                backend,
+                feeder,
+            )?,
+            None => return Ok(ConnectOutcome::Cancelled),
+        };
+        let _ = outcome;
+        Ok(if created { ConnectOutcome::Created } else { ConnectOutcome::Reattached })
     }
 
-    /// Re-verify host SSH target identity, launch guard, and terminal labels
-    /// before reattaching to a retained address (never calling `client.run`).
+    /// Re-verify host SSH target identity, permanent core ID, launch guard,
+    /// and terminal instance/labels both before AND atomically on the bound
+    /// attach channel (never calling `client.run`, and never painting output
+    /// or flushing input until the bound channel's terminal identity is proven).
     fn reattach_existing_address(
         &self,
         info: &ReconnectInfo,
@@ -672,10 +813,23 @@ impl SessionHost {
                     "SSH host {machine} is not connected."
                 ))));
             };
-            if info.expected_machine_target.as_deref() != Some(known.target.as_str()) {
+            if info.expected_machine_target.as_deref() != Some(known.target.as_str())
+                || info
+                    .expected_machine_id
+                    .as_deref()
+                    .is_some_and(|want| known.id.is_empty() || known.id != want)
+            {
                 return Err(ConnectError::Attach(HcError::Refused {
                     kind: "target_changed".to_owned(),
                     message: format!("SSH target for {machine} changed; reconnect refused."),
+                }));
+            }
+            if info.expected_instance.is_none() && info.expected_created_ms.is_none() {
+                return Err(ConnectError::Attach(HcError::Refused {
+                    kind: "target_changed".to_owned(),
+                    message: format!(
+                        "Cannot verify original terminal identity on {machine}; reconnect refused."
+                    ),
                 }));
             }
         }
@@ -687,6 +841,10 @@ impl SessionHost {
                     Some(&info.worktree),
                     Some(&info.kind),
                 )
+                && info.expected_instance.as_deref().is_none_or(|want| {
+                    terminal.labels.get(LABEL_INSTANCE).map(String::as_str) == Some(want)
+                })
+                && info.expected_created_ms.is_none_or(|ts| terminal.created_ms == ts)
         }) else {
             return Err(ConnectError::Attach(HcError::Refused {
                 kind: "not_found".to_owned(),
@@ -703,29 +861,100 @@ impl SessionHost {
             feeder.exited(terminal.exit_code.map(|code| code as u32));
             return Ok(ConnectOutcome::Reattached);
         }
-        self.attach_existing_address(&terminal.address, size, backend, feeder)
+        #[cfg(test)]
+        if let Some(hook) = &info.before_attach_hook {
+            hook();
+        }
+        self.attach_verified_address(info, &terminal.address, size, true, backend, feeder)
     }
 
-    /// Attach ONLY to an already-existing hosted terminal address (never calling
-    /// `client.run` so attach retries can never re-launch the initial command).
-    fn attach_existing_address(
+    /// Attach to an existing hosted terminal address using a gated sink and
+    /// `attach_checked`, verifying the atomically returned bound terminal and
+    /// host identity BEFORE releasing any paint bytes or flushing queued input.
+    fn attach_verified_address(
         &self,
+        info: &ReconnectInfo,
         address: &str,
         size: TermSize,
+        resumed: bool,
         backend: &HcBackend,
         feeder: &Feeder,
     ) -> Result<ConnectOutcome, ConnectError> {
         let size = backend.0.lock().size.unwrap_or(size);
-        let sink = Box::new(Sink(feeder.clone()));
-        let attachment = self
+        let (sink, gate) = GatedSink::new(feeder.clone());
+        let (attachment, bound) = self
             .client
-            .attach(address, size.cols, size.rows, ATTACH_HISTORY, sink)
+            .attach_checked(address, size.cols, size.rows, ATTACH_HISTORY, resumed, Box::new(sink))
             .map_err(ConnectError::Attach)?;
+
+        let reject = |gate: &GatedSinkHandle, attachment: Attachment, err: HcError| {
+            gate.reject();
+            attachment.detach();
+            Err(ConnectError::Attach(err))
+        };
+
+        let identity_ok = bound.address == address
+            && Self::matches_target(
+                &bound,
+                info.machine.as_deref(),
+                Some(&info.worktree),
+                Some(&info.kind),
+            )
+            && info.expected_instance.as_deref().is_none_or(|want| {
+                bound.labels.get(LABEL_INSTANCE).map(String::as_str) == Some(want)
+            })
+            && info.expected_created_ms.is_none_or(|ts| bound.created_ms == ts)
+            && (info.machine.is_none()
+                || info.expected_instance.is_some()
+                || info.expected_created_ms.is_some());
+        if !identity_ok {
+            return reject(
+                &gate,
+                attachment,
+                HcError::Refused {
+                    kind: "target_changed".to_owned(),
+                    message: match info.machine.as_deref() {
+                        Some(machine) => {
+                            format!("SSH target for {machine} changed; reconnect refused.")
+                        }
+                        None => "Terminal identity changed; reconnect refused.".to_owned(),
+                    },
+                },
+            );
+        }
+        if let Some(machine) = info.machine.as_deref() {
+            let machines = match self.client.machines() {
+                Ok(machines) => machines,
+                Err(error) => return reject(&gate, attachment, error),
+            };
+            let host_ok = machines.iter().any(|known| {
+                known.name == machine
+                    && known.is_connected()
+                    && info.expected_machine_target.as_deref() == Some(known.target.as_str())
+                    && info
+                        .expected_machine_id
+                        .as_deref()
+                        .is_none_or(|want| !known.id.is_empty() && known.id == want)
+            });
+            if !host_ok {
+                return reject(
+                    &gate,
+                    attachment,
+                    HcError::Refused {
+                        kind: "target_changed".to_owned(),
+                        message: format!("SSH target for {machine} changed; reconnect refused."),
+                    },
+                );
+            }
+        }
 
         let mut link = backend.0.lock();
         if link.released {
+            gate.reject();
+            attachment.detach();
             return Ok(ConnectOutcome::Reattached);
         }
+        gate.approve();
         if let Some(latest) = link.size.filter(|latest| *latest != size) {
             attachment.resize(latest.cols, latest.rows);
         }
@@ -1369,7 +1598,11 @@ mod tests {
             kind: "shell".to_owned(),
             machine: None,
             expected_machine_target: None,
+            expected_machine_id: None,
+            expected_instance: None,
+            expected_created_ms: None,
             launch_guard: None,
+            before_attach_hook: None,
         });
         apply_connect_result(
             Err(ConnectError::Attach(HcError::Unavailable("temporary attach error".into()))),
@@ -1427,7 +1660,11 @@ mod tests {
             kind: "shell".to_owned(),
             machine: None,
             expected_machine_target: None,
+            expected_machine_id: None,
+            expected_instance: None,
+            expected_created_ms: None,
             launch_guard: None,
+            before_attach_hook: None,
         });
         apply_connect_result(
             Err(ConnectError::Attach(HcError::Unavailable("initial attach failed".into()))),
@@ -1633,7 +1870,18 @@ mod tests {
         remote.expected_machine_target = Some(target1.clone());
         let (first, _events) = host.open(remote, TermSize::new(100, 30));
         wait_for(&first, "ORIGINAL_HOST");
-        let original_address = host.hosted().unwrap()[ID].address.clone();
+        let orig_term = host.hosted().unwrap()[ID].clone();
+        let original_address = orig_term.address.clone();
+        let original_instance = orig_term.labels.get(LABEL_INSTANCE).cloned();
+        let original_created_ms = orig_term.created_ms;
+        let target1_id = host
+            .client()
+            .machines()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.name == "box")
+            .map(|m| m.id)
+            .filter(|id| !id.is_empty());
         drop(first);
 
         // 2. Construct a view in failed-attach state pinned to `far1`'s target.
@@ -1650,7 +1898,11 @@ mod tests {
             kind: "claude".to_owned(),
             machine: Some("box".to_owned()),
             expected_machine_target: Some(target1),
+            expected_machine_id: target1_id,
+            expected_instance: original_instance,
+            expected_created_ms: Some(original_created_ms),
             launch_guard: None,
+            before_attach_hook: None,
         });
         apply_connect_result(
             Err(ConnectError::Attach(HcError::Unavailable("initial attach dropped".into()))),
@@ -1713,6 +1965,165 @@ mod tests {
         assert!(
             !decoy_text.contains("LEAKED-secret-input"),
             "input must never reach rebound host: {decoy_text}"
+        );
+    }
+
+    #[test]
+    fn attach_retry_refuses_rebound_ssh_alias_between_validation_and_attach() {
+        let Some(scratch) = Scratch::start("rb2") else {
+            eprintln!("skipped: hc is not installed");
+            return;
+        };
+        let host = &scratch.host;
+        let far1 = Far::new("g1");
+        let far2 = Far::new("g2");
+        let wait_connected = |client: &HcClient, want_target: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !client
+                .machines()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "box" && m.is_connected() && m.target == want_target)
+            {
+                assert!(Instant::now() < deadline, "machine box never connected to {want_target}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+
+        // 1. Connect `box` -> `far1`, create the original remote terminal, and
+        //    capture its exact address, instance nonce, created_ms, and core ID.
+        host.client().add_machine_via(&far1.via(), "box", Some(&far1.session)).unwrap();
+        let target1 = far1.via();
+        wait_connected(host.client(), &target1);
+        let target1_id = host
+            .client()
+            .machines()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.name == "box")
+            .map(|m| m.id)
+            .filter(|id| !id.is_empty());
+
+        let mut remote = spec(ID, "echo ORIGINAL_HOST; sleep 30");
+        remote.machine = Some("box".into());
+        remote.worktree = "ssh://box/tmp".into();
+        remote.kind = "claude".into();
+        remote.expected_machine_target = Some(target1.clone());
+        let (first, _events) = host.open(remote, TermSize::new(100, 30));
+        wait_for(&first, "ORIGINAL_HOST");
+        let orig_term = host.hosted().unwrap()[ID].clone();
+        let original_address = orig_term.address.clone();
+        let original_instance = orig_term.labels.get(LABEL_INSTANCE).cloned();
+        let original_created_ms = orig_term.created_ms;
+        assert!(original_instance.is_some(), "hosted creation must stamp tempest.instance");
+        drop(first);
+
+        // 2. Prepare a hook that rebinds `box` from `far1` to `far2` RIGHT AFTER
+        //    `reattach_existing_address`'s `list_with_machines` pre-check passes
+        //    and BEFORE `attach_checked` runs, spawning a decoy terminal on `far2`
+        //    with the EXACT SAME short address and identical worktree/kind/id labels.
+        let hook_host = host.clone();
+        let target2 = far2.via();
+        let far2_session = far2.session.clone();
+        let decoy_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let decoy_holder_hook = Arc::clone(&decoy_holder);
+        let original_address_check = original_address.clone();
+        let rebind_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            hook_host.client().remove_machine("box").unwrap();
+            hook_host.client().add_machine_via(&target2, "box", Some(&far2_session)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !hook_host
+                .client()
+                .machines()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "box" && m.is_connected() && m.target == target2)
+            {
+                assert!(Instant::now() < deadline, "box never connected to far2 in hook");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let decoy = hook_host
+                .client()
+                .run(RunParams {
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "echo WRONG_HOST; read line; echo \"LEAKED-$line\"; sleep 30".into(),
+                    ],
+                    cwd: Some("/tmp".into()),
+                    env: BTreeMap::new(),
+                    labels: BTreeMap::from([
+                        (LABEL_OWNER.to_owned(), "1".to_owned()),
+                        (LABEL_TERMINAL.to_owned(), ID.to_owned()),
+                        (LABEL_WORKTREE.to_owned(), "ssh://box/tmp".to_owned()),
+                        (LABEL_KIND.to_owned(), "claude".to_owned()),
+                    ]),
+                    cols: 100,
+                    rows: 30,
+                    on: Some("box".into()),
+                })
+                .unwrap();
+            assert_eq!(
+                decoy.address, original_address_check,
+                "hook decoy must reuse the exact short address"
+            );
+            *decoy_holder_hook.lock() = Some(decoy.address);
+        });
+
+        // 3. Put the terminal in failed-attach state with queued bytes waiting
+        //    and press Enter to trigger retry.
+        let backend = HcBackend::default();
+        backend.0.lock().size = Some(TermSize::new(100, 30));
+        backend.0.lock().attached_address = Some(original_address);
+        let (terminal, feeder, _events) =
+            Terminal::with_backend(TermSize::new(100, 30), 0, Box::new(backend.clone()));
+        backend.0.lock().reconnect = Some(ReconnectInfo {
+            host: host.clone(),
+            feeder: feeder.clone(),
+            terminal_id: ID.to_owned(),
+            worktree: "ssh://box/tmp".to_owned(),
+            kind: "claude".to_owned(),
+            machine: Some("box".to_owned()),
+            expected_machine_target: Some(target1),
+            expected_machine_id: target1_id,
+            expected_instance: original_instance,
+            expected_created_ms: Some(original_created_ms),
+            launch_guard: None,
+            before_attach_hook: Some(rebind_hook),
+        });
+        apply_connect_result(
+            Err(ConnectError::Attach(HcError::Unavailable("initial attach dropped".into()))),
+            &backend,
+            &feeder,
+        );
+        // Also verify even queued pre-attach bytes (if any existed) never flush
+        // to the rebound host!
+        backend.0.lock().queued.extend_from_slice(b"queued-secret\n");
+
+        terminal.write(b"\r");
+        wait_for(&terminal, "refused.");
+        assert!(backend.0.lock().attach_failed);
+        assert!(backend.0.lock().attachment.is_none());
+
+        terminal.write(b"typed-secret\n");
+        std::thread::sleep(Duration::from_millis(150));
+        let orig_text = terminal
+            .snapshot()
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !orig_text.contains("WRONG_HOST"),
+            "gated sink must block all output from rebound host: {orig_text}"
+        );
+        let decoy_addr = decoy_holder.lock().clone().expect("hook must have run");
+        let decoy_screen = host.client().read(&decoy_addr, 30).unwrap_or_default();
+        assert!(
+            !decoy_screen.contains("LEAKED-queued-secret")
+                && !decoy_screen.contains("LEAKED-typed-secret"),
+            "no queued or typed input may reach rebound host: {decoy_screen:?}"
         );
     }
 }

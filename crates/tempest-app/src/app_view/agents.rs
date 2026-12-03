@@ -103,6 +103,10 @@ pub(super) struct Hosted {
     pub seen_turn: u64,
     /// The agent's own session id, for resuming.
     pub session: Option<String>,
+    /// Per-terminal random instance nonce stamped at creation (`tempest.instance`).
+    pub instance: Option<String>,
+    /// Terminal creation timestamp from herdr-core (`HcTerminal.created_ms`).
+    pub created_ms: u64,
 }
 
 /// A queued remote `tempest.show` fetch request.
@@ -219,6 +223,8 @@ impl Hosted {
             labelled_at: terminal.labelled_state().map_or(0, |(at, _)| at),
             turn: terminal.turn,
             seen_turn: label(LABEL_SEEN).and_then(|seen| seen.parse().ok()).unwrap_or(0),
+            instance: label(tempest_term::hosted::LABEL_INSTANCE),
+            created_ms: terminal.created_ms,
         };
         Some((label(LABEL_TERMINAL)?, hosted))
     }

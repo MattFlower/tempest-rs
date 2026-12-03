@@ -218,6 +218,12 @@ pub struct PickAgent {
     pub worktree: Option<String>,
     pub kind: Option<String>,
     pub address: Option<String>,
+    /// Pinned SSH machine target and permanent core id for remote hosted agents.
+    pub machine_target: Option<String>,
+    pub machine_id: Option<String>,
+    /// Pinned per-terminal instance nonce and creation timestamp.
+    pub instance: Option<String>,
+    pub created_ms: Option<u64>,
 }
 
 /// What the Send bar asks the app to send.

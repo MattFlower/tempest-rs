@@ -119,6 +119,10 @@ impl AgentPost for HerdrPost {
                     expected_address: agent.address.clone(),
                     expected_worktree: agent.worktree.clone(),
                     expected_kind: agent.kind.clone(),
+                    expected_machine_target: agent.machine_target.clone(),
+                    expected_machine_id: agent.machine_id.clone(),
+                    expected_instance: agent.instance.clone(),
+                    expected_created_ms: agent.created_ms,
                     ..Default::default()
                 })
                 .map(drop)
@@ -171,6 +175,9 @@ pub(super) fn pick_candidates(
                     worktree: Some(running.worktree.clone()),
                     kind: Some(running.kind.clone()),
                     address: Some(running.address.clone()),
+                    instance: running.instance.clone(),
+                    created_ms: Some(running.created_ms),
+                    ..Default::default()
                 },
                 Candidate { id: terminal.to_owned(), beside },
             ));
@@ -526,8 +533,7 @@ impl AppView {
                             label,
                             remote: false,
                             worktree: Some(worktree_path.clone()),
-                            kind: None,
-                            address: None,
+                            ..Default::default()
                         },
                         Candidate { id: terminal.to_owned(), beside },
                     ));
@@ -1144,6 +1150,8 @@ mod tests {
             turn: 0,
             seen_turn: 0,
             session: None,
+            instance: None,
+            created_ms: 0,
         }
     }
 

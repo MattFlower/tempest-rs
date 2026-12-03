@@ -210,6 +210,7 @@ pub(crate) fn inline_composer_inner(
 
 /// Who a batch of local diff comments will be sent to.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum CommentRecipient {
     /// A running agent tab in this worktree.
     Running(PickAgent),
@@ -747,6 +748,10 @@ impl LocalDiffComments {
                                 && a.worktree == chosen.worktree
                                 && a.kind == chosen.kind
                                 && a.address == chosen.address
+                                && a.machine_target == chosen.machine_target
+                                && a.machine_id == chosen.machine_id
+                                && a.instance == chosen.instance
+                                && a.created_ms == chosen.created_ms
                         })
                         .cloned()
                     {

@@ -50,6 +50,13 @@ pub struct PaneTab {
     /// The PTY this tab shows, for terminal-backed kinds.
     pub terminal_id: Option<String>,
     pub browser_url: Option<String>,
+    /// Persisted: true when this browser tab uses the worktree's isolated
+    /// agent `WKWebsiteDataStore` rather than the user's personal `defaultDataStore`.
+    /// Restored without agent driving permission so restart never leaks personal cookies.
+    pub browser_isolated: Option<bool>,
+    /// Transient: ephemeral agent tabs use a non-persistent store and are
+    /// omitted from `session-state.json` on save.
+    pub browser_ephemeral: bool,
     /// Claude: session UUID. Pi: path to the `.jsonl` session file.
     pub session_id: Option<String>,
     pub is_alive: bool,
@@ -88,6 +95,8 @@ impl PaneTab {
             label: label.into(),
             terminal_id: None,
             browser_url: None,
+            browser_isolated: None,
+            browser_ephemeral: false,
             session_id: None,
             is_alive: true,
             markdown_file_path: None,
@@ -488,6 +497,10 @@ pub struct PaneTabState {
         skip_serializing_if = "Option::is_none"
     )]
     pub browser_url: Option<String>,
+    /// True when this browser tab belongs to the worktree's isolated agent store
+    /// (never restored into the user's personal `defaultDataStore`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_isolated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markdown_file_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -573,15 +586,22 @@ impl PaneNode {
     pub fn to_state(&self) -> PaneNodeState {
         match self {
             PaneNode::Leaf(pane) => {
-                let tabs = pane
-                    .tabs
-                    .iter()
-                    .map(|tab| PaneTabState {
+                let mut tabs = Vec::with_capacity(pane.tabs.len());
+                let mut selected_tab_index = 0usize;
+                for tab in &pane.tabs {
+                    if tab.browser_ephemeral {
+                        continue;
+                    }
+                    if Some(&tab.id) == pane.selected_tab_id.as_ref() {
+                        selected_tab_index = tabs.len();
+                    }
+                    tabs.push(PaneTabState {
                         kind: kind_to_saved(tab.kind),
                         label: tab.label.clone(),
                         session_id: tab.session_id.clone(),
                         terminal_id: tab.terminal_id.clone(),
                         browser_url: tab.browser_url.clone(),
+                        browser_isolated: tab.browser_isolated,
                         markdown_file_path: tab.markdown_file_path.clone(),
                         markdown_viewer_state: tab
                             .markdown_file_path
@@ -596,13 +616,8 @@ impl PaneNode {
                         scrollback_content: None,
                         unseen_done: tab.unseen_done.then_some(true),
                         live: None,
-                    })
-                    .collect();
-                let selected_tab_index = pane
-                    .tabs
-                    .iter()
-                    .position(|tab| Some(&tab.id) == pane.selected_tab_id.as_ref())
-                    .unwrap_or(0);
+                    });
+                }
                 PaneNodeState::Leaf { pane: PaneState { tabs, selected_tab_index } }
             }
             PaneNode::Split { children, ratios, .. } => PaneNodeState::Split {
@@ -625,6 +640,7 @@ impl PaneNode {
                             PaneTab::new(kind_from_saved(&saved.kind)?, saved.label.clone());
                         tab.session_id = saved.session_id.clone();
                         tab.browser_url = saved.browser_url.clone();
+                        tab.browser_isolated = saved.browser_isolated;
                         tab.markdown_file_path = saved.markdown_file_path.clone().or_else(|| {
                             saved
                                 .markdown_viewer_state
@@ -933,6 +949,39 @@ mod tests {
         assert_eq!(root.dragging_divider(id, 2, 0.1), root);
         assert_eq!(root.dragging_divider("missing", 0, 0.1), root);
         assert!(close(&ratios(&root.resetting_ratios()), &[1. / 3., 1. / 3., 1. / 3.]));
+    }
+
+    #[test]
+    fn agent_browser_tabs_preserve_isolation_and_omit_ephemeral_on_save() {
+        let mut user_tab = PaneTab::new(PaneTabKind::Browser, "Personal");
+        user_tab.browser_url = Some("https://example.com".into());
+
+        let mut persistent_agent = PaneTab::new(PaneTabKind::Browser, "Agent");
+        persistent_agent.browser_url = Some("http://localhost:3000".into());
+        persistent_agent.browser_isolated = Some(true);
+
+        let mut ephemeral_agent = PaneTab::new(PaneTabKind::Browser, "Temp");
+        ephemeral_agent.browser_url = Some("http://localhost:3000/ephemeral".into());
+        ephemeral_agent.browser_isolated = Some(true);
+        ephemeral_agent.browser_ephemeral = true;
+
+        let pane = Pane {
+            id: "p1".into(),
+            selected_tab_id: Some(persistent_agent.id.clone()),
+            tabs: vec![user_tab, ephemeral_agent, persistent_agent],
+        };
+        let tree = PaneNode::Leaf(pane);
+        let state = tree.to_state();
+        let json = serde_json::to_string(&state).unwrap();
+        let loaded: PaneNodeState = serde_json::from_str(&json).unwrap();
+        let restored = PaneNode::from_state(&loaded);
+        let restored_pane = restored.all_panes()[0];
+        assert_eq!(restored_pane.tabs.len(), 2);
+        assert_eq!(restored_pane.tabs[0].label, "Personal");
+        assert_eq!(restored_pane.tabs[0].browser_isolated, None);
+        assert_eq!(restored_pane.tabs[1].label, "Agent");
+        assert_eq!(restored_pane.tabs[1].browser_isolated, Some(true));
+        assert_eq!(restored_pane.selected_tab().map(|t| t.label.as_str()), Some("Agent"));
     }
 
     #[test]

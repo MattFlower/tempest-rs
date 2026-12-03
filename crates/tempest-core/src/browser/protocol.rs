@@ -27,7 +27,7 @@ pub const MAX_HANDOFF_TIMEOUT_SECS: u64 = 1_800;
 
 /// Caller identity sent with every `browser.sock` request so `Tempest.app` can
 /// enforce strict worktree scoping and label the driving agent.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserCaller {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,9 +40,26 @@ pub struct BrowserCaller {
     pub worktree_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Per-terminal or explicit CLI capability token (`TEMPEST_BROWSER_TOKEN`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
     /// True when invoked through `tempest mcp` (enforces `mcpTools` config).
     #[serde(default)]
     pub via_mcp: bool,
+}
+
+impl std::fmt::Debug for BrowserCaller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserCaller")
+            .field("agent_id", &self.agent_id)
+            .field("terminal_id", &self.terminal_id)
+            .field("agent_kind", &self.agent_kind)
+            .field("worktree_path", &self.worktree_path)
+            .field("cwd", &self.cwd)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field("via_mcp", &self.via_mcp)
+            .finish()
+    }
 }
 
 /// JSON-RPC 2.0 request envelope sent over `browser.sock`.
@@ -179,8 +196,6 @@ pub enum BrowserRequest {
         selector: Option<String>,
         #[serde(default)]
         rect: Option<CaptureRect>,
-        #[serde(default)]
-        save_path: Option<String>,
     },
     Console {
         tab_id: String,

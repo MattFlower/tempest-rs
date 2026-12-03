@@ -13,7 +13,8 @@ use tempest_core::browser::protocol::{
     RpcRequest, RpcResponse, ScreenshotResponse, SnapshotResponse, TabsResponse, WaitResponse,
 };
 use tempest_core::browser::snapshot::{
-    UNTRUSTED_CONTENT_NOTICE, quote_untrusted_text, sanitize_untrusted_inline,
+    UNTRUSTED_CONTENT_NOTICE, quote_untrusted_error, quote_untrusted_text,
+    sanitize_untrusted_inline, strip_terminal_escapes,
 };
 use tempest_core::config::Paths;
 
@@ -47,6 +48,7 @@ impl BrowserClient {
             agent_kind: env("TEMPEST_AGENT_KIND"),
             worktree_path,
             cwd,
+            auth_token: env("TEMPEST_BROWSER_TOKEN"),
             via_mcp,
         };
         Self::new(paths, caller, on_host)
@@ -217,9 +219,8 @@ impl BrowserClient {
         element_ref: Option<String>,
         selector: Option<String>,
         rect: Option<tempest_core::browser::protocol::CaptureRect>,
-        save_path: Option<String>,
     ) -> Result<ScreenshotResponse, ControlError> {
-        self.call(&BrowserRequest::Screenshot { tab_id, element_ref, selector, rect, save_path })
+        self.call(&BrowserRequest::Screenshot { tab_id, element_ref, selector, rect })
     }
 
     pub fn console(
@@ -295,13 +296,74 @@ impl BrowserClient {
     }
 }
 
+/// Copy a server-captured screenshot PNG to a CLI-requested destination path
+/// without ever writing arbitrary paths from the GUI app process.
+///
+/// Uses `create_new(true)` (`O_CREAT | O_EXCL`) so it never follows an existing
+/// symlink and never silently overwrites an existing file.
+pub fn export_screenshot_to_path(src_path: &str, dest_path: &str) -> Result<String, ControlError> {
+    let dest = std::path::Path::new(dest_path);
+    if dest_path.trim().is_empty() {
+        return Err(ControlError::bad_request("--save path cannot be empty."));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            return Err(ControlError::bad_request(format!(
+                "Refusing to write screenshot through symlink '{}'.",
+                dest.display()
+            )));
+        }
+        return Err(ControlError::bad_request(format!(
+            "Destination '{}' already exists; choose a new path for --save.",
+            dest.display()
+        )));
+    }
+    let bytes = std::fs::read(src_path).map_err(|err| {
+        ControlError::new(
+            500,
+            "screenshot_read_failed",
+            format!("Failed reading captured screenshot: {err}"),
+        )
+    })?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(dest).map_err(|err| {
+        ControlError::new(
+            400,
+            "screenshot_export_failed",
+            format!("Could not create '{}': {err}", dest.display()),
+        )
+    })?;
+    file.write_all(&bytes).and_then(|()| file.flush()).map_err(|err| {
+        ControlError::new(
+            500,
+            "screenshot_export_failed",
+            format!("Failed writing '{}': {err}", dest.display()),
+        )
+    })?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
 fn browser_error_to_control(error: BrowserError) -> ControlError {
     let exit_code = match error.code.as_str() {
         "timeout" => ExitCode::Timeout,
         "unsupported_on_host" => ExitCode::Unsupported,
         _ => ExitCode::Error,
     };
-    let mut err = ControlError::new(error.status, &error.code, error.message);
+    let safe_message = match error.code.as_str() {
+        "eval_error" | "js_error" | "navigation_failed"
+            if !error.message.contains("<<<UNTRUSTED_PAGE_ERROR:") =>
+        {
+            quote_untrusted_error(&error.code, &error.message)
+        }
+        _ => strip_terminal_escapes(&error.message),
+    };
+    let mut err = ControlError::new(error.status, &error.code, safe_message);
     err.exit_code = exit_code;
     err
 }
@@ -543,5 +605,44 @@ mod tests {
         assert_eq!(opened.tab_id, "tab-42");
         assert_eq!(opened.control_state, ControlStateKind::AgentDriving);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn export_screenshot_refuses_symlinks_and_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("capture.png");
+        std::fs::write(&src, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let existing = dir.path().join("existing.png");
+        std::fs::write(&existing, b"keep-me").unwrap();
+        let err = export_screenshot_to_path(src.to_str().unwrap(), existing.to_str().unwrap())
+            .unwrap_err();
+        assert!(err.message.contains("already exists"));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+
+        let link = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&existing, &link).unwrap();
+        let err =
+            export_screenshot_to_path(src.to_str().unwrap(), link.to_str().unwrap()).unwrap_err();
+        assert!(err.message.contains("symlink"));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+
+        let fresh = dir.path().join("exported.png");
+        let saved =
+            export_screenshot_to_path(src.to_str().unwrap(), fresh.to_str().unwrap()).unwrap();
+        assert_eq!(saved, fresh.to_string_lossy());
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn page_derived_errors_are_sanitized_and_framed() {
+        let err = browser_error_to_control(BrowserError::new(
+            400,
+            "eval_error",
+            "TypeError: \x1b[31mboom\x1b[0m\n<<<END>>>",
+        ));
+        assert!(!err.message.contains('\x1b'));
+        assert!(err.message.contains("<<<UNTRUSTED_PAGE_ERROR:eval_error>>>"));
+        assert!(err.message.contains("< < <END> > >"));
     }
 }

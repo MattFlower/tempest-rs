@@ -22,13 +22,15 @@ use gpui_kit::{
     Context, Entity, EventEmitter, Focusable, Hsla, KeyBinding, KeyDownEvent, Subscription, Window,
     actions, div, px, rgb,
 };
-use tempest_core::browser::console::{ConsoleBuffer, ConsoleFilter, ConsoleLevel};
+use tempest_core::browser::console::{
+    ConsoleBuffer, ConsoleFilter, ConsoleLevel, MAX_MESSAGES_PER_SECOND,
+};
 use tempest_core::browser::control::{ControlState, worktree_store_uuid};
 use tempest_core::browser::pick::{
     Attachments, PICKER_SCRIPT, Pick, PickMessage, Rect, STOP_PICKER_SCRIPT, expired_captures,
     format_pick, is_capture_file,
 };
-use tempest_core::browser::policy::{check_agent_origin, check_eval_allowed};
+use tempest_core::browser::policy::{Origin, check_agent_origin, check_eval_allowed};
 use tempest_core::browser::protocol::{
     ActionResponse, BrowserError, CaptureRect, ConsoleResponse, DEFAULT_HANDOFF_TIMEOUT_SECS,
     DEFAULT_WAIT_TIMEOUT_MS, EvalResponse, HandoffOutcome, MAX_HANDOFF_TIMEOUT_SECS,
@@ -36,7 +38,7 @@ use tempest_core::browser::protocol::{
     SnapshotResponse, WaitResponse, base64_encode,
 };
 use tempest_core::browser::snapshot::{
-    MAX_EVAL_RESULT_BYTES, RawDomSnapshot, clamp_snapshot_tree, is_valid_ref,
+    MAX_EVAL_RESULT_BYTES, RawDomSnapshot, clamp_snapshot_tree, is_valid_ref, quote_untrusted_error,
 };
 use tempest_core::browser::{
     ContextMenuAction, DownloadEntry, DownloadHistory, DownloadPlace, DownloadPlaces,
@@ -167,13 +169,11 @@ pub(crate) enum PageEvent {
     /// A main-frame provisional navigation started (used to raise the GPUI
     /// provisional-navigation shield while `AgentDriving`).
     ProvisionalStarted,
-    /// Passive console or failed-request JSON from the unprivileged `tempestConsole`
-    /// handler in `pageWorld`.
-    ConsoleMessage(String),
     /// WebKit navigation delegate blocked an unapproved origin during `AgentDriving`.
     OriginBlocked {
         url: String,
         reason: String,
+        navigation: u64,
     },
     /// A JS `alert`/`confirm`/`prompt` was auto-dismissed on an agent tab.
     JsDialog {
@@ -205,11 +205,17 @@ pub(crate) struct PageOptions {
     pub data_store: DataStoreKind,
     pub agent_tab: bool,
     pub nav_gate: Rc<RefCell<NavigationGate>>,
+    pub console_paused: Rc<Cell<bool>>,
+    pub console_dropped_native: Rc<Cell<usize>>,
 }
 
-/// Wipe all isolated agent website data (cookies, localStorage, caches) for `worktree_path`.
-pub(crate) fn clear_worktree_agent_logins(worktree_path: &str) {
-    native::clear_worktree_data_store(worktree_store_uuid(worktree_path));
+/// Wipe all isolated agent website data (cookies, localStorage, caches) for `worktree_path`,
+/// invoking `on_done` on the main thread once WebKit finishes removal.
+pub(crate) fn clear_worktree_agent_logins(
+    worktree_path: &str,
+    on_done: impl FnOnce(Result<(), String>) + 'static,
+) {
+    native::clear_worktree_data_store(worktree_store_uuid(worktree_path), on_done);
 }
 
 /// Headless test seam allowing GPUI harness tests to drive `BrowserView` agent
@@ -477,22 +483,37 @@ pub struct BrowserView {
     last_pick_target: Option<String>,
     /// Ownership and agent-driving state of this tab.
     control: ControlState,
-    /// Shared origin gate checked inside `WKNavigationDelegate::decidePolicyForNavigationAction:`.
+    /// Monotonic epoch incremented on ownership changes, navigation starts,
+    /// and tab close so in-flight async operations discard stale work.
+    control_epoch: u64,
+    /// True while a screenshot capture (and possible off-screen host reparent)
+    /// is running on this tab; serializes concurrent screenshots.
+    capture_in_flight: bool,
+    /// Last committed main-frame URL reported by WebKit (updated only on
+    /// `Committed` / `Finished`, never by provisional `go()`).
+    committed_url: String,
+    /// Shared origin gate checked inside `WKNavigationDelegate` & `TempestWebView`.
     nav_gate: Rc<RefCell<NavigationGate>>,
+    /// Shared pause flag checked directly inside native `TempestConsoleDelegate`.
+    console_paused: Rc<Cell<bool>>,
+    /// Count of console messages dropped at native ingress (rate-limit / backpressure).
+    console_dropped_native: Rc<Cell<usize>>,
     /// Per-tab console & failed-request ring buffer (paused during `UserDriving`).
     console: ConsoleBuffer,
     /// True between `didStartProvisionalNavigation` and `didCommitNavigation` / finish / fail.
     provisional_loading: bool,
     /// Last time an agent drove this tab (keeps background tabs painting behind GPUI for 30 s).
     last_agent_activity: Option<Instant>,
-    /// Waiters awaiting the current navigation to finish (`browser_open` / `browser_navigate` / `browser_wait --load`).
-    load_waiters: Vec<oneshot::Sender<Result<(), String>>>,
+    /// Waiters keyed by navigation generation (`(nav_gen, tx)`).
+    load_waiters: Vec<(u64, oneshot::Sender<Result<(), String>>)>,
     /// Active `browser_request_user` handoff waiter resolved on Hand back / Cancel / Stop / Close.
     pending_handoff: Option<oneshot::Sender<RequestUserResponse>>,
     /// Current `browserAutomation` settings snapshot.
     automation_config: Option<BrowserAutomationConfig>,
     /// Worktree owning this tab (used for "Forget Agent Logins for Workspace…").
     worktree_path: Option<String>,
+    /// Whether this isolated tab uses an ephemeral (non-persistent) data store.
+    is_ephemeral_store: bool,
     /// Whether the user dismissed the "Agent control stopped" strip.
     revoked_notice_dismissed: bool,
     #[cfg(test)]
@@ -580,12 +601,21 @@ impl BrowserView {
             (_, Some(wt)) if agent_tab => DataStoreKind::Persistent(worktree_store_uuid(wt)),
             _ => DataStoreKind::Default,
         };
+        let is_ephemeral_store = matches!(data_store, DataStoreKind::Ephemeral);
         let nav_gate = Rc::new(RefCell::new(NavigationGate {
             agent_driving: control.is_agent_driving(),
             allowed_origins: control.allowed_origins().cloned().unwrap_or_default(),
             automation: automation_config.clone(),
         }));
-        let options = PageOptions { data_store, agent_tab, nav_gate: nav_gate.clone() };
+        let console_paused = Rc::new(Cell::new(control.is_user_driving()));
+        let console_dropped_native = Rc::new(Cell::new(0));
+        let options = PageOptions {
+            data_store,
+            agent_tab,
+            nav_gate: nav_gate.clone(),
+            console_paused: console_paused.clone(),
+            console_dropped_native: console_dropped_native.clone(),
+        };
         let page = native::Page::new(
             navigation.clone(),
             markdown_preview_url.clone(),
@@ -594,7 +624,7 @@ impl BrowserView {
             window,
             cx,
         )
-        .map(|(page, mut events)| {
+        .map(|(page, mut events, console_rx)| {
             // What the page tells of is acted on as it comes.
             cx.spawn_in(window, async move |this, cx| {
                 while let Some(event) = events.next().await {
@@ -606,6 +636,21 @@ impl BrowserView {
                 }
             })
             .detach();
+            // Separate bounded channel for passive console messages so floods
+            // can never starve navigation, pick, or download events.
+            if let Some(mut console_rx) = console_rx {
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Some(raw) = console_rx.next().await {
+                        let acted = this.update(cx, |this, _| {
+                            this.console.ingest_json(&raw);
+                        });
+                        if acted.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
             page
         });
         // TEMPEST_DOWNLOADS_DIR is for smoke runs, to keep out of ~/Downloads.
@@ -614,6 +659,7 @@ impl BrowserView {
             .unwrap_or_else(|| tempest_core::config::home_dir().join("Downloads"));
         let download_history = cx.new(|_| DownloadHistory::default());
         let downloads_observer = Some(cx.observe(&download_history, |_, _, cx| cx.notify()));
+        let initial_committed = if page.is_none() { url.to_owned() } else { String::new() };
         let mut view = Self {
             page,
             address,
@@ -643,7 +689,12 @@ impl BrowserView {
             captures_dir: None,
             last_pick_target: None,
             control,
+            control_epoch: 1,
+            capture_in_flight: false,
+            committed_url: initial_committed,
             nav_gate,
+            console_paused,
+            console_dropped_native,
             console: ConsoleBuffer::new(),
             provisional_loading: false,
             last_agent_activity: agent_tab.then(Instant::now),
@@ -651,6 +702,7 @@ impl BrowserView {
             pending_handoff: None,
             automation_config,
             worktree_path,
+            is_ephemeral_store,
             revoked_notice_dismissed: false,
             #[cfg(test)]
             test_driver: None,
@@ -863,11 +915,17 @@ impl BrowserView {
         self.refused = None;
         self.failure = None;
         self.state.url = url.to_owned();
+        if self.page.is_none() {
+            self.committed_url = url.to_owned();
+        }
         if self.page.is_some() && !url.eq_ignore_ascii_case("about:blank") {
             self.state.loading = true;
+            self.provisional_loading = true;
         }
         // Whatever an earlier navigation has yet to say is not about this one.
         self.navigation.set(self.navigation.get() + 1);
+        self.bump_control_epoch();
+        self.fail_superseded_load_waiters(self.navigation.get());
         if let Some(own) = confined.as_deref()
             && self.confined_remote_file.is_some()
             && is_same_document_url(url, own)
@@ -963,7 +1021,10 @@ impl BrowserView {
                         format!("Navigation failed for {url}: {detail}"),
                     );
                 }
-                self.resolve_load_waiters(Err(format!("Navigation failed for {url}: {detail}")));
+                self.resolve_load_waiters_for(
+                    navigation,
+                    Err(quote_untrusted_error("navigation_failed", &format!("{url}: {detail}"))),
+                );
                 if let Some(page) = &self.page {
                     page.show_html(&failure_page(kind, &url, &detail), &url);
                 }
@@ -976,7 +1037,7 @@ impl BrowserView {
                 cx.notify();
             }
             PageEvent::ProvisionalStarted => {
-                if self.control.is_agent_driving() && !self.provisional_loading {
+                if !self.provisional_loading {
                     self.provisional_loading = true;
                     cx.notify();
                 }
@@ -986,6 +1047,14 @@ impl BrowserView {
                 if self.provisional_loading {
                     self.provisional_loading = false;
                     changed = true;
+                }
+                if let Some(page) = &self.page {
+                    let now = page.state();
+                    if !now.url.is_empty() {
+                        self.committed_url = now.url.clone();
+                        self.state.url = now.url;
+                        changed = true;
+                    }
                 }
                 match &mut self.failure {
                     Some(failure) if !failure.shown => failure.shown = true,
@@ -1015,18 +1084,21 @@ impl BrowserView {
                     if let Some(page) = &self.page {
                         let now = page.state();
                         if !now.url.is_empty() {
+                            self.committed_url = now.url.clone();
                             self.state = now;
                         } else if !url.is_empty() {
+                            self.committed_url = url.clone();
                             self.state.url = url.clone();
                         }
                     } else if !url.is_empty() {
+                        self.committed_url = url.clone();
                         self.state.url = url.clone();
                     }
                     self.state.loading = false;
                     if self.control.is_isolated_agent_tab() {
                         self.sync_overlay_and_gate();
                     }
-                    self.resolve_load_waiters(Ok(()));
+                    self.resolve_load_waiters_for(navigation, Ok(()));
                     cx.emit(BrowserViewEvent::Changed);
                     cx.notify();
                 }
@@ -1054,16 +1126,17 @@ impl BrowserView {
                     }
                 }
             }
-            PageEvent::ConsoleMessage(raw) => {
-                self.console.ingest_json(&raw);
-            }
-            PageEvent::OriginBlocked { url, reason } => {
+            PageEvent::OriginBlocked { url, reason, navigation } => {
                 self.provisional_loading = false;
+                self.state.loading = false;
                 self.console.push_system_entry(
                     ConsoleLevel::Warn,
                     format!("Blocked navigation to {url}: {reason}"),
                 );
-                self.resolve_load_waiters(Err(format!("origin_not_allowed:{reason}")));
+                self.resolve_load_waiters_for(
+                    navigation,
+                    Err(format!("origin_not_allowed:{reason}")),
+                );
                 cx.notify();
             }
             PageEvent::JsDialog { kind, message } => {
@@ -1078,7 +1151,7 @@ impl BrowserView {
                     ConsoleLevel::Error,
                     "WebKit web content process terminated.",
                 );
-                self.resolve_load_waiters(Err("WebKit web content process terminated.".into()));
+                self.resolve_all_load_waiters(Err("WebKit web content process terminated.".into()));
                 cx.notify();
             }
             PageEvent::OpenLink(url) => {
@@ -2899,38 +2972,109 @@ impl BrowserView {
         }
     }
 
-    fn resolve_load_waiters(&mut self, outcome: Result<(), String>) {
+    fn bump_control_epoch(&mut self) {
+        self.control_epoch = self.control_epoch.wrapping_add(1).max(1);
+    }
+
+    pub fn control_epoch(&self) -> u64 {
+        self.control_epoch
+    }
+
+    pub fn is_ephemeral_store(&self) -> bool {
+        self.is_ephemeral_store
+    }
+
+    pub fn committed_url(&self) -> &str {
+        if self.committed_url.is_empty() && self.page.is_none() {
+            &self.state.url
+        } else {
+            &self.committed_url
+        }
+    }
+
+    /// Clear website data on this tab's own ephemeral `WKWebsiteDataStore`,
+    /// invoking `on_done` on the main thread when WebKit finishes.
+    pub fn clear_own_data_store(&self, on_done: impl FnOnce(Result<(), String>) + 'static) {
+        if let Some(page) = &self.page {
+            page.clear_own_data_store(on_done);
+        } else {
+            on_done(Ok(()));
+        }
+    }
+
+    fn set_console_paused(&mut self, paused: bool) {
+        self.console.set_paused(paused);
+        self.console_paused.set(paused);
+    }
+
+    fn resolve_all_load_waiters(&mut self, outcome: Result<(), String>) {
         let waiters = std::mem::take(&mut self.load_waiters);
-        for waiter in waiters {
+        for (_, waiter) in waiters {
             let _ = waiter.send(outcome.clone());
         }
     }
 
+    fn resolve_load_waiters_for(&mut self, nav_gen: u64, outcome: Result<(), String>) {
+        let mut remaining = Vec::new();
+        for (waiter_gen, waiter) in std::mem::take(&mut self.load_waiters) {
+            if waiter_gen <= nav_gen {
+                let _ = waiter.send(outcome.clone());
+            } else {
+                remaining.push((waiter_gen, waiter));
+            }
+        }
+        self.load_waiters = remaining;
+    }
+
+    fn fail_superseded_load_waiters(&mut self, current_nav_gen: u64) {
+        let mut remaining = Vec::new();
+        for (waiter_gen, waiter) in std::mem::take(&mut self.load_waiters) {
+            if waiter_gen < current_nav_gen {
+                let _ = waiter.send(Err("navigation_superseded".into()));
+            } else {
+                remaining.push((waiter_gen, waiter));
+            }
+        }
+        self.load_waiters = remaining;
+    }
+
     /// Unilateral user takeover: lifts overlay + input lock, pauses console
-    /// capture, cancels in-flight waits, and gives the page keyboard focus.
+    /// capture, cancels in-flight waits/operations, and gives the page keyboard focus.
     pub fn take_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.control.take_over() {
             return;
         }
+        self.bump_control_epoch();
         self.provisional_loading = false;
-        self.console.set_paused(true);
-        self.resolve_load_waiters(Err("user_driving".into()));
+        self.set_console_paused(true);
+        self.resolve_all_load_waiters(Err("user_driving".into()));
         self.sync_overlay_and_gate();
         self.focus(window, cx);
         cx.emit(BrowserViewEvent::ControlStateChanged);
         cx.notify();
     }
 
-    /// User clicks **Hand back to agent**: promotes ONLY the final landing origin
+    /// User clicks **Hand back to agent**: requires a settled, committed HTTP(S)
+    /// (or `about:blank`) main-frame document, promotes ONLY the final landing origin
     /// (never intermediate OAuth origins), resumes console capture, re-engages
     /// overlay/input lock, and resolves any waiting `browser_request_user`.
     pub fn hand_back(&mut self, cx: &mut Context<Self>) {
-        let landing_url = self.state.url.clone();
+        if self.provisional_loading {
+            cx.emit(BrowserViewEvent::Notice(
+                "Wait for the page to finish loading before handing control back.".into(),
+            ));
+            return;
+        }
+        let landing_url = self.committed_url().to_owned();
         let title = self.state.title.clone();
         let Some((_, added)) = self.control.hand_back(&landing_url) else {
+            cx.emit(BrowserViewEvent::Notice(
+                "Cannot hand control back to the agent on a non-HTTP(S) page.".into(),
+            ));
             return;
         };
-        self.console.set_paused(false);
+        self.bump_control_epoch();
+        self.set_console_paused(false);
         self.mark_agent_activity();
         self.sync_overlay_and_gate();
         if let Some(waiter) = self.pending_handoff.take() {
@@ -2947,13 +3091,25 @@ impl BrowserView {
     }
 
     /// User clicks **Cancel** on an active `browser_request_user` handoff.
+    ///
+    /// Stops any in-flight navigation and evaluates approval strictly against
+    /// the settled committed document (revoking conservatively if a provisional
+    /// navigation was still in flight).
     pub fn cancel_handoff(&mut self, cx: &mut Context<Self>) {
-        let current_url = self.state.url.clone();
+        let was_provisional = self.provisional_loading;
+        if let Some(page) = &self.page {
+            page.stop();
+        }
+        self.provisional_loading = false;
+        self.state.loading = false;
+        let current_url = self.committed_url().to_owned();
         let title = self.state.title.clone();
-        if !self.control.cancel_handoff(&current_url, self.automation_config.as_ref()) {
+        let check_url = if was_provisional { "" } else { current_url.as_str() };
+        if !self.control.cancel_handoff(check_url, self.automation_config.as_ref()) {
             return;
         }
-        self.console.set_paused(false);
+        self.bump_control_epoch();
+        self.set_console_paused(false);
         self.sync_overlay_and_gate();
         if let Some(waiter) = self.pending_handoff.take() {
             let _ = waiter.send(RequestUserResponse {
@@ -2970,15 +3126,16 @@ impl BrowserView {
 
     /// User clicks **Stop**: permanently revokes agent control on this tab.
     pub fn stop_agent(&mut self, cx: &mut Context<Self>) {
-        let current_url = self.state.url.clone();
+        let current_url = self.committed_url().to_owned();
         let title = self.state.title.clone();
         if !self.control.stop() {
             return;
         }
+        self.bump_control_epoch();
         self.provisional_loading = false;
         self.revoked_notice_dismissed = false;
-        self.console.set_paused(false);
-        self.resolve_load_waiters(Err("tab_revoked".into()));
+        self.set_console_paused(false);
+        self.resolve_all_load_waiters(Err("tab_revoked".into()));
         self.sync_overlay_and_gate();
         if let Some(waiter) = self.pending_handoff.take() {
             let _ = waiter.send(RequestUserResponse {
@@ -2995,13 +3152,14 @@ impl BrowserView {
 
     /// Called when the tab is closed: cancels downloads, waits, and any pending handoff.
     pub fn on_tab_closed(&mut self, cx: &mut Context<Self>) {
+        self.bump_control_epoch();
         self.cancel_active_downloads(cx);
-        self.resolve_load_waiters(Err("tab_closed".into()));
+        self.resolve_all_load_waiters(Err("tab_closed".into()));
         if let Some(waiter) = self.pending_handoff.take() {
             let _ = waiter.send(RequestUserResponse {
                 outcome: HandoffOutcome::TabClosed,
                 tab_id: String::new(),
-                url: self.state.url.clone(),
+                url: self.committed_url().to_owned(),
                 title: self.state.title.clone(),
                 allowed_origins_added: Vec::new(),
             });
@@ -3009,7 +3167,7 @@ impl BrowserView {
     }
 
     /// Begin a `browser_request_user` handoff: lift overlay/input lock, pause
-    /// console capture, optionally navigate to `url`, show the inline banner,
+    /// console capture, optionally navigate to an HTTP(S) `url`, show the inline banner,
     /// and return a receiver that resolves when the user acts.
     pub fn begin_user_handoff(
         &mut self,
@@ -3019,10 +3177,10 @@ impl BrowserView {
         cx: &mut Context<Self>,
     ) -> Result<oneshot::Receiver<RequestUserResponse>, BrowserError> {
         if let Some(ref target) = url
-            && !is_navigable(target)
+            && Origin::parse(target).is_none()
         {
             return Err(BrowserError::bad_request(format!(
-                "Refusing handoff navigation to unsupported URL {target:?}."
+                "Handoff URL must use http:// or https:// (got {target:?})."
             )));
         }
         if !self.control.request_user(reason) {
@@ -3031,8 +3189,10 @@ impl BrowserView {
                 "Tab is not currently in agent_driving state.",
             ));
         }
+        self.bump_control_epoch();
         self.provisional_loading = false;
-        self.console.set_paused(true);
+        self.set_console_paused(true);
+        self.resolve_all_load_waiters(Err("user_driving".into()));
         self.sync_overlay_and_gate();
         if let Some(target) = url {
             self.navigate(&target, window, cx);
@@ -3043,7 +3203,7 @@ impl BrowserView {
             let _ = prev.send(RequestUserResponse {
                 outcome: HandoffOutcome::Cancelled,
                 tab_id: String::new(),
-                url: self.state.url.clone(),
+                url: self.committed_url().to_owned(),
                 title: self.state.title.clone(),
                 allowed_origins_added: Vec::new(),
             });
@@ -3060,7 +3220,7 @@ impl BrowserView {
     }
 
     /// Navigate an `AgentDriving` tab (validating origin policy) and return a
-    /// load-completion receiver.
+    /// load-completion receiver keyed to this navigation generation.
     pub fn start_agent_navigation(
         &mut self,
         target: NavigateTarget,
@@ -3079,24 +3239,46 @@ impl BrowserView {
                 self.navigate(&url, window, cx);
             }
             NavigateTarget::Back => {
+                let can_back =
+                    self.page.as_ref().map_or(self.state.can_go_back, |p| p.state().can_go_back);
+                if !can_back {
+                    return Ok(None);
+                }
+                self.navigation.set(self.navigation.get() + 1);
+                self.bump_control_epoch();
+                self.fail_superseded_load_waiters(self.navigation.get());
                 if let Some(page) = &self.page {
                     page.go_back();
                 }
             }
             NavigateTarget::Forward => {
+                let can_forward = self
+                    .page
+                    .as_ref()
+                    .map_or(self.state.can_go_forward, |p| p.state().can_go_forward);
+                if !can_forward {
+                    return Ok(None);
+                }
+                self.navigation.set(self.navigation.get() + 1);
+                self.bump_control_epoch();
+                self.fail_superseded_load_waiters(self.navigation.get());
                 if let Some(page) = &self.page {
                     page.go_forward();
                 }
             }
             NavigateTarget::Reload => {
+                self.navigation.set(self.navigation.get() + 1);
+                self.bump_control_epoch();
+                self.fail_superseded_load_waiters(self.navigation.get());
                 self.reload(window, cx);
             }
         }
         if self.page.is_none() {
             return Ok(None);
         }
+        let nav_gen = self.navigation.get();
         let (tx, rx) = oneshot::channel();
-        self.load_waiters.push(tx);
+        self.load_waiters.push((nav_gen, tx));
         Ok(Some(rx))
     }
 
@@ -3105,12 +3287,18 @@ impl BrowserView {
         if self.page.is_none() || !self.state.loading {
             return None;
         }
+        let nav_gen = self.navigation.get();
         let (tx, rx) = oneshot::channel();
-        self.load_waiters.push(tx);
+        self.load_waiters.push((nav_gen, tx));
         Some(rx)
     }
 
     /// Query the tab's bounded console and failed-request ring buffer.
+    #[cfg(test)]
+    pub(crate) fn ingest_console_json(&mut self, raw: &str) {
+        self.console.ingest_json(raw);
+    }
+
     pub fn query_console(
         &mut self,
         tab_id: String,
@@ -3122,9 +3310,10 @@ impl BrowserView {
         let (entries, failed_requests, last_seq) = self.console.query(filter, since, clear);
         ConsoleResponse {
             tab_id,
-            url: self.state.url.clone(),
+            url: self.committed_url().to_owned(),
             last_seq,
-            dropped_rate_limited: self.console.dropped_rate_limited(),
+            dropped_rate_limited: self.console.dropped_rate_limited()
+                + self.console_dropped_native.get() as u64,
             entries,
             failed_requests,
         }
@@ -3185,7 +3374,9 @@ impl BrowserView {
                         format!("Could not parse helper JSON: {err}"),
                     )),
                 },
-                Err(err) => Err(BrowserError::new(500, "js_error", err)),
+                Err(err) => {
+                    Err(BrowserError::new(500, "js_error", quote_untrusted_error("js_error", &err)))
+                }
             };
             let _ = tx.send(out);
         });
@@ -3198,15 +3389,30 @@ impl BrowserView {
     }
 
     /// Evaluate an arbitrary async JavaScript expression in `pageWorld` (gated
-    /// by localhost default / `browserAutomation.evalOnRemoteOrigins`).
+    /// by localhost default / `browserAutomation.evalOnRemoteOrigins`), bound
+    /// strictly to the currently committed document origin.
     pub fn call_agent_eval(
         &mut self,
         expression: &str,
         mcp_config: Option<&McpToolConfig>,
         cx: &mut Context<Self>,
     ) -> Result<oneshot::Receiver<Result<String, BrowserError>>, BrowserError> {
-        check_eval_allowed(&self.state.url, mcp_config, self.automation_config.as_ref())
+        if self.provisional_loading {
+            return Err(BrowserError::conflict(
+                "provisional_navigation",
+                "Cannot evaluate JavaScript while a navigation is still provisional; wait for the page to commit.",
+            ));
+        }
+        let committed = self.committed_url().to_owned();
+        if committed.is_empty() {
+            return Err(BrowserError::conflict(
+                "no_committed_document",
+                "No committed document is loaded yet.",
+            ));
+        }
+        check_eval_allowed(&committed, mcp_config, self.automation_config.as_ref())
             .map_err(|msg| BrowserError::forbidden("eval_not_allowed", msg))?;
+        let expected_origin = Origin::parse(&committed).map(|o| o.canonical());
         self.mark_agent_activity();
         self.control.set_action(Some("Evaluating script…".into()));
         cx.notify();
@@ -3226,7 +3432,12 @@ impl BrowserView {
                 "Browser view has no WebKit page attached.",
             ));
         };
-        let body = "const expr = JSON.parse(argsJson).expression;\n\
+        let body = "const parsed = JSON.parse(argsJson);\n\
+            const expectedOrigin = parsed.expectedOrigin;\n\
+            if (expectedOrigin && window.location.origin !== expectedOrigin) {\n\
+              throw new Error('__TEMPEST_ORIGIN_MISMATCH__');\n\
+            }\n\
+            const expr = parsed.expression;\n\
             const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;\n\
             let val;\n\
             try {\n\
@@ -3243,9 +3454,22 @@ impl BrowserView {
             } catch (_) {\n\
               return JSON.stringify(String(val));\n\
             }";
-        let args_json = serde_json::json!({ "expression": expression }).to_string();
+        let args_json = serde_json::json!({
+            "expression": expression,
+            "expectedOrigin": expected_origin,
+        })
+        .to_string();
         page.call_async_js(body, &args_json, true, move |res| {
-            let out = res.map_err(|err| BrowserError::new(500, "eval_error", err));
+            let out = res.map_err(|err| {
+                if err.contains("__TEMPEST_ORIGIN_MISMATCH__") {
+                    BrowserError::forbidden(
+                        "eval_not_allowed",
+                        "Document origin changed before eval could execute.",
+                    )
+                } else {
+                    BrowserError::new(500, "eval_error", quote_untrusted_error("eval_error", &err))
+                }
+            });
             let _ = tx.send(out);
         });
         Ok(rx)
@@ -3286,10 +3510,13 @@ impl BrowserView {
         rx
     }
 
-    pub fn create_pdf_tiff_receiver(&self) -> oneshot::Receiver<Result<Vec<u8>, String>> {
+    pub fn create_pdf_tiff_receiver(
+        &self,
+        rect: Option<Rect>,
+    ) -> oneshot::Receiver<Result<Vec<u8>, String>> {
         let (tx, rx) = oneshot::channel();
         match &self.page {
-            Some(page) => page.create_pdf_tiff(move |res| {
+            Some(page) => page.create_pdf_tiff(rect, move |res| {
                 let _ = tx.send(res);
             }),
             None => {
@@ -3480,12 +3707,23 @@ impl BrowserView {
 }
 
 /// Convert raw TIFF bytes from `takeSnapshotWithConfiguration:` (or PDF fallback)
-/// into PNG bytes off the main thread, reporting `(png_bytes, width, height, single_color)`.
+/// into PNG bytes off the main thread, optionally scaling down to `max_width`,
+/// and reporting `(png_bytes, width, height, single_color)`.
 pub(crate) fn encode_snapshot_tiff_to_png(
     tiff: &[u8],
+    max_width: Option<u32>,
 ) -> Result<(Vec<u8>, u32, u32, bool), String> {
-    let decoded = image::load_from_memory_with_format(tiff, image::ImageFormat::Tiff)
+    let mut decoded = image::load_from_memory_with_format(tiff, image::ImageFormat::Tiff)
         .map_err(|err| format!("Could not decode snapshot image: {err}"))?;
+    if let Some(limit) = max_width
+        && limit > 0
+        && decoded.width() > limit
+    {
+        let new_h = ((decoded.height() as f64) * (limit as f64 / decoded.width() as f64))
+            .round()
+            .max(1.0) as u32;
+        decoded = decoded.resize_exact(limit, new_h, image::imageops::FilterType::Triangle);
+    }
     let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
@@ -3507,29 +3745,49 @@ pub(crate) fn encode_snapshot_tiff_to_png(
     Ok((png, width, height, single_color))
 }
 
-/// Save a captured PNG into `browser-captures/<uuid>.png` (0600) and optionally
-/// copy to `extra_save_path`, returning the saved path.
-pub(crate) fn save_agent_screenshot_png(
-    config_root: &Path,
-    png: &[u8],
-    extra_save_path: Option<&str>,
-) -> Result<PathBuf, String> {
+/// Save a captured PNG exclusively inside Tempest's private `browser-captures/<uuid>.png`
+/// directory (`0600`). External export (`--save`) is handled safely on the CLI side.
+pub(crate) fn save_agent_screenshot_png(config_root: &Path, png: &[u8]) -> Result<PathBuf, String> {
     let id = uuid::Uuid::new_v4().to_string();
     let file_name = format!("{id}.png");
     let saved = write_atomic_private_under(config_root, &["browser-captures"], &file_name, png)
         .map_err(|err| format!("Could not write screenshot: {err}"))?;
     let captures_dir = config_root.join("browser-captures");
     expire_captures(&captures_dir);
-    if let Some(dest) = extra_save_path.filter(|s| !s.trim().is_empty()) {
-        let dest_path = PathBuf::from(dest);
-        if let Some(parent) = dest_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(&dest_path, png)
-            .map_err(|err| format!("Could not save screenshot to {dest}: {err}"))?;
-        return Ok(dest_path);
-    }
     Ok(saved)
+}
+
+fn verify_still_agent_driving(
+    browser: &Entity<BrowserView>,
+    expected_epoch: u64,
+    cancelled: &AtomicBool,
+    cx: &gpui_kit::AsyncWindowContext,
+) -> Result<(), BrowserError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(BrowserError::new(499, "cancelled", "Client disconnected."));
+    }
+    browser.read_with(cx, |b, _| {
+        if b.control_epoch() != expected_epoch || !b.control_state().is_agent_driving() {
+            let (status, code, msg) = match b.control_state() {
+                ControlState::Revoked { .. } => {
+                    (403, "tab_revoked", "The user stopped agent control on this tab.")
+                }
+                ControlState::UserDriving { .. } => (
+                    409,
+                    "user_driving",
+                    "The user took control of this tab before the operation completed.",
+                ),
+                _ => (
+                    409,
+                    "operation_superseded",
+                    "Tab state or navigation changed before the operation completed.",
+                ),
+            };
+            Err(BrowserError::new(status, code, msg))
+        } else {
+            Ok(())
+        }
+    })
 }
 
 /// Helper to execute a full `BrowserRequest` against an entity `Entity<BrowserView>`
@@ -3540,19 +3798,22 @@ pub(crate) async fn run_agent_snapshot(
     selector: Option<String>,
     max_depth: Option<u32>,
     interactive_only: bool,
+    cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<SnapshotResponse, BrowserError> {
+    let epoch = browser.read_with(cx, |b, _| b.control_epoch());
     #[cfg(test)]
     if let Some(driver) =
         browser.read_with(cx, |b, _| b.page.is_none().then(|| b.test_driver.clone()).flatten())
     {
         let raw = driver.snapshot(selector.as_deref(), interactive_only)?;
+        verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
         let (tree, clamped) = clamp_snapshot_tree(&raw.tree);
         return Ok(browser.read_with(cx, |b, _| {
             let (unread_err, unread_req) = b.snapshot_unread_counts();
             SnapshotResponse {
                 tab_id,
-                url: b.current_url().to_owned(),
+                url: b.committed_url().to_owned(),
                 title: b.current_title().to_owned(),
                 viewport_width: raw.viewport_width,
                 viewport_height: raw.viewport_height,
@@ -3579,6 +3840,7 @@ pub(crate) async fn run_agent_snapshot(
     });
     let val = await_with_timeout(cx, Duration::from_secs(15), rx).await?;
     browser.update(cx, |b, cx| b.clear_action_verb(cx));
+    verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
     let raw: RawDomSnapshot = serde_json::from_value(val)
         .map_err(|err| BrowserError::new(500, "invalid_snapshot", format!("{err}")))?;
     let (tree, clamped) = clamp_snapshot_tree(&raw.tree);
@@ -3586,7 +3848,7 @@ pub(crate) async fn run_agent_snapshot(
         let (unread_err, unread_req) = b.snapshot_unread_counts();
         SnapshotResponse {
             tab_id,
-            url: b.current_url().to_owned(),
+            url: b.committed_url().to_owned(),
             title: b.current_title().to_owned(),
             viewport_width: raw.viewport_width,
             viewport_height: raw.viewport_height,
@@ -3605,8 +3867,10 @@ pub(crate) async fn run_agent_action(
     method: &'static str,
     args: serde_json::Value,
     verb: String,
+    cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<ActionResponse, BrowserError> {
+    let epoch = browser.read_with(cx, |b, _| b.control_epoch());
     #[cfg(test)]
     if let Some(driver) =
         browser.read_with(cx, |b, _| b.page.is_none().then(|| b.test_driver.clone()).flatten())
@@ -3631,9 +3895,10 @@ pub(crate) async fn run_agent_action(
             )?,
             _ => "ok".into(),
         };
+        verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
         return Ok(browser.read_with(cx, |b, _| ActionResponse {
             tab_id,
-            url: b.current_url().to_owned(),
+            url: b.committed_url().to_owned(),
             title: b.current_title().to_owned(),
             detail: Some(detail),
         }));
@@ -3642,10 +3907,11 @@ pub(crate) async fn run_agent_action(
     let rx = browser.update(cx, |b, cx| b.call_agent_helper(method, args, Some(verb), cx));
     let val = await_with_timeout(cx, Duration::from_secs(15), rx).await?;
     browser.update(cx, |b, cx| b.clear_action_verb(cx));
+    verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
     let detail = val.get("detail").and_then(|v| v.as_str()).map(str::to_owned);
     Ok(browser.read_with(cx, |b, _| ActionResponse {
         tab_id,
-        url: b.current_url().to_owned(),
+        url: b.committed_url().to_owned(),
         title: b.current_title().to_owned(),
         detail,
     }))
@@ -3752,11 +4018,14 @@ pub(crate) async fn run_agent_eval(
     tab_id: String,
     expression: String,
     mcp_config: Option<McpToolConfig>,
+    cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<EvalResponse, BrowserError> {
+    let epoch = browser.read_with(cx, |b, _| b.control_epoch());
     let rx = browser.update(cx, |b, cx| b.call_agent_eval(&expression, mcp_config.as_ref(), cx))?;
     let raw = await_with_timeout(cx, Duration::from_secs(15), rx).await?;
     browser.update(cx, |b, cx| b.clear_action_verb(cx));
+    verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
     let truncated = raw.len() > MAX_EVAL_RESULT_BYTES;
     let value_json = if truncated {
         let mut end = MAX_EVAL_RESULT_BYTES;
@@ -3769,7 +4038,7 @@ pub(crate) async fn run_agent_eval(
     };
     Ok(browser.read_with(cx, |b, _| EvalResponse {
         tab_id,
-        url: b.current_url().to_owned(),
+        url: b.committed_url().to_owned(),
         value_json,
         truncated,
     }))
@@ -3779,7 +4048,6 @@ pub(crate) struct AgentScreenshotOptions {
     pub element_ref: Option<String>,
     pub selector: Option<String>,
     pub rect: Option<CaptureRect>,
-    pub save_path: Option<String>,
 }
 
 pub(crate) async fn run_agent_screenshot(
@@ -3787,25 +4055,27 @@ pub(crate) async fn run_agent_screenshot(
     tab_id: String,
     opts: AgentScreenshotOptions,
     config_root: PathBuf,
+    cancelled: Arc<AtomicBool>,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<ScreenshotResponse, BrowserError> {
-    let AgentScreenshotOptions { element_ref, selector, rect, save_path } = opts;
+    let AgentScreenshotOptions { element_ref, selector, rect } = opts;
+    let epoch = browser.read_with(cx, |b, _| b.control_epoch());
     #[cfg(test)]
     if let Some(driver) =
         browser.read_with(cx, |b, _| b.page.is_none().then(|| b.test_driver.clone()).flatten())
     {
         let (png, width, height) = driver.screenshot_png()?;
+        verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
         let data_base64 = base64_encode(&png);
         let saved = cx
             .background_executor()
-            .spawn(
-                async move { save_agent_screenshot_png(&config_root, &png, save_path.as_deref()) },
-            )
+            .spawn(async move { save_agent_screenshot_png(&config_root, &png) })
             .await
             .map_err(|e| BrowserError::new(500, "screenshot_failed", e))?;
+        verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
         return Ok(browser.read_with(cx, |b, _| ScreenshotResponse {
             tab_id,
-            url: b.current_url().to_owned(),
+            url: b.committed_url().to_owned(),
             path: saved.to_string_lossy().into_owned(),
             mime_type: "image/png".into(),
             width,
@@ -3816,9 +4086,61 @@ pub(crate) async fn run_agent_screenshot(
         }));
     }
 
+    // Serialize screenshot captures per tab so reparenting / overlay hiding never overlap.
+    let acquired = browser.update(cx, |b, _| {
+        if b.capture_in_flight {
+            false
+        } else {
+            b.capture_in_flight = true;
+            true
+        }
+    });
+    if !acquired {
+        return Err(BrowserError::conflict(
+            "capture_in_progress",
+            "A screenshot capture is already in progress on this tab.",
+        ));
+    }
+
+    let result = run_agent_screenshot_serialized(
+        browser.clone(),
+        tab_id,
+        element_ref,
+        selector,
+        rect,
+        config_root,
+        epoch,
+        cancelled,
+        cx,
+    )
+    .await;
+
+    browser.update(cx, |b, cx| {
+        b.capture_in_flight = false;
+        b.set_overlay_hidden_for_snapshot(false);
+        b.clear_action_verb(cx);
+    });
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_screenshot_serialized(
+    browser: Entity<BrowserView>,
+    tab_id: String,
+    element_ref: Option<String>,
+    selector: Option<String>,
+    rect: Option<CaptureRect>,
+    config_root: PathBuf,
+    epoch: u64,
+    cancelled: Arc<AtomicBool>,
+    cx: &mut gpui_kit::AsyncWindowContext,
+) -> Result<ScreenshotResponse, BrowserError> {
     // 1. Resolve element/selector rect if requested.
+    let zoom = browser.read_with(cx, |b, _| b.current_zoom()).max(0.01);
     let mut capture_rect: Option<Rect> =
         rect.map(|r| Rect { x: r.x, y: r.y, width: r.width, height: r.height });
+    let mut css_rect: Option<Rect> = capture_rect;
+    let mut doc_rect: Option<Rect> = None;
     if capture_rect.is_none() && (element_ref.is_some() || selector.is_some()) {
         if let Some(ref r) = element_ref
             && !is_valid_ref(r)
@@ -3834,16 +4156,32 @@ pub(crate) async fn run_agent_screenshot(
             )
         });
         let val = await_with_timeout(cx, Duration::from_secs(10), rx).await?;
-        let zoom = browser.read_with(cx, |b, _| b.current_zoom());
-        let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) * zoom;
-        let y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) * zoom;
-        let w = val.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0) * zoom;
-        let h = val.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0) * zoom;
-        if w <= 0.0 || h <= 0.0 {
+        verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
+        let raw_x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let raw_y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let raw_doc_x = val.get("docX").and_then(|v| v.as_f64()).unwrap_or(raw_x);
+        let raw_doc_y = val.get("docY").and_then(|v| v.as_f64()).unwrap_or(raw_y);
+        let raw_w = val.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let raw_h = val.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if raw_w <= 0.0 || raw_h <= 0.0 {
             return Err(BrowserError::bad_request("Target element has zero size."));
         }
-        capture_rect = Some(Rect { x: x.max(0.0), y: y.max(0.0), width: w, height: h });
+        css_rect = Some(Rect { x: raw_x.max(0.0), y: raw_y.max(0.0), width: raw_w, height: raw_h });
+        doc_rect = Some(Rect {
+            x: raw_doc_x.max(0.0),
+            y: raw_doc_y.max(0.0),
+            width: raw_w,
+            height: raw_h,
+        });
+        capture_rect = Some(Rect {
+            x: (raw_x * zoom).max(0.0),
+            y: (raw_y * zoom).max(0.0),
+            width: raw_w * zoom,
+            height: raw_h * zoom,
+        });
     }
+
+    verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
 
     // 2. Keep background agent tabs live (`docs/phase0-spikes.md`): mark activity so
     // `render_pane` paints behind GPUI, and if window is minimized/hidden, move to
@@ -3858,14 +4196,53 @@ pub(crate) async fn run_agent_screenshot(
     let mut host_restore =
         if need_host { browser.read_with(cx, |b, _| b.move_to_offscreen_host()) } else { None };
 
+    // Read synchronous viewport metrics first (never blocks on rAF, so even paused
+    // tabs know exact scrollX/scrollY/innerWidth/innerHeight for PDF cropping).
+    let mut page_paused = true;
+    let mut has_content = true;
+    let mut viewport_metrics: Option<(f64, f64, f64, f64)> = None;
+    let metrics_rx = browser.update(cx, |b, cx| {
+        b.call_agent_helper("viewportMetrics", serde_json::json!({}), None, cx)
+    });
+    if let Ok(val) = await_with_timeout(cx, Duration::from_secs(2), metrics_rx).await {
+        has_content = val.get("hasVisibleContent").and_then(|v| v.as_bool()).unwrap_or(true);
+        if let (Some(sx), Some(sy), Some(iw), Some(ih)) = (
+            val.get("scrollX").and_then(|v| v.as_f64()),
+            val.get("scrollY").and_then(|v| v.as_f64()),
+            val.get("innerWidth").and_then(|v| v.as_f64()),
+            val.get("innerHeight").and_then(|v| v.as_f64()),
+        ) {
+            viewport_metrics = Some((sx, sy, iw, ih));
+        }
+    }
+
     // Wait briefly for two rAFs so hidden/moved tabs settle before snapshotting.
+    // Default `page_paused = true` so a timeout or failure is reported honestly as paused.
     let paint_rx = browser.update(cx, |b, cx| {
         b.call_agent_helper("awaitPaintReady", serde_json::json!({}), None, cx)
     });
-    let (mut page_paused, mut has_content) = (false, true);
     if let Ok(val) = await_with_timeout(cx, Duration::from_secs(2), paint_rx).await {
         page_paused = val.get("visibilityState").and_then(|v| v.as_str()) != Some("visible");
-        has_content = val.get("hasVisibleContent").and_then(|v| v.as_bool()).unwrap_or(true);
+        has_content = val.get("hasVisibleContent").and_then(|v| v.as_bool()).unwrap_or(has_content);
+        if let (Some(sx), Some(sy), Some(iw), Some(ih)) = (
+            val.get("scrollX").and_then(|v| v.as_f64()),
+            val.get("scrollY").and_then(|v| v.as_f64()),
+            val.get("innerWidth").and_then(|v| v.as_f64()),
+            val.get("innerHeight").and_then(|v| v.as_f64()),
+        ) {
+            viewport_metrics = Some((sx, sy, iw, ih));
+        }
+    }
+
+    let cleanup_host = |host_restore: &mut Option<Box<dyn FnOnce()>>| {
+        if let Some(restore) = host_restore.take() {
+            restore();
+        }
+    };
+
+    if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
+        cleanup_host(&mut host_restore);
+        return Err(err);
     }
 
     // 3. Take snapshot (with retry in off-screen host + PDF fallback on failure or blank).
@@ -3873,28 +4250,43 @@ pub(crate) async fn run_agent_screenshot(
         browser.read_with(cx, |b, _| b.snapshot_tiff_receiver(capture_rect, Some(1280.0)))
     };
 
+    let force_pdf = std::env::var_os("TEMPEST_FORCE_PDF_FALLBACK").is_some();
     let mut pdf_fallback = false;
     let mut encoded: Option<(Vec<u8>, u32, u32)> = None;
 
-    let rx = attempt_shot(&browser, cx);
-    if let Ok(Ok(tiff)) = await_raw_timeout(cx, Duration::from_secs(5), rx).await
-        && let Ok((png, w, h, blank)) =
-            cx.background_executor().spawn(async move { encode_snapshot_tiff_to_png(&tiff) }).await
-        && !(blank && has_content)
-    {
-        encoded = Some((png, w, h));
+    if !force_pdf {
+        let rx = attempt_shot(&browser, cx);
+        if let Ok(Ok(tiff)) = await_raw_timeout(cx, Duration::from_secs(5), rx).await {
+            if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
+                cleanup_host(&mut host_restore);
+                return Err(err);
+            }
+            if let Ok((png, w, h, blank)) = cx
+                .background_executor()
+                .spawn(async move { encode_snapshot_tiff_to_png(&tiff, None) })
+                .await
+                && !(blank && has_content)
+            {
+                encoded = Some((png, w, h));
+            }
+        }
     }
 
     // Retry in off-screen host window if first snapshot failed or looked blank.
-    if encoded.is_none() && host_restore.is_none() {
+    if !force_pdf && encoded.is_none() && host_restore.is_none() {
+        verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
         host_restore = browser.read_with(cx, |b, _| b.move_to_offscreen_host());
         if host_restore.is_some() {
             cx.background_executor().timer(Duration::from_millis(80)).await;
+            if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
+                cleanup_host(&mut host_restore);
+                return Err(err);
+            }
             let rx = attempt_shot(&browser, cx);
             if let Ok(Ok(tiff)) = await_raw_timeout(cx, Duration::from_secs(5), rx).await
                 && let Ok((png, w, h, blank)) = cx
                     .background_executor()
-                    .spawn(async move { encode_snapshot_tiff_to_png(&tiff) })
+                    .spawn(async move { encode_snapshot_tiff_to_png(&tiff, None) })
                     .await
                 && !(blank && has_content)
             {
@@ -3903,28 +4295,52 @@ pub(crate) async fn run_agent_screenshot(
         }
     }
 
-    // Last-resort fallback: `createPDF` rasterized to PNG (`docs/phase0-spikes.md`).
+    // Last-resort fallback: `createPDF` cropped to the requested rect (or viewport)
+    // and rasterized/scaled to PNG (`docs/phase0-spikes.md`).
     if encoded.is_none() {
-        let pdf_rx = browser.read_with(cx, |b, _| b.create_pdf_tiff_receiver());
-        if let Ok(Ok(tiff)) = await_raw_timeout(cx, Duration::from_secs(5), pdf_rx).await
-            && let Ok((png, w, h, _)) = cx
+        if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
+            cleanup_host(&mut host_restore);
+            return Err(err);
+        }
+        let pdf_rect = match (doc_rect, css_rect, viewport_metrics) {
+            (Some(r), _, _) => Some(r),
+            (None, Some(r), Some((sx, sy, _, _))) => Some(Rect {
+                x: (sx + r.x).max(0.0),
+                y: (sy + r.y).max(0.0),
+                width: r.width,
+                height: r.height,
+            }),
+            (None, Some(r), None) => Some(r),
+            (None, None, Some((sx, sy, iw, ih))) => Some(Rect {
+                x: sx.max(0.0),
+                y: sy.max(0.0),
+                width: iw.max(1.0),
+                height: ih.max(1.0),
+            }),
+            (None, None, None) => None,
+        };
+        let pdf_rx = browser.read_with(cx, |b, _| b.create_pdf_tiff_receiver(pdf_rect));
+        if let Ok(Ok(tiff)) = await_raw_timeout(cx, Duration::from_secs(5), pdf_rx).await {
+            if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
+                cleanup_host(&mut host_restore);
+                return Err(err);
+            }
+            if let Ok((png, w, h, blank)) = cx
                 .background_executor()
-                .spawn(async move { encode_snapshot_tiff_to_png(&tiff) })
+                .spawn(async move { encode_snapshot_tiff_to_png(&tiff, Some(1280)) })
                 .await
-        {
-            pdf_fallback = true;
-            encoded = Some((png, w, h));
+                && !(blank && has_content)
+            {
+                pdf_fallback = true;
+                encoded = Some((png, w, h));
+            }
         }
     }
 
-    // Always restore view superview and overlay visibility!
-    if let Some(restore) = host_restore.take() {
-        restore();
-    }
-    browser.update(cx, |b, cx| {
-        b.set_overlay_hidden_for_snapshot(false);
-        b.clear_action_verb(cx);
-    });
+    cleanup_host(&mut host_restore);
+
+    // Final ownership check before persisting pixels to disk or returning them.
+    verify_still_agent_driving(&browser, epoch, &cancelled, cx)?;
 
     let (png, width, height) = encoded.ok_or_else(|| {
         BrowserError::new(
@@ -3936,13 +4352,19 @@ pub(crate) async fn run_agent_screenshot(
     let data_base64 = base64_encode(&png);
     let saved = cx
         .background_executor()
-        .spawn(async move { save_agent_screenshot_png(&config_root, &png, save_path.as_deref()) })
+        .spawn(async move { save_agent_screenshot_png(&config_root, &png) })
         .await
         .map_err(|err| BrowserError::new(500, "screenshot_failed", err))?;
 
+    // Check one last time before replying; remove file if user took over during disk write.
+    if let Err(err) = verify_still_agent_driving(&browser, epoch, &cancelled, cx) {
+        let _ = std::fs::remove_file(&saved);
+        return Err(err);
+    }
+
     Ok(browser.read_with(cx, |b, _| ScreenshotResponse {
         tab_id,
-        url: b.current_url().to_owned(),
+        url: b.committed_url().to_owned(),
         path: saved.to_string_lossy().into_owned(),
         mime_type: "image/png".into(),
         width,
@@ -4025,7 +4447,7 @@ pub(crate) async fn run_agent_navigate(
     }
     Ok(browser.read_with(cx, |b, _| NavigateResponse {
         tab_id,
-        url: b.current_url().to_owned(),
+        url: b.committed_url().to_owned(),
         title: b.current_title().to_owned(),
     }))
 }
@@ -4112,6 +4534,11 @@ pub(crate) async fn await_load_or_cancel(
                             Err(BrowserError::forbidden("origin_not_allowed", reason))
                         } else if err == "user_driving" {
                             Err(BrowserError::conflict("user_driving", "The user took over this tab."))
+                        } else if err == "navigation_superseded" {
+                            Err(BrowserError::conflict(
+                                "navigation_superseded",
+                                "Navigation was superseded by a newer navigation.",
+                            ))
                         } else if err == "tab_revoked" {
                             Err(BrowserError::forbidden("tab_revoked", "The user stopped agent control."))
                         } else {
@@ -4333,7 +4760,10 @@ mod native {
     };
     use tempest_core::markdown::{ScrollAnchor, SelectionMessage, is_same_document_url};
 
-    use super::{DataStoreKind, DownloadReply, NavigationGate, PageEvent, PageOptions, PageState};
+    use super::{
+        DataStoreKind, DownloadReply, MAX_MESSAGES_PER_SECOND, NavigationGate, PageEvent,
+        PageOptions, PageState,
+    };
     use crate::theme;
 
     #[link(name = "WebKit", kind = "framework")]
@@ -4509,11 +4939,133 @@ mod native {
                     }
                 }));
             }
-            // SAFETY: `willOpenMenu:withEvent:` has signature `void(id, id)` on NSView.
+            /// Check whether `this` TempestWebView is currently in `AgentDriving` state.
+            unsafe fn is_agent_driving_view(this: &AnyObject) -> bool {
+                unsafe {
+                    let delegate: *mut AnyObject = msg_send![this, UIDelegate];
+                    if delegate.is_null() {
+                        return false;
+                    }
+                    let responds: Bool = msg_send![
+                        delegate,
+                        respondsToSelector: sel!(tempestWebViewIsAgentDriving:)
+                    ];
+                    if !responds.as_bool() {
+                        return false;
+                    }
+                    let driving: Bool = msg_send![delegate, tempestWebViewIsAgentDriving: this];
+                    driving.as_bool()
+                }
+            }
+
+            macro_rules! gated_input_event {
+                ($fn_name:ident, $sel:ident) => {
+                    extern "C-unwind" fn $fn_name(
+                        this: &AnyObject,
+                        _cmd: Sel,
+                        event: *mut AnyObject,
+                    ) {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                            if is_agent_driving_view(this) {
+                                return;
+                            }
+                            let _: () = msg_send![super(this, class!(WKWebView)), $sel: event];
+                        }));
+                    }
+                };
+            }
+
+            // Native AppKit input gate: swallows trusted mouse/keyboard input across
+            // every frame (including cross-origin and dynamic iframes) while
+            // `AgentDriving` is active, leaving `scrollWheel:` untouched so the user
+            // can always scroll and click GPUI takeover controls.
+            gated_input_event!(gated_mouse_down, mouseDown);
+            gated_input_event!(gated_mouse_up, mouseUp);
+            gated_input_event!(gated_mouse_dragged, mouseDragged);
+            gated_input_event!(gated_right_mouse_down, rightMouseDown);
+            gated_input_event!(gated_right_mouse_up, rightMouseUp);
+            gated_input_event!(gated_other_mouse_down, otherMouseDown);
+            gated_input_event!(gated_other_mouse_up, otherMouseUp);
+            gated_input_event!(gated_key_down, keyDown);
+            gated_input_event!(gated_key_up, keyUp);
+
+            extern "C-unwind" fn gated_perform_key_equivalent(
+                this: &AnyObject,
+                _cmd: Sel,
+                event: *mut AnyObject,
+            ) -> Bool {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    if is_agent_driving_view(this) {
+                        return Bool::NO;
+                    }
+                    msg_send![super(this, class!(WKWebView)), performKeyEquivalent: event]
+                }))
+                .unwrap_or(Bool::NO)
+            }
+
+            extern "C-unwind" fn gated_accepts_first_responder(
+                this: &AnyObject,
+                _cmd: Sel,
+            ) -> Bool {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    if is_agent_driving_view(this) {
+                        return Bool::NO;
+                    }
+                    msg_send![super(this, class!(WKWebView)), acceptsFirstResponder]
+                }))
+                .unwrap_or(Bool::NO)
+            }
+
+            // SAFETY: selectors match AppKit NSView / NSResponder signatures.
             unsafe {
                 builder.add_method(
                     sel!(willOpenMenu:withEvent:),
                     will_open_menu as extern "C-unwind" fn(_, Sel, *mut AnyObject, *mut AnyObject),
+                );
+                builder.add_method(
+                    sel!(mouseDown:),
+                    gated_mouse_down as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+                );
+                builder.add_method(
+                    sel!(mouseUp:),
+                    gated_mouse_up as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+                );
+                builder.add_method(
+                    sel!(mouseDragged:),
+                    gated_mouse_dragged as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+                );
+                builder.add_method(
+                    sel!(rightMouseDown:),
+                    gated_right_mouse_down as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+                );
+                builder.add_method(
+                    sel!(rightMouseUp:),
+                    gated_right_mouse_up as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+                );
+                builder.add_method(
+                    sel!(otherMouseDown:),
+                    gated_other_mouse_down as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+                );
+                builder.add_method(
+                    sel!(otherMouseUp:),
+                    gated_other_mouse_up as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+                );
+                builder.add_method(
+                    sel!(keyDown:),
+                    gated_key_down as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+                );
+                builder.add_method(
+                    sel!(keyUp:),
+                    gated_key_up as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+                );
+                builder.add_method(
+                    sel!(performKeyEquivalent:),
+                    gated_perform_key_equivalent
+                        as extern "C-unwind" fn(_, Sel, *mut AnyObject) -> Bool,
+                );
+                builder.add_method(
+                    sel!(acceptsFirstResponder),
+                    gated_accepts_first_responder as extern "C-unwind" fn(_, Sel) -> Bool,
                 );
             }
             builder.register()
@@ -4560,9 +5112,15 @@ mod native {
         }
     }
 
+    const CONSOLE_CHANNEL_CAPACITY: usize = 256;
+
     struct ConsoleIvars {
-        events: UnboundedSender<PageEvent>,
+        console_tx: RefCell<futures::channel::mpsc::Sender<String>>,
         web_view_id: Cell<*const AnyObject>,
+        paused: Rc<Cell<bool>>,
+        dropped: Rc<Cell<usize>>,
+        window_start: Cell<Instant>,
+        window_count: Cell<usize>,
     }
 
     define_class!(
@@ -4570,6 +5128,10 @@ mod native {
         /// `WKContentWorld.pageWorld` under `tempestConsole`. Page JavaScript
         /// can only post passive console/failed-request JSON here; it can never
         /// invoke privileged handlers on `TempestBrowserDelegate`.
+        ///
+        /// Enforces capture pause, per-second rate limiting, and bounded channel
+        /// backpressure BEFORE copying `NSString` contents so a noisy page can
+        /// never exhaust memory or starve navigation/UI events.
         // SAFETY: NSObject has no subclassing requirements, and `ConsoleDelegate`
         // does not implement `Drop`.
         #[unsafe(super(NSObject))]
@@ -4585,6 +5147,23 @@ mod native {
                     if message.is_null() {
                         return;
                     }
+                    // Drop immediately while paused (e.g. UserDriving) before copying any NSString.
+                    if self.ivars().paused.get() {
+                        return;
+                    }
+                    // Enforce native per-second budget before copying or queueing.
+                    let now = Instant::now();
+                    if now.duration_since(self.ivars().window_start.get()) >= Duration::from_secs(1) {
+                        self.ivars().window_start.set(now);
+                        self.ivars().window_count.set(0);
+                    }
+                    let count = self.ivars().window_count.get();
+                    if count >= MAX_MESSAGES_PER_SECOND as usize {
+                        self.ivars().dropped.set(self.ivars().dropped.get().saturating_add(1));
+                        return;
+                    }
+                    self.ivars().window_count.set(count + 1);
+
                     // SAFETY: `message` is a live WKScriptMessage; verify view identity
                     // and bound NSString length before copying.
                     let text = unsafe {
@@ -4608,16 +5187,31 @@ mod native {
                         }
                         text_of(body)
                     };
-                    let _ = self.ivars().events.unbounded_send(PageEvent::ConsoleMessage(text));
+                    if let Ok(mut tx) = self.ivars().console_tx.try_borrow_mut()
+                        && tx.try_send(text).is_err()
+                    {
+                        self.ivars().dropped.set(self.ivars().dropped.get().saturating_add(1));
+                    }
                 }));
             }
         }
     );
 
     impl ConsoleDelegate {
-        fn new(events: UnboundedSender<PageEvent>, main: MainThreadMarker) -> Retained<Self> {
-            let this = Self::alloc(main)
-                .set_ivars(ConsoleIvars { events, web_view_id: Cell::new(std::ptr::null()) });
+        fn new(
+            console_tx: futures::channel::mpsc::Sender<String>,
+            paused: Rc<Cell<bool>>,
+            dropped: Rc<Cell<usize>>,
+            main: MainThreadMarker,
+        ) -> Retained<Self> {
+            let this = Self::alloc(main).set_ivars(ConsoleIvars {
+                console_tx: RefCell::new(console_tx),
+                web_view_id: Cell::new(std::ptr::null()),
+                paused,
+                dropped,
+                window_start: Cell::new(Instant::now()),
+                window_count: Cell::new(0),
+            });
             // SAFETY: NSObject's `init`.
             unsafe { msg_send![super(this), init] }
         }
@@ -4638,6 +5232,11 @@ mod native {
         struct Delegate;
 
         impl Delegate {
+            #[unsafe(method(tempestWebViewIsAgentDriving:))]
+            fn is_agent_driving_view(&self, _: *mut AnyObject) -> Bool {
+                Bool::new(self.ivars().nav_gate.borrow().agent_driving)
+            }
+
             /// A navigation failed before its page began to arrive: no
             /// such host, a refused connection, no network.
             #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
@@ -4758,12 +5357,20 @@ mod native {
                     self.tell(PageEvent::OpenLink(url));
                 }
                 if let Some((url, reason)) = origin_blocked {
-                    self.tell(PageEvent::OriginBlocked { url, reason });
+                    self.tell(PageEvent::OriginBlocked {
+                        url,
+                        reason,
+                        navigation: self.ivars().navigations.get(),
+                    });
                 }
                 decide.call((policy,));
             }
 
             /// Whether what came back is shown or saved.
+            ///
+            /// Also enforces the final main-frame response URL against the agent
+            /// origin gate before ALLOW or DOWNLOAD so a redirect or handoff
+            /// transition can never commit an unapproved origin while AgentDriving.
             #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
             fn decide_response(
                 &self,
@@ -4773,26 +5380,76 @@ mod native {
             ) {
                 // SAFETY: `response` is a live WKNavigationResponse; only an
                 // HTTP response is asked for a header.
-                let download = unsafe {
+                let (policy, origin_blocked) = unsafe {
                     let can_show: Bool = msg_send![response, canShowMIMEType];
                     let main_frame: Bool = msg_send![response, isForMainFrame];
                     let answer: *mut AnyObject = msg_send![response, response];
-                    let http: Bool = if answer.is_null() {
-                        Bool::NO
+                    let resp_url = if answer.is_null() {
+                        String::new()
                     } else {
-                        msg_send![answer, isKindOfClass: class!(NSHTTPURLResponse)]
+                        let url_obj: *mut AnyObject = msg_send![answer, URL];
+                        address_of(url_obj)
                     };
-                    let disposition = match ns_string("Content-Disposition") {
-                        Some(name) if http.as_bool() => {
-                            let value: *mut AnyObject =
-                                msg_send![answer, valueForHTTPHeaderField: &*name];
-                            (!value.is_null()).then(|| text_of(value))
+                    if main_frame.as_bool()
+                        && !resp_url.is_empty()
+                        && self.ivars().nav_gate.borrow().agent_driving
+                    {
+                        let gate = self.ivars().nav_gate.borrow();
+                        if let OriginDecision::Denied { reason } =
+                            check_agent_origin(&resp_url, &gate.allowed_origins, gate.automation.as_ref())
+                        {
+                            (CANCEL, Some((resp_url, reason)))
+                        } else {
+                            let http: Bool = if answer.is_null() {
+                                Bool::NO
+                            } else {
+                                msg_send![answer, isKindOfClass: class!(NSHTTPURLResponse)]
+                            };
+                            let disposition = match ns_string("Content-Disposition") {
+                                Some(name) if http.as_bool() => {
+                                    let value: *mut AnyObject =
+                                        msg_send![answer, valueForHTTPHeaderField: &*name];
+                                    (!value.is_null()).then(|| text_of(value))
+                                }
+                                _ => None,
+                            };
+                            let dl = is_download(
+                                can_show.as_bool(),
+                                main_frame.as_bool(),
+                                disposition.as_deref(),
+                            );
+                            (if dl { DOWNLOAD } else { ALLOW }, None)
                         }
-                        _ => None,
-                    };
-                    is_download(can_show.as_bool(), main_frame.as_bool(), disposition.as_deref())
+                    } else {
+                        let http: Bool = if answer.is_null() {
+                            Bool::NO
+                        } else {
+                            msg_send![answer, isKindOfClass: class!(NSHTTPURLResponse)]
+                        };
+                        let disposition = match ns_string("Content-Disposition") {
+                            Some(name) if http.as_bool() => {
+                                let value: *mut AnyObject =
+                                    msg_send![answer, valueForHTTPHeaderField: &*name];
+                                (!value.is_null()).then(|| text_of(value))
+                            }
+                            _ => None,
+                        };
+                        let dl = is_download(
+                            can_show.as_bool(),
+                            main_frame.as_bool(),
+                            disposition.as_deref(),
+                        );
+                        (if dl { DOWNLOAD } else { ALLOW }, None)
+                    }
                 };
-                decide.call((if download { DOWNLOAD } else { ALLOW },));
+                if let Some((url, reason)) = origin_blocked {
+                    self.tell(PageEvent::OriginBlocked {
+                        url,
+                        reason,
+                        navigation: self.ivars().navigations.get(),
+                    });
+                }
+                decide.call((policy,));
             }
 
             #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
@@ -4850,41 +5507,165 @@ mod native {
             #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
             fn js_alert(
                 &self,
-                _: *mut AnyObject,
+                web_view: *mut AnyObject,
                 message: *mut AnyObject,
                 _: *mut AnyObject,
                 done: &Block<dyn Fn()>,
             ) {
                 let text = text_of(message);
-                self.tell(PageEvent::JsDialog { kind: "alert", message: text });
-                done.call(());
+                if self.ivars().nav_gate.borrow().agent_driving {
+                    self.tell(PageEvent::JsDialog { kind: "alert", message: text });
+                    done.call(());
+                    return;
+                }
+                let done = done.copy();
+                // SAFETY: Non-blocking AppKit NSAlert sheet on main thread.
+                unsafe {
+                    let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
+                    if let Some(title) = ns_string("Page Alert") {
+                        let _: () = msg_send![&*alert, setMessageText: &*title];
+                    }
+                    if let Some(body) = ns_string(&text) {
+                        let _: () = msg_send![&*alert, setInformativeText: &*body];
+                    }
+                    if let Some(ok) = ns_string("OK") {
+                        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*ok];
+                    }
+                    let win: *mut AnyObject =
+                        if web_view.is_null() { std::ptr::null_mut() } else { msg_send![web_view, window] };
+                    if !win.is_null() {
+                        let handler = RcBlock::new(move |_resp: isize| {
+                            done.call(());
+                        });
+                        let _: () = msg_send![
+                            &*alert,
+                            beginSheetModalForWindow: win,
+                            completionHandler: &*handler
+                        ];
+                    } else {
+                        let _: isize = msg_send![&*alert, runModal];
+                        done.call(());
+                    }
+                }
             }
 
             #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
             fn js_confirm(
                 &self,
-                _: *mut AnyObject,
+                web_view: *mut AnyObject,
                 message: *mut AnyObject,
                 _: *mut AnyObject,
                 done: &Block<dyn Fn(Bool)>,
             ) {
                 let text = text_of(message);
-                self.tell(PageEvent::JsDialog { kind: "confirm", message: text });
-                done.call((Bool::NO,));
+                if self.ivars().nav_gate.borrow().agent_driving {
+                    self.tell(PageEvent::JsDialog { kind: "confirm", message: text });
+                    done.call((Bool::NO,));
+                    return;
+                }
+                let done = done.copy();
+                // NSAlertFirstButtonReturn == 1000.
+                const FIRST_BUTTON: isize = 1000;
+                // SAFETY: Non-blocking AppKit NSAlert sheet on main thread.
+                unsafe {
+                    let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
+                    if let Some(title) = ns_string("Confirm") {
+                        let _: () = msg_send![&*alert, setMessageText: &*title];
+                    }
+                    if let Some(body) = ns_string(&text) {
+                        let _: () = msg_send![&*alert, setInformativeText: &*body];
+                    }
+                    if let Some(ok) = ns_string("OK") {
+                        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*ok];
+                    }
+                    if let Some(cancel) = ns_string("Cancel") {
+                        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*cancel];
+                    }
+                    let win: *mut AnyObject =
+                        if web_view.is_null() { std::ptr::null_mut() } else { msg_send![web_view, window] };
+                    if !win.is_null() {
+                        let handler = RcBlock::new(move |resp: isize| {
+                            done.call((Bool::new(resp == FIRST_BUTTON),));
+                        });
+                        let _: () = msg_send![
+                            &*alert,
+                            beginSheetModalForWindow: win,
+                            completionHandler: &*handler
+                        ];
+                    } else {
+                        let resp: isize = msg_send![&*alert, runModal];
+                        done.call((Bool::new(resp == FIRST_BUTTON),));
+                    }
+                }
             }
 
             #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
             fn js_prompt(
                 &self,
-                _: *mut AnyObject,
+                web_view: *mut AnyObject,
                 prompt: *mut AnyObject,
-                _: *mut AnyObject,
+                default_text: *mut AnyObject,
                 _: *mut AnyObject,
                 done: &Block<dyn Fn(*mut AnyObject)>,
             ) {
                 let text = text_of(prompt);
-                self.tell(PageEvent::JsDialog { kind: "prompt", message: text });
-                done.call((std::ptr::null_mut(),));
+                if self.ivars().nav_gate.borrow().agent_driving {
+                    self.tell(PageEvent::JsDialog { kind: "prompt", message: text });
+                    done.call((std::ptr::null_mut(),));
+                    return;
+                }
+                let default_str = text_of(default_text);
+                let done = done.copy();
+                const FIRST_BUTTON: isize = 1000;
+                // SAFETY: Non-blocking AppKit NSAlert sheet with NSTextField accessory.
+                unsafe {
+                    let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
+                    if let Some(title) = ns_string("Prompt") {
+                        let _: () = msg_send![&*alert, setMessageText: &*title];
+                    }
+                    if let Some(body) = ns_string(&text) {
+                        let _: () = msg_send![&*alert, setInformativeText: &*body];
+                    }
+                    if let Some(ok) = ns_string("OK") {
+                        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*ok];
+                    }
+                    if let Some(cancel) = ns_string("Cancel") {
+                        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*cancel];
+                    }
+                    let field_alloc: Allocated<AnyObject> = msg_send![class!(NSTextField), alloc];
+                    let frame = CgRect { x: 0., y: 0., width: 260., height: 24. };
+                    let field: Retained<AnyObject> = msg_send![field_alloc, initWithFrame: frame];
+                    if let Some(def) = ns_string(&default_str) {
+                        let _: () = msg_send![&*field, setStringValue: &*def];
+                    }
+                    let _: () = msg_send![&*alert, setAccessoryView: &*field];
+                    let win: *mut AnyObject =
+                        if web_view.is_null() { std::ptr::null_mut() } else { msg_send![web_view, window] };
+                    if !win.is_null() {
+                        let field_cb = field.clone();
+                        let handler = RcBlock::new(move |resp: isize| {
+                            if resp == FIRST_BUTTON {
+                                let val: *mut AnyObject = msg_send![&*field_cb, stringValue];
+                                done.call((val,));
+                            } else {
+                                done.call((std::ptr::null_mut(),));
+                            }
+                        });
+                        let _: () = msg_send![
+                            &*alert,
+                            beginSheetModalForWindow: win,
+                            completionHandler: &*handler
+                        ];
+                    } else {
+                        let resp: isize = msg_send![&*alert, runModal];
+                        if resp == FIRST_BUTTON {
+                            let val: *mut AnyObject = msg_send![&*field, stringValue];
+                            done.call((val,));
+                        } else {
+                            done.call((std::ptr::null_mut(),));
+                        }
+                    }
+                }
             }
 
             /// A download asks where it is saved. The pane answers later,
@@ -5347,19 +6128,30 @@ mod native {
     }
 
     /// Wipe all cookies/storage for a worktree's isolated agent `WKWebsiteDataStore`
-    /// and remove its persistent identifier on macOS 14+.
-    pub(crate) fn clear_worktree_data_store(id: uuid::Uuid) {
+    /// and remove its persistent identifier on macOS 14+, invoking `on_done` on the
+    /// main thread ONLY AFTER WebKit finishes removal.
+    pub(crate) fn clear_worktree_data_store(
+        id: uuid::Uuid,
+        on_done: impl FnOnce(Result<(), String>) + 'static,
+    ) {
         if MainThreadMarker::new().is_none() {
+            on_done(Err("Not on main thread.".into()));
             return;
         }
         let cached = WORKTREE_STORES.with(|m| m.borrow_mut().remove(&id));
+        let finish = Rc::new(RefCell::new(Some(on_done)));
         // SAFETY: WebKit main-thread calls with `respondsToSelector:` guards.
         unsafe {
+            let cls = class!(WKWebsiteDataStore);
+            let cls_obj: *const AnyObject = (cls as *const AnyClass).cast();
+            let supports_id: Bool =
+                msg_send![cls_obj, respondsToSelector: sel!(dataStoreForIdentifier:)];
+            let supports_remove: Bool = msg_send![
+                cls_obj,
+                respondsToSelector: sel!(removeDataStoreForIdentifier:completionHandler:)
+            ];
+
             let store = cached.or_else(|| {
-                let cls = class!(WKWebsiteDataStore);
-                let cls_obj: *const AnyObject = (cls as *const AnyClass).cast();
-                let supports_id: Bool =
-                    msg_send![cls_obj, respondsToSelector: sel!(dataStoreForIdentifier:)];
                 if supports_id.as_bool()
                     && let Some(uuid_obj) = ns_uuid(id)
                 {
@@ -5369,33 +6161,56 @@ mod native {
                     None
                 }
             });
+
+            type StoreClearCallback = Rc<RefCell<Option<Box<dyn FnOnce(Result<(), String>)>>>>;
+            let run_remove_identifier = move |finish: StoreClearCallback| {
+                if supports_remove.as_bool()
+                    && let Some(uuid_obj) = ns_uuid(id)
+                {
+                    let cb = RcBlock::new(move |err: *mut AnyObject| {
+                        let outcome = if err.is_null() {
+                            Ok(())
+                        } else {
+                            let desc: *mut AnyObject = msg_send![err, localizedDescription];
+                            Err(text_of(desc))
+                        };
+                        if let Some(f) = finish.borrow_mut().take() {
+                            f(outcome);
+                        }
+                    });
+                    let _: () = msg_send![
+                        cls,
+                        removeDataStoreForIdentifier: &*uuid_obj,
+                        completionHandler: &*cb
+                    ];
+                } else if let Some(f) = finish.borrow_mut().take() {
+                    f(Ok(()));
+                }
+            };
+
+            let boxed: StoreClearCallback = Rc::new(RefCell::new(
+                finish
+                    .borrow_mut()
+                    .take()
+                    .map(|f| Box::new(f) as Box<dyn FnOnce(Result<(), String>)>),
+            ));
+
             if let Some(store) = store {
                 let all_types: *mut AnyObject =
                     msg_send![class!(WKWebsiteDataStore), allWebsiteDataTypes];
                 let epoch: *mut AnyObject = msg_send![class!(NSDate), distantPast];
-                let noop = RcBlock::new(|| {});
+                let boxed_cb = boxed.clone();
+                let block = RcBlock::new(move || {
+                    run_remove_identifier(boxed_cb.clone());
+                });
                 let _: () = msg_send![
                     &*store,
                     removeDataOfTypes: all_types,
                     modifiedSince: epoch,
-                    completionHandler: &*noop
+                    completionHandler: &*block
                 ];
-            }
-            let cls = class!(WKWebsiteDataStore);
-            let cls_obj: *const AnyObject = (cls as *const AnyClass).cast();
-            let supports_remove: Bool = msg_send![
-                cls_obj,
-                respondsToSelector: sel!(removeDataStoreForIdentifier:completionHandler:)
-            ];
-            if supports_remove.as_bool()
-                && let Some(uuid_obj) = ns_uuid(id)
-            {
-                let noop = RcBlock::new(|_err: *mut AnyObject| {});
-                let _: () = msg_send![
-                    cls,
-                    removeDataStoreForIdentifier: &*uuid_obj,
-                    completionHandler: &*noop
-                ];
+            } else {
+                run_remove_identifier(boxed);
             }
         }
     }
@@ -5441,18 +6256,35 @@ mod native {
             options: PageOptions,
             window: &mut Window,
             cx: &mut App,
-        ) -> Option<(Self, UnboundedReceiver<PageEvent>)> {
+        ) -> Option<(
+            Self,
+            UnboundedReceiver<PageEvent>,
+            Option<futures::channel::mpsc::Receiver<String>>,
+        )> {
             let main = MainThreadMarker::new()?;
             let (events, heard) = unbounded();
             let delegate = Delegate::new(
-                events.clone(),
+                events,
                 navigations,
                 markdown_preview_url,
                 confined_file_url,
                 options.nav_gate,
                 main,
             );
-            let console_delegate = options.agent_tab.then(|| ConsoleDelegate::new(events, main));
+            let (console_delegate, console_rx) = if options.agent_tab {
+                let (c_tx, c_rx) = futures::channel::mpsc::channel(CONSOLE_CHANNEL_CAPACITY);
+                (
+                    Some(ConsoleDelegate::new(
+                        c_tx,
+                        options.console_paused,
+                        options.console_dropped_native,
+                        main,
+                    )),
+                    Some(c_rx),
+                )
+            } else {
+                (None, None)
+            };
             let world_name = ns_string(CONTENT_WORLD)?;
             let handler_name = ns_string(MESSAGE_HANDLER)?;
             // SAFETY: WebKit classes from the linked framework, made on the
@@ -5576,7 +6408,44 @@ mod native {
                 let _: () =
                     msg_send![&*web_view, setAllowsBackForwardNavigationGestures: Bool::YES];
             }
-            Some((Self { view, web_view, delegate, console_delegate, world }, heard))
+            Some((Self { view, web_view, delegate, console_delegate, world }, heard, console_rx))
+        }
+
+        /// Wipe all website data in this page's own `WKWebsiteDataStore` (used to
+        /// clear active ephemeral agent tabs during "Forget Agent Logins").
+        pub fn clear_own_data_store(&self, on_done: impl FnOnce(Result<(), String>) + 'static) {
+            let done = RefCell::new(Some(on_done));
+            // SAFETY: WebKit calls on main thread on this page's live configuration.
+            unsafe {
+                let configuration: *mut AnyObject = msg_send![&*self.web_view, configuration];
+                if configuration.is_null() {
+                    if let Some(f) = done.borrow_mut().take() {
+                        f(Ok(()));
+                    }
+                    return;
+                }
+                let store: *mut AnyObject = msg_send![configuration, websiteDataStore];
+                if store.is_null() {
+                    if let Some(f) = done.borrow_mut().take() {
+                        f(Ok(()));
+                    }
+                    return;
+                }
+                let all_types: *mut AnyObject =
+                    msg_send![class!(WKWebsiteDataStore), allWebsiteDataTypes];
+                let epoch: *mut AnyObject = msg_send![class!(NSDate), distantPast];
+                let block = RcBlock::new(move || {
+                    if let Some(f) = done.borrow_mut().take() {
+                        f(Ok(()));
+                    }
+                });
+                let _: () = msg_send![
+                    store,
+                    removeDataOfTypes: all_types,
+                    modifiedSince: epoch,
+                    completionHandler: &*block
+                ];
+            }
         }
 
         pub fn element(&self) -> AnyElement {
@@ -5911,9 +6780,13 @@ mod native {
             }))
         }
 
-        /// Last-resort fallback from `docs/phase0-spikes.md`: render PDF and convert
-        /// to TIFF via `NSImage`.
-        pub fn create_pdf_tiff(&self, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
+        /// Last-resort fallback from `docs/phase0-spikes.md`: render PDF cropped to
+        /// `rect` (or viewport) and convert to TIFF via `NSImage`.
+        pub fn create_pdf_tiff(
+            &self,
+            rect: Option<Rect>,
+            done: impl FnOnce(Result<Vec<u8>, String>) + 'static,
+        ) {
             let done = RefCell::new(Some(done));
             let block = RcBlock::new(move |data: *mut AnyObject, error: *mut AnyObject| {
                 let Some(done) = done.borrow_mut().take() else {
@@ -5954,6 +6827,10 @@ mod native {
             // SAFETY: WebKit macOS 11+ PDF capture on main thread.
             unsafe {
                 let config: Retained<AnyObject> = msg_send![class!(WKPDFConfiguration), new];
+                if let Some(r) = rect {
+                    let area = CgRect { x: r.x, y: r.y, width: r.width, height: r.height };
+                    let _: () = msg_send![&*config, setRect: area];
+                }
                 let _: () = msg_send![
                     &*self.web_view,
                     createPDFWithConfiguration: &*config,
@@ -6042,7 +6919,12 @@ mod native {
 
     use super::{PageEvent, PageOptions, PageState};
 
-    pub(crate) fn clear_worktree_data_store(_: uuid::Uuid) {}
+    pub(crate) fn clear_worktree_data_store(
+        _: uuid::Uuid,
+        on_done: impl FnOnce(Result<(), String>) + 'static,
+    ) {
+        on_done(Ok(()));
+    }
 
     pub(super) struct Page;
 
@@ -6057,8 +6939,15 @@ mod native {
             _: PageOptions,
             _: &mut Window,
             _: &mut App,
-        ) -> Option<(Self, UnboundedReceiver<PageEvent>)> {
+        ) -> Option<(
+            Self,
+            UnboundedReceiver<PageEvent>,
+            Option<futures::channel::mpsc::Receiver<String>>,
+        )> {
             None
+        }
+        pub fn clear_own_data_store(&self, on_done: impl FnOnce(Result<(), String>) + 'static) {
+            on_done(Ok(()));
         }
         pub fn load_request(&self, _: &Request) {}
         pub fn element(&self) -> AnyElement {
@@ -6099,7 +6988,11 @@ mod native {
         ) {
             done(Err("Browser view is unavailable on this platform.".into()));
         }
-        pub fn create_pdf_tiff(&self, done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
+        pub fn create_pdf_tiff(
+            &self,
+            _: Option<tempest_core::browser::pick::Rect>,
+            done: impl FnOnce(Result<Vec<u8>, String>) + 'static,
+        ) {
             done(Err("Browser view is unavailable on this platform.".into()));
         }
         pub fn snapshot(

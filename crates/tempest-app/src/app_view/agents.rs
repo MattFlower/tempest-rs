@@ -92,6 +92,9 @@ pub(super) struct Hosted {
     pub address: String,
     pub worktree: String,
     pub kind: String,
+    /// Root OS PID of the terminal process reported by `herdr-core` (used with
+    /// macOS `LOCAL_PEERPID` to bind `browser.sock` callers to their terminal).
+    pub pid: Option<u32>,
     /// The reported status word, if the program reports one.
     pub state: Option<String>,
     /// When the hook helper last left a status in the labels, having no
@@ -219,6 +222,7 @@ impl Hosted {
             worktree,
             session,
             kind,
+            pid: if remote { None } else { terminal.pid },
             state: terminal.reported_state().map(str::to_owned),
             labelled_at: terminal.labelled_state().map_or(0, |(at, _)| at),
             turn: terminal.turn,

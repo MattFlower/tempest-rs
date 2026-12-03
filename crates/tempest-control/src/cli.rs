@@ -351,7 +351,10 @@ fn execute(
             }
         }
         Command::BrowserScreenshot { tab_id, element_ref, selector, rect, save_path } => {
-            let resp = browser.screenshot(tab_id, element_ref, selector, rect, save_path)?;
+            let mut resp = browser.screenshot(tab_id, element_ref, selector, rect)?;
+            if let Some(dest) = save_path {
+                resp.path = crate::browser::export_screenshot_to_path(&resp.path, &dest)?;
+            }
             if json {
                 io.json(&screenshot_metadata_json(&resp, false));
             } else {
@@ -513,7 +516,8 @@ pub fn run_with_browser(
                     "exitCode": error.exit_code,
                 }));
             } else {
-                let _ = writeln!(io.err, "Error: {}", error.message);
+                let safe = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
+                let _ = writeln!(io.err, "Error: {safe}");
             }
             error.exit_code as i32
         }

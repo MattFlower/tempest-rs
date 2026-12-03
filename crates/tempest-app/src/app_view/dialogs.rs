@@ -1204,7 +1204,9 @@ impl AppView {
         self.focused_panes.remove(path);
         self.maximized_panes.remove(path);
         self.sidebar_info.remove(path);
-        crate::browser_view::clear_worktree_agent_logins(path);
+        self.browser_tokens.retain(|_, grant| grant.worktree != path);
+        self.worktree_canon_cache.remove(path);
+        crate::browser_view::clear_worktree_agent_logins(path, |_| {});
         self.drop_closed_terminals(cx);
     }
 

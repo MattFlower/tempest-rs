@@ -4,6 +4,7 @@
   }
 
   let driving = false;
+  let driveEpoch = 0;
   let accentColor = "#c4a7e7";
   let agentLabel = "Agent";
   let animationsEnabled = true;
@@ -265,12 +266,28 @@
     }, 260);
   };
 
-  const isRedactedInput = (el) => {
-    if (!(el instanceof HTMLInputElement)) return false;
-    const type = (el.getAttribute("type") || "").toLowerCase();
-    if (type === "password") return true;
-    const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
-    return ac === "one-time-code" || ac.startsWith("cc-");
+  const SENSITIVE_AUTOCOMPLETE_TOKENS = new Set([
+    "one-time-code",
+    "current-password",
+    "new-password",
+  ]);
+
+  const isRedactedControl = (el) => {
+    if (!(el instanceof Element)) return false;
+    if (el instanceof HTMLInputElement) {
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      if (type === "password") return true;
+    }
+    const rawAc = (el.getAttribute("autocomplete") || "").toLowerCase().trim();
+    if (rawAc) {
+      const tokens = rawAc.split(/\s+/);
+      for (const tok of tokens) {
+        if (SENSITIVE_AUTOCOMPLETE_TOKENS.has(tok) || tok.startsWith("cc-")) {
+          return true;
+        }
+      }
+    }
+    return false;
   };
 
   const isVisible = (el) => {
@@ -380,6 +397,9 @@
       const v = el.getAttribute(attr);
       if (v) return collapse(v);
     }
+    if (isRedactedControl(el)) {
+      return "";
+    }
     if (el.tagName === "INPUT" && ["button", "submit", "reset"].includes((el.getAttribute("type") || "").toLowerCase())) {
       const v = el.getAttribute("value");
       if (v) return collapse(v);
@@ -457,6 +477,7 @@
   window.__tempestAgent = {
     setDriving(active, opts) {
       driving = !!active;
+      driveEpoch += 1;
       if (opts) {
         if (typeof opts.color === "string" && opts.color) accentColor = opts.color;
         if (typeof opts.label === "string" && opts.label) agentLabel = opts.label;
@@ -469,7 +490,7 @@
         this.cancelWaits();
         removeOverlay();
       }
-      return { ok: true, driving };
+      return { ok: true, driving, epoch: driveEpoch };
     },
 
     setBusy(busy) {
@@ -492,19 +513,31 @@
       return { ok: true };
     },
 
-    async awaitPaintReady() {
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    viewportMetrics() {
       const text = collapse(document.body ? document.body.innerText : "");
       const hasElements = document.body ? document.body.querySelectorAll("img,canvas,svg,video,input,button").length > 0 : false;
+      const docEl = document.documentElement;
       return {
+        ok: true,
         visibilityState: document.visibilityState || "visible",
         hasVisibleContent: text.length > 0 || hasElements,
+        scrollX: Math.max(0, Number(window.scrollX || 0)),
+        scrollY: Math.max(0, Number(window.scrollY || 0)),
+        innerWidth: Math.max(1, Number(window.innerWidth || 1)),
+        innerHeight: Math.max(1, Number(window.innerHeight || 1)),
+        docWidth: Math.max(1, Number((docEl && docEl.scrollWidth) || window.innerWidth || 1)),
+        docHeight: Math.max(1, Number((docEl && docEl.scrollHeight) || window.innerHeight || 1)),
       };
+    },
+
+    async awaitPaintReady() {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return this.viewportMetrics();
     },
 
     snapshot({ selector, maxDepth, interactiveOnly } = {}) {
       refMap.clear();
-      nextRefId = 1;
+      let snapshotRefCount = 0;
       const limitDepth = typeof maxDepth === "number" && maxDepth > 0 ? Math.min(maxDepth, 40) : 20;
       const root = selector ? document.querySelector(selector) : document.body || document.documentElement;
       if (!root) {
@@ -546,26 +579,36 @@
           }
           const attrs = [];
           if (interactive || role === "heading" || role === "dialog" || role === "img") {
+            snapshotRefCount += 1;
             attrs.push(`ref=${assignRef(el)}`);
           }
           if (el.tagName.match(/^H[1-6]$/)) {
             attrs.push(`level=${el.tagName[1]}`);
           }
+          const redacted = isRedactedControl(el);
           if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
             const type = (el.getAttribute("type") || "text").toLowerCase();
             if (type === "checkbox" || type === "radio") {
               attrs.push(el.checked ? "checked" : "unchecked");
-            } else if (isRedactedInput(el)) {
+            } else if (redacted) {
               attrs.push("value=[redacted]");
             } else if (el.value) {
               attrs.push(`value=${JSON.stringify(el.value.slice(0, 120))}`);
             }
           } else if (el instanceof HTMLSelectElement) {
-            const opt = el.options[el.selectedIndex];
-            if (opt) attrs.push(`value=${JSON.stringify(collapse(opt.textContent).slice(0, 80))}`);
+            if (redacted) {
+              attrs.push("value=[redacted]");
+            } else {
+              const opt = el.options[el.selectedIndex];
+              if (opt) attrs.push(`value=${JSON.stringify(collapse(opt.textContent).slice(0, 80))}`);
+            }
           } else if (el.isContentEditable) {
-            const val = collapse(el.textContent).slice(0, 120);
-            if (val) attrs.push(`value=${JSON.stringify(val)}`);
+            if (redacted) {
+              attrs.push("value=[redacted]");
+            } else {
+              const val = collapse(el.textContent).slice(0, 120);
+              if (val) attrs.push(`value=${JSON.stringify(val)}`);
+            }
           }
           if (el.disabled || el.getAttribute("aria-disabled") === "true") {
             attrs.push("disabled");
@@ -582,6 +625,12 @@
           nextDepth = depth + 1;
         }
 
+        // Never descend into children of a redacted control (e.g. <option> under
+        // a sensitive <select>, or text nodes inside a sensitive contenteditable).
+        if (isRedactedControl(el)) {
+          return;
+        }
+
         // Traverse light DOM and open shadow roots.
         const children = el.shadowRoot ? Array.from(el.shadowRoot.children) : Array.from(el.children);
         for (const child of children) {
@@ -595,7 +644,7 @@
       return {
         ok: true,
         tree: lines.join("\n"),
-        refCount: nextRefId - 1,
+        refCount: snapshotRefCount,
         truncated,
         viewportWidth: Math.round(window.innerWidth || 0),
         viewportHeight: Math.round(window.innerHeight || 0),
@@ -609,10 +658,24 @@
       const el = resolved.element;
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
       const r = el.getBoundingClientRect();
-      return { ok: true, x: r.left, y: r.top, width: r.width, height: r.height };
+      const sx = Number(window.scrollX || 0);
+      const sy = Number(window.scrollY || 0);
+      return {
+        ok: true,
+        x: r.left,
+        y: r.top,
+        docX: r.left + sx,
+        docY: r.top + sy,
+        width: r.width,
+        height: r.height,
+      };
     },
 
     async click({ ref, selector, x, y } = {}) {
+      if (!driving) {
+        return { ok: false, code: "user_driving", message: "The user is currently driving this tab." };
+      }
+      const epoch = driveEpoch;
       const resolved = resolveTarget({ ref, selector, x, y });
       if (!resolved.ok) return resolved;
       const el = resolved.element;
@@ -625,9 +688,19 @@
 
       this.setBusy(true);
       await glideTo(cx, cy, rect);
+      if (!driving || epoch !== driveEpoch) {
+        this.setBusy(false);
+        return { ok: false, code: "user_driving", message: "The user took control before the click completed." };
+      }
       triggerRipple(cx, cy);
       if (!prefersReducedMotion()) {
         await sleep(40);
+      }
+      if (!driving || epoch !== driveEpoch || !el.isConnected) {
+        this.setBusy(false);
+        return !driving || epoch !== driveEpoch
+          ? { ok: false, code: "user_driving", message: "The user took control before the click completed." }
+          : { ok: false, code: "stale_ref", message: "Target element disconnected before click completed." };
       }
 
       const common = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, buttons: 1 };
@@ -646,6 +719,10 @@
     },
 
     async type({ ref, selector, text, clear, submit } = {}) {
+      if (!driving) {
+        return { ok: false, code: "user_driving", message: "The user is currently driving this tab." };
+      }
+      const epoch = driveEpoch;
       const resolved = resolveTarget({ ref, selector });
       if (!resolved.ok) return resolved;
       const el = resolved.element;
@@ -656,6 +733,12 @@
 
       this.setBusy(true);
       await glideTo(cx, cy, rect);
+      if (!driving || epoch !== driveEpoch || !el.isConnected) {
+        this.setBusy(false);
+        return !driving || epoch !== driveEpoch
+          ? { ok: false, code: "user_driving", message: "The user took control before typing completed." }
+          : { ok: false, code: "stale_ref", message: "Target element disconnected before typing completed." };
+      }
       pulseHighlight();
 
       if (typeof el.focus === "function") {
@@ -714,6 +797,10 @@
     },
 
     async press({ key, ref } = {}) {
+      if (!driving) {
+        return { ok: false, code: "user_driving", message: "The user is currently driving this tab." };
+      }
+      const epoch = driveEpoch;
       let target = document.activeElement || document.body || document.documentElement;
       if (ref) {
         const resolved = resolveTarget({ ref });
@@ -723,6 +810,12 @@
         const rect = target.getBoundingClientRect();
         this.setBusy(true);
         await glideTo(rect.left + rect.width / 2, rect.top + rect.height / 2, rect);
+        if (!driving || epoch !== driveEpoch || !target.isConnected) {
+          this.setBusy(false);
+          return !driving || epoch !== driveEpoch
+            ? { ok: false, code: "user_driving", message: "The user took control before key press completed." }
+            : { ok: false, code: "stale_ref", message: "Target element disconnected before key press completed." };
+        }
         if (typeof target.focus === "function") {
           try { target.focus({ preventScroll: true }); } catch (_) {}
         }

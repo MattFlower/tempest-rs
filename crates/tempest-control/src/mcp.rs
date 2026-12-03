@@ -347,7 +347,6 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                         "required": ["x", "y", "width", "height"],
                         "additionalProperties": false
                     },
-                    "save_path": text("Optional file path to also copy the PNG screenshot to."),
                 }),
                 &["tab_id"],
             ),
@@ -924,8 +923,7 @@ fn call_tool(
             let element_ref = validate_optional_ref(args.text("ref")?)?;
             let selector = args.text("selector")?;
             let rect = parse_rect_arg(&args)?;
-            let save_path = args.text("save_path")?;
-            let resp = browser.screenshot(tab_id, element_ref, selector, rect, save_path)?;
+            let resp = browser.screenshot(tab_id, element_ref, selector, rect)?;
             let meta = screenshot_metadata_json(&resp, false);
             let mut blocks = Vec::with_capacity(2);
             if !resp.data_base64.is_empty() {

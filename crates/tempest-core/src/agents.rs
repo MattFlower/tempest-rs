@@ -112,6 +112,9 @@ pub fn terminal_context_env(
         ("TEMPEST_AGENT_ID", if agent { terminal_id } else { "" }),
         ("TEMPEST_AGENT_KIND", if agent { kind } else { "" }),
         ("TEMPEST_PARENT_AGENT_ID", ""),
+        // Never let a child terminal in another worktree inherit its parent's
+        // browser capability token; `AppView` injects a fresh scoped token.
+        ("TEMPEST_BROWSER_TOKEN", ""),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value.to_owned()))

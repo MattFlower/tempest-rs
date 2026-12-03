@@ -537,7 +537,16 @@ pub struct AppView {
     /// The session's browser downloads, shared by every browser tab.
     browser_downloads: Entity<tempest_core::browser::DownloadHistory>,
     /// Narrow local-only `browser.sock` server (`PLAN.md` Phase 4 exception), active when `live`.
-    _browser_server: Option<crate::browser_server::BrowserServer>,
+    browser_server: Option<crate::browser_server::BrowserServer>,
+    /// In-memory per-terminal capability tokens (`TEMPEST_BROWSER_TOKEN`) minted
+    /// when `AppView` launches local terminals/agents. Never written to disk.
+    browser_tokens: HashMap<String, browser::BrowserTokenGrant>,
+    /// Optional explicit external CLI capability token (`TEMPEST_BROWSER_CLI_TOKEN`)
+    /// for controlled non-terminal CLI automation / smoke runs.
+    browser_cli_token: Option<String>,
+    /// Cached canonicalized local worktree paths so `browser.sock` matching never
+    /// performs blocking `std::fs::canonicalize` on the GUI thread.
+    worktree_canon_cache: HashMap<String, PathBuf>,
     /// Chat History views, by tab id, so split panes keep their own layout state.
     history_views: HashMap<String, Entity<crate::history_view::HistoryView>>,
     /// The Code Review view, made the first time it is shown.
@@ -740,33 +749,47 @@ impl AppView {
 
         let diff_comments_path = tempest_core::diff_comments::DiffCommentStore::file(&paths);
         let perf_log_file = paths.perf_log_file();
-        let (browser_server, mut extra_tasks) = if live {
-            match crate::browser_server::BrowserServer::start(paths.browser_socket()) {
-                Ok((server, mut rx)) => {
-                    let task = cx.spawn_in(window, async move |this, cx| {
-                        use futures::StreamExt as _;
-                        while let Some(rpc) = rx.next().await {
-                            if this
-                                .update_in(cx, |app, window, cx| {
-                                    app.handle_browser_rpc(rpc, window, cx);
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    });
-                    (Some(server), vec![task])
+        let mut extra_tasks = vec![load_task];
+        if live {
+            let socket_path = paths.browser_socket();
+            let server_task = cx.spawn_in(window, async move |this, cx| {
+                let started = cx
+                    .background_executor()
+                    .spawn(async move { crate::browser_server::BrowserServer::start(socket_path) })
+                    .await;
+                let (server, mut rx) = match started {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("tempest: browser.sock unavailable: {err}");
+                        return;
+                    }
+                };
+                if this
+                    .update(cx, |app, _| {
+                        app.browser_server = Some(server);
+                    })
+                    .is_err()
+                {
+                    return;
                 }
-                Err(err) => {
-                    eprintln!("tempest: browser.sock unavailable: {err}");
-                    (None, Vec::new())
+                use futures::StreamExt as _;
+                while let Some(rpc) = rx.next().await {
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            app.handle_browser_rpc(rpc, window, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-        } else {
-            (None, Vec::new())
-        };
-        extra_tasks.push(load_task);
+            });
+            extra_tasks.push(server_task);
+        }
+        let browser_cli_token = std::env::var("TEMPEST_BROWSER_CLI_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
 
         Self {
             focus,
@@ -854,7 +877,10 @@ impl AppView {
             host_reattach_ready: HashSet::new(),
             browsers: HashMap::new(),
             browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
-            _browser_server: browser_server,
+            browser_server: None,
+            browser_tokens: HashMap::new(),
+            browser_cli_token,
+            worktree_canon_cache: HashMap::new(),
             history_views: HashMap::new(),
             code_review: None,
             code_review_open: false,
@@ -1003,6 +1029,7 @@ impl AppView {
             theme::set_light(light, cx);
         }
         self.start_lsp(cx);
+        self.refresh_worktree_canon_cache(cx);
         if self.live {
             self.watch_usage(cx);
             self.watch_subscriptions(cx);
@@ -1942,6 +1969,11 @@ impl AppView {
             repo.map(|repo| repo.id.as_str()),
             kind,
         ));
+        // Mint a worktree-scoped capability token for `browser.sock` auth so
+        // processes inside this terminal are cryptographically bound to this worktree.
+        let browser_token =
+            self.mint_browser_token(worktree_path.to_owned(), id.clone(), kind, tab.label.clone());
+        launch.env.insert("TEMPEST_BROWSER_TOKEN".to_owned(), browser_token);
         // So the `tempest` command line inside finds the same data.
         launch.env.insert(
             "TEMPEST_CONFIG_DIR".to_owned(),

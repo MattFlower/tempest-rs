@@ -194,8 +194,11 @@ impl ControlState {
 
     /// Agent requests a temporary human handoff (`browser_request_user`).
     pub fn request_user(&mut self, reason: String) -> bool {
-        let Self::AgentDriving(mut session) = std::mem::take(self) else {
+        if !matches!(self, Self::AgentDriving(_)) {
             return false;
+        }
+        let Self::AgentDriving(mut session) = std::mem::take(self) else {
+            unreachable!();
         };
         session.current_action = None;
         *self = Self::UserDriving { session, reason: Some(reason), pending_handoff: true };
@@ -204,8 +207,11 @@ impl ControlState {
 
     /// User unilaterally clicks **Take over** during `AgentDriving`.
     pub fn take_over(&mut self) -> bool {
-        let Self::AgentDriving(mut session) = std::mem::take(self) else {
+        if !matches!(self, Self::AgentDriving(_)) {
             return false;
+        }
+        let Self::AgentDriving(mut session) = std::mem::take(self) else {
+            unreachable!();
         };
         session.current_action = None;
         *self = Self::UserDriving { session, reason: None, pending_handoff: false };
@@ -214,14 +220,25 @@ impl ControlState {
 
     /// User clicks **Hand back to agent** from `UserDriving`.
     ///
+    /// Requires `landing_url` to be an `http(s)` URL (or `about:blank`); refuses
+    /// local `file://` or unknown schemes while preserving `UserDriving`.
+    ///
     /// Promotes **only** the final landing `http(s)` origin (never intermediate
     /// OAuth/IdP origins) to the tab's session allowlist when it is not already
     /// a local dev origin or already allowed. Returns the newly added origin, if any.
     pub fn hand_back(&mut self, landing_url: &str) -> Option<(bool, Option<String>)> {
-        let Self::UserDriving { mut session, .. } = std::mem::take(self) else {
+        if !matches!(self, Self::UserDriving { .. }) {
             return None;
+        }
+        let parsed = Origin::parse(landing_url);
+        let is_blank = landing_url.trim().eq_ignore_ascii_case("about:blank");
+        if parsed.is_none() && !is_blank {
+            return None;
+        }
+        let Self::UserDriving { mut session, .. } = std::mem::take(self) else {
+            unreachable!();
         };
-        let added = Origin::parse(landing_url).and_then(|origin| {
+        let added = parsed.and_then(|origin| {
             if origin.is_local_dev() {
                 return None;
             }
@@ -243,8 +260,11 @@ impl ControlState {
         current_url: &str,
         config: Option<&BrowserAutomationConfig>,
     ) -> bool {
-        let Self::UserDriving { session, .. } = std::mem::take(self) else {
+        if !matches!(self, Self::UserDriving { .. }) {
             return false;
+        }
+        let Self::UserDriving { session, .. } = std::mem::take(self) else {
+            unreachable!();
         };
         if check_agent_origin(current_url, &session.allowed_origins, config).is_allowed() {
             *self = Self::AgentDriving(session);
@@ -382,6 +402,43 @@ mod tests {
         assert_eq!(state.check_agent_access("/repo/wt"), Err(AccessDenied::Revoked));
         assert!(!state.take_over());
         assert!(state.hand_back("http://localhost:5173/").is_none());
+    }
+
+    #[test]
+    fn failed_state_transitions_preserve_prior_state() {
+        let mut driving =
+            ControlState::agent_driving(Some("a1".into()), "Claude", "/repo/wt", false);
+        assert!(driving.hand_back("http://localhost:3000").is_none());
+        assert_eq!(driving.kind(), ControlStateKind::AgentDriving);
+        assert!(!driving.cancel_handoff("http://localhost:3000", None));
+        assert_eq!(driving.kind(), ControlStateKind::AgentDriving);
+
+        assert!(driving.request_user("Sign in".into()));
+        assert_eq!(driving.kind(), ControlStateKind::UserDriving);
+        // Overlapping request_user or take_over must NOT clobber UserDriving.
+        assert!(!driving.request_user("Second handoff".into()));
+        assert_eq!(driving.kind(), ControlStateKind::UserDriving);
+        assert!(!driving.take_over());
+        assert_eq!(driving.kind(), ControlStateKind::UserDriving);
+        assert!(driving.session().is_some());
+
+        // Handback on file:// or non-http(s) scheme must be refused and keep UserDriving.
+        assert!(driving.hand_back("file:///etc/passwd").is_none());
+        assert_eq!(driving.kind(), ControlStateKind::UserDriving);
+        assert!(driving.hand_back("javascript:alert(1)").is_none());
+        assert_eq!(driving.kind(), ControlStateKind::UserDriving);
+
+        // Revoked state stays Revoked after rejected transitions.
+        assert!(driving.stop());
+        assert_eq!(driving.kind(), ControlStateKind::Revoked);
+        assert!(!driving.request_user("Nope".into()));
+        assert_eq!(driving.kind(), ControlStateKind::Revoked);
+        assert!(!driving.take_over());
+        assert_eq!(driving.kind(), ControlStateKind::Revoked);
+        assert!(driving.hand_back("http://localhost:3000").is_none());
+        assert_eq!(driving.kind(), ControlStateKind::Revoked);
+        assert!(!driving.cancel_handoff("http://localhost:3000", None));
+        assert_eq!(driving.kind(), ControlStateKind::Revoked);
     }
 
     #[test]

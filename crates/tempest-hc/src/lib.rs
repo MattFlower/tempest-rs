@@ -656,6 +656,16 @@ impl HcClient {
 
     /// Start a program in a new terminal and return at once.
     pub fn run(&self, params: RunParams) -> Result<HcTerminal, HcError> {
+        self.run_inner(params, false)
+    }
+
+    /// Start a short-lived helper terminal that `herdr-core` removes as soon
+    /// as it exits (`rm: true`, `notify: false`).
+    pub fn run_ephemeral(&self, params: RunParams) -> Result<HcTerminal, HcError> {
+        self.run_inner(params, true)
+    }
+
+    fn run_inner(&self, params: RunParams, ephemeral: bool) -> Result<HcTerminal, HcError> {
         let mut request = json!({
             "argv": params.argv,
             "env": params.env,
@@ -663,6 +673,10 @@ impl HcClient {
             // Tempest decides what belongs together; nothing is anyone's child.
             "no_parent": true,
         });
+        if ephemeral {
+            request["rm"] = Value::Bool(true);
+            request["notify"] = Value::Bool(false);
+        }
         if let Some(cwd) = params.cwd {
             request["cwd"] = Value::from(cwd);
         }

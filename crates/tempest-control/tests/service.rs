@@ -1634,3 +1634,425 @@ while True:
     );
     viewer.detach();
 }
+
+#[test]
+fn remote_send_zero_disclosure_on_rebind_continuous_output_mode_drop_and_wait_unresolved_caller() {
+    struct NullSink;
+    impl tempest_hc::AttachSink for NullSink {
+        fn data(&mut self, _: &[u8]) {}
+        fn closed(&mut self, _: serde_json::Value) {}
+    }
+
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let hc_bin = tempest_core::config::PathResolver::default().resolve("hc", None).unwrap();
+    let start_far = |prefix: &str, suffix: &str| {
+        let root = tempfile::Builder::new().prefix(prefix).tempdir_in("/tmp").unwrap();
+        let name = format!("{suffix}-{}", std::process::id());
+        let started = std::process::Command::new(&hc_bin)
+            .args(["server", "start"])
+            .env("HC_SESSION", &name)
+            .env("XDG_STATE_HOME", root.path())
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("HC_SOCKET")
+            .output()
+            .unwrap();
+        assert!(started.status.success());
+        let sock = root.path().join("herdr-core").join(&name).join(format!("{name}.sock"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let client = loop {
+            match HcClient::connect_socket(&sock) {
+                Ok(c) => break c,
+                Err(e) => assert!(Instant::now() < deadline, "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        (root, name, client)
+    };
+
+    let (far1_root, far1_name, far1_client) = start_far("rz1", "f1z");
+    let (far2_root, far2_name, far2_client) = start_far("rz2", "f2z");
+    let wire_log = far2_root.path().join("far2_wire.log");
+
+    let link1 = far1_root.path().join("link.sh");
+    std::fs::write(
+        &link1,
+        format!(
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            far1_root.path().display(),
+        ),
+    )
+    .unwrap();
+    // Wrap `far2`'s transport link with `tee` capturing EVERY byte that crosses
+    // the wire from the Mac into `far2` (argv, stdin, RPCs, PTY frames).
+    let link2 = far2_root.path().join("link.sh");
+    std::fs::write(
+        &link2,
+        format!(
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\ntee -a {} | XDG_STATE_HOME={} sh -c \"$1\"\n",
+            wire_log.display(),
+            far2_root.path().display(),
+        ),
+    )
+    .unwrap();
+
+    let machine = "zerobox";
+    scratch
+        .client
+        .add_machine_via(&format!("sh {}", link1.display()), machine, Some(&far1_name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let far1_machine = loop {
+        if let Ok(ms) = scratch.client.machines()
+            && let Some(m) = ms.into_iter().find(|m| m.name == machine && m.is_connected())
+        {
+            break m;
+        }
+        assert!(Instant::now() < deadline, "zerobox never connected");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let paths = Paths::new(scratch.dir.path());
+    let remote_worktree = format!("ssh://{machine}/tmp");
+
+    // 1. Continuous progress output faster than 100ms (every 20ms) MUST NOT
+    //    starve the bracketed-paste probe:
+    //    (a) `enter: true` (via `terminal.send`) exits the 450ms probe on its
+    //        strict absolute deadline during a 900ms burst of 20ms output and
+    //        delivers cleanly once `herdr-core`'s own output-settle wait passes;
+    //    (b) `enter: Some(false)` completes immediately even under infinite
+    //        20ms output.
+    let inf_flag = far1_root.path().join("inf_spam.flag");
+    let noisy_id = "noisy-bp-agent";
+    let noisy_inst = "inst-noisy-1";
+    let noisy_prog = format!(
+        r#"import os, sys, threading, time, tty
+tty.setcbreak(0)
+sys.stdout.write('\x1b[?2004hNOISY_READY\n')
+sys.stdout.flush()
+def spam():
+    end = time.monotonic() + 0.9
+    sys.stdout.write('BURST_ON\n')
+    sys.stdout.flush()
+    while time.monotonic() < end:
+        sys.stdout.write('.')
+        sys.stdout.flush()
+        time.sleep(0.02)
+    sys.stdout.write('\nBURST_DONE\n')
+    sys.stdout.flush()
+    while not os.path.exists({flag:?}):
+        time.sleep(0.02)
+    sys.stdout.write('INF_ON\n')
+    sys.stdout.flush()
+    while True:
+        sys.stdout.write('.')
+        sys.stdout.flush()
+        time.sleep(0.02)
+threading.Thread(target=spam, daemon=True).start()
+buf = b''
+while True:
+    ch = sys.stdin.buffer.read(1)
+    if not ch:
+        break
+    buf += ch
+    if b'noisy_raw_2' in buf or ch in (b'\r', b'\n'):
+        sys.stdout.write('\nGOT_NOISY:' + repr(buf) + '\n')
+        sys.stdout.flush()
+        buf = b''
+"#,
+        flag = inf_flag.to_string_lossy()
+    );
+    let noisy_term = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["python3".into(), "-c".into(), noisy_prog],
+            cwd: Some("/tmp".into()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), noisy_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), remote_worktree.clone()),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+                (tempest_hc::labels::INSTANCE.to_owned(), noisy_inst.to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            on: Some(machine.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !scratch.client.read(&noisy_term.address, 20).unwrap_or_default().contains("BURST_ON") {
+        assert!(Instant::now() < deadline, "noisy terminal burst never started");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut ctrl = Control::new(scratch.client.clone(), paths.clone(), Caller::default());
+    // (a) 900ms burst of continuous 20ms progress output during normal
+    //     handshake `terminal.send`: probe finishes at strict 450ms deadline
+    //     and submission succeeds promptly!
+    let started = Instant::now();
+    ctrl.send(SendMessageParams {
+        target_id: noisy_id.to_owned(),
+        message: "noisy line 1\nnoisy line 2".to_owned(),
+        no_header: true,
+        expected_address: Some(noisy_term.address.clone()),
+        expected_worktree: Some(remote_worktree.clone()),
+        expected_kind: Some("claude".to_owned()),
+        expected_machine_target: Some(far1_machine.target.clone()),
+        expected_machine_id: Some(far1_machine.id.clone()),
+        expected_instance: Some(noisy_inst.to_owned()),
+        expected_created_ms: Some(noisy_term.created_ms),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "continuous 20ms progress burst starved multiline send: {:?}",
+        started.elapsed()
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut noisy_screen = String::new();
+    while Instant::now() < deadline {
+        noisy_screen = scratch.client.read(&noisy_term.address, 40).unwrap_or_default();
+        if noisy_screen.contains("noisy line 1") && noisy_screen.contains("noisy line 2") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        noisy_screen.contains("noisy line 1") && noisy_screen.contains("noisy line 2"),
+        "expected noisy terminal to receive the multiline paste, got:\n{noisy_screen}"
+    );
+    // (b) Infinite 20ms progress output: `enter: Some(false)` probe finishes
+    //     within strict absolute deadline without starving!
+    std::fs::write(&inf_flag, b"1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !scratch.client.read(&noisy_term.address, 20).unwrap_or_default().contains("INF_ON") {
+        assert!(Instant::now() < deadline, "infinite spam never started");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let started_raw = Instant::now();
+    ctrl.send(SendMessageParams {
+        target_id: noisy_id.to_owned(),
+        message: "noisy_raw_1\nnoisy_raw_2".to_owned(),
+        no_header: true,
+        enter: Some(false),
+        expected_address: Some(noisy_term.address.clone()),
+        expected_worktree: Some(remote_worktree.clone()),
+        expected_kind: Some("claude".to_owned()),
+        expected_machine_target: Some(far1_machine.target.clone()),
+        expected_machine_id: Some(far1_machine.id.clone()),
+        expected_instance: Some(noisy_inst.to_owned()),
+        expected_created_ms: Some(noisy_term.created_ms),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        started_raw.elapsed() < Duration::from_secs(5),
+        "infinite 20ms progress output starved raw multiline probe: {:?}",
+        started_raw.elapsed()
+    );
+    let _ = scratch.client.kill(&noisy_term.address);
+
+    // 2. Bracketed-paste mode switching OFF (`\x1b[?2004l`) during `draft_wait`
+    //    MUST cancel submission (`multiline_unsafe`) and deliver ZERO review
+    //    bytes even after the user finishes their draft!
+    let drop_flag = far1_root.path().join("drop_bp.flag");
+    let drop_id = "drop-bp-agent";
+    let drop_inst = "inst-drop-1";
+    let drop_prog = format!(
+        r#"import os, sys, threading, time, tty
+tty.setcbreak(0)
+sys.stdout.write('\x1b[?2004hDROP_READY\n')
+sys.stdout.flush()
+def watch():
+    while not os.path.exists({flag:?}):
+        time.sleep(0.02)
+    sys.stdout.write('\x1b[?2004lBP_DISABLED\n')
+    sys.stdout.flush()
+threading.Thread(target=watch, daemon=True).start()
+buf = b''
+while True:
+    ch = sys.stdin.buffer.read(1)
+    if not ch:
+        break
+    buf += ch
+    if ch in (b'\r', b'\n'):
+        sys.stdout.write('\nGOT_DROP:' + repr(buf) + '\n')
+        sys.stdout.flush()
+        buf = b''
+"#,
+        flag = drop_flag.to_string_lossy()
+    );
+    let drop_term = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["python3".into(), "-c".into(), drop_prog],
+            cwd: Some("/tmp".into()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), drop_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), remote_worktree.clone()),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+                (tempest_hc::labels::INSTANCE.to_owned(), drop_inst.to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            on: Some(machine.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !scratch.client.read(&drop_term.address, 20).unwrap_or_default().contains("DROP_READY") {
+        assert!(Instant::now() < deadline, "drop terminal never started");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let viewer = scratch.client.attach(&drop_term.address, 80, 24, 0, Box::new(NullSink)).unwrap();
+    viewer.write(b"draft-before-drop");
+    std::thread::sleep(Duration::from_millis(100));
+
+    let bg_hc = scratch.client.clone();
+    let bg_paths = paths.clone();
+    let drop_params = SendMessageParams {
+        target_id: drop_id.to_owned(),
+        message: "CANCELLED_MULTILINE_1\nCANCELLED_MULTILINE_2".to_owned(),
+        no_header: true,
+        expected_address: Some(drop_term.address.clone()),
+        expected_worktree: Some(remote_worktree.clone()),
+        expected_kind: Some("claude".to_owned()),
+        expected_machine_target: Some(far1_machine.target.clone()),
+        expected_machine_id: Some(far1_machine.id.clone()),
+        expected_instance: Some(drop_inst.to_owned()),
+        expected_created_ms: Some(drop_term.created_ms),
+        ..Default::default()
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut c = Control::new(bg_hc, bg_paths, Caller::default());
+        let _ = tx.send(c.send(drop_params));
+    });
+    // Wait long enough for the helper's initial probe to finish and enter `draft_wait`.
+    assert!(
+        rx.recv_timeout(Duration::from_millis(750)).is_err(),
+        "send should be waiting on draft_wait before bp is disabled"
+    );
+    // Disable bracketed-paste mode DURING draft_wait!
+    std::fs::write(&drop_flag, "1").unwrap();
+    let drop_err = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("send must abort promptly when bracketed paste disables")
+        .unwrap_err();
+    assert_eq!(drop_err.code, "multiline_unsafe", "unexpected error: {drop_err:?}");
+    // Even after the user finishes their draft, ZERO review bytes may arrive!
+    viewer.write(b"\r");
+    std::thread::sleep(Duration::from_millis(300));
+    let drop_out = scratch.client.read(&drop_term.address, 40).unwrap_or_default();
+    assert!(
+        !drop_out.contains("CANCELLED_MULTILINE_1") && !drop_out.contains("CANCELLED_MULTILINE_2"),
+        "cancelled multiline review must never be delivered after draft clears: {drop_out:?}"
+    );
+    viewer.detach();
+
+    // 3. Rebind immediately before remote dispatch: assert ZERO payload bytes
+    //    (plaintext OR hex-encoded) ever cross the wire to `far2`!
+    let secret_marker = "TOP_SECRET_REVIEW_PAYLOAD_987654321";
+    let secret_hex: String = secret_marker.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let hook_client = scratch.client.clone();
+    let link2_cmd = format!("sh {}", link2.display());
+    let far2_name_hook = far2_name.clone();
+    ctrl.set_before_remote_send_hook(Some(std::sync::Arc::new(move || {
+        hook_client.remove_machine(machine).unwrap();
+        hook_client.add_machine_via(&link2_cmd, machine, Some(&far2_name_hook)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !hook_client.machines().unwrap().iter().any(|m| m.name == machine && m.is_connected())
+        {
+            assert!(Instant::now() < deadline, "far2 never connected in rebind hook");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })));
+    let rebind_err = ctrl
+        .send(SendMessageParams {
+            target_id: drop_id.to_owned(),
+            message: format!("{secret_marker}\nsecond secret line"),
+            no_header: true,
+            expected_address: Some(drop_term.address.clone()),
+            expected_worktree: Some(remote_worktree.clone()),
+            expected_kind: Some("claude".to_owned()),
+            expected_machine_target: Some(far1_machine.target.clone()),
+            expected_machine_id: Some(far1_machine.id.clone()),
+            expected_instance: Some(drop_inst.to_owned()),
+            expected_created_ms: Some(drop_term.created_ms),
+            ..Default::default()
+        })
+        .unwrap_err();
+    ctrl.set_before_remote_send_hook(None);
+    assert_eq!(rebind_err.code, "target_changed", "unexpected rebind error: {rebind_err:?}");
+    std::thread::sleep(Duration::from_millis(100));
+    let wire_bytes = std::fs::read(&wire_log).unwrap_or_default();
+    let wire_text = String::from_utf8_lossy(&wire_bytes);
+    assert!(
+        !wire_text.contains(secret_marker) && !wire_text.contains(&secret_hex),
+        "rebound host wire stream must contain ZERO review payload bytes!"
+    );
+
+    // 4. `Control::wait` with an unresolved caller ID must NOT read the
+    //    ambiguous legacy unscoped inbox file (`inbox/<ghost>.jsonl`).
+    let wait_target_id = "wait-target-local";
+    let wait_target = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: Some("/tmp".into()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), wait_target_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), "/tmp".to_owned()),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .unwrap();
+    let ghost_caller = "unresolved-caller-ghost";
+    tempest_control::inbox::append(
+        &paths,
+        ghost_caller,
+        &tempest_control::types::InboxMessage {
+            id: "legacy-ghost-msg".to_owned(),
+            from_agent_id: Some(wait_target_id.to_owned()),
+            from_kind: Some(tempest_control::types::AgentKind::Claude),
+            from_worktree_name: None,
+            text: "spoofed-legacy-reply".to_owned(),
+            received_at: "2099-01-01T00:00:00.000Z".to_owned(),
+            status: tempest_control::types::InboxStatus::Delivered,
+            delivery_method: tempest_control::types::Delivery::Immediate,
+            delivered_at: Some("2099-01-01T00:00:00.000Z".to_owned()),
+        },
+    )
+    .unwrap();
+    let mut ghost_ctrl = Control::new(
+        scratch.client.clone(),
+        paths,
+        Caller { agent_id: Some(ghost_caller.to_owned()), ..Default::default() },
+    );
+    ghost_ctrl.poll = Duration::from_millis(50);
+    let waited = ghost_ctrl
+        .wait(
+            wait_target_id,
+            tempest_control::types::WaitTarget::Message,
+            Some(Duration::from_millis(250)),
+        )
+        .unwrap();
+    assert_eq!(
+        waited.status,
+        tempest_control::types::WaitStatus::Timeout,
+        "unresolved caller must never match ambiguous legacy unscoped inbox: {waited:?}"
+    );
+
+    let _ = scratch.client.kill(&wait_target.address);
+    let _ = scratch.client.remove_machine(machine);
+    let _ = far1_client.stop_server();
+    let _ = far2_client.stop_server();
+}

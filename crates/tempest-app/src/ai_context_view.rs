@@ -753,7 +753,7 @@ pub(crate) fn column<V: 'static>(
     get: fn(&mut V) -> &mut AiContext,
     resized: fn(&mut V, f32, &mut Context<V>),
 ) -> gpui_kit::Div {
-    let column = div().relative().flex_1().h_full().flex().flex_col().overflow_hidden();
+    let column = div().relative().flex_1().min_h_0().h_full().flex().flex_col().overflow_hidden();
     let diff = div().flex_1().min_h_0().overflow_hidden().child(diff);
     let Some(panel) = render(state, cx, get) else {
         return column.child(diff);

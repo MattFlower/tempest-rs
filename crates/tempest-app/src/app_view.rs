@@ -4819,7 +4819,8 @@ impl Render for AppView {
         let body = match covering {
             // Code Review and the Worktree Manager cover all but the
             // activity bar, which still leads back out of them.
-            Some(cover) => body.child(div().flex_1().h_full().overflow_hidden().child(cover)),
+            Some(cover) => body
+                .child(div().flex_1().min_w_0().min_h_0().h_full().overflow_hidden().child(cover)),
             None => self.render_worktree_body(body, cx),
         };
         div()

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Window};
+use gpui_kit::{Context, Focusable, Window};
 use tempest_core::config::PathResolver;
 use tempest_core::pane::{PaneTab, default_worktree_tab};
 use tempest_core::pr::{self, NewPr, Tools};
@@ -376,6 +376,9 @@ impl AppView {
             // Out of the tab behind, which would go on taking the keys.
             self.focus.focus(window, cx);
         } else {
+            if let Some(view) = &self.code_review {
+                view.update(cx, |view, cx| view.closed(cx));
+            }
             // On the next paint, after whatever comes next (another
             // worktree, a new tab) has been chosen.
             self.refocus = true;
@@ -395,18 +398,37 @@ impl AppView {
         let newly_shown = !std::mem::replace(&mut self.code_review_shown, true);
         let pending = self.pending_review.take();
         match &self.code_review {
-            Some(view) => view.update(cx, |view, cx| {
-                view.set_repos(repos, cx);
+            Some(view) => {
+                view.update(cx, |view, cx| {
+                    view.set_config(&self.config, cx);
+                    view.set_lsp(self.lsp.clone());
+                    view.set_repos(repos, cx);
+                    if newly_shown {
+                        view.shown(cx);
+                    }
+                    if let Some(pr) = pending {
+                        view.open_changes(pr, cx);
+                    }
+                });
                 if newly_shown {
-                    view.shown(cx);
+                    view.focus_handle(cx).focus(window, cx);
                 }
-                if let Some(pr) = pending {
-                    view.open_changes(pr, cx);
-                }
-            }),
+            }
             None => {
                 let tools = self.pr_tools();
-                let view = cx.new(|cx| CodeReviewView::new(tools, repos, window, cx));
+                let paths = self.paths.clone();
+                let history = self.history.clone();
+                let (config, lsp) = (self.config.clone(), self.lsp.clone());
+                let view = cx.new(|cx| {
+                    let view = CodeReviewView::new(tools, repos, window, cx)
+                        .with_paths(paths)
+                        .with_history(history)
+                        .with_config(config);
+                    match lsp {
+                        Some(lsp) => view.with_lsp(lsp),
+                        None => view,
+                    }
+                });
                 cx.subscribe_in(&view, window, |this, _, event: &CodeReviewEvent, window, cx| {
                     match event {
                         // What is opened from Code Review is shown in
@@ -445,11 +467,48 @@ impl AppView {
                             }
                             this.add_tab(&pane_id, tab, window, cx);
                         }
+                        CodeReviewEvent::OpenFile { worktree, path, line } => {
+                            let full = PathBuf::from(worktree).join(path);
+                            let worktree = worktree.clone();
+                            let line = line.map(|n| n as u32);
+                            this.set_code_review_open(false, window, cx);
+                            this.select_worktree(&worktree, window, cx);
+                            this.open_file(&full.to_string_lossy(), line, None, window, cx);
+                        }
+                        CodeReviewEvent::OpenMermaid { title, diagram } => {
+                            // Written off the main thread, then shown as
+                            // any address from Code Review is.
+                            let (paths, title, diagram) =
+                                (this.paths.clone(), title.clone(), diagram.clone());
+                            cx.spawn_in(window, async move |this, cx| {
+                                let written = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        crate::code_review_view::write_mermaid_page(
+                                            &paths, &title, &diagram,
+                                        )
+                                    })
+                                    .await;
+                                let _ = this.update_in(cx, |this, window, cx| match written {
+                                    Ok(url) => {
+                                        if this.current_pane().is_some() {
+                                            this.set_code_review_open(false, window, cx);
+                                        }
+                                        this.open_in_browser_tab(&url, window, cx);
+                                    }
+                                    Err(error) => eprintln!("tempest: {error}"),
+                                });
+                            })
+                            .detach();
+                        }
                     }
                 })
                 .detach();
                 if let Some(pr) = pending {
                     view.update(cx, |view, cx| view.open_changes(pr, cx));
+                }
+                if newly_shown {
+                    view.focus_handle(cx).focus(window, cx);
                 }
                 self.code_review = Some(view);
             }

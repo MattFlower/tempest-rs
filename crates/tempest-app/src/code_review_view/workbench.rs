@@ -1,0 +1,1665 @@
+//! The PR Comprehension Workbench inside Code Review: the agent-built
+//! guide (orientation brief, guided chapters, line-anchored notes), Ask
+//! about a line or chapter, pinned answers, the one-hop "wired into" blast
+//! radius, and the post-pass critique and quiz.
+//!
+//! The pieces are drawn by `code_review_guide` and `code_review_panels`;
+//! this module keeps their state on the view and carries out what their
+//! callbacks ask. Everything that runs an agent, `git grep` or a language
+//! server runs on a background executor.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, App, Context, SharedString, Task, Window, div, px};
+use tempest_core::config::{PathResolver, Paths};
+use tempest_core::diff::{Row, RowKind};
+use tempest_core::pr::blast_radius::{self, PrBlastRadius};
+use tempest_core::pr::review::{self, DiffSide};
+use tempest_core::pr::review_state::{self, PrReviewState, ReviewTelemetryEvent};
+use tempest_core::pr::signals;
+use tempest_core::pr::understanding::{
+    self, AgentContext, AnchoredNote, AskRequest, GuideChapter, GuideRequest, ReviewAgentKind,
+    ReviewGuideV1,
+};
+use tempest_core::pr::unified_diff::{DiffFile, parse_unified_diff_raw};
+use tempest_core::secrets::{MacKeychain, SecretStore};
+use tempest_core::time::now_ms;
+
+use super::{CodeReviewEvent, CodeReviewView, InlineComposer, Page, PreparedDiff};
+use crate::code_review_guide::{
+    self as guide_ui, BriefCallbacks, BriefDepth, InlineDiagram, NoteCallbacks, PostPassCallbacks,
+    PostPassTab, QuizProgress,
+};
+use crate::code_review_panels::{
+    self as panels, AskCallbacks, AskStatus, AskTarget, BlastCallbacks,
+};
+use crate::mermaid_render;
+use crate::theme;
+use crate::vcs_view::button;
+
+/// How the Changes sidebar lists files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SidebarMode {
+    /// By the guide's chapters, in its reading order.
+    Guided,
+    /// Every file in diff order.
+    AllFiles,
+}
+
+/// A note with the id its card is drawn under.
+pub(super) type PlacedNote = (String, AnchoredNote);
+
+/// The workbench's state for the pull request that is chosen. `reset`
+/// puts it back as it is for a pull request seen for the first time.
+pub(super) struct Workbench {
+    /// The agents installed here, once looked for.
+    pub agents: Vec<ReviewAgentKind>,
+    pub agents_resolved: bool,
+    pub guide_agent: Option<ReviewAgentKind>,
+    pub guide: Option<Result<Rc<ReviewGuideV1>, String>>,
+    /// Bumped whenever the guide or whether notes show changes, so the
+    /// diff list's cached layout places notes again.
+    pub notes_gen: u64,
+    pub building_guide: bool,
+    pub guide_request: u64,
+    /// The raw unified diff the shown diff was parsed from.
+    pub diff_text: Arc<str>,
+    pub brief_depth: BriefDepth,
+    pub sidebar_mode: SidebarMode,
+    /// The sidebar has been put in guided mode (or the reviewer chose a
+    /// mode), so a later load of the same guide leaves it as it is.
+    pub sidebar_settled: bool,
+    pub critical_path_only: bool,
+    pub selected_chapter: Option<String>,
+    pub show_notes: bool,
+    pub show_traced_example: bool,
+    /// The critique and quiz stay held back until the reviewer asks.
+    pub post_pass_open: bool,
+    pub post_pass_tab: PostPassTab,
+    pub quiz_progress: QuizProgress,
+    pub ask_target: Option<AskTarget>,
+    /// Which side of the diff the asked-about line is on.
+    pub ask_side: DiffSide,
+    pub ask_last_question: String,
+    pub ask_status: AskStatus,
+    pub ask_request: u64,
+    pub blast_radius: Option<PrBlastRadius>,
+    pub blast_request: u64,
+    pub blast_expanded: bool,
+    /// File indices whose blast radius a language server has refined.
+    pub lsp_blast_loaded: HashSet<usize>,
+    pub lsp_blast_loading: Option<usize>,
+    /// A place to show once the diff has loaded: path, line.
+    pub pending_jump: Option<(String, Option<usize>)>,
+    /// Inline rasterized state of the active guide's Mermaid diagram.
+    pub diagram_render: InlineDiagram,
+    /// `(hash(mermaid), is_light)` key for the current `diagram_render`.
+    pub diagram_key: Option<(u64, bool)>,
+    pub diagram_expanded: bool,
+    pub diagram_request: u64,
+    pub diagram_task: Option<Task<()>>,
+}
+
+impl Default for Workbench {
+    fn default() -> Self {
+        Self {
+            agents: Vec::new(),
+            agents_resolved: false,
+            guide_agent: None,
+            guide: None,
+            notes_gen: 0,
+            building_guide: false,
+            guide_request: 0,
+            diff_text: Arc::from(""),
+            brief_depth: BriefDepth::Standard,
+            sidebar_mode: SidebarMode::AllFiles,
+            sidebar_settled: false,
+            critical_path_only: false,
+            selected_chapter: None,
+            show_notes: true,
+            show_traced_example: false,
+            post_pass_open: false,
+            post_pass_tab: PostPassTab::Critique,
+            quiz_progress: QuizProgress::default(),
+            ask_target: None,
+            ask_side: DiffSide::Right,
+            ask_last_question: String::new(),
+            ask_status: AskStatus::Idle,
+            ask_request: 0,
+            blast_radius: None,
+            blast_request: 0,
+            blast_expanded: false,
+            lsp_blast_loaded: HashSet::new(),
+            lsp_blast_loading: None,
+            pending_jump: None,
+            diagram_render: InlineDiagram::Loading,
+            diagram_key: None,
+            diagram_expanded: false,
+            diagram_request: 0,
+            diagram_task: None,
+        }
+    }
+}
+
+impl Workbench {
+    /// Forget everything about the pull request that was chosen; keep the
+    /// agents found and the reviewer's choices of how to look.
+    pub fn reset(&mut self) {
+        let fresh = Self {
+            agents: std::mem::take(&mut self.agents),
+            agents_resolved: self.agents_resolved,
+            guide_agent: self.guide_agent,
+            notes_gen: self.notes_gen + 1,
+            guide_request: self.guide_request + 1,
+            ask_request: self.ask_request + 1,
+            blast_request: self.blast_request + 1,
+            diagram_request: self.diagram_request + 1,
+            brief_depth: self.brief_depth,
+            show_notes: self.show_notes,
+            ..Self::default()
+        };
+        *self = fresh;
+    }
+
+    pub fn loaded_guide(&self) -> Option<&Rc<ReviewGuideV1>> {
+        match &self.guide {
+            Some(Ok(guide)) => Some(guide),
+            _ => None,
+        }
+    }
+
+    /// The agents to choose between: those installed, or all of them
+    /// before they have been looked for (or when none is).
+    pub fn agent_choices(&self) -> Vec<ReviewAgentKind> {
+        if self.agents.is_empty() { ReviewAgentKind::ALL.to_vec() } else { self.agents.clone() }
+    }
+
+    pub fn agent(&self) -> ReviewAgentKind {
+        self.guide_agent.unwrap_or_else(|| self.agent_choices()[0])
+    }
+
+    /// The chapters the sidebar lists: all, or with the five-minute filter
+    /// those on the critical path.
+    pub fn visible_chapters(&self) -> Vec<&GuideChapter> {
+        let Some(guide) = self.loaded_guide() else {
+            return Vec::new();
+        };
+        guide
+            .chapters
+            .iter()
+            .filter(|chapter| !self.critical_path_only || chapter.on_critical_path)
+            .collect()
+    }
+
+    pub fn guided(&self) -> bool {
+        self.sidebar_mode == SidebarMode::Guided
+            && self.loaded_guide().is_some_and(|guide| !guide.chapters.is_empty())
+    }
+}
+
+/// Where `note` sits among `rows` (unified) or `pairs` (split): the row
+/// showing its line on its side.
+fn note_row(
+    note: &AnchoredNote,
+    rows: Option<&[Row]>,
+    prepared: &PreparedDiff,
+    side_by_side: bool,
+) -> Option<usize> {
+    if note.line == 0 {
+        return None;
+    }
+    let line = Some(note.line);
+    let on_side = |kind: RowKind, old: Option<usize>, new: Option<usize>| match note.side {
+        DiffSide::Left => kind != RowKind::Gap && kind != RowKind::Added && old == line,
+        DiffSide::Right => kind != RowKind::Gap && kind != RowKind::Removed && new == line,
+    };
+    if side_by_side {
+        prepared.pairs.iter().position(|(left, right)| match note.side {
+            DiffSide::Left => left.as_ref().is_some_and(|r| on_side(r.kind, r.old_line, None)),
+            DiffSide::Right => right.as_ref().is_some_and(|r| on_side(r.kind, None, r.new_line)),
+        })
+    } else {
+        rows?.iter().position(|row| on_side(row.kind, row.old_line, row.new_line))
+    }
+}
+
+/// About a dozen lines of the diff around `index`, marked as a patch is.
+fn snippet_around(rows: &[Row], index: usize) -> String {
+    let start = index.saturating_sub(6);
+    let end = (index + 7).min(rows.len());
+    rows[start..end]
+        .iter()
+        .filter(|row| row.kind != RowKind::Gap)
+        .map(|row| {
+            let mark = match row.kind {
+                RowKind::Added => '+',
+                RowKind::Removed => '-',
+                _ => ' ',
+            };
+            format!("{mark}{}", row.text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The line's row in a raw diff file.
+fn raw_row_for_line(rows: &[Row], side: DiffSide, line: usize) -> Option<usize> {
+    rows.iter().position(|row| match side {
+        DiffSide::Left => row.kind != RowKind::Added && row.old_line == Some(line),
+        DiffSide::Right => row.kind != RowKind::Removed && row.new_line == Some(line),
+    })
+}
+
+fn agent_secrets() -> Option<MacKeychain> {
+    MacKeychain::from_env().ok()
+}
+
+impl CodeReviewView {
+    // --- Agents ---
+
+    /// Look, off the main thread, for the agents a guide can be built with.
+    pub(super) fn resolve_guide_agents(&mut self, cx: &mut Context<Self>) {
+        let config = self.config.clone();
+        cx.spawn(async move |this, cx| {
+            let agents = cx
+                .background_executor()
+                .spawn(async move {
+                    ReviewAgentKind::available_agents(&config, &PathResolver::default())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let wb = &mut this.workbench;
+                wb.agents_resolved = true;
+                if wb.guide_agent.is_none_or(|agent| !agents.is_empty() && !agents.contains(&agent))
+                {
+                    wb.guide_agent = agents.first().copied();
+                }
+                wb.agents = agents;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn cycle_guide_agent(&mut self, cx: &mut Context<Self>) {
+        let choices = self.workbench.agent_choices();
+        let current = self.workbench.agent();
+        let next = choices
+            .iter()
+            .position(|agent| *agent == current)
+            .map(|at| choices[(at + 1) % choices.len()])
+            .unwrap_or(choices[0]);
+        self.workbench.guide_agent = Some(next);
+        cx.notify();
+    }
+
+    /// Where an agent is run: the pull request's worktree, else its
+    /// repository, else the data folder.
+    fn agent_cwd(&self) -> PathBuf {
+        self.local_worktree_path()
+            .map(PathBuf::from)
+            .or_else(|| self.local_repo_path())
+            .or_else(|| self.paths.as_ref().map(|paths| paths.root().to_path_buf()))
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// The head commit the shown diff (or else the details) is at.
+    pub(super) fn current_head_oid(&self) -> String {
+        match (&self.diff, &self.detail) {
+            (Some(Ok(shown)), _) if !shown.head_oid.is_empty() => shown.head_oid.clone(),
+            (_, Some(Ok(detail))) => detail.head_ref_oid.clone(),
+            _ => String::new(),
+        }
+    }
+
+    // --- The guide ---
+
+    /// Show `guide`, in the guided sidebar when it was built for this head.
+    pub(super) fn set_guide(&mut self, guide: ReviewGuideV1, guided: bool, cx: &mut Context<Self>) {
+        let same_head = self
+            .workbench
+            .loaded_guide()
+            .is_some_and(|old| old.head_oid == guide.head_oid && old.number == guide.number);
+        if !same_head {
+            self.workbench.quiz_progress = QuizProgress::default();
+        }
+        let has_chapters = !guide.chapters.is_empty();
+        let first_chapter = guide.chapters.first().map(|chapter| chapter.id.clone());
+        self.workbench.guide = Some(Ok(Rc::new(guide)));
+        self.workbench.notes_gen += 1;
+        if guided && has_chapters {
+            self.workbench.sidebar_mode = SidebarMode::Guided;
+            self.workbench.sidebar_settled = true;
+        }
+        if self
+            .workbench
+            .selected_chapter
+            .as_ref()
+            .is_none_or(|id| !self.workbench.visible_chapters().iter().any(|c| &c.id == id))
+        {
+            self.workbench.selected_chapter = first_chapter;
+        }
+        self.thread_cache = None;
+        self.remeasure_diff_all();
+        self.sync_diagram_render(cx);
+        cx.notify();
+    }
+
+    /// Ensure the active guide's Mermaid diagram is rasterized inline for the
+    /// current light/dark theme, cancelling any stale render.
+    pub(super) fn sync_diagram_render(&mut self, cx: &mut Context<Self>) {
+        let Some(mermaid) = self
+            .workbench
+            .loaded_guide()
+            .and_then(|g| g.diagram.as_ref())
+            .map(|d| d.mermaid.clone())
+            .filter(|m| !m.trim().is_empty())
+        else {
+            self.workbench.diagram_key = None;
+            self.workbench.diagram_task = None;
+            self.workbench.diagram_render = InlineDiagram::Loading;
+            return;
+        };
+        let is_light = theme::is_light();
+        let mut hasher = DefaultHasher::new();
+        mermaid.hash(&mut hasher);
+        let key = (hasher.finish(), is_light);
+        if self.workbench.diagram_key == Some(key) {
+            return;
+        }
+        self.workbench.diagram_key = Some(key);
+        self.workbench.diagram_render = InlineDiagram::Loading;
+        self.workbench.diagram_request += 1;
+        let request = self.workbench.diagram_request;
+        let render_task = mermaid_render::render_mermaid_inline(mermaid, !is_light, cx);
+        self.workbench.diagram_task = Some(cx.spawn(async move |this, cx| {
+            let result = render_task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.workbench.diagram_request != request {
+                    return;
+                }
+                this.workbench.diagram_render = match result {
+                    Ok(rendered) => InlineDiagram::Ready {
+                        image: rendered.image,
+                        width: rendered.width,
+                        height: rendered.height,
+                    },
+                    Err(error) => InlineDiagram::Failed(error),
+                };
+                this.workbench.diagram_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Read the newest guide kept for the chosen pull request, so the
+    /// Summary shows its brief before the diff is fetched.
+    pub(super) fn load_cached_guide(&mut self, cx: &mut Context<Self>) {
+        let (Some(paths), Some((owner, repo, number))) =
+            (self.paths.clone(), self.selected.clone())
+        else {
+            return;
+        };
+        let wanted = self.selected.clone();
+        let request = self.workbench.guide_request;
+        cx.spawn(async move |this, cx| {
+            let cached = cx
+                .background_executor()
+                .spawn(async move {
+                    understanding::load_latest_cached_guide(&paths, &owner, &repo, number)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(guide) = cached else {
+                    return;
+                };
+                if this.selected != wanted
+                    || this.workbench.guide_request != request
+                    || this.workbench.loaded_guide().is_some()
+                {
+                    return;
+                }
+                let head = this.current_head_oid();
+                let current = !head.is_empty() && guide.head_oid == head;
+                this.set_guide(guide, current, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Build (or rebuild) the guide with the chosen agent.
+    pub(super) fn build_guide(&mut self, cx: &mut Context<Self>) {
+        if self.workbench.building_guide {
+            return;
+        }
+        let Some(Ok(detail)) = &self.detail else {
+            return self.show_toast("The pull request has not loaded yet.", true, cx);
+        };
+        let Some(paths) = self.paths.clone() else {
+            return self.show_toast("Code Review has no data folder to keep a guide in.", true, cx);
+        };
+        let mut detail = detail.clone();
+        // What is already here is used; what is not is fetched.
+        let shown = match &self.diff {
+            Some(Ok(shown)) if !self.workbench.diff_text.is_empty() => {
+                detail.head_ref_oid = shown.head_oid.clone();
+                Some((
+                    self.workbench.diff_text.clone(),
+                    shown.files.iter().map(|f| (**f).clone()).collect::<Vec<DiffFile>>(),
+                    self.digests.clone(),
+                    self.signals.clone(),
+                ))
+            }
+            _ => None,
+        };
+        let agent = self.workbench.agent();
+        self.workbench.building_guide = true;
+        self.workbench.guide_request += 1;
+        let request = self.workbench.guide_request;
+        let wanted = self.selected.clone();
+        let (tools, config, runner, cwd) =
+            (self.tools.clone(), self.config.clone(), self.agent_runner.clone(), self.agent_cwd());
+        cx.spawn(async move |this, cx| {
+            let built = cx
+                .background_executor()
+                .spawn(async move {
+                    let (owner, repo, number) =
+                        (detail.owner.clone(), detail.repo.clone(), detail.number);
+                    let (diff_text, files, digests, signals) = match shown {
+                        Some(shown) => shown,
+                        None => {
+                            let head = review::fetch_head_oid(&tools, &owner, &repo, number)?;
+                            let text = review::fetch_diff(&tools, &owner, &repo, number)?;
+                            detail.head_ref_oid = head;
+                            let files = parse_unified_diff_raw(&text);
+                            let digests = files.iter().map(review_state::digest_file).collect();
+                            let signals = signals::analyze_diff(&files);
+                            (Arc::from(text.as_str()), files, digests, signals)
+                        }
+                    };
+                    // The author's own words, which intent quotes are checked against.
+                    let commit_messages =
+                        review::fetch_commit_messages(&tools, &owner, &repo, number);
+                    let resolver = PathResolver::default();
+                    let secrets = agent_secrets();
+                    let context = AgentContext {
+                        config: &config,
+                        resolver: &resolver,
+                        secrets: secrets.as_ref().map(|s| s as &dyn SecretStore),
+                        runner: runner.as_ref(),
+                    };
+                    let guide_request = GuideRequest {
+                        detail: &detail,
+                        diff_text: &diff_text,
+                        files: &files,
+                        digests: &digests,
+                        signals: &signals,
+                        commit_messages: &commit_messages,
+                    };
+                    understanding::generate_guide(&context, agent, &paths, &cwd, &guide_request)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.workbench.guide_request != request || this.selected != wanted {
+                    return;
+                }
+                this.workbench.building_guide = false;
+                match built {
+                    Ok(guide) => {
+                        if let Some(pr) = this.current_pr_slug() {
+                            this.record_telemetry(
+                                ReviewTelemetryEvent::GuideBuilt {
+                                    pr,
+                                    head_oid: guide.head_oid.clone(),
+                                    agent: guide.agent_used.clone(),
+                                    chapters: guide.chapters.len(),
+                                    grounded: guide.verification.grounded_claims,
+                                    ungrounded: guide.verification.ungrounded_claims,
+                                    ts_ms: now_ms(),
+                                },
+                                cx,
+                            );
+                        }
+                        this.workbench.selected_chapter = None;
+                        this.set_guide(guide, true, cx);
+                        this.open_first_chapter_file(cx);
+                        this.show_toast("Guide built", false, cx);
+                    }
+                    Err(error) => {
+                        if this.workbench.loaded_guide().is_some() {
+                            this.show_toast(error, true, cx);
+                        } else {
+                            this.workbench.guide = Some(Err(error));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The index of a diff file by its path.
+    pub(super) fn file_index(&self, path: &str) -> Option<usize> {
+        let Some(Ok(shown)) = &self.diff else {
+            return None;
+        };
+        shown.files.iter().position(|file| file.path == path)
+    }
+
+    /// Select the first file of the chapter chosen (or the first chapter).
+    pub(super) fn open_first_chapter_file(&mut self, cx: &mut Context<Self>) {
+        let chapters = self.workbench.visible_chapters();
+        let chosen = self
+            .workbench
+            .selected_chapter
+            .as_ref()
+            .and_then(|id| chapters.iter().find(|c| &c.id == id))
+            .or_else(|| chapters.first())
+            .map(|chapter| {
+                (
+                    chapter.id.clone(),
+                    chapter.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+                )
+            });
+        let Some((id, paths)) = chosen else {
+            return;
+        };
+        self.workbench.selected_chapter = Some(id);
+        if let Some(index) = paths.iter().find_map(|path| self.file_index(path)) {
+            self.select_diff_file(index, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_chapter(&mut self, id: String, cx: &mut Context<Self>) {
+        self.workbench.selected_chapter = Some(id);
+        self.workbench.show_traced_example = false;
+        self.open_first_chapter_file(cx);
+    }
+
+    /// Keep the chapter chosen in step with the file in front: the one
+    /// chosen if it holds the file, else the first that does.
+    pub(super) fn sync_chapter_to_file(&mut self, path: &str) {
+        let holds = |chapter: &GuideChapter| chapter.files.iter().any(|f| f.path == path);
+        let chapters = self.workbench.visible_chapters();
+        let current_holds = self
+            .workbench
+            .selected_chapter
+            .as_ref()
+            .and_then(|id| chapters.iter().find(|c| &c.id == id))
+            .is_some_and(|chapter| holds(chapter));
+        if !current_holds && let Some(chapter) = chapters.into_iter().find(|c| holds(c)) {
+            self.workbench.selected_chapter = Some(chapter.id.clone());
+        }
+    }
+
+    /// Files in the guided sidebar's order: each visible chapter's files
+    /// (from `normal`, so filters and mechanical files are respected), then
+    /// what no chapter holds unless only the critical path is shown.
+    pub(super) fn guided_groups(&self, normal: &[usize]) -> (Vec<(usize, Vec<usize>)>, Vec<usize>) {
+        let Some(guide) = self.workbench.loaded_guide() else {
+            return (Vec::new(), normal.to_vec());
+        };
+        let Some(Ok(shown)) = &self.diff else {
+            return (Vec::new(), Vec::new());
+        };
+        let wanted: HashSet<usize> = normal.iter().copied().collect();
+        let mut placed = HashSet::new();
+        let mut groups = Vec::new();
+        for (ci, chapter) in guide.chapters.iter().enumerate() {
+            if self.workbench.critical_path_only && !chapter.on_critical_path {
+                continue;
+            }
+            let mut files = Vec::new();
+            for chapter_file in &chapter.files {
+                if let Some(index) = shown.files.iter().position(|f| f.path == chapter_file.path)
+                    && wanted.contains(&index)
+                    && !files.contains(&index)
+                {
+                    files.push(index);
+                    placed.insert(index);
+                }
+            }
+            groups.push((ci, files));
+        }
+        let others = if self.workbench.critical_path_only {
+            Vec::new()
+        } else {
+            normal.iter().copied().filter(|index| !placed.contains(index)).collect()
+        };
+        (groups, others)
+    }
+
+    /// Show a file of the diff at a line, from anywhere in Code Review.
+    /// A file the diff does not have is opened in the editor when the pull
+    /// request is checked out here.
+    pub(super) fn jump_to_path_line(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Changes {
+            self.show_page(Page::Changes, cx);
+        }
+        if !matches!(self.diff, Some(Ok(_))) {
+            self.workbench.pending_jump = Some((path.to_owned(), line));
+            return;
+        }
+        match self.file_index(path) {
+            Some(index) => {
+                if self.workbench.guided() {
+                    self.sync_chapter_to_file(path);
+                }
+                self.jump_to_file_line(index, line, cx);
+            }
+            None => self.open_outside_diff(path, line, cx),
+        }
+    }
+
+    fn open_outside_diff(&mut self, path: &str, line: Option<usize>, cx: &mut Context<Self>) {
+        match self.local_worktree_path() {
+            Some(worktree) => {
+                cx.emit(CodeReviewEvent::OpenFile { worktree, path: path.to_owned(), line })
+            }
+            None => self.show_toast(format!("{path} is not in this pull request's diff"), true, cx),
+        }
+    }
+
+    /// A blast-radius hit or a cited place: in the diff if it is there,
+    /// else in the editor.
+    pub(super) fn open_place(&mut self, path: &str, line: usize, cx: &mut Context<Self>) {
+        let line = (line > 0).then_some(line);
+        if self.file_index(path).is_some() {
+            self.jump_to_path_line(path, line, cx);
+        } else {
+            self.open_outside_diff(path, line, cx);
+        }
+    }
+
+    /// Show the place asked for before the diff had loaded.
+    pub(super) fn apply_pending_jump(&mut self, cx: &mut Context<Self>) {
+        if let Some((path, line)) = self.workbench.pending_jump.take() {
+            self.jump_to_path_line(&path, line, cx);
+        }
+    }
+
+    pub(super) fn toggle_notes(&mut self, cx: &mut Context<Self>) {
+        self.workbench.show_notes = !self.workbench.show_notes;
+        self.workbench.notes_gen += 1;
+        self.thread_cache = None;
+        self.reset_diff_list();
+        cx.notify();
+    }
+
+    fn rate_block(&mut self, block_kind: String, helpful: bool, cx: &mut Context<Self>) {
+        if let Some(pr) = self.current_pr_slug() {
+            self.record_telemetry(
+                ReviewTelemetryEvent::BlockRated { pr, block_kind, helpful, ts_ms: now_ms() },
+                cx,
+            );
+        }
+        self.show_toast("Thanks: rating saved", false, cx);
+    }
+
+    /// Notes of the guide for one file, with their ids.
+    pub(super) fn notes_for_file(&self, path: &str) -> Vec<PlacedNote> {
+        let Some(guide) = self.workbench.loaded_guide() else {
+            return Vec::new();
+        };
+        guide
+            .chapters
+            .iter()
+            .flat_map(|chapter| {
+                chapter
+                    .notes
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, note)| note.path == path)
+                    .map(move |(i, note)| (format!("{}-{i}", chapter.id), note.clone()))
+            })
+            .collect()
+    }
+
+    /// Place the selected file's notes on rows of the active layout; the
+    /// ones whose line is not shown go in slot 0.
+    pub(super) fn place_notes(
+        &self,
+        selected: usize,
+    ) -> (HashMap<usize, Vec<PlacedNote>>, Vec<PlacedNote>) {
+        let mut by_row: HashMap<usize, Vec<PlacedNote>> = HashMap::new();
+        let mut unplaced = Vec::new();
+        if !self.workbench.show_notes || self.showing_orphaned {
+            return (by_row, unplaced);
+        }
+        let Some(Ok(shown)) = &self.diff else {
+            return (by_row, unplaced);
+        };
+        let Some(file) = shown.files.get(selected) else {
+            return (by_row, unplaced);
+        };
+        let Some(prepared) = self.active_prepared(selected) else {
+            return (by_row, unplaced);
+        };
+        let rows = self.active_rows(selected);
+        for placed in self.notes_for_file(&file.path) {
+            match note_row(&placed.1, rows, prepared, self.side_by_side) {
+                Some(row) => by_row.entry(row).or_default().push(placed),
+                None => unplaced.push(placed),
+            }
+        }
+        (by_row, unplaced)
+    }
+
+    // --- Post-pass ---
+
+    /// Hunks that changed since the reviewer last looked.
+    pub(super) fn changed_hunk_hashes(&self) -> HashSet<String> {
+        let (Some(state), head) = (&self.review_state, self.current_head_oid()) else {
+            return HashSet::new();
+        };
+        self.digests
+            .iter()
+            .flat_map(|digest| digest.unit_hashes())
+            .filter(|hash| state.is_unit_changed_since_last_look(&head, hash))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn reveal_post_pass(&mut self, tab: PostPassTab, cx: &mut Context<Self>) {
+        self.workbench.post_pass_tab = tab;
+        if let Some(pr) = self.current_pr_slug() {
+            let section = match tab {
+                PostPassTab::Critique => "critique",
+                PostPassTab::Quiz => "quiz",
+            };
+            self.record_telemetry(
+                ReviewTelemetryEvent::PostPassRevealed {
+                    pr,
+                    section: section.to_owned(),
+                    ts_ms: now_ms(),
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_post_pass(&mut self, cx: &mut Context<Self>) {
+        self.workbench.post_pass_open = !self.workbench.post_pass_open;
+        if self.workbench.post_pass_open {
+            let tab = self.workbench.post_pass_tab;
+            self.reveal_post_pass(tab, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn answer_quiz(
+        &mut self,
+        question_id: String,
+        option: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(guide) = self.workbench.loaded_guide().cloned() else {
+            return;
+        };
+        self.workbench.quiz_progress.answers.entry(question_id).or_insert(option);
+        let changed = self.changed_hunk_hashes();
+        let visible = guide_ui::visible_questions(
+            &guide.post_pass.quiz,
+            &self.workbench.quiz_progress,
+            &changed,
+        );
+        let score = guide_ui::quiz_score(&visible, &self.workbench.quiz_progress);
+        if score.complete() && !self.workbench.quiz_progress.completed_logged {
+            self.workbench.quiz_progress.completed_logged = true;
+            if let Some(pr) = self.current_pr_slug() {
+                self.record_telemetry(
+                    ReviewTelemetryEvent::QuizCompleted {
+                        pr,
+                        correct: score.correct,
+                        total: score.total,
+                        ts_ms: now_ms(),
+                    },
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    // --- Ask ---
+
+    /// Open the Ask drawer on one line of the file in front.
+    pub(super) fn open_ask_for_line(
+        &mut self,
+        side: DiffSide,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Ok(shown)) = &self.diff else {
+            return;
+        };
+        let selected = shown.selected.min(shown.files.len().saturating_sub(1));
+        let Some(file) = shown.files.get(selected) else {
+            return;
+        };
+        let path = file.path.clone();
+        let hunk_hash = raw_row_for_line(&file.rows, side, line).and_then(|row| {
+            self.digests.get(selected).and_then(|digest| {
+                digest
+                    .hunks
+                    .iter()
+                    .find(|hunk| (hunk.start_row..hunk.end_row).contains(&row))
+                    .map(|hunk| hunk.content_hash.clone())
+            })
+        });
+        let snippet = self
+            .active_rows(selected)
+            .and_then(|rows| raw_row_for_line(rows, side, line).map(|at| snippet_around(rows, at)))
+            .unwrap_or_default();
+        let label = match side {
+            DiffSide::Left => format!("{path}:{line} (old)"),
+            DiffSide::Right => format!("{path}:{line}"),
+        };
+        let target = AskTarget {
+            file_path: path,
+            start_line: Some(line),
+            end_line: None,
+            hunk_hash,
+            snippet,
+            label,
+        };
+        self.open_ask(target, side, window, cx);
+    }
+
+    /// Open the Ask drawer on a chapter of the guide.
+    pub(super) fn open_ask_for_chapter(
+        &mut self,
+        chapter_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(guide) = self.workbench.loaded_guide().cloned() else {
+            return;
+        };
+        let Some(chapter) = guide.chapters.iter().find(|c| c.id == chapter_id) else {
+            return;
+        };
+        let files: Vec<&str> = chapter.files.iter().map(|f| f.path.as_str()).collect();
+        let target = AskTarget {
+            file_path: files.first().map(|p| (*p).to_owned()).unwrap_or_default(),
+            start_line: None,
+            end_line: None,
+            hunk_hash: None,
+            snippet: format!(
+                "Chapter: {}\n{}\nFiles: {}",
+                chapter.title,
+                chapter.summary,
+                files.join(", ")
+            ),
+            label: chapter.title.clone(),
+        };
+        self.open_ask(target, DiffSide::Right, window, cx);
+    }
+
+    fn open_ask(
+        &mut self,
+        target: AskTarget,
+        side: DiffSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench.ask_request += 1;
+        self.workbench.ask_target = Some(target);
+        self.workbench.ask_side = side;
+        self.workbench.ask_status = AskStatus::Idle;
+        self.workbench.ask_last_question.clear();
+        self.ask_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_ask(&mut self, cx: &mut Context<Self>) {
+        self.workbench.ask_request += 1;
+        self.workbench.ask_target = None;
+        self.workbench.ask_status = AskStatus::Idle;
+        cx.notify();
+    }
+
+    /// Ask the question in the drawer's input, off the main thread.
+    pub(super) fn submit_ask(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.workbench.ask_status, AskStatus::Thinking) {
+            return;
+        }
+        let Some(target) = self.workbench.ask_target.clone() else {
+            return;
+        };
+        let question = self.ask_input.read(cx).value().trim().to_owned();
+        if question.is_empty() {
+            return self.show_toast("Ask a question first.", true, cx);
+        }
+        let Some(Ok(detail)) = &self.detail else {
+            return;
+        };
+        let mut detail = detail.clone();
+        detail.head_ref_oid = self.current_head_oid();
+        let request = AskRequest {
+            detail,
+            file_path: target.file_path.clone(),
+            start_line: target.start_line,
+            end_line: target.end_line,
+            snippet: target.snippet.clone(),
+            question: question.clone(),
+        };
+        if let Some(pr) = self.current_pr_slug() {
+            self.record_telemetry(
+                ReviewTelemetryEvent::InlineAsk { pr, path: target.file_path, ts_ms: now_ms() },
+                cx,
+            );
+        }
+        self.workbench.ask_request += 1;
+        let asked = self.workbench.ask_request;
+        self.workbench.ask_last_question = question;
+        self.workbench.ask_status = AskStatus::Thinking;
+        let agent = self.workbench.agent();
+        let (config, runner, cwd) =
+            (self.config.clone(), self.agent_runner.clone(), self.agent_cwd());
+        cx.spawn(async move |this, cx| {
+            let answer = cx
+                .background_executor()
+                .spawn(async move {
+                    let resolver = PathResolver::default();
+                    let secrets = agent_secrets();
+                    let context = AgentContext {
+                        config: &config,
+                        resolver: &resolver,
+                        secrets: secrets.as_ref().map(|s| s as &dyn SecretStore),
+                        runner: runner.as_ref(),
+                    };
+                    understanding::ask_about_selection(&context, agent, &cwd, &request)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.workbench.ask_request != asked {
+                    return;
+                }
+                this.workbench.ask_status = match answer {
+                    Ok(answer) => AskStatus::Answered(answer),
+                    Err(error) => AskStatus::Failed(error),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Keep an answer beside the code it is about.
+    pub(super) fn pin_answer(
+        &mut self,
+        target: AskTarget,
+        question: String,
+        answer: String,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.selected.clone().unwrap_or_default();
+        let state = self
+            .review_state
+            .get_or_insert_with(|| PrReviewState::new(&selected.0, &selected.1, selected.2));
+        state.add_pinned_note(
+            &target.file_path,
+            target.start_line,
+            target.hunk_hash,
+            &question,
+            &answer,
+            now_ms(),
+        );
+        self.persist_review_state(cx);
+        self.show_toast("Pinned to hunk", false, cx);
+    }
+
+    pub(super) fn unpin_note(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.review_state
+            && state.remove_pinned_note(&id, now_ms())
+        {
+            self.persist_review_state(cx);
+        }
+        cx.notify();
+    }
+
+    /// Start a review comment on the asked-about line with the answer in
+    /// it, unsent, so the reviewer edits and posts it themselves.
+    pub(super) fn draft_comment(
+        &mut self,
+        target: AskTarget,
+        body: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(line) = target.start_line else {
+            return self.show_toast("Pick a line to comment on.", true, cx);
+        };
+        let side = self.workbench.ask_side;
+        let Some(index) = self.file_index(&target.file_path) else {
+            return;
+        };
+        let commit_id = match &self.diff {
+            Some(Ok(shown)) => shown.head_oid.clone(),
+            _ => return,
+        };
+        if !matches!(&self.diff, Some(Ok(shown)) if shown.selected == index)
+            || self.showing_orphaned
+        {
+            self.select_diff_file(index, cx);
+        }
+        self.ensure_thread_cache();
+        let item = self.item_for_line_anchor(side, line).unwrap_or(0);
+        let composer =
+            InlineComposer::NewLine { path: target.file_path, side, line: line as u64, commit_id };
+        if self.composer.as_ref() != Some(&composer) {
+            self.open_composer(composer, item, window, cx);
+        }
+        self.inline_comment.update(cx, |input, cx| {
+            input.set_value(body, window, cx);
+            input.focus(window, cx);
+        });
+        if let Some(item) = self.resolve_composer_item() {
+            self.diff_list
+                .scroll_to(gpui_kit::ListOffset { item_ix: item, offset_in_item: px(0.) });
+        }
+        cx.notify();
+    }
+
+    // --- Blast radius ---
+
+    /// Work out, with one `git grep`, what the changed symbols are used by.
+    pub(super) fn load_blast_radius(&mut self, cx: &mut Context<Self>) {
+        let Some(repo_path) = self.local_repo_path() else {
+            return;
+        };
+        let Some(Ok(shown)) = &self.diff else {
+            return;
+        };
+        self.workbench.blast_request += 1;
+        let request = self.workbench.blast_request;
+        let wanted = self.selected.clone();
+        let tools = self.tools.clone();
+        let files: Vec<DiffFile> = shown.files.iter().map(|f| (**f).clone()).collect();
+        let signals = self.signals.clone();
+        cx.spawn(async move |this, cx| {
+            let radius = cx
+                .background_executor()
+                .spawn(async move {
+                    blast_radius::compute_text_blast_radius(&tools, &repo_path, &files, &signals)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.workbench.blast_request != request || this.selected != wanted {
+                    return;
+                }
+                this.workbench.blast_radius = Some(radius);
+                this.workbench.lsp_blast_loaded.clear();
+                this.workbench.lsp_blast_loading = None;
+                this.upgrade_blast_with_lsp(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn toggle_blast(&mut self, cx: &mut Context<Self>) {
+        self.workbench.blast_expanded = !self.workbench.blast_expanded;
+        self.upgrade_blast_with_lsp(cx);
+        cx.notify();
+    }
+
+    /// With the strip open, ask the file's language server for exact uses
+    /// of its changed symbols, once per file.
+    pub(super) fn upgrade_blast_with_lsp(&mut self, cx: &mut Context<Self>) {
+        if !self.workbench.blast_expanded || self.workbench.lsp_blast_loading.is_some() {
+            return;
+        }
+        let (Some(registry), Some(worktree)) = (self.lsp.clone(), self.local_worktree_path())
+        else {
+            return;
+        };
+        let Some(Ok(shown)) = &self.diff else {
+            return;
+        };
+        let selected = shown.selected;
+        if self.workbench.lsp_blast_loaded.contains(&selected) {
+            return;
+        }
+        let Some(file) = shown.files.get(selected) else {
+            return;
+        };
+        let path = file.path.clone();
+        let Some(symbols) = self
+            .workbench
+            .blast_radius
+            .as_ref()
+            .and_then(|radius| radius.by_file.get(&path))
+            .map(|file| file.changed_symbols.clone())
+            .filter(|symbols| !symbols.is_empty())
+        else {
+            self.workbench.lsp_blast_loaded.insert(selected);
+            return;
+        };
+        let diff_paths: HashSet<String> = shown.files.iter().map(|f| f.path.clone()).collect();
+        self.workbench.lsp_blast_loading = Some(selected);
+        let request = self.workbench.blast_request;
+        cx.spawn(async move |this, cx| {
+            let lookup_paths = diff_paths.clone();
+            let lookup_path = path.clone();
+            let hits = cx
+                .background_executor()
+                .spawn(async move {
+                    panels::query_lsp_blast_radius_for_file(
+                        &registry,
+                        &worktree,
+                        &lookup_path,
+                        &symbols,
+                        &lookup_paths,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.workbench.blast_request != request {
+                    return;
+                }
+                this.workbench.lsp_blast_loading = None;
+                this.workbench.lsp_blast_loaded.insert(selected);
+                if let Some(radius) = &mut this.workbench.blast_radius {
+                    for (symbol, hits) in hits {
+                        blast_radius::merge_lsp_hits(radius, &path, &symbol, hits, &diff_paths);
+                    }
+                }
+                // The file in front may have changed while the server was asked.
+                this.upgrade_blast_with_lsp(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // --- Rendering ---
+
+    /// The agent pill, Build Guide and Finish Pass, for the PR header.
+    pub(super) fn render_guide_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let wb = &self.workbench;
+        let build_label = if wb.building_guide {
+            "Building Guide…"
+        } else if wb.loaded_guide().is_some() {
+            "Rebuild Guide"
+        } else {
+            "Build Guide"
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                button("review-guide-agent", wb.agent().display_name())
+                    .text_color(theme::blue())
+                    .on_click(cx.listener(|this, _, _, cx| this.cycle_guide_agent(cx))),
+            )
+            .child(
+                button("review-build-guide", build_label)
+                    .when(wb.building_guide, |b| b.opacity(0.6))
+                    .on_click(cx.listener(|this, _, _, cx| this.build_guide(cx))),
+            )
+            .when(wb.loaded_guide().is_some(), |row| {
+                row.child(
+                    button("review-finish-pass", "Finish Pass: Verify & Critique")
+                        .when(wb.post_pass_open, |b| {
+                            b.bg(theme::surface1()).text_color(theme::text())
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_post_pass(cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The orientation brief (or why there is none) for the Summary page.
+    pub(super) fn render_guide_summary(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        match &self.workbench.guide {
+            Some(Ok(guide)) => {
+                let view = cx.weak_entity();
+                let callbacks = BriefCallbacks {
+                    on_set_depth: Rc::new({
+                        let view = view.clone();
+                        move |depth, _, cx: &mut App| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.workbench.brief_depth = depth;
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_jump_file: self.jump_callback(),
+                    on_rebuild: Rc::new({
+                        let view = view.clone();
+                        move |_, cx: &mut App| {
+                            let _ = view.update(cx, |this, cx| this.build_guide(cx));
+                        }
+                    }),
+                    on_rate: Rc::new({
+                        let view = view.clone();
+                        move |kind, helpful, _, cx: &mut App| {
+                            let _ = view.update(cx, |this, cx| this.rate_block(kind, helpful, cx));
+                        }
+                    }),
+                    on_toggle_diagram_expand: Rc::new({
+                        let view = view.clone();
+                        move |_, cx: &mut App| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.workbench.diagram_expanded = !this.workbench.diagram_expanded;
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_open_diagram: Rc::new(move |title, diagram, _, cx: &mut App| {
+                        let _ = view.update(cx, |_, cx| {
+                            cx.emit(CodeReviewEvent::OpenMermaid { title, diagram })
+                        });
+                    }),
+                };
+                let mostly_familiar = self.familiarity.as_ref().is_some_and(|fam| {
+                    !fam.by_path.is_empty() && fam.unfamiliar_count * 2 < fam.by_path.len()
+                });
+                Some(guide_ui::render_orientation_brief(
+                    guide,
+                    &self.current_head_oid(),
+                    self.workbench.brief_depth,
+                    mostly_familiar,
+                    &self.workbench.diagram_render,
+                    self.workbench.diagram_expanded,
+                    &callbacks,
+                ))
+            }
+            Some(Err(error)) => Some(
+                div()
+                    .id("review-guide-error")
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme::red())
+                    .bg(theme::mantle())
+                    .p_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(theme::red())
+                            .child(format!("The guide could not be built: {error}")),
+                    )
+                    .child(
+                        button("review-guide-retry", "Retry")
+                            .on_click(cx.listener(|this, _, _, cx| this.build_guide(cx))),
+                    )
+                    .into_any_element(),
+            ),
+            None if self.workbench.building_guide => Some(
+                div()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme::surface0())
+                    .bg(theme::mantle())
+                    .p_3()
+                    .text_size(px(12.))
+                    .text_color(theme::overlay())
+                    .child(format!(
+                        "{} is reading the pull request and building a guide…",
+                        self.workbench.agent().display_name()
+                    ))
+                    .into_any_element(),
+            ),
+            None => None,
+        }
+    }
+
+    pub(super) fn jump_callback(&self) -> guide_ui::JumpFile {
+        let view = self.weak_self.clone();
+        Rc::new(move |path, line, _, cx: &mut App| {
+            let _ = view.update(cx, |this, cx| this.jump_to_path_line(&path, line, cx));
+        })
+    }
+
+    pub(super) fn note_callbacks(&self) -> NoteCallbacks {
+        let view = self.weak_self.clone();
+        NoteCallbacks {
+            on_rate: Rc::new(move |id, helpful, _, cx: &mut App| {
+                let _ =
+                    view.update(cx, |this, cx| this.rate_block(format!("note:{id}"), helpful, cx));
+            }),
+        }
+    }
+
+    /// Guided / All Files pills, and the five-minute filter when guided.
+    pub(super) fn render_sidebar_mode(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let guide = self.workbench.loaded_guide()?;
+        if guide.chapters.is_empty() {
+            return None;
+        }
+        let guided = self.workbench.sidebar_mode == SidebarMode::Guided;
+        let pill = |id: &'static str, label: &'static str, on: bool| {
+            let selector = id.to_owned();
+            div()
+                .id(id)
+                .debug_selector(move || selector)
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_size(px(10.))
+                .when(on, |el| el.bg(theme::surface1()).text_color(theme::text()))
+                .when(!on, |el| el.text_color(theme::overlay()))
+                .hover(|el| el.bg(theme::surface0()))
+                .child(label)
+        };
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(pill("review-sidebar-guided", "Guided", guided).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.workbench.sidebar_mode = SidebarMode::Guided;
+                        this.workbench.sidebar_settled = true;
+                        this.open_first_chapter_file(cx);
+                    },
+                )))
+                .child(pill("review-sidebar-all", "All Files", !guided).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.workbench.sidebar_mode = SidebarMode::AllFiles;
+                        this.workbench.sidebar_settled = true;
+                        cx.notify();
+                    },
+                )))
+                .when(guided, |row| {
+                    row.child(div().flex_1()).child(
+                        pill("review-critical-path", "5m", self.workbench.critical_path_only)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workbench.critical_path_only =
+                                    !this.workbench.critical_path_only;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// A chapter's row in the guided sidebar.
+    pub(super) fn render_chapter_row(
+        &self,
+        ci: usize,
+        chapter: &GuideChapter,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.workbench.selected_chapter.as_deref() == Some(chapter.id.as_str());
+        let id = chapter.id.clone();
+        let selector = format!("review-chapter-{ci}");
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .mx_1()
+            .mt_1()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .when(active, |row| row.bg(theme::surface0()))
+            .hover(|style| style.bg(theme::surface0()))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_chapter(id.clone(), cx)))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(if active { theme::text() } else { theme::subtext1() })
+                    .child(format!("{}. {}", ci + 1, chapter.title)),
+            )
+            .child(guide_ui::render_chapter_badges(chapter))
+            .into_any_element()
+    }
+
+    /// The chapter header, pinned answers and blast-radius strip above
+    /// the diff list.
+    pub(super) fn render_above_diff(&self, file_path: &str) -> Vec<AnyElement> {
+        let mut above = Vec::new();
+        let view = self.weak_self.clone();
+        if self.workbench.guided()
+            && let Some(guide) = self.workbench.loaded_guide()
+            && let Some(chapter) = self
+                .workbench
+                .selected_chapter
+                .as_ref()
+                .and_then(|id| guide.chapters.iter().find(|c| &c.id == id))
+        {
+            let toggle_view = view.clone();
+            let ask_view = view.clone();
+            let chapter_id = chapter.id.clone();
+            above.push(
+                div()
+                    .id("review-chapter-header")
+                    .flex_none()
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .child(guide_ui::render_chapter_header(
+                        chapter,
+                        self.workbench.show_traced_example,
+                        Rc::new(move |_, cx: &mut App| {
+                            let _ = toggle_view.update(cx, |this, cx| {
+                                this.workbench.show_traced_example =
+                                    !this.workbench.show_traced_example;
+                                cx.notify();
+                            });
+                        }),
+                        self.jump_callback(),
+                        Rc::new(move |window, cx: &mut App| {
+                            let _ = ask_view.update(cx, |this, cx| {
+                                this.open_ask_for_chapter(&chapter_id, window, cx)
+                            });
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        if let Some(state) = &self.review_state {
+            let notes = state.pinned_notes_for_file(file_path);
+            let unpin_view = view.clone();
+            let jump_view = view.clone();
+            if let Some(strip) = panels::render_pinned_notes(
+                &notes,
+                Rc::new(move |id, _, cx: &mut App| {
+                    let _ = unpin_view.update(cx, |this, cx| this.unpin_note(id, cx));
+                }),
+                Rc::new(move |line, _, cx: &mut App| {
+                    let _ = jump_view.update(cx, |this, cx| {
+                        if let Some(Ok(shown)) = &this.diff {
+                            let selected = shown.selected;
+                            this.jump_to_file_line(selected, Some(line), cx);
+                        }
+                    });
+                }),
+            ) {
+                above.push(
+                    div()
+                        .id("review-pinned-notes")
+                        .debug_selector(|| "review-pinned-notes".to_owned())
+                        .flex_none()
+                        .max_h(px(200.))
+                        .overflow_y_scroll()
+                        .px_3()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme::surface0())
+                        .child(strip)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let radius = self.workbench.blast_radius.as_ref();
+        let toggle_view = view.clone();
+        let open_view = view;
+        let selected = match &self.diff {
+            Some(Ok(shown)) => shown.selected,
+            _ => 0,
+        };
+        if let Some(strip) = panels::render_blast_radius_strip(
+            radius.and_then(|radius| radius.by_file.get(file_path)),
+            radius,
+            self.workbench.blast_expanded,
+            self.workbench.lsp_blast_loading == Some(selected),
+            self.local_repo_path().is_some(),
+            &BlastCallbacks {
+                on_toggle: Rc::new(move |_, cx: &mut App| {
+                    let _ = toggle_view.update(cx, |this, cx| this.toggle_blast(cx));
+                }),
+                on_open_hit: Rc::new(move |path, line, _, cx: &mut App| {
+                    let _ = open_view.update(cx, |this, cx| this.open_place(&path, line, cx));
+                }),
+            },
+        ) {
+            above.push(
+                div()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(theme::surface0())
+                    .child(strip)
+                    .into_any_element(),
+            );
+        }
+        above
+    }
+
+    /// The Ask drawer, below the diff, while something is asked about.
+    pub(super) fn render_ask_below_diff(&self, can_comment: bool) -> Option<AnyElement> {
+        let target = self.workbench.ask_target.as_ref()?;
+        let view = self.weak_self.clone();
+        let (submit, close, cite, pin, draft) =
+            (view.clone(), view.clone(), view.clone(), view.clone(), view);
+        let callbacks = AskCallbacks {
+            on_submit: Rc::new(move |_, cx: &mut App| {
+                let _ = submit.update(cx, |this, cx| this.submit_ask(cx));
+            }),
+            on_close: Rc::new(move |_, cx: &mut App| {
+                let _ = close.update(cx, |this, cx| this.close_ask(cx));
+            }),
+            on_jump_citation: Rc::new(move |path, line, _, cx: &mut App| {
+                let _ = cite.update(cx, |this, cx| this.open_place(&path, line, cx));
+            }),
+            on_pin_answer: Rc::new(move |target, question, answer, _, cx: &mut App| {
+                let _ = pin.update(cx, |this, cx| this.pin_answer(target, question, answer, cx));
+            }),
+            on_draft_comment: Rc::new(move |target, body, window, cx: &mut App| {
+                let _ = draft.update(cx, |this, cx| this.draft_comment(target, body, window, cx));
+            }),
+        };
+        Some(
+            div()
+                .id("review-ask-drawer")
+                .debug_selector(|| "review-ask-drawer".to_owned())
+                .flex_none()
+                .max_h(px(420.))
+                .overflow_y_scroll()
+                .p_2()
+                .border_t_1()
+                .border_color(theme::surface0())
+                .child(panels::render_ask_drawer(
+                    target,
+                    &self.ask_input,
+                    &self.workbench.ask_last_question,
+                    &self.workbench.ask_status,
+                    can_comment,
+                    &callbacks,
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// The critique and quiz, beside the diff, once the reviewer opens them.
+    pub(super) fn render_post_pass_panel(&self) -> Option<AnyElement> {
+        if !self.workbench.post_pass_open {
+            return None;
+        }
+        let guide = self.workbench.loaded_guide()?;
+        let view = self.weak_self.clone();
+        let (tab_view, answer_view, interdiff_view, close_view) =
+            (view.clone(), view.clone(), view.clone(), view);
+        let callbacks = PostPassCallbacks {
+            on_select_tab: Rc::new(move |tab, _, cx: &mut App| {
+                let _ = tab_view.update(cx, |this, cx| this.reveal_post_pass(tab, cx));
+            }),
+            on_jump_file: self.jump_callback(),
+            on_answer_quiz: Rc::new(move |id, option, _, cx: &mut App| {
+                let _ = answer_view.update(cx, |this, cx| this.answer_quiz(id, option, cx));
+            }),
+            on_toggle_interdiff_quiz: Rc::new(move |_, cx: &mut App| {
+                let _ = interdiff_view.update(cx, |this, cx| {
+                    this.workbench.quiz_progress.interdiff_only =
+                        !this.workbench.quiz_progress.interdiff_only;
+                    cx.notify();
+                });
+            }),
+            on_close: Rc::new(move |_, cx: &mut App| {
+                let _ = close_view.update(cx, |this, cx| {
+                    this.workbench.post_pass_open = false;
+                    cx.notify();
+                });
+            }),
+        };
+        Some(
+            div()
+                .w(px(420.))
+                .flex_none()
+                .h_full()
+                .min_h_0()
+                .border_l_1()
+                .border_color(theme::surface0())
+                .bg(theme::base())
+                .overflow_hidden()
+                .child(guide_ui::render_post_pass_drawer(
+                    guide,
+                    self.workbench.post_pass_tab,
+                    &self.workbench.quiz_progress,
+                    &self.changed_hunk_hashes(),
+                    &callbacks,
+                ))
+                .into_any_element(),
+        )
+    }
+}
+
+/// Write a diagram's page to the data folder and return its address.
+pub(crate) fn write_mermaid_page(
+    paths: &Paths,
+    title: &str,
+    diagram: &str,
+) -> Result<String, String> {
+    let html = tempest_core::markdown::build_mermaid_html(diagram, title);
+    let path = paths.mermaid_diagrams_dir().join(format!("review-{}.html", uuid::Uuid::new_v4()));
+    tempest_core::config::write_atomic(&path, html.as_bytes())
+        .map_err(|e| format!("Could not write the diagram: {e}"))?;
+    Ok(format!("file://{}", path.display()))
+}
+
+#[cfg(test)]
+mod tests;

@@ -676,6 +676,70 @@ pub fn build_mermaid_html(diagram: &str, title: &str) -> String {
     )
 }
 
+const RUN_MERMAID_INLINE: &str = r#"(async function() {
+  var post = function(msg) {
+    try {
+      var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tempestMermaid;
+      if (h) h.postMessage(JSON.stringify(msg));
+    } catch (_) {}
+  };
+  try {
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      theme: __THEME__,
+      themeVariables: {
+        background: __BG__,
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif"
+      }
+    });
+    await mermaid.run({ querySelector: '.mermaid' });
+    var svg = document.querySelector('.mermaid svg');
+    if (!svg) {
+      post({ kind: 'error', message: 'Mermaid produced no SVG' });
+      return;
+    }
+    var rect = svg.getBoundingClientRect();
+    var w = rect.width;
+    var h = rect.height;
+    if ((!w || !h) && svg.viewBox && svg.viewBox.baseVal) {
+      w = svg.viewBox.baseVal.width || w;
+      h = svg.viewBox.baseVal.height || h;
+    }
+    if (!Number.isFinite(w) || w < 1) w = 480;
+    if (!Number.isFinite(h) || h < 1) h = 240;
+    var width = Math.min(1400, Math.max(160, Math.ceil(w + 32)));
+    var height = Math.min(1200, Math.max(80, Math.ceil(h + 32)));
+    post({ kind: 'measured', width: width, height: height });
+  } catch (err) {
+    post({ kind: 'error', message: err && err.message ? err.message : String(err) });
+  }
+})();"#;
+
+/// A minimal, self-contained HTML page used by an offscreen WebView to render
+/// a Mermaid diagram with Tempest's theme and report its natural size back.
+pub fn build_mermaid_inline_html(diagram: &str, dark: bool) -> String {
+    let (bg, fg, theme_name) =
+        if dark { ("#303030", "#e5e5e5", "dark") } else { ("#e5e5e5", "#1a1a1a", "default") };
+    let script = RUN_MERMAID_INLINE
+        .replace("__THEME__", &format!("'{theme_name}'"))
+        .replace("__BG__", &format!("'{bg}'"));
+    format!(
+        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<style>\n\
+         * {{ box-sizing: border-box; }}\n\
+         html, body {{ margin: 0; padding: 0; background: {bg}; color: {fg}; overflow: hidden; }}\n\
+         body {{ display: flex; align-items: center; justify-content: center; padding: 16px; min-height: 100vh; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif; }}\n\
+         .mermaid {{ display: inline-block; text-align: center; }}\n\
+         .mermaid svg {{ display: block; max-width: 1368px; height: auto; }}\n\
+         </style>\n</head>\n<body>\n\
+         <div class=\"mermaid\">{}</div>\n\
+         <script>{MERMAID}</script>\n\
+         <script>\n{script}\n</script>\n\
+         </body>\n</html>\n",
+        escape_html(diagram)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,5 +963,14 @@ mod tests {
             "<div class=\"mermaid\">graph LR; A[&quot;&lt;b&gt;x&lt;/b&gt;&quot;] --&gt; B</div>"
         ));
         assert!(page.contains("Mermaid render failed"));
+        let dark = build_mermaid_inline_html("graph LR\nA --> B & C", true);
+        assert!(dark.contains("theme: 'dark'"));
+        assert!(dark.contains("#303030"));
+        assert!(dark.contains("A --&gt; B &amp; C"));
+        assert!(dark.contains("tempestMermaid"));
+
+        let light = build_mermaid_inline_html("graph TD\nX --> Y", false);
+        assert!(light.contains("theme: 'default'"));
+        assert!(light.contains("#e5e5e5"));
     }
 }

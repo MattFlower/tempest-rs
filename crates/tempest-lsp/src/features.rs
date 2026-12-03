@@ -1,5 +1,5 @@
 //! Reading what a server answers to the requests behind Find References,
-//! Rename, signature help and the symbol list.
+//! Rename, signature help, the symbol list and the call hierarchy.
 //!
 //! Servers answer the same question in several shapes; each is read here
 //! into one. Columns stay as the server counts them, in UTF-16 units:
@@ -283,6 +283,96 @@ pub fn rename_target(answer: &Value) -> Option<((Position, Position), Option<Str
     Some((found, answer["placeholder"].as_str().map(str::to_owned)))
 }
 
+/// Something a call hierarchy is about: a function, method or
+/// constructor, as `textDocument/prepareCallHierarchy` names it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallHierarchyItem {
+    pub name: String,
+    /// The protocol's `SymbolKind` number.
+    pub kind: u64,
+    pub detail: Option<String>,
+    pub uri: String,
+    /// Where its name is.
+    pub selection_start: Position,
+    pub selection_end: Position,
+    /// The item as the server sent it, to be handed back whole in
+    /// `callHierarchy/incomingCalls` and `callHierarchy/outgoingCalls`.
+    pub raw: Value,
+}
+
+/// A call into an item: the function it is made from, and where in that
+/// function's document the calls are.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IncomingCall {
+    pub from: CallHierarchyItem,
+    pub from_ranges: Vec<(Position, Position)>,
+}
+
+/// A call an item makes: the function called, and where in the caller's
+/// document the calls are.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutgoingCall {
+    pub to: CallHierarchyItem,
+    pub from_ranges: Vec<(Position, Position)>,
+}
+
+fn call_hierarchy_item(value: &Value) -> Option<CallHierarchyItem> {
+    // The name's range is the one that matters; a server that leaves it
+    // out still gives the whole range.
+    let (selection_start, selection_end) =
+        range(&value["selectionRange"]).or_else(|| range(&value["range"]))?;
+    Some(CallHierarchyItem {
+        name: value["name"].as_str()?.to_owned(),
+        kind: value["kind"].as_u64().unwrap_or(0),
+        detail: value["detail"].as_str().filter(|text| !text.is_empty()).map(str::to_owned),
+        uri: value["uri"].as_str()?.to_owned(),
+        selection_start,
+        selection_end,
+        raw: value.clone(),
+    })
+}
+
+fn ranges(value: &Value) -> Vec<(Position, Position)> {
+    value.as_array().into_iter().flatten().filter_map(range).collect()
+}
+
+/// The items in an answer to `textDocument/prepareCallHierarchy`: none
+/// when the server finds nothing callable there (it answers null), and
+/// any it sends malformed are left out.
+pub fn call_hierarchy_items(answer: &Value) -> Vec<CallHierarchyItem> {
+    answer.as_array().into_iter().flatten().filter_map(call_hierarchy_item).collect()
+}
+
+/// The calls in an answer to `callHierarchy/incomingCalls`.
+pub fn incoming_calls(answer: &Value) -> Vec<IncomingCall> {
+    answer
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|call| {
+            Some(IncomingCall {
+                from: call_hierarchy_item(&call["from"])?,
+                from_ranges: ranges(&call["fromRanges"]),
+            })
+        })
+        .collect()
+}
+
+/// The calls in an answer to `callHierarchy/outgoingCalls`.
+pub fn outgoing_calls(answer: &Value) -> Vec<OutgoingCall> {
+    answer
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|call| {
+            Some(OutgoingCall {
+                to: call_hierarchy_item(&call["to"])?,
+                from_ranges: ranges(&call["fromRanges"]),
+            })
+        })
+        .collect()
+}
+
 /// The edits a workspace edit makes to one document: a list of the
 /// protocol's `TextEdit`, for [`crate::edits::apply_text_edits`].
 #[derive(Clone, Debug, PartialEq)]
@@ -493,6 +583,76 @@ mod tests {
         );
         assert_eq!(rename_target(&json!({ "defaultBehavior": true })), None);
         assert_eq!(rename_target(&Value::Null), None);
+    }
+
+    fn item(name: &str, uri: &str, line: u64) -> Value {
+        json!({
+            "name": name, "kind": 12, "uri": uri, "detail": "fn()",
+            "range": span(line, 0, 30), "selectionRange": span(line, 3, 3 + name.len() as u64),
+            "data": { "opaque": 7 },
+        })
+    }
+
+    #[test]
+    fn call_hierarchy_items_are_read_and_keep_what_the_server_sent() {
+        let answer = json!([
+            item("parse", "file:///a.rs", 4),
+            // No selection range: the whole range stands in.
+            { "name": "wide", "kind": 6, "uri": "file:///b.rs", "range": span(9, 1, 20), "detail": "" },
+            { "name": "nowhere", "kind": 12, "uri": "file:///c.rs" },
+            { "kind": 12, "uri": "file:///c.rs", "range": span(1, 0, 1) },
+            "nonsense",
+        ]);
+        let found = call_hierarchy_items(&answer);
+        assert_eq!(found.len(), 2, "items without a name or a place are left out");
+        let parse = &found[0];
+        assert_eq!(
+            (parse.name.as_str(), parse.kind, parse.uri.as_str()),
+            ("parse", 12, "file:///a.rs")
+        );
+        assert_eq!(parse.detail.as_deref(), Some("fn()"));
+        assert_eq!(parse.selection_start, Position { line: 4, character: 3 });
+        assert_eq!(parse.selection_end, Position { line: 4, character: 8 });
+        assert_eq!(parse.raw["data"]["opaque"], 7, "the item goes back to the server whole");
+        assert_eq!(found[1].selection_start, Position { line: 9, character: 1 });
+        assert_eq!(found[1].detail, None);
+        assert!(call_hierarchy_items(&Value::Null).is_empty());
+        assert!(call_hierarchy_items(&json!([])).is_empty());
+        assert!(call_hierarchy_items(&json!({ "name": "x" })).is_empty());
+    }
+
+    #[test]
+    fn incoming_and_outgoing_calls_are_read_with_their_ranges() {
+        let incoming = json!([
+            { "from": item("caller", "file:///b.rs", 10), "fromRanges": [span(12, 4, 9), span(14, 4, 9), "bad"] },
+            { "from": item("other", "file:///c.rs", 2) },
+            { "from": { "name": "broken" }, "fromRanges": [] },
+            { "fromRanges": [span(1, 0, 1)] },
+        ]);
+        let found = incoming_calls(&incoming);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].from.name, "caller");
+        assert_eq!(
+            found[0].from_ranges,
+            [
+                (Position { line: 12, character: 4 }, Position { line: 12, character: 9 }),
+                (Position { line: 14, character: 4 }, Position { line: 14, character: 9 }),
+            ]
+        );
+        assert!(found[1].from_ranges.is_empty(), "missing ranges are none, not a failure");
+        assert!(incoming_calls(&Value::Null).is_empty());
+        assert!(incoming_calls(&json!({ "from": item("x", "file:///x.rs", 0) })).is_empty());
+
+        let outgoing = json!([
+            { "to": item("callee", "file:///d.rs", 3), "fromRanges": [span(5, 8, 14)] },
+            { "from": item("wrong-way", "file:///e.rs", 3) },
+        ]);
+        let found = outgoing_calls(&outgoing);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].to.name, "callee");
+        assert_eq!(found[0].from_ranges.len(), 1);
+        assert!(outgoing_calls(&Value::Null).is_empty());
+        assert!(outgoing_calls(&json!("nonsense")).is_empty());
     }
 
     #[test]

@@ -117,11 +117,16 @@ impl VcsProvider for JjProvider {
         at_path: &Path,
         base_branch: Option<&str>,
     ) -> Result<(), VcsError> {
-        let mut args = vec!["workspace", "add", path_str(at_path), "--name", name];
-        if let Some(base) = base_branch {
-            args.extend(["--revision", base]);
-        }
-        self.jj.run(&args, &self.repo_path).map(drop)
+        // Without `-r`, `jj workspace add` starts from `@-`, omitting work in `@`.
+        // Pass `@` when no base is specified so the new workspace starts from
+        // the current working copy, matching Git's HEAD behavior.
+        let rev = base_branch.unwrap_or("@");
+        self.jj
+            .run(
+                &["workspace", "add", path_str(at_path), "--name", name, "--revision", rev],
+                &self.repo_path,
+            )
+            .map(drop)
     }
 
     fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {

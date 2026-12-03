@@ -649,3 +649,428 @@ fn schedule_run_launches_agent_enforces_overlap_cap_catchup_and_new_worktree() {
     let all_history = HistoryStore::of(&paths).list(None, None);
     assert!(all_history.len() >= 6, "history={all_history:?}");
 }
+
+#[test]
+fn concurrent_pause_vs_rename_and_remove_vs_edit_and_base_branch_edit_and_bad_id() {
+    let dir = tempfile::Builder::new().prefix("ts-race").tempdir_in("/tmp").unwrap();
+    let data = dir.path().join("data");
+    let agents_dir = dir.path().join("LaunchAgents");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+    ]);
+
+    let paths = Paths::new(&data);
+    let mut manager = tempest_core::worktree::WorktreeManager::load(
+        paths.clone(),
+        tempest_core::config::PathResolver::default(),
+        &|_| false,
+    );
+    manager.add_repo(&repo.to_string_lossy()).unwrap();
+
+    let fake_bin = dir.path().join("tempest");
+    let cwd = repo.to_string_lossy().into_owned();
+    let backend = LaunchdScheduler::custom(&agents_dir, channel_schedule_prefix(), false);
+    let notifier = NoopNotifier;
+    let env = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+
+    let created = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Race Target".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::NewWorktree {
+                name_pattern: "wt-{date}".into(),
+                base_branch: Some("main".into()),
+            },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "hi".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap()
+    .schedule;
+
+    // 1. Concurrent rename vs pause with a barrier: both updates must survive!
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let id1 = created.id.clone();
+    let id2 = created.id.clone();
+    let p1 = paths.clone();
+    let p2 = paths.clone();
+    let a1 = agents_dir.clone();
+    let a2 = agents_dir.clone();
+    let b1 = fake_bin.clone();
+    let b2 = fake_bin.clone();
+    let c1 = cwd.clone();
+    let c2 = cwd.clone();
+    let bar1 = Arc::clone(&barrier);
+    let bar2 = Arc::clone(&barrier);
+
+    let t_rename = std::thread::spawn(move || {
+        let backend = LaunchdScheduler::custom(&a1, channel_schedule_prefix(), false);
+        let notifier = NoopNotifier;
+        let env = ScheduleEnv {
+            paths: &p1,
+            backend: &backend,
+            tempest_binary: Some(&b1),
+            hc_session_override: None,
+            notifier: &notifier,
+            on_host: false,
+            cwd: &c1,
+        };
+        bar1.wait();
+        tempest_control::schedule::edit_schedule(
+            &env,
+            &id1,
+            tempest_control::schedule::EditScheduleParams {
+                name: Some("Renamed Target".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    });
+    let t_pause = std::thread::spawn(move || {
+        let backend = LaunchdScheduler::custom(&a2, channel_schedule_prefix(), false);
+        let notifier = NoopNotifier;
+        let env = ScheduleEnv {
+            paths: &p2,
+            backend: &backend,
+            tempest_binary: Some(&b2),
+            hc_session_override: None,
+            notifier: &notifier,
+            on_host: false,
+            cwd: &c2,
+        };
+        bar2.wait();
+        tempest_control::schedule::set_schedule_enabled(&env, &id2, false).unwrap();
+    });
+    t_rename.join().unwrap();
+    t_pause.join().unwrap();
+
+    let after = ScheduleStore::of(&paths).load();
+    assert_eq!(after.schedules.len(), 1);
+    assert_eq!(after.schedules[0].name, "Renamed Target");
+    assert!(!after.schedules[0].enabled);
+    assert!(
+        !agents_dir.join(format!("com.tempest.app.dev.schedule.{}.plist", created.id)).exists(),
+        "paused job must not have a reinstalled plist"
+    );
+
+    // 2. CLI `schedule edit --base-branch` alone updates NewWorktree baseBranch,
+    //    and is rejected on ExistingWorktree schedules.
+    let mut no_hc = || Err(ControlError::not_running());
+    let (code, out, err) = run_cli(
+        &["schedule", "edit", &created.id, "--base-branch", "develop", "--json"],
+        &env,
+        &mut no_hc,
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let edited: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(edited["schedule"]["target"]["baseBranch"], "develop");
+
+    let existing_sched = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Existing WT".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "hi".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: false,
+        },
+    )
+    .unwrap()
+    .schedule;
+    let (code, _, _) = run_cli(
+        &["schedule", "edit", &existing_sched.id, "--base-branch", "develop", "--json"],
+        &env,
+        &mut no_hc,
+    );
+    assert_eq!(code, 1, "--base-branch must be rejected on existing-worktree schedules");
+
+    // 3. Concurrent remove vs edit: either edit runs first and remove deletes it,
+    //    or remove runs first and edit returns schedule_not_found — never resurrects.
+    let bar = Arc::new(std::sync::Barrier::new(2));
+    let rid = created.id.clone();
+    let eid = created.id.clone();
+    let (rp, ep) = (paths.clone(), paths.clone());
+    let (ra, ea) = (agents_dir.clone(), agents_dir.clone());
+    let (rb, eb) = (fake_bin.clone(), fake_bin.clone());
+    let (rc, ec) = (cwd.clone(), cwd.clone());
+    let (bar_r, bar_e) = (Arc::clone(&bar), Arc::clone(&bar));
+    let t_rm = std::thread::spawn(move || {
+        let backend = LaunchdScheduler::custom(&ra, channel_schedule_prefix(), false);
+        let notifier = NoopNotifier;
+        let env = ScheduleEnv {
+            paths: &rp,
+            backend: &backend,
+            tempest_binary: Some(&rb),
+            hc_session_override: None,
+            notifier: &notifier,
+            on_host: false,
+            cwd: &rc,
+        };
+        bar_r.wait();
+        tempest_control::schedule::remove_schedule(&env, &rid).unwrap();
+    });
+    let t_ed = std::thread::spawn(move || {
+        let backend = LaunchdScheduler::custom(&ea, channel_schedule_prefix(), false);
+        let notifier = NoopNotifier;
+        let env = ScheduleEnv {
+            paths: &ep,
+            backend: &backend,
+            tempest_binary: Some(&eb),
+            hc_session_override: None,
+            notifier: &notifier,
+            on_host: false,
+            cwd: &ec,
+        };
+        bar_e.wait();
+        let _ = tempest_control::schedule::edit_schedule(
+            &env,
+            &eid,
+            tempest_control::schedule::EditScheduleParams {
+                prompt: Some("updated".into()),
+                ..Default::default()
+            },
+        );
+    });
+    t_rm.join().unwrap();
+    t_ed.join().unwrap();
+    let after_rm = ScheduleStore::of(&paths).load();
+    assert!(
+        !after_rm.schedules.iter().any(|s| s.id == created.id),
+        "removed schedule must never be resurrected"
+    );
+
+    // 4. Hand-edited schedules.json with a path-like ID selected by name is rejected
+    //    before creating any lock file.
+    let bad_doc = serde_json::json!({
+        "version": 1,
+        "maxConcurrentRuns": 2,
+        "schedules": [{
+            "id": "../../evil",
+            "name": "Evil Name",
+            "repoPath": cwd,
+            "target": { "type": "existingWorktree", "worktreePath": cwd },
+            "agent": "claude",
+            "permissionMode": "default",
+            "prompt": "hi",
+            "cadence": { "type": "daily", "hour": 9, "minute": 0 },
+            "enabled": true,
+            "createdAt": "2026-12-03T00:00:00.000Z",
+            "updatedAt": "2026-12-03T00:00:00.000Z"
+        }]
+    });
+    std::fs::write(paths.schedules_file(), bad_doc.to_string()).unwrap();
+    let res = run_schedule(&env, "Evil Name", RunScheduleOptions::default(), &mut no_hc);
+    assert!(res.is_err());
+    assert!(!dir.path().join("evil.lock").exists());
+}
+
+#[test]
+fn slow_prepare_script_does_not_block_second_schedule_under_cap_of_two() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+
+    let paths = scratch.paths();
+    let backend = scratch.backend();
+    let notifier = NoopNotifier;
+    let fake_bin = scratch.dir.path().join("tempest");
+    let cwd = scratch.repo_str();
+    let env = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+
+    // Prepare script signals readiness and waits until release file exists.
+    let started_marker = scratch.dir.path().join("prep-started");
+    let release_marker = scratch.dir.path().join("prep-release");
+    let script = format!(
+        "touch '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+        started_marker.display(),
+        release_marker.display()
+    );
+    scratch
+        .control()
+        .manager()
+        .save_repo_settings(&cwd, &RepoSettings { prepare_script: script, ..Default::default() })
+        .unwrap();
+
+    let s1 = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Slow Prep".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::NewWorktree {
+                name_pattern: "slow-{date}".into(),
+                base_branch: None,
+            },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "one".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap()
+    .schedule;
+    let s2 = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Fast Existing".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "two".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap()
+    .schedule;
+    let s3 = add_schedule(
+        &env,
+        AddScheduleParams {
+            name: "Third Over Cap".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "three".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap()
+    .schedule;
+
+    // Launch s1 on a background thread; wait until its prepare script is actively blocked.
+    let s1_id = s1.id.clone();
+    let s1_paths = paths.clone();
+    let s1_agents = scratch.agents_dir.clone();
+    let s1_bin = fake_bin.clone();
+    let s1_cwd = cwd.clone();
+    let s1_socket = scratch.socket.clone();
+    let t1 = std::thread::spawn(move || {
+        let backend = LaunchdScheduler::custom(&s1_agents, channel_schedule_prefix(), false);
+        let notifier = NoopNotifier;
+        let env = ScheduleEnv {
+            paths: &s1_paths,
+            backend: &backend,
+            tempest_binary: Some(&s1_bin),
+            hc_session_override: None,
+            notifier: &notifier,
+            on_host: false,
+            cwd: &s1_cwd,
+        };
+        let mut connect = || {
+            let client = HcClient::connect_socket(&s1_socket).unwrap();
+            let caller = Caller { cwd: s1_cwd.clone(), ..Default::default() };
+            Ok(Control::new(client, s1_paths.clone(), caller))
+        };
+        run_schedule(&env, &s1_id, RunScheduleOptions::default(), &mut connect).unwrap()
+    });
+
+    assert!(
+        wait_until(Duration::from_secs(5), || started_marker.is_file()),
+        "s1 prepare script should have started"
+    );
+
+    // While s1 is STILL blocked in its prepare script (holding 1 reservation, NOT the gate),
+    // s2 launches immediately without waiting or falsely hitting cap!
+    let mut connect = || Ok(scratch.control());
+    let r2 = run_schedule(&env, &s2.id, RunScheduleOptions::default(), &mut connect).unwrap();
+    assert_eq!(r2.record.outcome, RunOutcome::Launched);
+
+    // Now 1 reservation (s1) + 1 active terminal (s2) = 2 (the cap) -> s3 skips!
+    let r3 = run_schedule(&env, &s3.id, RunScheduleOptions::default(), &mut connect).unwrap();
+    assert_eq!(r3.record.outcome, RunOutcome::SkippedConcurrencyCap);
+
+    // Release s1's prepare script and confirm s1 finishes launching cleanly.
+    std::fs::write(&release_marker, "go").unwrap();
+    let r1 = t1.join().unwrap();
+    assert_eq!(r1.record.outcome, RunOutcome::Launched);
+}
+
+#[test]
+fn jj_create_worktree_from_base_none_includes_changes_in_at() {
+    let Ok(jj) = tempest_core::config::PathResolver::default().resolve("jj", None) else {
+        eprintln!("skipped: jj is not installed");
+        return;
+    };
+    let dir = tempfile::Builder::new().prefix("ts-jj").tempdir_in("/tmp").unwrap();
+    let repo = dir.path().join("repo");
+    let data = dir.path().join("data");
+    let wt_root = dir.path().join("worktrees");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let init =
+        std::process::Command::new(&jj).args(["git", "init"]).current_dir(&repo).output().unwrap();
+    assert!(init.status.success(), "jj git init failed");
+    // Write a file present ONLY in `@` (not yet in `@-`).
+    std::fs::write(repo.join("in-at.txt"), "present in @").unwrap();
+
+    let paths = Paths::new(&data);
+    std::fs::write(paths.config_file(), serde_json::json!({ "worktreeRoot": wt_root }).to_string())
+        .unwrap();
+    let mut manager = tempest_core::worktree::WorktreeManager::load(
+        paths,
+        tempest_core::config::PathResolver::default(),
+        &|_| false,
+    );
+    let added = manager.add_repo(&repo.to_string_lossy()).unwrap();
+    let created = manager.create_worktree_from_base(&added.id, "sched-jj", None).unwrap();
+    assert!(
+        Path::new(&created.worktree.path).join("in-at.txt").is_file(),
+        "new jj workspace with no explicit base must include work in @"
+    );
+}

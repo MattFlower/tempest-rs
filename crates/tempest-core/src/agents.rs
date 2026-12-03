@@ -778,17 +778,23 @@ impl PermissionMode {
     }
 }
 
-/// Remove permission-mode / skip-permission flags from Claude extra args so a
-/// scheduled run's explicit `PermissionMode` is authoritative.
-fn strip_claude_permission_args(args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut iter = args.iter().peekable();
+/// Split extra user args at `--` into `(flags_before_sep, trailing_with_sep)`.
+/// Keeping any configured `-- ...` tail after generated options ensures flags
+/// like `--permission-mode plan` never become positional arguments.
+fn split_at_double_dash(args: &[String]) -> (&[String], &[String]) {
+    match args.iter().position(|a| a == "--") {
+        Some(pos) => (&args[..pos], &args[pos..]),
+        None => (args, &[]),
+    }
+}
+
+/// Remove permission-mode / skip-permission flags from Claude extra args (before
+/// `--`) so a scheduled run's explicit `PermissionMode` is authoritative.
+fn strip_claude_permission_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let (head, tail) = split_at_double_dash(args);
+    let mut out = Vec::with_capacity(head.len());
+    let mut iter = head.iter();
     while let Some(arg) = iter.next() {
-        if arg == "--" {
-            out.push(arg.clone());
-            out.extend(iter.cloned());
-            break;
-        }
         if arg == "--dangerously-skip-permissions"
             || arg == "--allow-dangerously-skip-permissions"
             || arg.starts_with("--permission-mode=")
@@ -801,20 +807,23 @@ fn strip_claude_permission_args(args: &[String]) -> Vec<String> {
         }
         out.push(arg.clone());
     }
-    out
+    (out, tail.to_vec())
 }
 
-/// Remove approval/sandbox bypass flags from Codex extra args so a scheduled
-/// run's explicit `PermissionMode` is authoritative.
-fn strip_codex_permission_args(args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut iter = args.iter().peekable();
+fn is_codex_permission_config_override(value: &str) -> bool {
+    let key = value.split_once('=').map_or(value, |(k, _)| k).trim();
+    matches!(key, "approval_policy" | "sandbox_mode")
+}
+
+/// Remove approval/sandbox bypass flags from Codex extra args (before `--`),
+/// including attached short spellings like `-a=never`, `-anever`,
+/// `-s=danger-full-access`, `-sdanger-full-access`, `-c=approval_policy=never`,
+/// and `-capproval_policy=never`.
+fn strip_codex_permission_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let (head, tail) = split_at_double_dash(args);
+    let mut out = Vec::with_capacity(head.len());
+    let mut iter = head.iter().peekable();
     while let Some(arg) = iter.next() {
-        if arg == "--" {
-            out.push(arg.clone());
-            out.extend(iter.cloned());
-            break;
-        }
         if arg == "--dangerously-bypass-approvals-and-sandbox"
             || arg == "--full-auto"
             || arg.starts_with("--ask-for-approval=")
@@ -826,43 +835,49 @@ fn strip_codex_permission_args(args: &[String]) -> Vec<String> {
             let _ = iter.next();
             continue;
         }
+        // Attached short forms: `-a=never`, `-anever`, `-s=danger-full-access`, `-sworkspace-write`.
+        if (arg.starts_with("-a") || arg.starts_with("-s"))
+            && arg.len() > 2
+            && !arg.starts_with("--")
+        {
+            continue;
+        }
         if (arg == "-c" || arg == "--config")
-            && iter.peek().is_some_and(|next| {
-                let key = next.split_once('=').map_or(next.as_str(), |(k, _)| k).trim();
-                matches!(key, "approval_policy" | "sandbox_mode")
-            })
+            && iter.peek().is_some_and(|next| is_codex_permission_config_override(next))
         {
             let _ = iter.next();
             continue;
         }
-        if let Some(cfg) = arg.strip_prefix("--config=") {
-            let key = cfg.split_once('=').map_or(cfg, |(k, _)| k).trim();
-            if matches!(key, "approval_policy" | "sandbox_mode") {
+        if let Some(cfg) = arg.strip_prefix("--config=")
+            && is_codex_permission_config_override(cfg)
+        {
+            continue;
+        }
+        if let Some(rest) =
+            arg.strip_prefix("-c").filter(|r| !r.is_empty() && !arg.starts_with("--"))
+        {
+            let cfg = rest.strip_prefix('=').unwrap_or(rest);
+            if is_codex_permission_config_override(cfg) {
                 continue;
             }
         }
         out.push(arg.clone());
     }
-    out
+    (out, tail.to_vec())
 }
 
-/// Remove permission-bypass flags from Antigravity extra args so a scheduled
-/// run's explicit `PermissionMode` is authoritative.
-fn strip_antigravity_permission_args(args: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            out.push(arg.clone());
-            out.extend(iter.cloned());
-            break;
-        }
+/// Remove permission-bypass flags from Antigravity extra args (before `--`) so
+/// a scheduled run's explicit `PermissionMode` is authoritative.
+fn strip_antigravity_permission_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let (head, tail) = split_at_double_dash(args);
+    let mut out = Vec::with_capacity(head.len());
+    for arg in head {
         if arg == "--dangerously-skip-permissions" || arg == "--yolo" || arg == "-y" {
             continue;
         }
         out.push(arg.clone());
     }
-    out
+    (out, tail.to_vec())
 }
 
 /// What every agent launch can take.
@@ -1007,8 +1022,11 @@ impl<'a> AgentLauncher<'a> {
         if let Some(mcp_config) = &mcp_config {
             parts.extend(["--mcp-config".to_owned(), mcp_config.to_string_lossy().into_owned()]);
         }
+        let mut trailing_user_args = Vec::new();
         if let Some(mode) = params.permission_mode {
-            parts.extend(strip_claude_permission_args(&self.config.claude_args));
+            let (head, tail) = strip_claude_permission_args(&self.config.claude_args);
+            parts.extend(head);
+            trailing_user_args = tail;
             match mode {
                 PermissionMode::Default => {
                     if params.plan_mode {
@@ -1037,7 +1055,14 @@ impl<'a> AgentLauncher<'a> {
         if let Some(effort) = &params.effort {
             parts.extend(["--effort".to_owned(), effort.clone()]);
         }
-        Self::push_prompt(&mut parts, "--", &params.prompt);
+        if !trailing_user_args.is_empty() {
+            parts.extend(trailing_user_args);
+            if let Some(prompt) = params.prompt.as_ref().filter(|p| !p.is_empty()) {
+                parts.push(prompt.clone());
+            }
+        } else {
+            Self::push_prompt(&mut parts, "--", &params.prompt);
+        }
         Ok(AgentCommand {
             command: self.wrap_command(&parts),
             hooks_active: settings.is_some(),
@@ -1091,8 +1116,11 @@ impl<'a> AgentLauncher<'a> {
         }
 
         // The user's arguments go after ours, so their own overrides win.
+        let mut trailing_user_args = Vec::new();
         if let Some(mode) = params.permission_mode {
-            parts.extend(strip_codex_permission_args(&user_args));
+            let (head, tail) = strip_codex_permission_args(&user_args);
+            parts.extend(head);
+            trailing_user_args = tail;
             match mode {
                 PermissionMode::Default | PermissionMode::Plan => {}
                 PermissionMode::AutoEdit => parts.push("--full-auto".to_owned()),
@@ -1112,7 +1140,14 @@ impl<'a> AgentLauncher<'a> {
                 format!("model_reasoning_effort={}", toml_string(effort)),
             ]);
         }
-        Self::push_prompt(&mut parts, "--", &params.prompt);
+        if !trailing_user_args.is_empty() {
+            parts.extend(trailing_user_args);
+            if let Some(prompt) = params.prompt.as_ref().filter(|p| !p.is_empty()) {
+                parts.push(prompt.clone());
+            }
+        } else {
+            Self::push_prompt(&mut parts, "--", &params.prompt);
+        }
         Ok(AgentCommand {
             command: self.wrap_command(&parts),
             env: self.secret_env(&self.config.codex_env_var_names),
@@ -1191,8 +1226,11 @@ impl<'a> AgentLauncher<'a> {
         {
             parts.extend(["--settings".to_owned(), settings]);
         }
+        let mut trailing_user_args = Vec::new();
         if let Some(mode) = params.permission_mode {
-            parts.extend(strip_antigravity_permission_args(&user_args));
+            let (head, tail) = strip_antigravity_permission_args(&user_args);
+            parts.extend(head);
+            trailing_user_args = tail;
             if mode == PermissionMode::Bypass {
                 parts.push("--dangerously-skip-permissions".to_owned());
             }
@@ -1206,6 +1244,7 @@ impl<'a> AgentLauncher<'a> {
             parts.extend(["--effort".to_owned(), effort.clone()]);
         }
         Self::push_prompt(&mut parts, "--prompt-interactive", &params.prompt);
+        parts.extend(trailing_user_args);
         Ok(AgentCommand {
             command: self.wrap_command(&parts),
             env: self.secret_env(&self.config.antigravity_env_var_names),
@@ -2033,5 +2072,49 @@ mod tests {
             })
             .unwrap();
         assert!(shell_line(&agy_bypass).contains("'--dangerously-skip-permissions'"));
+
+        // Attached short forms in Codex (`-a=never`, `-anever`, `-s=danger-full-access`,
+        // `-capproval_policy=never`, `-c=sandbox_mode=danger-full-access`) are all stripped.
+        fixture.config.codex_args = Some(vec![
+            "-s=danger-full-access".into(),
+            "-a=never".into(),
+            "-anever".into(),
+            "-sworkspace-write".into(),
+            "-capproval_policy=never".into(),
+            "-c=sandbox_mode=danger-full-access".into(),
+            "--search".into(),
+        ]);
+        let codex_attached = fixture
+            .launcher()
+            .codex(&LaunchParams {
+                permission_mode: Some(PermissionMode::Default),
+                ..Default::default()
+            })
+            .unwrap();
+        let line = shell_line(&codex_attached);
+        assert!(!line.contains("danger-full-access"), "{line}");
+        assert!(!line.contains("never"), "{line}");
+        assert!(!line.contains("workspace-write"), "{line}");
+        assert!(!line.contains("approval_policy"), "{line}");
+        assert!(!line.contains("sandbox_mode"), "{line}");
+        assert!(line.contains("'--search'"), "{line}");
+
+        // A configured `--` separator must stay AFTER generated permission/model options
+        // so `--permission-mode plan` is not turned into positional text.
+        fixture.config.claude_args = vec!["--verbose".into(), "--".into(), "extra-pos".into()];
+        let claude_plan = fixture
+            .launcher()
+            .claude(&LaunchParams {
+                permission_mode: Some(PermissionMode::Plan),
+                model: Some("sonnet".into()),
+                prompt: Some("review".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let line = shell_line(&claude_plan);
+        let plan_pos = line.find("'--permission-mode' 'plan'").expect("plan mode present");
+        let model_pos = line.find("'--model' 'sonnet'").expect("model present");
+        let sep_pos = line.find("'--' 'extra-pos'").expect("separator preserved");
+        assert!(plan_pos < sep_pos && model_pos < sep_pos, "{line}");
     }
 }

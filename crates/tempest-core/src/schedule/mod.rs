@@ -21,15 +21,17 @@ pub use crate::agents::PermissionMode;
 use crate::config::{Paths, write_atomic};
 use crate::hosts;
 pub use calendar::{
-    CATCH_UP_THRESHOLD_MS, CalendarInterval, CatchUpDecision, LocalDateTime,
-    MAX_CALENDAR_INTERVALS, ScheduleCadence, decide_catch_up, parse_calendar_interval, parse_hhmm,
-    parse_weekday, parse_weekly_spec, weekday_name, weekday_short,
+    CATCH_UP_THRESHOLD_MS, CalendarInterval, CatchUpDecision, LocalClock, LocalDateTime,
+    MAX_CALENDAR_INTERVALS, ScheduleCadence, SystemLocalClock, decide_catch_up,
+    parse_calendar_interval, parse_hhmm, parse_weekday, parse_weekly_spec, weekday_name,
+    weekday_short,
 };
 pub use history::{HistoryStore, MAX_HISTORY_RECORDS, RunOutcome, RunRecord, RunTrigger};
-pub use locks::{ConcurrencyGateLock, ScheduleLock};
+pub use locks::{ConcurrencyGateLock, ScheduleLock, SlotReservation};
 pub use platform::{
-    LaunchdScheduler, NoopScheduler, ScheduledJobSpec, ScheduledJobStatus, SchedulerBackend,
-    build_job_spec, channel_schedule_prefix, default_scheduler, plist_environment,
+    LaunchctlOps, LaunchdScheduler, NoopScheduler, ScheduledJobSpec, ScheduledJobStatus,
+    SchedulerBackend, build_job_spec, channel_schedule_prefix, default_scheduler,
+    hc_session_override_from_env, plist_environment,
 };
 
 /// Default cap on simultaneously active scheduled agent runs.
@@ -325,6 +327,14 @@ pub struct ScheduleStore {
     paths: Paths,
 }
 
+/// One element of `schedules.json`'s `"schedules"` array during mutation:
+/// either a schedule this build understands or an opaque JSON entry from a
+/// newer version preserved verbatim on write.
+enum RawScheduleEntry {
+    Known(Box<Schedule>),
+    Opaque(Value),
+}
+
 impl ScheduleStore {
     pub fn of(paths: &Paths) -> Self {
         Self { paths: paths.clone() }
@@ -334,9 +344,9 @@ impl ScheduleStore {
         self.paths.schedules_file()
     }
 
-    /// Read `schedules.json` leniently: missing file yields an empty default,
-    /// unknown keys are preserved, and individual unreadable schedule entries
-    /// are skipped rather than discarding the rest of the file.
+    /// Read `schedules.json` leniently for display: missing file yields an empty
+    /// default, unknown keys are preserved, and individual unreadable schedule
+    /// entries are skipped rather than discarding the rest of the file.
     pub fn load(&self) -> ScheduleFile {
         let Ok(bytes) = std::fs::read(self.path()) else {
             return ScheduleFile::default();
@@ -365,6 +375,66 @@ impl ScheduleStore {
         ScheduleFile { version, max_concurrent_runs, schedules, unknown: obj }
     }
 
+    /// Strict loader for the write path: distinguishes a missing file (empty
+    /// default) from an unreadable or malformed document (returns `Err` so a
+    /// write never overwrites a recoverable file), and preserves unreadable
+    /// schedule entries from newer versions as opaque JSON so mutating another
+    /// schedule never deletes them.
+    fn load_for_mutation(&self) -> Result<(ScheduleFile, Vec<RawScheduleEntry>), String> {
+        let path = self.path();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((ScheduleFile::default(), Vec::new()));
+            }
+            Err(err) => {
+                return Err(format!("Could not read {}: {err}", path.display()));
+            }
+        };
+        let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
+            format!("{} contains malformed JSON ({err}); refusing to overwrite it.", path.display())
+        })?;
+        let Value::Object(mut obj) = value else {
+            return Err(format!(
+                "{} must contain a JSON object; refusing to overwrite it.",
+                path.display()
+            ));
+        };
+        let version = obj
+            .remove("version")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(SCHEDULE_FILE_VERSION);
+        let max_concurrent_runs = obj
+            .remove("maxConcurrentRuns")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS);
+        let raw_items = match obj.remove("schedules") {
+            None => Vec::new(),
+            Some(Value::Array(items)) => items,
+            Some(_) => {
+                return Err(format!(
+                    "{} has a non-array 'schedules' field; refusing to overwrite it.",
+                    path.display()
+                ));
+            }
+        };
+        let mut entries = Vec::with_capacity(raw_items.len());
+        let mut known = Vec::new();
+        for item in raw_items {
+            match serde_json::from_value::<Schedule>(item.clone()) {
+                Ok(schedule) => {
+                    known.push(schedule.clone());
+                    entries.push(RawScheduleEntry::Known(Box::new(schedule)));
+                }
+                Err(_) => entries.push(RawScheduleEntry::Opaque(item)),
+            }
+        }
+        Ok((ScheduleFile { version, max_concurrent_runs, schedules: known, unknown: obj }, entries))
+    }
+
     /// Write `schedules.json` atomically.
     pub fn save(&self, file: &ScheduleFile) -> std::io::Result<()> {
         let mut text = serde_json::to_string_pretty(file).map_err(std::io::Error::other)?;
@@ -372,16 +442,63 @@ impl ScheduleStore {
         write_atomic(&self.path(), text.as_bytes())
     }
 
-    /// Lock `schedules/locks/store.lock`, load the latest file, apply `f`, and
-    /// save atomically if `f` succeeds.
-    pub fn mutate<T>(
+    fn save_preserving_opaque(
         &self,
-        f: impl FnOnce(&mut ScheduleFile) -> Result<T, String>,
-    ) -> Result<T, String> {
+        file: &ScheduleFile,
+        original_entries: Vec<RawScheduleEntry>,
+    ) -> std::io::Result<()> {
+        let mut remaining: std::collections::HashMap<String, Schedule> =
+            file.schedules.iter().cloned().map(|s| (s.id.clone(), s)).collect();
+        let mut serialized_items =
+            Vec::with_capacity(file.schedules.len() + original_entries.len());
+
+        for entry in original_entries {
+            match entry {
+                RawScheduleEntry::Known(old) => {
+                    if let Some(updated) = remaining.remove(&old.id) {
+                        serialized_items
+                            .push(serde_json::to_value(updated).map_err(std::io::Error::other)?);
+                    }
+                }
+                RawScheduleEntry::Opaque(raw) => serialized_items.push(raw),
+            }
+        }
+        for s in &file.schedules {
+            if let Some(added) = remaining.remove(&s.id) {
+                serialized_items.push(serde_json::to_value(added).map_err(std::io::Error::other)?);
+            }
+        }
+
+        let mut doc = Map::new();
+        doc.insert("version".into(), Value::from(file.version));
+        doc.insert("maxConcurrentRuns".into(), Value::from(file.max_concurrent_runs));
+        doc.insert("schedules".into(), Value::Array(serialized_items));
+        for (k, v) in &file.unknown {
+            doc.insert(k.clone(), v.clone());
+        }
+        let mut text =
+            serde_json::to_string_pretty(&Value::Object(doc)).map_err(std::io::Error::other)?;
+        text.push('\n');
+        write_atomic(&self.path(), text.as_bytes())
+    }
+
+    /// Lock `schedules/locks/store.lock`, load strictly (preserving opaque
+    /// entries from newer versions and refusing malformed JSON), apply `f`,
+    /// and save atomically if `f` succeeds.
+    ///
+    /// `on_save_error` is invoked if writing `schedules.json` fails AFTER `f`
+    /// succeeded, allowing callers to roll back external side effects (such as
+    /// launchd changes) before releasing the store lock.
+    pub fn transact<T, E>(
+        &self,
+        f: impl FnOnce(&mut ScheduleFile) -> Result<T, E>,
+        map_store_err: impl Fn(String) -> E,
+        on_save_error: impl FnOnce(&T),
+    ) -> Result<T, E> {
         let lock_path = self.paths.schedule_locks_dir().join("store.lock");
         if let Some(parent) = lock_path.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Could not create lock dir: {e}"))?;
+                .map_err(|e| map_store_err(format!("Could not create lock dir: {e}")))?;
         }
         let mut opts = OpenOptions::new();
         opts.create(true).truncate(false).write(true);
@@ -390,15 +507,30 @@ impl ScheduleStore {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let lock_file =
-            opts.open(&lock_path).map_err(|e| format!("Could not open store lock: {e}"))?;
-        lock_file.lock().map_err(|e| format!("Could not lock schedule store: {e}"))?;
+        let lock_file = opts
+            .open(&lock_path)
+            .map_err(|e| map_store_err(format!("Could not open store lock: {e}")))?;
+        lock_file
+            .lock()
+            .map_err(|e| map_store_err(format!("Could not lock schedule store: {e}")))?;
 
-        let mut file = self.load();
+        let (mut file, entries) = self.load_for_mutation().map_err(&map_store_err)?;
         let result = f(&mut file)?;
-        self.save(&file).map_err(|e| format!("Could not save schedules.json: {e}"))?;
+        if let Err(err) = self.save_preserving_opaque(&file, entries) {
+            on_save_error(&result);
+            drop(lock_file);
+            return Err(map_store_err(format!("Could not save schedules.json: {err}")));
+        }
         drop(lock_file);
         Ok(result)
+    }
+
+    /// Convenience wrapper around [`Self::transact`] for string errors.
+    pub fn mutate<T>(
+        &self,
+        f: impl FnOnce(&mut ScheduleFile) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.transact(f, |msg| msg, |_| {})
     }
 }
 
@@ -615,6 +747,17 @@ mod tests {
             reloaded.schedules[0].unknown.get("futureScheduleField"),
             Some(&serde_json::json!({ "nested": true }))
         );
+        // The opaque/newer-version schedule entry was preserved verbatim on disk!
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
+        assert_eq!(on_disk["schedules"].as_array().unwrap().len(), 2);
+        assert_eq!(on_disk["schedules"][1], serde_json::json!({ "corrupt": true }));
+
+        // Malformed JSON refuses mutation and never overwrites the file.
+        std::fs::write(store.path(), "{not valid json").unwrap();
+        let err = store.mutate(|_| Ok(())).unwrap_err();
+        assert!(err.contains("malformed"), "{err}");
+        assert_eq!(std::fs::read_to_string(store.path()).unwrap(), "{not valid json");
     }
 
     #[test]

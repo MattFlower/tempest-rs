@@ -299,7 +299,7 @@ fn main() {
     let backend = default_scheduler();
     let notifier = SystemFailureNotifier;
     let current_exe = std::env::current_exe().ok();
-    let hc_override = std::env::var("TEMPEST_HC_SESSION").ok().filter(|v| !v.trim().is_empty());
+    let hc_override = tempest_core::schedule::hc_session_override_from_env();
     let schedule_env = ScheduleEnv {
         paths: &paths,
         backend: backend.as_ref(),

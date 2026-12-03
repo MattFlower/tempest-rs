@@ -1,5 +1,5 @@
-//! Schedule cadences, `StartCalendarInterval` mapping, local-time next/previous
-//! fire calculation, and sleep/wake catch-up decisions.
+//! Schedule cadences, `StartCalendarInterval` mapping, DST-aware local-time
+//! next/previous fire calculation, and sleep/wake catch-up decisions.
 
 use std::fmt;
 
@@ -15,12 +15,15 @@ pub const MAX_CALENDAR_INTERVALS: usize = 100;
 pub const CATCH_UP_THRESHOLD_MS: u64 = 120_000;
 
 /// One calendar rule corresponding to a launchd `StartCalendarInterval` dict.
-/// Omitted fields act as wildcards, matching launchd semantics:
+/// Omitted fields act as wildcards, matching `launchd.plist(5)` semantics:
 /// - `month`: `1..=12`
 /// - `day`: `1..=31`
 /// - `weekday`: `0..=6` (`0` = Sunday, `1` = Monday, ..., `6` = Saturday; `7` normalizes to `0`)
 /// - `hour`: `0..=23`
 /// - `minute`: `0..=59`
+///
+/// Per `launchd.plist(5)` ("Weekday"), when both `day` and `weekday` are set,
+/// the date matches if **either** `day` OR `weekday` matches.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarInterval {
@@ -84,7 +87,9 @@ impl CalendarInterval {
         {
             return Err(format!("Calendar minute must be 0..=59, got {min}"));
         }
-        // Reject impossible fixed month/day dates like Feb 30 or Apr 31.
+        // Reject impossible fixed month/day dates like Feb 30 or Apr 31 when
+        // weekday is absent (if weekday is set, launchd still fires on that
+        // weekday because Day and Weekday are OR'd, though Feb 30 is still nonsensical).
         if let (Some(m), Some(d)) = (norm.month, norm.day) {
             let max_day = max_days_in_month_any_year(m);
             if d > max_day {
@@ -105,14 +110,26 @@ impl CalendarInterval {
         }
     }
 
-    /// True if `dt` matches this interval under launchd's `StartCalendarInterval`
-    /// semantics. Note: unlike cron, launchd ANDs `Day` and `Weekday` when both
-    /// are specified (the job fires only when all specified keys match).
+    /// True if `dt`'s calendar date (month + day/weekday) matches this interval.
+    /// Per `launchd.plist(5)`, when both `Day` and `Weekday` are specified,
+    /// either matching satisfies the date.
+    pub fn date_matches(&self, dt: LocalDateTime) -> bool {
+        let norm = self.normalized();
+        if !norm.month.is_none_or(|m| m == dt.month) {
+            return false;
+        }
+        match (norm.day, norm.weekday) {
+            (Some(d), Some(w)) => d == dt.day || w == dt.weekday(),
+            (Some(d), None) => d == dt.day,
+            (None, Some(w)) => w == dt.weekday(),
+            (None, None) => true,
+        }
+    }
+
+    /// True if `dt` matches this interval under `launchd.plist(5)` semantics.
     pub fn matches(&self, dt: LocalDateTime) -> bool {
         let norm = self.normalized();
-        norm.month.is_none_or(|m| m == dt.month)
-            && norm.day.is_none_or(|d| d == dt.day)
-            && norm.weekday.is_none_or(|w| w == dt.weekday())
+        self.date_matches(dt)
             && norm.hour.is_none_or(|h| h == dt.hour)
             && norm.minute.is_none_or(|min| min == dt.minute)
     }
@@ -155,6 +172,66 @@ pub enum ScheduleCadence {
     Weekly { weekday: u8, hour: u8, minute: u8 },
     /// One or more custom launchd `StartCalendarInterval` entries.
     Custom { intervals: Vec<CalendarInterval> },
+}
+
+/// Timezone resolver converting between UTC epoch ms and local wall-clock
+/// minutes, handling DST gaps (0 instants) and autumn folds (2 instants).
+pub trait LocalClock {
+    fn epoch_ms_to_local(&self, ms: u64) -> Option<LocalDateTime>;
+    /// All real UTC epoch milliseconds corresponding to local wall-clock `dt`
+    /// (with seconds = 0), sorted ascending:
+    /// - `[]` for nonexistent spring-forward gap minutes
+    /// - `[t]` for unambiguous minutes
+    /// - `[t_dst, t_std]` for repeated autumn-fold minutes
+    fn resolve_local_instants(&self, dt: LocalDateTime) -> Vec<u64>;
+}
+
+/// System local timezone backed by `libc::localtime_r` and `libc::mktime`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemLocalClock;
+
+impl LocalClock for SystemLocalClock {
+    fn epoch_ms_to_local(&self, ms: u64) -> Option<LocalDateTime> {
+        LocalDateTime::from_epoch_ms(ms)
+    }
+
+    fn resolve_local_instants(&self, dt: LocalDateTime) -> Vec<u64> {
+        resolve_system_local_instants(dt)
+    }
+}
+
+fn try_mktime_with_isdst(dt: LocalDateTime, isdst: libc::c_int) -> Option<u64> {
+    // SAFETY: `tm` is POD; `mktime` reads and normalizes `parts`.
+    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+    parts.tm_year = dt.year - 1900;
+    parts.tm_mon = dt.month as libc::c_int - 1;
+    parts.tm_mday = dt.day as libc::c_int;
+    parts.tm_hour = dt.hour as libc::c_int;
+    parts.tm_min = dt.minute as libc::c_int;
+    parts.tm_sec = 0;
+    parts.tm_isdst = isdst;
+    let secs = unsafe { libc::mktime(&mut parts) };
+    if secs < 0 {
+        return None;
+    }
+    let ms = (secs as u64).checked_mul(1000)?;
+    // Verify round-trip: nonexistent spring-forward minutes get shifted by
+    // mktime to a different local hour/minute and are rejected here.
+    let roundtrip = LocalDateTime::from_epoch_ms(ms)?;
+    (roundtrip == dt).then_some(ms)
+}
+
+fn resolve_system_local_instants(dt: LocalDateTime) -> Vec<u64> {
+    let mut instants = Vec::with_capacity(2);
+    for isdst in [1, 0] {
+        if let Some(ms) = try_mktime_with_isdst(dt, isdst)
+            && !instants.contains(&ms)
+        {
+            instants.push(ms);
+        }
+    }
+    instants.sort_unstable();
+    instants
 }
 
 impl ScheduleCadence {
@@ -310,45 +387,108 @@ impl ScheduleCadence {
         None
     }
 
+    /// Next matching fire time strictly after `after_ms`, evaluated using `clock`
+    /// with full DST gap and autumn-fold handling.
+    pub fn next_run_ms_with(&self, after_ms: u64, clock: &dyn LocalClock) -> Option<u64> {
+        let intervals = self.calendar_intervals();
+        if intervals.is_empty() {
+            return None;
+        }
+        // Start slightly earlier in local wall-clock time (2 hours) so that if
+        // `after_ms` sits inside the first half of an autumn fold (e.g. 01:45 EDT),
+        // an earlier wall-clock minute's second occurrence (e.g. 01:15 EST, which
+        // has a larger epoch instant) is still inspected.
+        let base_local = clock.epoch_ms_to_local(after_ms)?;
+        let mut cursor = base_local.sub_minutes(120);
+        let max_year = base_local.year + 5;
+        let mut best: Option<u64> = None;
+
+        while cursor.year <= max_year {
+            if intervals.iter().any(|interval| interval.matches(cursor)) {
+                let instants = clock.resolve_local_instants(cursor);
+                for inst in instants {
+                    if inst > after_ms && best.is_none_or(|b| inst < b) {
+                        best = Some(inst);
+                    }
+                }
+                // Once we have a valid answer AND cursor is more than 2 hours
+                // past `best`'s local wall time, no later wall-clock minute can
+                // map to an earlier epoch instant under any DST offset.
+                if let Some(best_ms) = best
+                    && let Some(best_local) = clock.epoch_ms_to_local(best_ms)
+                    && cursor >= best_local.add_minutes(120)
+                {
+                    break;
+                }
+                cursor = cursor.add_minutes(1);
+            } else {
+                cursor = advance_towards_match(cursor, &intervals);
+            }
+        }
+        best
+    }
+
+    /// Most recent matching fire time at or before `now_ms`, evaluated using
+    /// `clock` with full DST gap and autumn-fold handling.
+    pub fn prev_run_ms_with(&self, now_ms: u64, clock: &dyn LocalClock) -> Option<u64> {
+        let intervals = self.calendar_intervals();
+        if intervals.is_empty() {
+            return None;
+        }
+        // Start 2 hours ahead in local wall-clock time so that if `now_ms` sits
+        // in the second half of an autumn fold (e.g. 01:30 EST), a higher
+        // wall-clock minute's first occurrence (e.g. 01:45 EDT, which happened
+        // 45 minutes earlier in epoch time) is still inspected.
+        let base_local = clock.epoch_ms_to_local(now_ms)?;
+        let mut cursor = base_local.add_minutes(120);
+        let min_year = base_local.year - 5;
+        let mut best: Option<u64> = None;
+
+        while cursor.year >= min_year {
+            if intervals.iter().any(|interval| interval.matches(cursor)) {
+                let instants = clock.resolve_local_instants(cursor);
+                for inst in instants {
+                    if inst <= now_ms && best.is_none_or(|b| inst > b) {
+                        best = Some(inst);
+                    }
+                }
+                if let Some(best_ms) = best
+                    && let Some(best_local) = clock.epoch_ms_to_local(best_ms)
+                    && cursor <= best_local.sub_minutes(120)
+                {
+                    break;
+                }
+                cursor = cursor.sub_minutes(1);
+            } else {
+                cursor = retreat_towards_match(cursor, &intervals);
+            }
+        }
+        best
+    }
+
     /// Next matching fire time in UTC epoch milliseconds, evaluated in the
     /// machine's local timezone.
     pub fn next_run_ms(&self, after_ms: u64) -> Option<u64> {
-        let local = LocalDateTime::from_epoch_ms(after_ms)?;
-        let next = self.next_run_after(local)?;
-        next.to_epoch_ms()
+        self.next_run_ms_with(after_ms, &SystemLocalClock)
     }
 
     /// Most recent matching fire time at or before `now_ms`, in UTC epoch
     /// milliseconds, evaluated in the machine's local timezone.
     pub fn prev_run_ms(&self, now_ms: u64) -> Option<u64> {
-        let local = LocalDateTime::from_epoch_ms(now_ms)?;
-        let prev = self.prev_run_at_or_before(local)?;
-        prev.to_epoch_ms()
+        self.prev_run_ms_with(now_ms, &SystemLocalClock)
     }
 }
 
 /// Fast-forward `cursor` safely without skipping any possible match in `intervals`.
 fn advance_towards_match(cursor: LocalDateTime, intervals: &[CalendarInterval]) -> LocalDateTime {
-    // If no interval matches the current month, skip to the start of next month.
     if !intervals.iter().any(|i| i.month.is_none_or(|m| m == cursor.month)) {
         return cursor.start_of_next_month();
     }
-    // If no interval matches the current date (month + day + weekday), skip to next day 00:00.
-    let wd = cursor.weekday();
-    if !intervals.iter().any(|i| {
-        i.month.is_none_or(|m| m == cursor.month)
-            && i.day.is_none_or(|d| d == cursor.day)
-            && i.weekday.is_none_or(|w| w == wd)
-    }) {
+    if !intervals.iter().any(|i| i.date_matches(cursor)) {
         return cursor.start_of_next_day();
     }
-    // If no interval matches the current hour on this date, skip to next hour :00.
-    if !intervals.iter().any(|i| {
-        i.month.is_none_or(|m| m == cursor.month)
-            && i.day.is_none_or(|d| d == cursor.day)
-            && i.weekday.is_none_or(|w| w == wd)
-            && i.hour.is_none_or(|h| h == cursor.hour)
-    }) {
+    if !intervals.iter().any(|i| i.date_matches(cursor) && i.hour.is_none_or(|h| h == cursor.hour))
+    {
         return cursor.start_of_next_hour();
     }
     cursor.add_minutes(1)
@@ -359,20 +499,11 @@ fn retreat_towards_match(cursor: LocalDateTime, intervals: &[CalendarInterval]) 
     if !intervals.iter().any(|i| i.month.is_none_or(|m| m == cursor.month)) {
         return cursor.end_of_prev_month();
     }
-    let wd = cursor.weekday();
-    if !intervals.iter().any(|i| {
-        i.month.is_none_or(|m| m == cursor.month)
-            && i.day.is_none_or(|d| d == cursor.day)
-            && i.weekday.is_none_or(|w| w == wd)
-    }) {
+    if !intervals.iter().any(|i| i.date_matches(cursor)) {
         return cursor.end_of_prev_day();
     }
-    if !intervals.iter().any(|i| {
-        i.month.is_none_or(|m| m == cursor.month)
-            && i.day.is_none_or(|d| d == cursor.day)
-            && i.weekday.is_none_or(|w| w == wd)
-            && i.hour.is_none_or(|h| h == cursor.hour)
-    }) {
+    if !intervals.iter().any(|i| i.date_matches(cursor) && i.hour.is_none_or(|h| h == cursor.hour))
+    {
         return cursor.end_of_prev_hour();
     }
     cursor.sub_minutes(1)
@@ -482,25 +613,6 @@ impl LocalDateTime {
             minute: parts.tm_min as u8,
         })
     }
-
-    /// Convert local wall-clock time back to UTC epoch milliseconds via `mktime`.
-    pub fn to_epoch_ms(self) -> Option<u64> {
-        // SAFETY: `tm` is a POD struct; `tm_isdst = -1` asks mktime to determine DST.
-        let mut parts: libc::tm = unsafe { std::mem::zeroed() };
-        parts.tm_year = self.year - 1900;
-        parts.tm_mon = self.month as libc::c_int - 1;
-        parts.tm_mday = self.day as libc::c_int;
-        parts.tm_hour = self.hour as libc::c_int;
-        parts.tm_min = self.minute as libc::c_int;
-        parts.tm_sec = 0;
-        parts.tm_isdst = -1;
-        // SAFETY: `mktime` reads and normalizes `parts`.
-        let secs = unsafe { libc::mktime(&mut parts) };
-        if secs < 0 {
-            return None;
-        }
-        Some((secs as u64) * 1000)
-    }
 }
 
 impl fmt::Display for LocalDateTime {
@@ -537,15 +649,12 @@ pub fn decide_catch_up(
     let Some(slot_ms) = prev_slot_ms else {
         return CatchUpDecision::OnTime { scheduled_for_ms: now_ms };
     };
-    if let Some(enabled_at) = enabled_at_ms {
-        // Ignore a scheduled slot that predates enabling by more than a minute
-        // (minute-granularity tolerance so enabling at 09:00:05 still allows a
-        // 09:00 slot if launchd triggers right away).
-        if slot_ms + 60_000 < enabled_at {
-            return CatchUpDecision::Skip {
-                reason: "Most recent calendar slot predates when this schedule was enabled.".into(),
-            };
-        }
+    if let Some(enabled_at) = enabled_at_ms
+        && slot_ms + 60_000 < enabled_at
+    {
+        return CatchUpDecision::Skip {
+            reason: "Most recent calendar slot predates when this schedule was enabled.".into(),
+        };
     }
     if let Some(last_slot) = last_scheduled_slot_ms
         && last_slot >= slot_ms
@@ -747,6 +856,60 @@ fn days_to_civil(days: i64) -> (i64, i64, i64) {
 mod tests {
     use super::*;
 
+    /// Deterministic US Eastern (America/New_York) clock for 2026:
+    /// - Spring forward: 2026-03-08 02:00 EST -> 03:00 EDT (UTC 2026-03-08T07:00:00Z)
+    /// - Fall back:      2026-11-01 02:00 EDT -> 01:00 EST (UTC 2026-11-01T06:00:00Z)
+    struct NewYork2026Clock;
+
+    impl NewYork2026Clock {
+        fn utc_ms(y: i32, m: u8, d: u8, h: u8, min: u8) -> u64 {
+            let days = civil_to_days(y as i64, m as i64, d as i64);
+            ((days * 86_400 + h as i64 * 3600 + min as i64 * 60) as u64) * 1000
+        }
+
+        fn is_dst_utc(ms: u64) -> bool {
+            let spring = Self::utc_ms(2026, 3, 8, 7, 0);
+            let fall = Self::utc_ms(2026, 11, 1, 6, 0);
+            ms >= spring && ms < fall
+        }
+
+        fn offset_secs_utc(ms: u64) -> i64 {
+            if Self::is_dst_utc(ms) { -4 * 3600 } else { -5 * 3600 }
+        }
+    }
+
+    impl LocalClock for NewYork2026Clock {
+        fn epoch_ms_to_local(&self, ms: u64) -> Option<LocalDateTime> {
+            let local_secs = (ms / 1000) as i64 + Self::offset_secs_utc(ms);
+            let days = local_secs.div_euclid(86_400);
+            let rem = local_secs.rem_euclid(86_400);
+            let (y, m, d) = days_to_civil(days);
+            Some(LocalDateTime::new(
+                y as i32,
+                m as u8,
+                d as u8,
+                (rem / 3600) as u8,
+                ((rem % 3600) / 60) as u8,
+            ))
+        }
+
+        fn resolve_local_instants(&self, dt: LocalDateTime) -> Vec<u64> {
+            let naive_secs = civil_to_days(dt.year as i64, dt.month as i64, dt.day as i64) * 86_400
+                + dt.hour as i64 * 3600
+                + dt.minute as i64 * 60;
+            let mut out = Vec::new();
+            for offset in [-4 * 3600_i64, -5 * 3600_i64] {
+                let candidate_ms = ((naive_secs - offset) as u64) * 1000;
+                if self.epoch_ms_to_local(candidate_ms) == Some(dt) && !out.contains(&candidate_ms)
+                {
+                    out.push(candidate_ms);
+                }
+            }
+            out.sort_unstable();
+            out
+        }
+    }
+
     #[test]
     fn presets_map_to_launchd_calendar_intervals() {
         assert_eq!(
@@ -775,8 +938,86 @@ mod tests {
     }
 
     #[test]
+    fn day_and_weekday_follow_launchd_or_semantics() {
+        // Day=1 OR Weekday=Mon (1) at 09:00.
+        // In December 2026: Dec 1 is Tuesday (day matches), Dec 7 is Monday (weekday matches).
+        let cadence = ScheduleCadence::Custom {
+            intervals: vec![CalendarInterval {
+                day: Some(1),
+                weekday: Some(1),
+                hour: Some(9),
+                minute: Some(0),
+                ..Default::default()
+            }],
+        };
+        assert!(cadence.matches(LocalDateTime::new(2026, 12, 1, 9, 0))); // Tue Dec 1 (day only)
+        assert!(cadence.matches(LocalDateTime::new(2026, 12, 7, 9, 0))); // Mon Dec 7 (weekday only)
+        assert!(!cadence.matches(LocalDateTime::new(2026, 12, 2, 9, 0))); // Wed Dec 2 (neither)
+        // Feb 2027: Feb 1 is Monday (both match).
+        assert!(cadence.matches(LocalDateTime::new(2027, 2, 1, 9, 0)));
+
+        // Search accelerators agree with matches(): from Tue Dec 1 09:00, next is Mon Dec 7 09:00.
+        assert_eq!(
+            cadence.next_run_after(LocalDateTime::new(2026, 12, 1, 9, 0)),
+            Some(LocalDateTime::new(2026, 12, 7, 9, 0))
+        );
+        // From Mon Dec 7 10:00, prev is Mon Dec 7 09:00 (not an older 1st-of-month Monday!).
+        assert_eq!(
+            cadence.prev_run_at_or_before(LocalDateTime::new(2026, 12, 7, 10, 0)),
+            Some(LocalDateTime::new(2026, 12, 7, 9, 0))
+        );
+        // From Wed Dec 2 10:00, prev is Tue Dec 1 09:00.
+        assert_eq!(
+            cadence.prev_run_at_or_before(LocalDateTime::new(2026, 12, 2, 10, 0)),
+            Some(LocalDateTime::new(2026, 12, 1, 9, 0))
+        );
+    }
+
+    #[test]
+    fn dst_spring_gap_is_skipped_and_autumn_fold_resolves_both_occurrences() {
+        let clock = NewYork2026Clock;
+
+        // 1. Spring-forward gap: 2026-03-08 02:30 does not exist in America/New_York.
+        let daily_230 = ScheduleCadence::Daily { hour: 2, minute: 30 };
+        let before_spring = NewYork2026Clock::utc_ms(2026, 3, 8, 6, 30); // 01:30 EST
+        let next = daily_230.next_run_ms_with(before_spring, &clock).unwrap();
+        // Skips nonexistent Mar 8 02:30 and lands on Mar 9 02:30 EDT (06:30 UTC).
+        assert_eq!(next, NewYork2026Clock::utc_ms(2026, 3, 9, 6, 30));
+        assert!(next > before_spring);
+
+        // Prev at Mar 8 03:15 EDT (07:15 UTC) must be Mar 7 02:30 EST (07:30 UTC), never > now!
+        let after_spring = NewYork2026Clock::utc_ms(2026, 3, 8, 7, 15);
+        let prev = daily_230.prev_run_ms_with(after_spring, &clock).unwrap();
+        assert_eq!(prev, NewYork2026Clock::utc_ms(2026, 3, 7, 7, 30));
+        assert!(prev <= after_spring);
+
+        // 2. Autumn fold: 2026-11-01 01:30 occurs TWICE:
+        //    First:  01:30 EDT = 05:30 UTC
+        //    Second: 01:30 EST = 06:30 UTC
+        let daily_130 = ScheduleCadence::Daily { hour: 1, minute: 30 };
+        let first_130 = NewYork2026Clock::utc_ms(2026, 11, 1, 5, 30);
+        let second_130 = NewYork2026Clock::utc_ms(2026, 11, 1, 6, 30);
+
+        // At 01:00 EDT (05:00 UTC), next is 01:30 EDT (05:30 UTC).
+        let at_100_edt = NewYork2026Clock::utc_ms(2026, 11, 1, 5, 0);
+        assert_eq!(daily_130.next_run_ms_with(at_100_edt, &clock), Some(first_130));
+        // Right after first 01:30 EDT (05:30 UTC), next is second 01:30 EST (06:30 UTC)!
+        assert_eq!(daily_130.next_run_ms_with(first_130, &clock), Some(second_130));
+        // At 01:45 EDT (05:45 UTC), prev is first 01:30 EDT (05:30 UTC) and next is second 01:30 EST (06:30 UTC).
+        let at_145_edt = NewYork2026Clock::utc_ms(2026, 11, 1, 5, 45);
+        assert_eq!(daily_130.prev_run_ms_with(at_145_edt, &clock), Some(first_130));
+        assert_eq!(daily_130.next_run_ms_with(at_145_edt, &clock), Some(second_130));
+        // At 01:15 EST (06:15 UTC, after fallback), prev for 01:45 is 01:45 EDT (05:45 UTC)!
+        let daily_145 = ScheduleCadence::Daily { hour: 1, minute: 45 };
+        let at_115_est = NewYork2026Clock::utc_ms(2026, 11, 1, 6, 15);
+        assert_eq!(daily_145.prev_run_ms_with(at_115_est, &clock), Some(at_145_edt));
+        // At 01:35 EST (06:35 UTC), prev for 01:30 is second 01:30 EST (06:30 UTC).
+        let at_135_est = NewYork2026Clock::utc_ms(2026, 11, 1, 6, 35);
+        assert_eq!(daily_130.prev_run_ms_with(at_135_est, &clock), Some(second_130));
+    }
+
+    #[test]
     fn next_and_prev_run_handle_presets_weekends_and_leap_years() {
-        // 2026-12-04 is Friday (weekday 5).
         let fri_morning = LocalDateTime::new(2026, 12, 4, 8, 59);
         assert_eq!(fri_morning.weekday(), 5);
 
@@ -785,18 +1026,15 @@ mod tests {
             weekdays.next_run_after(fri_morning),
             Some(LocalDateTime::new(2026, 12, 4, 9, 0))
         );
-        // After Friday 09:00, skips Sat/Sun to Monday Dec 7 09:00.
         assert_eq!(
             weekdays.next_run_after(LocalDateTime::new(2026, 12, 4, 9, 0)),
             Some(LocalDateTime::new(2026, 12, 7, 9, 0))
         );
-        // Prev run on Sunday Dec 6 is Friday Dec 4 09:00.
         assert_eq!(
             weekdays.prev_run_at_or_before(LocalDateTime::new(2026, 12, 6, 14, 0)),
             Some(LocalDateTime::new(2026, 12, 4, 9, 0))
         );
 
-        // Leap day: Feb 29 at 12:00 finds 2028-02-29 from 2026.
         let leap = ScheduleCadence::Custom {
             intervals: vec![CalendarInterval {
                 month: Some(2),
@@ -811,7 +1049,6 @@ mod tests {
             Some(LocalDateTime::new(2028, 2, 29, 12, 0))
         );
 
-        // Hourly at :45 wraps across midnight and year boundary.
         let hourly = ScheduleCadence::Hourly { minute: 45 };
         assert_eq!(
             hourly.next_run_after(LocalDateTime::new(2026, 12, 31, 23, 50)),
@@ -826,22 +1063,18 @@ mod tests {
     #[test]
     fn catch_up_runs_at_most_once_and_skips_pre_enable_or_duplicate_slots() {
         let slot = 1_700_000_000_000_u64;
-        // Normal jitter (15 s after scheduled minute).
         assert_eq!(
             decide_catch_up(Some(slot), slot + 15_000, Some(slot - 3_600_000), None),
             CatchUpDecision::OnTime { scheduled_for_ms: slot }
         );
-        // Woke up 2 hours later -> one catch-up run.
         assert_eq!(
             decide_catch_up(Some(slot), slot + 7_200_000, Some(slot - 3_600_000), None),
             CatchUpDecision::CatchUp { scheduled_for_ms: slot }
         );
-        // Second firing for the same missed slot -> skipped.
         assert!(matches!(
             decide_catch_up(Some(slot), slot + 7_260_000, Some(slot - 3_600_000), Some(slot)),
             CatchUpDecision::Skip { .. }
         ));
-        // Slot happened before the schedule was enabled -> skipped.
         assert!(matches!(
             decide_catch_up(Some(slot), slot + 7_200_000, Some(slot + 3_600_000), None),
             CatchUpDecision::Skip { .. }
@@ -869,9 +1102,7 @@ mod tests {
         );
         assert_eq!(parsed.format_spec(), "weekday=fri,hour=17,minute=00");
 
-        // Feb 30 is impossible.
         assert!(parse_calendar_interval("month=2,day=30,hour=9,minute=0").is_err());
-        // Empty interval is rejected.
         assert!(CalendarInterval::default().validate().is_err());
     }
 }

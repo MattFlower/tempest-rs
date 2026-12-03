@@ -49,16 +49,23 @@ Files live under Tempest 3's data directory (separate from tempest2's
 `scheduled-work.json`):
 
 - `schedules.json`: schema `version`, `maxConcurrentRuns` (default `2`), and
-  `schedules` array. Read leniently (unknown keys preserved via
-  `#[serde(flatten)]`; corrupted entries skipped rather than failing the whole
-  file) and mutated atomically under `schedules/locks/store.lock`.
-- `schedules/history.jsonl`: append-only JSONL of `RunRecord` entries (time,
-  scheduled slot, trigger `scheduled|catch-up|manual`, outcome
+  `schedules` array. Display reads are lenient (unknown keys preserved via
+  `#[serde(flatten)]`; corrupted entries skipped); mutations run inside
+  `ScheduleStore::transact` under `schedules/locks/store.lock`, refuse to
+  overwrite malformed JSON, preserve opaque entries from newer versions
+  verbatim, and roll back `launchd` side effects on save failure.
+- `schedules/history.jsonl`: atomically rewritten JSONL of `RunRecord` entries
+  (time, scheduled slot, trigger `scheduled|catch-up|manual`, outcome
   `launched|failed|skipped-overlap|skipped-concurrency-cap|skipped-duplicate`,
-  worktree path, agent id, error/warning), file-locked and capped at 500
-  entries.
-- `schedules/locks/<id>.lock` and `schedules/locks/concurrency.lock`: `flock`
-  files protecting against concurrent invocations.
+  worktree path, agent id, error/warning), protected by
+  `schedules/locks/history.lock` and capped at 500 entries for UI/CLI display.
+- `schedules/state/<id>.json`: durable per-schedule catch-up slot state
+  (`lastScheduledSlotMs`), kept independent of the 500-entry display history cap
+  so frequent schedules never evict catch-up deduplication state for rarer ones.
+- `schedules/locks/<id>.lock`, `schedules/locks/concurrency.lock`, and
+  `schedules/reservations/<run_id>.lock`: `flock` files protecting against
+  concurrent invocations and reserving concurrency slots across slow worktree
+  creation/prepare scripts without holding `concurrency.lock` for the full run.
 - `schedules/logs/<id>.log`: LaunchAgent stdout/stderr target.
 
 ## Run Lifecycle (`tempest schedule run <id>`)
@@ -66,15 +73,23 @@ Files live under Tempest 3's data directory (separate from tempest2's
 1. **Per-schedule overlap lock**: non-blocking `flock` on
    `schedules/locks/<id>.lock`. If held, records `skipped-overlap` and exits.
 2. **Wake catch-up (`--scheduled` only)**: computes the most recent local
-   calendar slot `prev_slot` via `ScheduleCadence::prev_run_ms`.
+   calendar slot `prev_slot` via `ScheduleCadence::prev_run_ms` (matching
+   `launchd.plist(5)` `Day` OR `Weekday` semantics and handling DST spring gaps
+   and autumn folds).
    - If `prev_slot` predates `enabled_at` (with 1-minute granularity) or was
-     already recorded as launched in history, skips (`skipped-duplicate`) so at
-     most one catch-up run ever executes per missed slot.
+     already recorded in `schedules/state/<id>.json` (or history), skips
+     (`skipped-duplicate`) so at most one catch-up run ever executes per missed
+     slot.
    - If `now - prev_slot > 120 s` (Mac slept past one or more intervals and
      launchd fired once on wake), marks the run `trigger = catch-up`.
-3. **Concurrency gate**: acquires `schedules/locks/concurrency.lock` (10 s
-   timeout) so schedules firing at the same minute serialize their count check
-   and launch.
+3. **Concurrency gate & slot reservation**: acquires
+   `schedules/locks/concurrency.lock` (10 s timeout) only long enough to query
+   active scheduled terminals plus live reservation files in
+   `schedules/reservations/`, verify capacity, and claim an exclusive `flock`
+   reservation file (`schedules/reservations/<run_id>.lock`). `concurrency.lock`
+   is then released before slow worktree creation, prepare scripts, or agent
+   launch; the reservation lock stays held until the agent is registered in
+   herdr-core (or the run exits/crashes).
 4. **herdr-core connection**: if `hc` is missing or unreachable, records
    `outcome = failed` in history and posts a best-effort macOS notification via
    `osascript` (suppressed when `TEMPEST_NO_NOTIFY=1`).

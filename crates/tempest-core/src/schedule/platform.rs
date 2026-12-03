@@ -4,9 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::config::{CONFIG_DIR_ENV, Paths, default_dir_name, home_dir};
-use crate::launchd::{self, CalendarDict, PlistSpec};
+use crate::launchd::{self, CalendarDict, LaunchdJob, PlistSpec};
 
 /// What a platform scheduler needs in order to register one schedule.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +62,13 @@ pub fn channel_schedule_prefix() -> String {
     format!("{}.schedule.", launchd::channel_label_prefix())
 }
 
+/// Shared helper reading an explicit `TEMPEST_HC_SESSION` override from the
+/// environment, used by both the CLI and the app UI so editing a schedule in
+/// the UI preserves the exact same herdr-core session routing as the CLI.
+pub fn hc_session_override_from_env() -> Option<String> {
+    std::env::var("TEMPEST_HC_SESSION").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
 /// Build the environment map written into a LaunchAgent plist.
 ///
 /// Only non-secret routing overrides are included, and only when they differ
@@ -108,15 +116,48 @@ pub fn build_job_spec(
     }
 }
 
+/// Low-level `launchctl` operations, replaceable in tests to inject failures
+/// at `bootout`, `write`, or `bootstrap` and verify rollback behavior.
+pub trait LaunchctlOps: Send + Sync {
+    fn bootstrap(&self, plist_path: &Path) -> Result<(), String>;
+    fn bootout(&self, label: &str, plist_path: Option<&Path>) -> Result<(), String>;
+    fn job(&self, label: &str) -> Option<LaunchdJob>;
+}
+
+struct RealLaunchctl;
+
+impl LaunchctlOps for RealLaunchctl {
+    fn bootstrap(&self, plist_path: &Path) -> Result<(), String> {
+        launchd::bootstrap(plist_path)
+    }
+
+    fn bootout(&self, label: &str, plist_path: Option<&Path>) -> Result<(), String> {
+        launchd::bootout(label, plist_path)
+    }
+
+    fn job(&self, label: &str) -> Option<LaunchdJob> {
+        launchd::job(label)
+    }
+}
+
 /// macOS `launchd` implementation using per-user LaunchAgent plists in
 /// `~/Library/LaunchAgents`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LaunchdScheduler {
     agents_dir: PathBuf,
     label_prefix: String,
-    /// When false, writes/deletes plists on disk without calling `/bin/launchctl`.
-    /// Used in unit tests so tests never touch the live launchd session.
-    call_launchctl: bool,
+    /// When `None`, writes/deletes plists on disk without calling `launchctl`.
+    ops: Option<Arc<dyn LaunchctlOps>>,
+}
+
+impl std::fmt::Debug for LaunchdScheduler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchdScheduler")
+            .field("agents_dir", &self.agents_dir)
+            .field("label_prefix", &self.label_prefix)
+            .field("call_launchctl", &self.ops.is_some())
+            .finish()
+    }
 }
 
 impl LaunchdScheduler {
@@ -125,7 +166,8 @@ impl LaunchdScheduler {
         Self {
             agents_dir: launchd::user_agents_dir(),
             label_prefix: channel_schedule_prefix(),
-            call_launchctl: cfg!(target_os = "macos"),
+            ops: cfg!(target_os = "macos")
+                .then(|| Arc::new(RealLaunchctl) as Arc<dyn LaunchctlOps>),
         }
     }
 
@@ -137,7 +179,21 @@ impl LaunchdScheduler {
         label_prefix: impl Into<String>,
         call_launchctl: bool,
     ) -> Self {
-        Self { agents_dir: agents_dir.into(), label_prefix: label_prefix.into(), call_launchctl }
+        Self {
+            agents_dir: agents_dir.into(),
+            label_prefix: label_prefix.into(),
+            ops: call_launchctl.then(|| Arc::new(RealLaunchctl) as Arc<dyn LaunchctlOps>),
+        }
+    }
+
+    /// Custom directory, prefix, and injected `launchctl` operations (for
+    /// failure-injection unit tests).
+    pub fn with_ops(
+        agents_dir: impl Into<PathBuf>,
+        label_prefix: impl Into<String>,
+        ops: Arc<dyn LaunchctlOps>,
+    ) -> Self {
+        Self { agents_dir: agents_dir.into(), label_prefix: label_prefix.into(), ops: Some(ops) }
     }
 
     pub fn agents_dir(&self) -> &Path {
@@ -155,7 +211,6 @@ impl LaunchdScheduler {
                 self.label_prefix
             ));
         }
-        // Reject path separators or traversal in labels.
         let suffix = &label[self.label_prefix.len()..];
         if suffix.is_empty()
             || !suffix.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -192,15 +247,45 @@ impl SchedulerBackend for LaunchdScheduler {
             let _ = std::fs::create_dir_all(log_parent);
         }
 
-        // Boot out any existing version of this job before rewriting and bootstrapping.
-        if self.call_launchctl {
-            let _ = launchd::bootout(&spec.label, Some(&plist_path));
+        // Snapshot prior plist so we can roll back if write or bootstrap fails.
+        let prior_plist = std::fs::read_to_string(&plist_path).ok();
+        let was_loaded = self.ops.as_ref().is_some_and(|ops| ops.job(&spec.label).is_some());
+
+        // Boot out any existing job first, propagating real errors (not-loaded is Ok).
+        if let Some(ops) = &self.ops {
+            ops.bootout(&spec.label, Some(&plist_path))?;
         }
-        launchd::write_plist(&plist_path, &xml).map_err(|err| {
-            format!("Could not write LaunchAgent plist {}: {err}", plist_path.display())
-        })?;
-        if self.call_launchctl {
-            launchd::bootstrap(&plist_path)?;
+
+        if let Err(err) = launchd::write_plist(&plist_path, &xml) {
+            // Re-bootstrap the old service if we had booted it out before writing.
+            if was_loaded
+                && let Some(ops) = &self.ops
+                && plist_path.is_file()
+            {
+                let _ = ops.bootstrap(&plist_path);
+            }
+            return Err(format!(
+                "Could not write LaunchAgent plist {}: {err}",
+                plist_path.display()
+            ));
+        }
+
+        if let Some(ops) = &self.ops
+            && let Err(err) = ops.bootstrap(&plist_path)
+        {
+            // Roll back plist & registration so a failed edit restores the prior
+            // working job and a failed add leaves no stray plist for next login.
+            match prior_plist {
+                Some(old_xml) => {
+                    if launchd::write_plist(&plist_path, &old_xml).is_ok() && was_loaded {
+                        let _ = ops.bootstrap(&plist_path);
+                    }
+                }
+                None => {
+                    let _ = std::fs::remove_file(&plist_path);
+                }
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -209,8 +294,8 @@ impl SchedulerBackend for LaunchdScheduler {
         let label = self.label_for(schedule_id);
         self.ensure_owned_label(&label)?;
         let plist_path = self.plist_path(&label);
-        if self.call_launchctl {
-            launchd::bootout(&label, Some(&plist_path))?;
+        if let Some(ops) = &self.ops {
+            ops.bootout(&label, Some(&plist_path))?;
         }
         if plist_path.exists() {
             std::fs::remove_file(&plist_path).map_err(|err| {
@@ -223,15 +308,15 @@ impl SchedulerBackend for LaunchdScheduler {
     fn status(&self, schedule_id: &str) -> Option<ScheduledJobStatus> {
         let label = self.label_for(schedule_id);
         self.ensure_owned_label(&label).ok()?;
-        if !self.call_launchctl {
+        let Some(ops) = &self.ops else {
             let exists = self.plist_path(&label).is_file();
             return exists.then(|| ScheduledJobStatus {
                 loaded: true,
                 state: Some("installed".into()),
                 ..Default::default()
             });
-        }
-        let job = launchd::job(&label)?;
+        };
+        let job = ops.job(&label)?;
         Some(ScheduledJobStatus {
             loaded: true,
             state: job.state,
@@ -307,7 +392,53 @@ pub fn default_scheduler() -> Box<dyn SchedulerBackend> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    struct FakeOps {
+        loaded: Mutex<bool>,
+        fail_bootout: Mutex<bool>,
+        fail_next_bootstrap: Mutex<bool>,
+        bootstrap_calls: Mutex<usize>,
+    }
+
+    impl FakeOps {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                loaded: Mutex::new(false),
+                fail_bootout: Mutex::new(false),
+                fail_next_bootstrap: Mutex::new(false),
+                bootstrap_calls: Mutex::new(0),
+            })
+        }
+    }
+
+    impl LaunchctlOps for FakeOps {
+        fn bootstrap(&self, _plist_path: &Path) -> Result<(), String> {
+            *self.bootstrap_calls.lock().unwrap() += 1;
+            let mut fail = self.fail_next_bootstrap.lock().unwrap();
+            if *fail {
+                *fail = false;
+                return Err("injected bootstrap error".into());
+            }
+            *self.loaded.lock().unwrap() = true;
+            Ok(())
+        }
+
+        fn bootout(&self, _label: &str, _plist_path: Option<&Path>) -> Result<(), String> {
+            if *self.fail_bootout.lock().unwrap() {
+                return Err("injected bootout error".into());
+            }
+            *self.loaded.lock().unwrap() = false;
+            Ok(())
+        }
+
+        fn job(&self, _label: &str) -> Option<LaunchdJob> {
+            (*self.loaded.lock().unwrap())
+                .then(|| LaunchdJob { state: Some("running".into()), ..Default::default() })
+        }
+    }
 
     #[test]
     fn dev_build_never_touches_released_channel_labels() {
@@ -315,7 +446,6 @@ mod tests {
         let backend = LaunchdScheduler::custom(dir.path(), channel_schedule_prefix(), false);
         assert_eq!(backend.label_prefix(), "com.tempest.app.dev.schedule.");
 
-        // Attempt to install a released-channel label fails outright.
         let bad = ScheduledJobSpec {
             schedule_id: "s1".into(),
             label: "com.tempest.app.schedule.s1".into(),
@@ -329,8 +459,6 @@ mod tests {
             log_path: dir.path().join("s1.log"),
         };
         assert!(backend.install(&bad).is_err());
-
-        // Path traversal is rejected too.
         assert!(backend.uninstall("../escape").is_err());
     }
 
@@ -359,7 +487,6 @@ mod tests {
         assert!(xml.contains("<string>--scheduled</string>"));
         assert!(xml.contains("TEMPEST_CONFIG_DIR"));
         assert!(xml.contains("TEMPEST_HC_SESSION"));
-        // Verify no secret-like keys are inserted.
         assert!(!xml.contains("API_KEY"));
         assert!(!xml.contains("TOKEN"));
 
@@ -369,5 +496,58 @@ mod tests {
         backend.uninstall("daily-check").unwrap();
         assert!(!plist_path.exists());
         assert!(backend.list_installed().is_empty());
+    }
+
+    #[test]
+    fn failed_bootstrap_rolls_back_new_add_and_restores_prior_working_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let agents_dir = dir.path().join("LaunchAgents");
+        let paths = Paths::new(&data_dir);
+        let ops = FakeOps::new();
+        let backend =
+            LaunchdScheduler::with_ops(&agents_dir, channel_schedule_prefix(), ops.clone());
+
+        let spec1 = build_job_spec(
+            &backend,
+            "s-rollback",
+            Path::new("/usr/local/bin/tempest"),
+            &paths,
+            vec![CalendarDict { hour: Some(9), minute: Some(0), ..Default::default() }],
+            None,
+        );
+        let plist_path = backend.plist_path(&spec1.label);
+
+        // 1. Failed add removes the newly written plist so nothing lingers for next login.
+        *ops.fail_next_bootstrap.lock().unwrap() = true;
+        assert!(backend.install(&spec1).is_err());
+        assert!(!plist_path.exists(), "failed add must remove newly written plist");
+        assert!(!*ops.loaded.lock().unwrap());
+
+        // 2. Successful add installs hour=9.
+        backend.install(&spec1).unwrap();
+        let original_xml = std::fs::read_to_string(&plist_path).unwrap();
+        assert!(original_xml.contains("<integer>9</integer>"));
+        assert!(*ops.loaded.lock().unwrap());
+
+        // 3. Bootout error is propagated without clobbering the plist.
+        let spec2 = build_job_spec(
+            &backend,
+            "s-rollback",
+            Path::new("/usr/local/bin/tempest"),
+            &paths,
+            vec![CalendarDict { hour: Some(15), minute: Some(30), ..Default::default() }],
+            None,
+        );
+        *ops.fail_bootout.lock().unwrap() = true;
+        assert!(backend.install(&spec2).is_err());
+        assert_eq!(std::fs::read_to_string(&plist_path).unwrap(), original_xml);
+        *ops.fail_bootout.lock().unwrap() = false;
+
+        // 4. Failed bootstrap during edit restores the previous plist AND re-bootstraps it!
+        *ops.fail_next_bootstrap.lock().unwrap() = true;
+        assert!(backend.install(&spec2).is_err());
+        assert_eq!(std::fs::read_to_string(&plist_path).unwrap(), original_xml);
+        assert!(*ops.loaded.lock().unwrap(), "prior service must be re-bootstrapped on rollback");
     }
 }

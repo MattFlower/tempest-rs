@@ -346,12 +346,12 @@ fn execute(
             enabled,
         } => {
             let prompt = read_prompt_source(&prompt, prompt_file.as_deref(), io)?;
-            let target_spec = if let Some(name_pattern) = new_worktree {
-                Some(TargetSpec::NewWorktree { name_pattern, base_branch })
+            let (target_spec, base_branch_patch) = if let Some(name_pattern) = new_worktree {
+                (Some(TargetSpec::NewWorktree { name_pattern, base_branch }), None)
             } else if worktree.is_some() {
-                Some(TargetSpec::ExistingWorktree { worktree })
+                (Some(TargetSpec::ExistingWorktree { worktree }), base_branch.map(Some))
             } else {
-                None
+                (None, base_branch.map(Some))
             };
             let updated = schedule::edit_schedule(
                 schedule_env,
@@ -360,6 +360,7 @@ fn execute(
                     name,
                     repo,
                     target: target_spec,
+                    base_branch: base_branch_patch,
                     agent,
                     model,
                     effort,

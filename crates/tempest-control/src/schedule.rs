@@ -3,13 +3,16 @@
 //! Management commands (`list`, `add`, `edit`, `remove`, `enable`, `disable`,
 //! `history`) operate directly on `schedules.json`, `schedules/history.jsonl`,
 //! and the platform scheduler (`launchd` on macOS) without requiring Tempest
-//! or herdr-core to be running.
+//! or herdr-core to be running. Every mutation runs inside a single locked
+//! [`ScheduleStore::transact`] so concurrent edits, pauses, and deletes never
+//! clobber each other or drift out of sync with `launchd`.
 //!
-//! `run` acquires the overlap lock, handles wake catch-up, enforces the
-//! concurrency cap against live scheduled terminals in herdr-core, optionally
-//! creates a new worktree (including its prepare script), launches the agent
-//! through [`Control::launch`] (same path as `tempest agent launch`), and
-//! records the outcome in `schedules/history.jsonl`.
+//! `run` acquires the per-schedule overlap lock, handles wake catch-up against
+//! durable per-schedule state, reserves concurrency capacity under a short-lived
+//! gate lock (never held across slow worktree creation or prepare scripts),
+//! launches the agent through [`Control::launch`] (same path as
+//! `tempest agent launch`), and publishes the outcome atomically to
+//! `schedules/history.jsonl`.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -23,9 +26,9 @@ use tempest_core::hosts;
 use tempest_core::schedule::{
     CatchUpDecision, ConcurrencyGateLock, HistoryStore, LocalDateTime, RunOutcome, RunRecord,
     RunTrigger, Schedule, ScheduleCadence, ScheduleLock, ScheduleStore, ScheduleTarget,
-    ScheduledAgent, SchedulerBackend, build_job_spec, concurrency_cap_reached, decide_catch_up,
-    expand_worktree_pattern, new_schedule_id, resolve_tempest_binary, terminal_counts_as_active,
-    validate_schedule,
+    ScheduledAgent, SchedulerBackend, SlotReservation, build_job_spec, concurrency_cap_reached,
+    decide_catch_up, expand_worktree_pattern, new_schedule_id, resolve_tempest_binary,
+    terminal_counts_as_active, validate_schedule, validate_schedule_id,
 };
 use tempest_core::worktree::WorktreeManager;
 use tempest_hc::labels;
@@ -194,6 +197,9 @@ pub struct EditScheduleParams {
     pub name: Option<String>,
     pub repo: Option<String>,
     pub target: Option<TargetSpec>,
+    /// Update only `base_branch` on an existing `NewWorktree` schedule when
+    /// `target` is `None`. Rejected on `ExistingWorktree` schedules.
+    pub base_branch: Option<Option<String>>,
     pub agent: Option<ScheduledAgent>,
     pub model: Option<Option<String>>,
     pub effort: Option<Option<String>>,
@@ -296,7 +302,6 @@ fn resolve_repo_and_target(
                 ))
             } else {
                 let repo = resolve::repo(&repos, &worktrees, repo_spec, Some(cwd))?;
-                // Default to the repository's own checkout worktree.
                 let wt = worktrees
                     .iter()
                     .find(|w| w.repo_path == repo.path && w.path == repo.path)
@@ -380,7 +385,8 @@ pub fn list_schedules(
     Ok(summaries)
 }
 
-/// Create a new schedule and register its LaunchAgent if enabled.
+/// Create a new schedule and register its LaunchAgent if enabled, all inside a
+/// single locked store transaction.
 pub fn add_schedule(
     env: &ScheduleEnv<'_>,
     params: AddScheduleParams,
@@ -409,29 +415,30 @@ pub fn add_schedule(
     validate_schedule(&schedule).map_err(ControlError::bad_request)?;
 
     let store = ScheduleStore::of(env.paths);
-    store
-        .mutate(|file| {
+    let saved = store.transact(
+        |file| {
+            env.sync_backend(&schedule)?;
             file.schedules.push(schedule.clone());
-            Ok(())
-        })
-        .map_err(|err| ControlError::new(500, "schedule_save_failed", err))?;
+            Ok(schedule.clone())
+        },
+        |err| ControlError::new(500, "schedule_save_failed", err),
+        |created| {
+            // Writing schedules.json failed after launchd install: roll back launchd.
+            if created.enabled {
+                let _ = env.backend.uninstall(&created.id);
+            }
+        },
+    )?;
 
-    if let Err(err) = env.sync_backend(&schedule) {
-        // Roll back the file entry so disk and launchd never drift out of sync.
-        let _ = store.mutate(|file| {
-            file.schedules.retain(|s| s.id != schedule.id);
-            Ok(())
-        });
-        return Err(err);
-    }
-
-    let next_run_at = schedule.next_run_ms(now_ms()).map(iso8601);
-    let permission_warning = schedule.permission_mode.warning().map(str::to_owned);
-    let launchd_label = env.backend.label_for(&schedule.id);
-    Ok(ScheduleMutationResult { schedule, launchd_label, next_run_at, permission_warning })
+    let next_run_at = saved.next_run_ms(now_ms()).map(iso8601);
+    let permission_warning = saved.permission_mode.warning().map(str::to_owned);
+    let launchd_label = env.backend.label_for(&saved.id);
+    Ok(ScheduleMutationResult { schedule: saved, launchd_label, next_run_at, permission_warning })
 }
 
-/// Edit an existing schedule and re-sync its LaunchAgent.
+/// Edit an existing schedule and re-sync its LaunchAgent inside a single locked
+/// store transaction, so concurrent edits (e.g. rename + pause) merge cleanly
+/// and never overwrite each other.
 pub fn edit_schedule(
     env: &ScheduleEnv<'_>,
     id_or_name: &str,
@@ -441,89 +448,104 @@ pub fn edit_schedule(
     reject_ssh_spec(patch.repo.as_deref())?;
     let store = ScheduleStore::of(env.paths);
 
-    // Load first to resolve target/repo if either changed.
-    let current = store
-        .load()
-        .find(id_or_name)
-        .cloned()
-        .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
+    let (saved, _previous) = store.transact(
+        |file| {
+            let current = file
+                .find(id_or_name)
+                .cloned()
+                .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
+            validate_schedule_id(&current.id).map_err(ControlError::bad_request)?;
 
-    let (new_repo_path, new_target) = match (&patch.repo, &patch.target) {
-        (None, None) => (current.repo_path.clone(), current.target.clone()),
-        (repo, Some(target_spec)) => resolve_repo_and_target(
-            env.paths,
-            env.cwd,
-            repo.as_deref().or(Some(current.repo_path.as_str())),
-            target_spec,
-        )?,
-        (Some(repo), None) => {
-            let target_spec = match &current.target {
-                ScheduleTarget::ExistingWorktree { .. } => {
-                    TargetSpec::ExistingWorktree { worktree: None }
-                }
-                ScheduleTarget::NewWorktree { name_pattern, base_branch } => {
-                    TargetSpec::NewWorktree {
-                        name_pattern: name_pattern.clone(),
-                        base_branch: base_branch.clone(),
-                    }
+            let (new_repo_path, mut new_target) = match (&patch.repo, &patch.target) {
+                (None, None) => (current.repo_path.clone(), current.target.clone()),
+                (repo, Some(target_spec)) => resolve_repo_and_target(
+                    env.paths,
+                    env.cwd,
+                    repo.as_deref().or(Some(current.repo_path.as_str())),
+                    target_spec,
+                )?,
+                (Some(repo), None) => {
+                    let target_spec = match &current.target {
+                        ScheduleTarget::ExistingWorktree { .. } => {
+                            TargetSpec::ExistingWorktree { worktree: None }
+                        }
+                        ScheduleTarget::NewWorktree { name_pattern, base_branch } => {
+                            TargetSpec::NewWorktree {
+                                name_pattern: name_pattern.clone(),
+                                base_branch: base_branch.clone(),
+                            }
+                        }
+                    };
+                    resolve_repo_and_target(env.paths, env.cwd, Some(repo.as_str()), &target_spec)?
                 }
             };
-            resolve_repo_and_target(env.paths, env.cwd, Some(repo.as_str()), &target_spec)?
-        }
-    };
 
-    let now = iso8601(now_ms());
-    let mut updated = current.clone();
-    if let Some(name) = patch.name {
-        updated.name = name.trim().to_owned();
-    }
-    updated.repo_path = new_repo_path;
-    updated.target = new_target;
-    if let Some(agent) = patch.agent {
-        updated.agent = agent;
-    }
-    if let Some(model) = patch.model {
-        updated.model = model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
-    }
-    if let Some(effort) = patch.effort {
-        updated.effort = effort.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty());
-    }
-    if let Some(mode) = patch.permission_mode {
-        updated.permission_mode = mode;
-    }
-    if let Some(prompt) = patch.prompt {
-        updated.prompt = prompt.trim().to_owned();
-    }
-    if let Some(cadence) = patch.cadence {
-        updated.cadence = cadence.normalized();
-    }
-    if let Some(enabled) = patch.enabled {
-        if enabled && !updated.enabled {
-            updated.enabled_at = Some(now.clone());
-        }
-        updated.enabled = enabled;
-    }
-    updated.updated_at = now;
-    validate_schedule(&updated).map_err(ControlError::bad_request)?;
-
-    let saved = store
-        .mutate(|file| {
-            let slot = file.find_mut(&current.id)?;
-            *slot = updated.clone();
-            Ok(updated.clone())
-        })
-        .map_err(|err| ControlError::new(500, "schedule_save_failed", err))?;
-
-    if let Err(err) = env.sync_backend(&saved) {
-        // Restore previous definition on scheduler failure.
-        let _ = store.mutate(|file| {
-            if let Ok(slot) = file.find_mut(&current.id) {
-                *slot = current.clone();
+            if let Some(base_branch_patch) = &patch.base_branch {
+                match &mut new_target {
+                    ScheduleTarget::NewWorktree { base_branch, .. } => {
+                        *base_branch = base_branch_patch
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                    }
+                    ScheduleTarget::ExistingWorktree { .. } => {
+                        return Err(ControlError::bad_request(
+                            "--base-branch applies only to new-worktree schedules (pass --new-worktree <pattern> to switch target mode)",
+                        ));
+                    }
+                }
             }
-            Ok(())
-        });
-        return Err(err);
-    }
+
+            let now = iso8601(now_ms());
+            let mut updated = current.clone();
+            if let Some(name) = &patch.name {
+                updated.name = name.trim().to_owned();
+            }
+            updated.repo_path = new_repo_path;
+            updated.target = new_target;
+            if let Some(agent) = patch.agent {
+                updated.agent = agent;
+            }
+            if let Some(model) = &patch.model {
+                updated.model =
+                    model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
+            }
+            if let Some(effort) = &patch.effort {
+                updated.effort =
+                    effort.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned);
+            }
+            if let Some(mode) = patch.permission_mode {
+                updated.permission_mode = mode;
+            }
+            if let Some(prompt) = &patch.prompt {
+                updated.prompt = prompt.trim().to_owned();
+            }
+            if let Some(cadence) = &patch.cadence {
+                updated.cadence = cadence.normalized();
+            }
+            if let Some(enabled) = patch.enabled {
+                if enabled && !updated.enabled {
+                    updated.enabled_at = Some(now.clone());
+                }
+                updated.enabled = enabled;
+            }
+            updated.updated_at = now;
+            validate_schedule(&updated).map_err(ControlError::bad_request)?;
+
+            env.sync_backend(&updated)?;
+            let slot = file
+                .find_mut(&current.id)
+                .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
+            *slot = updated.clone();
+            Ok((updated, current))
+        },
+        |err| ControlError::new(500, "schedule_save_failed", err),
+        |(_updated, previous)| {
+            // Saving schedules.json failed after launchd sync: restore prior job state.
+            let _ = env.sync_backend(previous);
+        },
+    )?;
 
     let next_run_at = saved.next_run_ms(now_ms()).map(iso8601);
     let permission_warning = saved.permission_mode.warning().map(str::to_owned);
@@ -544,34 +566,40 @@ pub fn set_schedule_enabled(
     )
 }
 
-/// Uninstall a schedule's LaunchAgent and delete it from `schedules.json`.
+/// Uninstall a schedule's LaunchAgent and delete it from `schedules.json`
+/// inside a single locked store transaction.
 pub fn remove_schedule(
     env: &ScheduleEnv<'_>,
     id_or_name: &str,
 ) -> Result<RemoveScheduleResult, ControlError> {
     env.ensure_local("remove")?;
     let store = ScheduleStore::of(env.paths);
-    let target = store
-        .load()
-        .find(id_or_name)
-        .cloned()
-        .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
-
-    env.backend
-        .uninstall(&target.id)
-        .map_err(|err| ControlError::new(500, "scheduler_error", err))?;
-
-    store
-        .mutate(|file| {
+    let removed = store.transact(
+        |file| {
+            let target = file
+                .find(id_or_name)
+                .cloned()
+                .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
+            validate_schedule_id(&target.id).map_err(ControlError::bad_request)?;
+            env.backend
+                .uninstall(&target.id)
+                .map_err(|err| ControlError::new(500, "scheduler_error", err))?;
             file.schedules.retain(|s| s.id != target.id);
-            Ok(())
-        })
-        .map_err(|err| ControlError::new(500, "schedule_save_failed", err))?;
+            Ok(target)
+        },
+        |err| ControlError::new(500, "schedule_save_failed", err),
+        |target| {
+            if target.enabled {
+                let _ = env.sync_backend(target);
+            }
+        },
+    )?;
+    HistoryStore::of(env.paths).remove_schedule_state(&removed.id);
 
     Ok(RemoveScheduleResult {
-        id: target.id.clone(),
-        name: target.name,
-        launchd_label: env.backend.label_for(&target.id),
+        id: removed.id.clone(),
+        name: removed.name,
+        launchd_label: env.backend.label_for(&removed.id),
     })
 }
 
@@ -586,7 +614,6 @@ pub fn schedule_history(
         Some(query) => {
             let store = ScheduleStore::of(env.paths);
             let file = store.load();
-            // Allow looking up history by schedule id even if the schedule was removed.
             match file.find(query) {
                 Ok(schedule) => Some(schedule.id.clone()),
                 Err(_) => Some(query.to_owned()),
@@ -613,6 +640,9 @@ pub fn run_schedule(
         .find(id_or_name)
         .cloned()
         .map_err(|msg| ControlError::not_found("schedule_not_found", msg))?;
+    // Validate the persisted schedule before acquiring locks or causing side effects
+    // (guards against hand-edited schedules.json containing path-like IDs or SSH paths).
+    validate_schedule(&schedule).map_err(ControlError::bad_request)?;
     let max_concurrent = file.effective_max_concurrent_runs();
 
     let now = opts.now_ms.unwrap_or_else(now_ms);
@@ -640,9 +670,13 @@ pub fn run_schedule(
         unknown: Map::new(),
     };
 
+    let append_history = |record: &RunRecord| -> Option<String> {
+        history.append(record).err().map(|err| format!("Failed to write run history: {err}"))
+    };
+
     // If launchd fired a stale trigger for a paused schedule, skip quietly.
     if opts.scheduled && !schedule.enabled {
-        let record = make_record(
+        let mut record = make_record(
             RunTrigger::Scheduled,
             None,
             RunOutcome::SkippedDuplicate,
@@ -651,7 +685,9 @@ pub fn run_schedule(
             Some("Skipped: schedule is paused.".into()),
             None,
         );
-        let _ = history.append(&record);
+        if let Some(warn) = append_history(&record) {
+            record.warning = Some(warn);
+        }
         return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
     }
 
@@ -662,7 +698,7 @@ pub fn run_schedule(
         })?
     else {
         let trigger = if opts.scheduled { RunTrigger::Scheduled } else { RunTrigger::Manual };
-        let record = make_record(
+        let mut record = make_record(
             trigger,
             None,
             RunOutcome::SkippedOverlap,
@@ -671,23 +707,25 @@ pub fn run_schedule(
             Some("Skipped: another run of this schedule is already starting.".into()),
             None,
         );
-        let _ = history.append(&record);
+        if let Some(warn) = append_history(&record) {
+            record.warning = Some(warn);
+        }
         return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
     };
 
     // 2. Catch-up decision for scheduled triggers (at most one catch-up run on wake).
-    let (trigger, scheduled_for) = if opts.scheduled {
+    let (trigger, scheduled_slot_ms, scheduled_for) = if opts.scheduled {
         let prev_slot = schedule.cadence.prev_run_ms(now);
         let last_slot = history.last_scheduled_slot_ms(&schedule.id);
         match decide_catch_up(prev_slot, now, schedule.enabled_at_ms(), last_slot) {
             CatchUpDecision::OnTime { scheduled_for_ms } => {
-                (RunTrigger::Scheduled, Some(iso8601(scheduled_for_ms)))
+                (RunTrigger::Scheduled, Some(scheduled_for_ms), Some(iso8601(scheduled_for_ms)))
             }
             CatchUpDecision::CatchUp { scheduled_for_ms } => {
-                (RunTrigger::CatchUp, Some(iso8601(scheduled_for_ms)))
+                (RunTrigger::CatchUp, Some(scheduled_for_ms), Some(iso8601(scheduled_for_ms)))
             }
             CatchUpDecision::Skip { reason } => {
-                let record = make_record(
+                let mut record = make_record(
                     RunTrigger::Scheduled,
                     prev_slot.map(iso8601),
                     RunOutcome::SkippedDuplicate,
@@ -696,35 +734,14 @@ pub fn run_schedule(
                     Some(reason),
                     None,
                 );
-                let _ = history.append(&record);
+                if let Some(warn) = append_history(&record) {
+                    record.warning = Some(warn);
+                }
                 return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
             }
         }
     } else {
-        (RunTrigger::Manual, None)
-    };
-
-    // 3. Serialize concurrency checks across schedules firing at the same minute.
-    let Some(_gate_lock) =
-        ConcurrencyGateLock::acquire(env.paths, CONCURRENCY_GATE_WAIT).map_err(|err| {
-            ControlError::new(
-                500,
-                "lock_failed",
-                format!("Could not acquire concurrency gate: {err}"),
-            )
-        })?
-    else {
-        let record = make_record(
-            trigger,
-            scheduled_for,
-            RunOutcome::SkippedConcurrencyCap,
-            None,
-            None,
-            Some("Skipped: timed out waiting for concurrent schedule launches.".into()),
-            None,
-        );
-        let _ = history.append(&record);
-        return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
+        (RunTrigger::Manual, None, None)
     };
 
     // Helper to record failure + post notification on error.
@@ -745,61 +762,103 @@ pub fn run_schedule(
         Err(error)
     };
 
-    // 4. Connect to herdr-core (records failure + notifies if missing or unreachable).
+    // 3. Connect to herdr-core (records failure + notifies if missing or unreachable).
     let mut control = match connect() {
         Ok(control) => control,
         Err(error) => return fail(None, error),
     };
 
-    // 5. Inspect live scheduled terminals for overlap and concurrency cap.
-    let sessions = match control.sessions() {
-        Ok(sessions) => sessions,
-        Err(error) => return fail(None, error),
-    };
-    let same_schedule_active = sessions.iter().any(|terminal| {
-        terminal.labels.get(labels::SCHEDULE).map(String::as_str) == Some(schedule.id.as_str())
-            && terminal_counts_as_active(terminal.is_live(), terminal.reported_state())
-    });
-    if same_schedule_active {
-        let record = make_record(
-            trigger,
-            scheduled_for,
-            RunOutcome::SkippedOverlap,
-            None,
-            None,
-            Some("Skipped: a previous run of this schedule is still active.".into()),
-            None,
-        );
-        let _ = history.append(&record);
-        return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
-    }
-
-    if !opts.force {
-        let active_scheduled = sessions
-            .iter()
-            .filter(|terminal| {
-                terminal.labels.contains_key(labels::SCHEDULE)
-                    && terminal_counts_as_active(terminal.is_live(), terminal.reported_state())
-            })
-            .count();
-        if concurrency_cap_reached(active_scheduled, max_concurrent) {
-            let record = make_record(
+    // 4. Short-lived concurrency gate: check active terminals + in-flight
+    //    reservations and claim a `SlotReservation`, then release the gate
+    //    BEFORE slow worktree creation / prepare scripts / agent launch.
+    let _reservation = {
+        let Some(_gate_lock) = ConcurrencyGateLock::acquire(env.paths, CONCURRENCY_GATE_WAIT)
+            .map_err(|err| {
+                ControlError::new(
+                    500,
+                    "lock_failed",
+                    format!("Could not acquire concurrency gate: {err}"),
+                )
+            })?
+        else {
+            let mut record = make_record(
                 trigger,
                 scheduled_for,
                 RunOutcome::SkippedConcurrencyCap,
                 None,
                 None,
-                Some(format!(
-                    "Skipped: {active_scheduled} scheduled runs already active (limit: {max_concurrent})."
-                )),
+                Some("Skipped: timed out waiting for concurrent schedule launches.".into()),
                 None,
             );
-            let _ = history.append(&record);
+            if let Some(warn) = append_history(&record) {
+                record.warning = Some(warn);
+            }
+            return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
+        };
+
+        let sessions = match control.sessions() {
+            Ok(sessions) => sessions,
+            Err(error) => return fail(None, error),
+        };
+        let same_schedule_active = sessions.iter().any(|terminal| {
+            terminal.labels.get(labels::SCHEDULE).map(String::as_str) == Some(schedule.id.as_str())
+                && terminal_counts_as_active(terminal.is_live(), terminal.reported_state())
+        });
+        if same_schedule_active {
+            let mut record = make_record(
+                trigger,
+                scheduled_for,
+                RunOutcome::SkippedOverlap,
+                None,
+                None,
+                Some("Skipped: a previous run of this schedule is still active.".into()),
+                None,
+            );
+            if let Some(warn) = append_history(&record) {
+                record.warning = Some(warn);
+            }
             return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
         }
-    }
 
-    // 6. Prepare the target worktree (existing or newly created with prepare script).
+        if !opts.force {
+            let active_terminals = sessions
+                .iter()
+                .filter(|terminal| {
+                    terminal.labels.contains_key(labels::SCHEDULE)
+                        && terminal_counts_as_active(terminal.is_live(), terminal.reported_state())
+                })
+                .count();
+            let active_reservations = SlotReservation::count_active(env.paths);
+            let total_active = active_terminals + active_reservations;
+            if concurrency_cap_reached(total_active, max_concurrent) {
+                let mut record = make_record(
+                    trigger,
+                    scheduled_for,
+                    RunOutcome::SkippedConcurrencyCap,
+                    None,
+                    None,
+                    Some(format!(
+                        "Skipped: {total_active} scheduled runs already active (limit: {max_concurrent})."
+                    )),
+                    None,
+                );
+                if let Some(warn) = append_history(&record) {
+                    record.warning = Some(warn);
+                }
+                return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
+            }
+        }
+
+        SlotReservation::acquire(env.paths, &run_id).map_err(|err| {
+            ControlError::new(
+                500,
+                "lock_failed",
+                format!("Could not reserve concurrency slot: {err}"),
+            )
+        })?
+    };
+
+    // 5. Prepare the target worktree OUTSIDE the global concurrency gate.
     let (worktree_path, prepare_script_error) = match &schedule.target {
         ScheduleTarget::ExistingWorktree { worktree_path } => {
             if !Path::new(worktree_path).is_dir() {
@@ -861,7 +920,7 @@ pub fn run_schedule(
         }
     };
 
-    // 7. Launch the agent through the same path as `tempest agent launch`.
+    // 6. Launch the agent through the same path as `tempest agent launch`.
     let launch_params = LaunchAgentParams {
         agent: Some(AgentKind::from(schedule.agent)),
         prompt: Some(schedule.prompt.clone()),
@@ -883,16 +942,33 @@ pub fn run_schedule(
         Err(error) => return fail(Some(worktree_path), error),
     };
 
-    let record = make_record(
+    // 7. Persist durable catch-up slot marker (independent of bounded history)
+    //    and publish history record atomically, surfacing any write warnings.
+    let mut warnings = Vec::new();
+    if let Some(prep) = &prepare_script_error {
+        warnings.push(prep.clone());
+    }
+    if let Some(slot_ms) = scheduled_slot_ms
+        && let Err(err) = history.record_scheduled_slot(&schedule.id, slot_ms)
+    {
+        warnings.push(format!("Failed to persist schedule slot state: {err}"));
+    }
+    let mut record = make_record(
         trigger,
         scheduled_for,
         RunOutcome::Launched,
         Some(worktree_path),
         Some(launched.id.clone()),
         None,
-        prepare_script_error.clone(),
+        (!warnings.is_empty()).then(|| warnings.join("; ")),
     );
-    let _ = history.append(&record);
+    if let Err(err) = history.append(&record) {
+        let msg = format!("Failed to persist run history: {err}");
+        record.warning = Some(match record.warning.take() {
+            Some(prev) => format!("{prev}; {msg}"),
+            None => msg,
+        });
+    }
     Ok(RunScheduleResult { record, agent: Some(launched), prepare_script_error })
 }
 

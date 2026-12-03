@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -30,8 +31,8 @@ use tempest_core::config::Paths;
 use tempest_core::hosts;
 use tempest_core::schedule::{
     NoopScheduler, RunOutcome, RunRecord, RunTrigger, Schedule, ScheduleCadence, ScheduleTarget,
-    ScheduledAgent, SchedulerBackend, default_scheduler, parse_calendar_interval, parse_hhmm,
-    weekday_short,
+    ScheduledAgent, SchedulerBackend, default_scheduler, hc_session_override_from_env,
+    parse_calendar_interval, parse_hhmm, weekday_short,
 };
 use tempest_core::worktree::{SourceRepo, Worktree};
 
@@ -90,7 +91,8 @@ struct ScheduleEditor {
 
 pub struct ScheduledWorkView {
     paths: Paths,
-    live: bool,
+    backend: Arc<dyn SchedulerBackend>,
+    hc_session_override: Option<String>,
     repos: Vec<SourceRepo>,
     worktrees: HashMap<String, Vec<Worktree>>,
     schedules: Vec<ScheduleSummary>,
@@ -99,6 +101,7 @@ pub struct ScheduledWorkView {
     confirm_delete_id: Option<String>,
     editor: Option<ScheduleEditor>,
     busy: bool,
+    refresh_gen: u64,
     status_message: Option<String>,
     error: Option<String>,
     schedules_scroll: ScrollHandle,
@@ -108,8 +111,8 @@ pub struct ScheduledWorkView {
 
 impl EventEmitter<ScheduledWorkEvent> for ScheduledWorkView {}
 
-fn scheduler_for(live: bool) -> Box<dyn SchedulerBackend> {
-    if live { default_scheduler() } else { Box::new(NoopScheduler::default()) }
+fn scheduler_for(live: bool) -> Arc<dyn SchedulerBackend> {
+    if live { Arc::from(default_scheduler()) } else { Arc::new(NoopScheduler::default()) }
 }
 
 fn tempest_binary_beside_app() -> Option<PathBuf> {
@@ -119,16 +122,16 @@ fn tempest_binary_beside_app() -> Option<PathBuf> {
 
 fn load_snapshot(
     paths: Paths,
-    live: bool,
+    backend: Arc<dyn SchedulerBackend>,
+    hc_session_override: Option<String>,
 ) -> Result<(Vec<ScheduleSummary>, Vec<RunRecord>), String> {
-    let backend = scheduler_for(live);
     let notifier = NoopNotifier;
     let bin = tempest_binary_beside_app();
     let env = ScheduleEnv {
         paths: &paths,
         backend: backend.as_ref(),
         tempest_binary: bin.as_deref(),
-        hc_session_override: None,
+        hc_session_override: hc_session_override.as_deref(),
         notifier: &notifier,
         on_host: false,
         cwd: "",
@@ -146,9 +149,28 @@ impl ScheduledWorkView {
         worktrees: &HashMap<String, Vec<Worktree>>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_scheduler(
+            paths,
+            scheduler_for(live),
+            hc_session_override_from_env(),
+            repos,
+            worktrees,
+            cx,
+        )
+    }
+
+    pub fn with_scheduler(
+        paths: Paths,
+        backend: Arc<dyn SchedulerBackend>,
+        hc_session_override: Option<String>,
+        repos: &[SourceRepo],
+        worktrees: &HashMap<String, Vec<Worktree>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut view = Self {
             paths,
-            live,
+            backend,
+            hc_session_override,
             repos: local_repos(repos),
             worktrees: worktrees.clone(),
             schedules: Vec::new(),
@@ -157,6 +179,7 @@ impl ScheduledWorkView {
             confirm_delete_id: None,
             editor: None,
             busy: false,
+            refresh_gen: 0,
             status_message: None,
             error: None,
             schedules_scroll: ScrollHandle::new(),
@@ -204,32 +227,50 @@ impl ScheduledWorkView {
         self.refresh(cx);
     }
 
-    /// Reload schedules and run history off the main thread.
+    /// Reload schedules and run history off the main thread. Overlapping
+    /// refreshes carry a monotonic generation so stale completions are ignored.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_gen = self.refresh_gen.wrapping_add(1);
+        let generation = self.refresh_gen;
         let paths = self.paths.clone();
-        let live = self.live;
+        let backend = Arc::clone(&self.backend);
+        let hc_override = self.hc_session_override.clone();
         cx.spawn(async move |this, cx| {
-            let loaded =
-                cx.background_executor().spawn(async move { load_snapshot(paths, live) }).await;
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { load_snapshot(paths, backend, hc_override) })
+                .await;
             let _ = this.update(cx, |this, cx| {
-                match loaded {
-                    Ok((schedules, history)) => {
-                        this.schedules = schedules;
-                        this.history = history;
-                        if let Some(selected) = &this.selected_schedule_id
-                            && !this.schedules.iter().any(|s| &s.schedule.id == selected)
-                        {
-                            this.selected_schedule_id = None;
-                        }
-                    }
-                    Err(err) => {
-                        this.error = Some(err);
-                    }
-                }
-                cx.notify();
+                this.apply_refresh_result(generation, loaded, cx);
             });
         })
         .detach();
+    }
+
+    fn apply_refresh_result(
+        &mut self,
+        generation: u64,
+        loaded: Result<(Vec<ScheduleSummary>, Vec<RunRecord>), String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.refresh_gen {
+            return;
+        }
+        match loaded {
+            Ok((schedules, history)) => {
+                self.schedules = schedules;
+                self.history = history;
+                if let Some(selected) = &self.selected_schedule_id
+                    && !self.schedules.iter().any(|s| &s.schedule.id == selected)
+                {
+                    self.selected_schedule_id = None;
+                }
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        cx.notify();
     }
 
     pub fn open_new_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -484,7 +525,8 @@ impl ScheduledWorkView {
         let permission_mode = editor.permission_mode;
         let enabled = editor.enabled;
         let paths = self.paths.clone();
-        let live = self.live;
+        let backend = Arc::clone(&self.backend);
+        let hc_override = self.hc_session_override.clone();
 
         self.busy = true;
         cx.notify();
@@ -493,14 +535,13 @@ impl ScheduledWorkView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let backend = scheduler_for(live);
                     let notifier = NoopNotifier;
                     let bin = tempest_binary_beside_app();
                     let env = ScheduleEnv {
                         paths: &paths,
                         backend: backend.as_ref(),
                         tempest_binary: bin.as_deref(),
-                        hc_session_override: None,
+                        hc_session_override: hc_override.as_deref(),
                         notifier: &notifier,
                         on_host: false,
                         cwd: &repo_path,
@@ -530,6 +571,7 @@ impl ScheduledWorkView {
                                 name: Some(name),
                                 repo: Some(repo_path.clone()),
                                 target: Some(target),
+                                base_branch: None,
                                 agent: Some(agent),
                                 model: Some(model),
                                 effort: Some(effort),
@@ -576,19 +618,19 @@ impl ScheduledWorkView {
         self.error = None;
         cx.notify();
         let paths = self.paths.clone();
-        let live = self.live;
+        let backend = Arc::clone(&self.backend);
+        let hc_override = self.hc_session_override.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let backend = scheduler_for(live);
                     let notifier = NoopNotifier;
                     let bin = tempest_binary_beside_app();
                     let env = ScheduleEnv {
                         paths: &paths,
                         backend: backend.as_ref(),
                         tempest_binary: bin.as_deref(),
-                        hc_session_override: None,
+                        hc_session_override: hc_override.as_deref(),
                         notifier: &notifier,
                         on_host: false,
                         cwd: "",
@@ -630,18 +672,18 @@ impl ScheduledWorkView {
         self.error = None;
         cx.notify();
         let paths = self.paths.clone();
-        let live = self.live;
+        let backend = Arc::clone(&self.backend);
+        let hc_override = self.hc_session_override.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let backend = scheduler_for(live);
                     let notifier = NoopNotifier;
                     let env = ScheduleEnv {
                         paths: &paths,
                         backend: backend.as_ref(),
                         tempest_binary: None,
-                        hc_session_override: None,
+                        hc_session_override: hc_override.as_deref(),
                         notifier: &notifier,
                         on_host: false,
                         cwd: "",
@@ -684,6 +726,42 @@ impl ScheduledWorkView {
         self.repos.iter().find(|r| r.path == repo_path).map(|r| r.name.clone()).unwrap_or_else(
             || repo_path.rsplit('/').find(|p| !p.is_empty()).unwrap_or(repo_path).to_owned(),
         )
+    }
+
+    #[cfg(test)]
+    pub fn set_test_scheduler(
+        &mut self,
+        backend: Arc<dyn SchedulerBackend>,
+        hc_session_override: Option<String>,
+    ) {
+        self.backend = backend;
+        self.hc_session_override = hc_session_override;
+    }
+
+    #[cfg(test)]
+    pub fn current_refresh_gen(&self) -> u64 {
+        self.refresh_gen
+    }
+
+    #[cfg(test)]
+    pub fn inject_refresh_completion(
+        &mut self,
+        generation: u64,
+        schedules: Vec<ScheduleSummary>,
+        history: Vec<RunRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_refresh_result(generation, Ok((schedules, history)), cx);
+    }
+
+    #[cfg(test)]
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    #[cfg(test)]
+    pub fn set_busy_for_test(&mut self, busy: bool) {
+        self.busy = busy;
     }
 
     #[cfg(test)]

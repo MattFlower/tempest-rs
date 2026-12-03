@@ -12,7 +12,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::config::ResolvedNotificationsConfig;
 
-/// What an agent is doing, most urgent first.
+/// What an agent is doing, most urgent first: the order the lists of
+/// agents are sorted in. One dot for several agents goes by `summary`
+/// instead, which puts `Working` before `DoneUnseen` for an agent whose
+/// `Working` can be believed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Activity {
     /// Waiting on the user: a permission prompt or a question.
@@ -29,6 +32,36 @@ impl Activity {
         matches!(self, Activity::NeedsInput | Activity::DoneUnseen)
     }
 
+    /// One activity for several agents, as a worktree's dot shows it: a
+    /// question from any of them comes first, then any still working, and
+    /// only when none is does a finished turn show. `None` with no agents.
+    ///
+    /// Each activity comes with whether its agent says when it needs the
+    /// user (`reports_needing_input`). One that cannot may be stopped at a
+    /// prompt while it says it is working, so its `Working` does not hide
+    /// another agent's finished turn.
+    pub fn summary(activities: impl IntoIterator<Item = (Activity, bool)>) -> Option<Activity> {
+        activities
+            .into_iter()
+            .min_by_key(|(activity, asks)| match activity {
+                Activity::NeedsInput => 0,
+                Activity::Working if *asks => 1,
+                Activity::DoneUnseen => 2,
+                Activity::Working => 3,
+                Activity::Idle => 4,
+            })
+            .map(|(activity, _)| activity)
+    }
+}
+
+/// Whether an agent of this kind reports that it is waiting on the user: a
+/// permission prompt or a question. Claude and Codex do. Antigravity has no
+/// hook for it and stays "working" at a prompt, and Pi reports no turns.
+pub fn reports_needing_input(kind: &str) -> bool {
+    matches!(kind, "claude" | "codex")
+}
+
+impl Activity {
     /// What an agent is doing, from the status word it last reported
     /// (idle, working, done, blocked or error), the turns it has finished
     /// and the turn the user last looked at. `None` when it reports
@@ -830,6 +863,34 @@ mod tests {
     use super::*;
     use crate::config::NotificationsConfig;
     use Activity::{DoneUnseen, Idle, NeedsInput, Working};
+
+    #[test]
+    fn several_agents_show_as_working_until_all_are_done() {
+        let asking = |activities: &[Activity]| {
+            Activity::summary(activities.iter().map(|activity| (*activity, true)))
+        };
+        assert_eq!(asking(&[]), None);
+        assert_eq!(asking(&[DoneUnseen, Working, Idle]), Some(Working));
+        assert_eq!(asking(&[Working, NeedsInput, DoneUnseen]), Some(NeedsInput));
+        assert_eq!(asking(&[DoneUnseen, Idle]), Some(DoneUnseen));
+        assert_eq!(asking(&[Idle, Idle]), Some(Idle));
+    }
+
+    #[test]
+    fn an_agent_that_cannot_ask_does_not_hide_a_finished_turn_by_working() {
+        assert!(reports_needing_input("claude") && reports_needing_input("codex"));
+        assert!(!reports_needing_input("antigravity") && !reports_needing_input("pi"));
+        // It may be stopped at a prompt, so the finished turn still shows.
+        assert_eq!(Activity::summary([(Working, false), (DoneUnseen, true)]), Some(DoneUnseen));
+        assert_eq!(Activity::summary([(Working, false), (DoneUnseen, false)]), Some(DoneUnseen));
+        // With nothing finished it is still working, and a question still wins.
+        assert_eq!(Activity::summary([(Working, false), (Idle, true)]), Some(Working));
+        assert_eq!(Activity::summary([(Working, false), (NeedsInput, true)]), Some(NeedsInput));
+        assert_eq!(
+            Activity::summary([(Working, false), (Working, true), (DoneUnseen, true)]),
+            Some(Working)
+        );
+    }
 
     #[test]
     fn a_reported_status_and_its_turns_say_what_an_agent_is_doing() {

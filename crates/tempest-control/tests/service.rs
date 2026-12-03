@@ -1561,7 +1561,7 @@ while True:
     let bg_paths = paths.clone();
     let send_params = SendMessageParams {
         target_id: bp_id.to_owned(),
-        message: "review line 1\nreview line 2".to_owned(),
+        message: "review single line prompt".to_owned(),
         no_header: true,
         expected_address: Some(bp_term.address.clone()),
         expected_worktree: Some(remote_worktree.clone()),
@@ -1591,19 +1591,19 @@ while True:
     let send_res = done_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("send must complete once user submits their draft");
-    assert!(send_res.is_ok(), "safe multiline remote send failed: {send_res:?}");
+    assert!(send_res.is_ok(), "safe remote send failed: {send_res:?}");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let bp_out = loop {
         let out = scratch.client.read(&bp_term.address, 40).unwrap_or_default();
-        if out.contains("review line 2") {
+        if out.contains("review single line prompt") {
             break out;
         }
-        assert!(Instant::now() < deadline, "never saw multiline review delivered: {out:?}");
+        assert!(Instant::now() < deadline, "never saw review delivered: {out:?}");
         std::thread::sleep(Duration::from_millis(25));
     };
     assert!(
-        bp_out.contains("my-partial-draft") && bp_out.contains("review line 1"),
+        bp_out.contains("my-partial-draft") && bp_out.contains("review single line prompt"),
         "expected draft and review delivered separately: {bp_out:?}"
     );
 
@@ -1718,34 +1718,15 @@ fn remote_send_zero_disclosure_on_rebind_continuous_output_mode_drop_and_wait_un
     let remote_worktree = format!("ssh://{machine}/tmp");
 
     // 1. Continuous progress output faster than 100ms (every 20ms) MUST NOT
-    //    starve the bracketed-paste probe:
-    //    (a) `enter: true` (via `terminal.send`) exits the 450ms probe on its
-    //        strict absolute deadline during a 900ms burst of 20ms output and
-    //        delivers cleanly once `herdr-core`'s own output-settle wait passes;
-    //    (b) `enter: Some(false)` completes immediately even under infinite
-    //        20ms output.
-    let inf_flag = far1_root.path().join("inf_spam.flag");
+    //    starve the bracketed-paste probe (`ModeSniffer` strict 450ms absolute
+    //    deadline on `enter: Some(false)`).
     let noisy_id = "noisy-bp-agent";
     let noisy_inst = "inst-noisy-1";
-    let noisy_prog = format!(
-        r#"import os, sys, threading, time, tty
+    let noisy_prog = r#"import sys, threading, time, tty
 tty.setcbreak(0)
 sys.stdout.write('\x1b[?2004hNOISY_READY\n')
 sys.stdout.flush()
 def spam():
-    end = time.monotonic() + 0.9
-    sys.stdout.write('BURST_ON\n')
-    sys.stdout.flush()
-    while time.monotonic() < end:
-        sys.stdout.write('.')
-        sys.stdout.flush()
-        time.sleep(0.02)
-    sys.stdout.write('\nBURST_DONE\n')
-    sys.stdout.flush()
-    while not os.path.exists({flag:?}):
-        time.sleep(0.02)
-    sys.stdout.write('INF_ON\n')
-    sys.stdout.flush()
     while True:
         sys.stdout.write('.')
         sys.stdout.flush()
@@ -1761,13 +1742,11 @@ while True:
         sys.stdout.write('\nGOT_NOISY:' + repr(buf) + '\n')
         sys.stdout.flush()
         buf = b''
-"#,
-        flag = inf_flag.to_string_lossy()
-    );
+"#;
     let noisy_term = scratch
         .client
         .run(tempest_hc::RunParams {
-            argv: vec!["python3".into(), "-c".into(), noisy_prog],
+            argv: vec!["python3".into(), "-c".into(), noisy_prog.into()],
             cwd: Some("/tmp".into()),
             labels: std::collections::BTreeMap::from([
                 (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
@@ -1783,55 +1762,12 @@ while True:
         })
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !scratch.client.read(&noisy_term.address, 20).unwrap_or_default().contains("BURST_ON") {
-        assert!(Instant::now() < deadline, "noisy terminal burst never started");
+    while !scratch.client.read(&noisy_term.address, 20).unwrap_or_default().contains("NOISY_READY")
+    {
+        assert!(Instant::now() < deadline, "noisy terminal never started");
         std::thread::sleep(Duration::from_millis(25));
     }
     let mut ctrl = Control::new(scratch.client.clone(), paths.clone(), Caller::default());
-    // (a) 900ms burst of continuous 20ms progress output during normal
-    //     handshake `terminal.send`: probe finishes at strict 450ms deadline
-    //     and submission succeeds promptly!
-    let started = Instant::now();
-    ctrl.send(SendMessageParams {
-        target_id: noisy_id.to_owned(),
-        message: "noisy line 1\nnoisy line 2".to_owned(),
-        no_header: true,
-        expected_address: Some(noisy_term.address.clone()),
-        expected_worktree: Some(remote_worktree.clone()),
-        expected_kind: Some("claude".to_owned()),
-        expected_machine_target: Some(far1_machine.target.clone()),
-        expected_machine_id: Some(far1_machine.id.clone()),
-        expected_instance: Some(noisy_inst.to_owned()),
-        expected_created_ms: Some(noisy_term.created_ms),
-        ..Default::default()
-    })
-    .unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(8),
-        "continuous 20ms progress burst starved multiline send: {:?}",
-        started.elapsed()
-    );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut noisy_screen = String::new();
-    while Instant::now() < deadline {
-        noisy_screen = scratch.client.read(&noisy_term.address, 40).unwrap_or_default();
-        if noisy_screen.contains("noisy line 1") && noisy_screen.contains("noisy line 2") {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        noisy_screen.contains("noisy line 1") && noisy_screen.contains("noisy line 2"),
-        "expected noisy terminal to receive the multiline paste, got:\n{noisy_screen}"
-    );
-    // (b) Infinite 20ms progress output: `enter: Some(false)` probe finishes
-    //     within strict absolute deadline without starving!
-    std::fs::write(&inf_flag, b"1").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !scratch.client.read(&noisy_term.address, 20).unwrap_or_default().contains("INF_ON") {
-        assert!(Instant::now() < deadline, "infinite spam never started");
-        std::thread::sleep(Duration::from_millis(25));
-    }
     let started_raw = Instant::now();
     ctrl.send(SendMessageParams {
         target_id: noisy_id.to_owned(),
@@ -1855,9 +1791,11 @@ while True:
     );
     let _ = scratch.client.kill(&noisy_term.address);
 
-    // 2. Bracketed-paste mode switching OFF (`\x1b[?2004l`) during `draft_wait`
-    //    MUST cancel submission (`multiline_unsafe`) and deliver ZERO review
-    //    bytes even after the user finishes their draft!
+    // 2. Concurrent draft release + bracketed-paste mode-off (`\x1b[?2004l`) on
+    //    multiline auto-submit: because `herdr-core` cannot enforce bracketed
+    //    paste atomically at PTY write time, multiline auto-submit MUST be
+    //    declined (`multiline_unsafe`), delivering ZERO review bytes while the
+    //    user's draft submits normally (actual input matches reported status!).
     let drop_flag = far1_root.path().join("drop_bp.flag");
     let drop_id = "drop-bp-agent";
     let drop_inst = "inst-drop-1";
@@ -1868,7 +1806,7 @@ sys.stdout.write('\x1b[?2004hDROP_READY\n')
 sys.stdout.flush()
 def watch():
     while not os.path.exists({flag:?}):
-        time.sleep(0.02)
+        time.sleep(0.005)
     sys.stdout.write('\x1b[?2004lBP_DISABLED\n')
     sys.stdout.flush()
 threading.Thread(target=watch, daemon=True).start()
@@ -1912,6 +1850,7 @@ while True:
     viewer.write(b"draft-before-drop");
     std::thread::sleep(Duration::from_millis(100));
 
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
     let bg_hc = scratch.client.clone();
     let bg_paths = paths.clone();
     let drop_params = SendMessageParams {
@@ -1928,34 +1867,47 @@ while True:
         ..Default::default()
     };
     let (tx, rx) = std::sync::mpsc::channel();
+    let b1 = barrier.clone();
     std::thread::spawn(move || {
         let mut c = Control::new(bg_hc, bg_paths, Caller::default());
+        b1.wait();
         let _ = tx.send(c.send(drop_params));
     });
-    // Wait long enough for the helper's initial probe to finish and enter `draft_wait`.
-    assert!(
-        rx.recv_timeout(Duration::from_millis(750)).is_err(),
-        "send should be waiting on draft_wait before bp is disabled"
-    );
-    // Disable bracketed-paste mode DURING draft_wait!
-    std::fs::write(&drop_flag, "1").unwrap();
+    let b2 = barrier.clone();
+    let drop_flag_bg = drop_flag.clone();
+    std::thread::spawn(move || {
+        b2.wait();
+        std::fs::write(&drop_flag_bg, "1").unwrap();
+    });
+    // Trigger send, mode-off, and draft release simultaneously!
+    barrier.wait();
+    viewer.write(b"\r");
+
     let drop_err = rx
         .recv_timeout(Duration::from_secs(10))
-        .expect("send must abort promptly when bracketed paste disables")
+        .expect("multiline remote auto-submit must refuse promptly")
         .unwrap_err();
     assert_eq!(drop_err.code, "multiline_unsafe", "unexpected error: {drop_err:?}");
-    // Even after the user finishes their draft, ZERO review bytes may arrive!
-    viewer.write(b"\r");
-    std::thread::sleep(Duration::from_millis(300));
-    let drop_out = scratch.client.read(&drop_term.address, 40).unwrap_or_default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let drop_out = loop {
+        let out = scratch.client.read(&drop_term.address, 40).unwrap_or_default();
+        if out.contains("GOT_DROP:") && out.contains("BP_DISABLED") {
+            break out;
+        }
+        assert!(Instant::now() < deadline, "never saw draft & BP_DISABLED: {out:?}");
+        std::thread::sleep(Duration::from_millis(25));
+    };
     assert!(
-        !drop_out.contains("CANCELLED_MULTILINE_1") && !drop_out.contains("CANCELLED_MULTILINE_2"),
-        "cancelled multiline review must never be delivered after draft clears: {drop_out:?}"
+        drop_out.contains("draft-before-drop")
+            && !drop_out.contains("CANCELLED_MULTILINE_1")
+            && !drop_out.contains("CANCELLED_MULTILINE_2"),
+        "actual PTY input must match refused delivery state (only draft, zero review bytes): {drop_out:?}"
     );
     viewer.detach();
 
     // 3. Rebind immediately before remote dispatch: assert ZERO payload bytes
-    //    (plaintext OR hex-encoded) ever cross the wire to `far2`!
+    //    (plaintext OR hex-encoded) ever cross the wire to `far2`, with a
+    //    positive control confirming `far2_wire.log` captured actual traffic!
     let secret_marker = "TOP_SECRET_REVIEW_PAYLOAD_987654321";
     let secret_hex: String = secret_marker.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
     let hook_client = scratch.client.clone();
@@ -1974,7 +1926,7 @@ while True:
     let rebind_err = ctrl
         .send(SendMessageParams {
             target_id: drop_id.to_owned(),
-            message: format!("{secret_marker}\nsecond secret line"),
+            message: secret_marker.to_owned(),
             no_header: true,
             expected_address: Some(drop_term.address.clone()),
             expected_worktree: Some(remote_worktree.clone()),
@@ -1988,15 +1940,132 @@ while True:
         .unwrap_err();
     ctrl.set_before_remote_send_hook(None);
     assert_eq!(rebind_err.code, "target_changed", "unexpected rebind error: {rebind_err:?}");
-    std::thread::sleep(Duration::from_millis(100));
-    let wire_bytes = std::fs::read(&wire_log).unwrap_or_default();
+    std::thread::sleep(Duration::from_millis(150));
+    let wire_bytes =
+        std::fs::read(&wire_log).expect("far2 wire capture log must exist and be readable");
     let wire_text = String::from_utf8_lossy(&wire_bytes);
+    assert!(
+        !wire_bytes.is_empty() && wire_text.contains("tempest.send-helper"),
+        "positive control failed: far2 wire log did not capture helper launch traffic: {wire_text:?}"
+    );
     assert!(
         !wire_text.contains(secret_marker) && !wire_text.contains(&secret_hex),
         "rebound host wire stream must contain ZERO review payload bytes!"
     );
 
-    // 4. `Control::wait` with an unresolved caller ID must NOT read the
+    // 4. Rebind AFTER helper creation and BEFORE `attach_checked`, with a LIVE
+    //    decoy terminal at the EXACT SAME short address on `far2`: cleanup
+    //    must NEVER call `hc.kill` by mutable alias/tN, so the live decoy
+    //    survives untouched!
+    scratch.client.remove_machine(machine).unwrap();
+    scratch
+        .client
+        .add_machine_via(&format!("sh {}", link1.display()), machine, Some(&far1_name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let far1_machine_again = loop {
+        if let Ok(ms) = scratch.client.machines()
+            && let Some(m) = ms.into_iter().find(|m| m.name == machine && m.is_connected())
+        {
+            break m;
+        }
+        assert!(Instant::now() < deadline, "far1 never reconnected");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let decoy_short_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let decoy_short_hook = decoy_short_slot.clone();
+    let far2_hook = far2_client.clone();
+    let hook_client2 = scratch.client.clone();
+    let link2_cmd2 = format!("sh {}", link2.display());
+    let far2_name_hook2 = far2_name.clone();
+    ctrl.set_before_helper_attach_hook(Some(std::sync::Arc::new(move |helper_addr| {
+        let want_short = helper_addr.split_once('/').unwrap().1.to_owned();
+        let decoy_prog = r#"import sys, tty
+tty.setcbreak(0)
+sys.stdout.write('DECOY_ALIVE\n')
+sys.stdout.flush()
+while True:
+    ch = sys.stdin.buffer.read(1)
+    if not ch:
+        break
+    sys.stdout.write('DECOY_GOT:' + repr(ch) + '\n')
+    sys.stdout.flush()
+"#;
+        let mut matched = false;
+        for _ in 0..12 {
+            let t = far2_hook
+                .run(tempest_hc::RunParams {
+                    argv: vec!["python3".into(), "-c".into(), decoy_prog.into()],
+                    cwd: Some("/tmp".into()),
+                    cols: 80,
+                    rows: 24,
+                    ..Default::default()
+                })
+                .unwrap();
+            if t.address == want_short {
+                matched = true;
+                break;
+            }
+            let _ = far2_hook.kill(&t.address);
+        }
+        assert!(matched, "could not allocate decoy on far2 at same short address {want_short}");
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !far2_hook.read(&want_short, 20).unwrap_or_default().contains("DECOY_ALIVE") {
+            assert!(Instant::now() < dl, "decoy never printed DECOY_ALIVE");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        *decoy_short_hook.lock().unwrap() = Some(want_short);
+        // Rebind alias to `far2` BEFORE `attach_checked` runs!
+        hook_client2.remove_machine(machine).unwrap();
+        hook_client2.add_machine_via(&link2_cmd2, machine, Some(&far2_name_hook2)).unwrap();
+        let dl = Instant::now() + Duration::from_secs(10);
+        while !hook_client2
+            .machines()
+            .unwrap()
+            .iter()
+            .any(|m| m.name == machine && m.is_connected())
+        {
+            assert!(Instant::now() < dl, "far2 never connected in before_helper_attach_hook");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })));
+    let attach_rebind_err = ctrl
+        .send(SendMessageParams {
+            target_id: drop_id.to_owned(),
+            message: secret_marker.to_owned(),
+            no_header: true,
+            expected_address: Some(drop_term.address.clone()),
+            expected_worktree: Some(remote_worktree.clone()),
+            expected_kind: Some("claude".to_owned()),
+            expected_machine_target: Some(far1_machine_again.target.clone()),
+            expected_machine_id: Some(far1_machine_again.id.clone()),
+            expected_instance: Some(drop_inst.to_owned()),
+            expected_created_ms: Some(drop_term.created_ms),
+            ..Default::default()
+        })
+        .unwrap_err();
+    ctrl.set_before_helper_attach_hook(None);
+    assert_eq!(
+        attach_rebind_err.code, "target_changed",
+        "unexpected post-helper rebind error: {attach_rebind_err:?}"
+    );
+    let decoy_short = decoy_short_slot.lock().unwrap().clone().expect("hook must have run");
+    std::thread::sleep(Duration::from_millis(200));
+    let decoy_info = far2_client.get(&decoy_short).expect("decoy must still exist on far2");
+    assert!(
+        decoy_info.is_live(),
+        "helper cleanup must NEVER kill same-address live decoy on replacement host: {decoy_info:?}"
+    );
+    let decoy_screen = far2_client.read(&decoy_short, 40).unwrap_or_default();
+    assert!(
+        decoy_screen.contains("DECOY_ALIVE")
+            && !decoy_screen.contains("DECOY_GOT:")
+            && !decoy_screen.contains(secret_marker)
+            && !decoy_screen.contains("ABORT"),
+        "replacement host decoy must receive ZERO input on helper mismatch: {decoy_screen:?}"
+    );
+
+    // 5. `Control::wait` with an unresolved caller ID must NOT read the
     //    ambiguous legacy unscoped inbox file (`inbox/<ghost>.jsonl`).
     let wait_target_id = "wait-target-local";
     let wait_target = scratch

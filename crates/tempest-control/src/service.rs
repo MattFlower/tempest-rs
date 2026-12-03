@@ -47,15 +47,10 @@ const ROWS: u16 = 36;
 /// bytes!). Connects locally to that host's own `herdr-core` via `hc connect`,
 /// announces `READY:<core.id>:<nonce>;`, and waits for the Mac to verify the
 /// bound channel's `core.id` before releasing `SEND:<hex_json>\n` over that
-/// bound channel.
-///
-/// For multiline sends, opens a local `observe: true` framed stream on the
-/// target terminal, checks `\x1b[?2004h` within a strict **absolute deadline**
-/// (never restarting per chunk), and keeps monitoring the observer stream
-/// while `terminal.send` runs: if `\x1b[?2004l` arrives during `draft_wait`,
-/// kills the `terminal.send` connection immediately (cancelling delivery
-/// inside `herdr-core`) and returns `ACK:ERR:multiline_unsafe:...;`.
-const REMOTE_HANDSHAKE_SEND_PYTHON: &str = r#"import json, os, re, select, shutil, struct, subprocess, sys, time, tty
+/// bound channel. Self-expires in 5 s if never attached (`rm: true`), and
+/// exits immediately on `ABORT` over its bound stdin channel — so the Mac
+/// never has to call `hc.kill` by mutable `alias/tN` address.
+const REMOTE_HANDSHAKE_SEND_PYTHON: &str = r#"import json, os, select, shutil, subprocess, sys, time, tty
 
 nonce = sys.argv[1]
 
@@ -103,46 +98,7 @@ def rpc_line(proc, req_id, method, params):
         raise RuntimeError("hc connect closed unexpectedly")
     return json.loads(line.decode("utf-8"))
 
-def read_exact(fd, n, deadline):
-    buf = bytearray()
-    while len(buf) < n:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return None
-        r, _, _ = select.select([fd], [], [], rem)
-        if not r:
-            return None
-        chunk = os.read(fd, n - len(buf))
-        if not chunk:
-            return b""
-        buf.extend(chunk)
-    return bytes(buf)
-
-def read_frame(fd, deadline):
-    hdr = read_exact(fd, 9, deadline)
-    if hdr is None:
-        return None
-    if len(hdr) < 9:
-        return ("eof", 0, b"")
-    ch, kind, ln = struct.unpack("<IBI", hdr)
-    pay = read_exact(fd, ln, deadline) if ln > 0 else b""
-    if pay is None:
-        return None
-    if len(pay) < ln:
-        return ("eof", 0, b"")
-    return (ch, kind, pay)
-
-BP_RE = re.compile(rb"\x1b\[\?([0-9;]+)([hl])")
-
-def update_bp(state, tail, data):
-    combined = tail + data
-    for m in BP_RE.finditer(combined):
-        if b"2004" in m.group(1).split(b";"):
-            state = (m.group(2) == b"h")
-    return state, combined[-64:]
-
 send_proc = start_hc()
-obs_proc = None
 try:
     hello = rpc_line(send_proc, 1, "hello", {"version": "0.1.0"})
     if "error" in hello:
@@ -152,8 +108,10 @@ try:
     emit(f"READY:{core_id}:{nonce};")
 
     # Wait for Mac to verify `core_id` and either send `SEND:<hex>\n` or `ABORT\n`.
+    # Short 5s self-expiry ensures an unattached helper exits cleanly (`rm: true`)
+    # without the Mac ever issuing a mutable-address `hc.kill`.
     in_buf = bytearray()
-    in_deadline = time.monotonic() + 15.0
+    in_deadline = time.monotonic() + 5.0
     line_bytes = None
     while True:
         rem = in_deadline - time.monotonic()
@@ -188,6 +146,10 @@ try:
         emit("ACK:ERR:target_changed:remote core id mismatch;")
         sys.exit(0)
 
+    if ("\n" in text) or ("\r" in text):
+        emit("ACK:ERR:multiline_unsafe:multiline auto-submit is not safely supported on remote terminals;")
+        sys.exit(0)
+
     got = rpc_line(send_proc, 2, "terminal.get", {"terminal": short_addr})
     if "error" in got:
         kind = (got["error"].get("data") or {}).get("kind")
@@ -211,75 +173,8 @@ try:
         emit("ACK:ERR:target_changed:remote terminal identity mismatch;")
         sys.exit(0)
 
-    is_multiline = ("\n" in text) or ("\r" in text)
-    obs_ch = None
-    bp_state = None
-    bp_tail = b""
-
-    if is_multiline:
-        obs_proc = start_hc()
-        o_hello = rpc_line(obs_proc, 1, "hello", {"version": "0.1.0", "framed": True})
-        if "error" in o_hello:
-            emit("ACK:ERR:remote_send_failed:observer hello failed;")
-            sys.exit(0)
-        att_req = json.dumps({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "terminal.attach",
-            "params": {"terminal": short_addr, "cols": 80, "rows": 24, "history": 0, "observe": True},
-        }).encode("utf-8")
-        obs_proc.stdin.write(struct.pack("<IBI", 0, 0, len(att_req)) + att_req)
-        obs_proc.stdin.flush()
-
-        # Strict ABSOLUTE deadline: continuous progress output faster than 100ms
-        # can NEVER starve or extend this probe!
-        probe_deadline = time.monotonic() + 0.45
-        obs_fd = obs_proc.stdout.fileno()
-        while obs_ch is None:
-            fr = read_frame(obs_fd, probe_deadline)
-            if fr is None or fr[0] == "eof":
-                emit("ACK:ERR:remote_send_failed:observer attach failed;")
-                sys.exit(0)
-            ch, kind, pay = fr
-            if ch == 0 and kind == 0:
-                reply = json.loads(pay.decode("utf-8"))
-                if reply.get("id") == 2:
-                    if "error" in reply:
-                        emit("ACK:ERR:agent_not_running:observer attach refused;")
-                        sys.exit(0)
-                    obs_ch = reply["result"]["channel"]
-            elif kind == 0:
-                bp_state, bp_tail = update_bp(bp_state, bp_tail, pay)
-
-        # Drain initial repaint up to the strict absolute deadline (exiting early
-        # on 80ms quiet once mode is seen, or immediately at probe_deadline).
-        while True:
-            rem = probe_deadline - time.monotonic()
-            if rem <= 0:
-                break
-            wait_s = min(rem, 0.08 if bp_state is not None else rem)
-            r, _, _ = select.select([obs_fd], [], [], wait_s)
-            if not r:
-                break
-            fr = read_frame(obs_fd, probe_deadline)
-            if fr is None or fr[0] == "eof":
-                break
-            ch, kind, pay = fr
-            if ch == obs_ch and kind == 0:
-                bp_state, bp_tail = update_bp(bp_state, bp_tail, pay)
-                obs_proc.stdin.write(struct.pack("<IBII", obs_ch, 1, 4, len(pay)))
-                obs_proc.stdin.flush()
-            elif ch == obs_ch and kind == 2:
-                emit("ACK:ERR:agent_not_running:terminal closed during probe;")
-                sys.exit(0)
-
-        if bp_state is not True:
-            emit("ACK:ERR:multiline_unsafe:Bracketed paste is not enabled;")
-            sys.exit(0)
-
-    # Issue real `terminal.send` on `send_proc` and monitor BOTH `send_proc`
-    # and (for multiline) the live `obs_proc` stream so disabling bracketed
-    # paste during `draft_wait` cancels `terminal.send` before submission!
+    # Issue real `terminal.send` on `send_proc` (preserving `draft_wait` and
+    # `blocked`) while also watching stdin (fd 0) for bound-channel `ABORT`.
     send_msg = json.dumps({
         "jsonrpc": "2.0",
         "id": 3,
@@ -297,10 +192,7 @@ try:
         if rem <= 0:
             emit("ACK:ERR:send_timeout:timed out waiting for terminal.send;")
             sys.exit(0)
-        fds = [send_fd]
-        if obs_proc is not None:
-            fds.append(obs_proc.stdout.fileno())
-        r, _, _ = select.select(fds, [], [], rem)
+        r, _, _ = select.select([send_fd, 0], [], [], rem)
         if not r:
             emit("ACK:ERR:send_timeout:timed out waiting for terminal.send;")
             sys.exit(0)
@@ -325,38 +217,21 @@ try:
                 else:
                     emit("ACK:OK;")
                 sys.exit(0)
-        if obs_proc is not None and obs_proc.stdout.fileno() in r:
-            fr = read_frame(obs_proc.stdout.fileno(), send_deadline)
-            if fr is None or fr[0] == "eof":
+        if 0 in r:
+            ctrl_chunk = os.read(0, 4096)
+            if not ctrl_chunk or b"ABORT" in ctrl_chunk:
                 send_proc.kill()
-                emit("ACK:ERR:agent_not_running:observer stream closed before submit;")
-                sys.exit(0)
-            ch, kind, pay = fr
-            if ch == obs_ch and kind == 0:
-                bp_state, bp_tail = update_bp(bp_state, bp_tail, pay)
-                obs_proc.stdin.write(struct.pack("<IBII", obs_ch, 1, 4, len(pay)))
-                obs_proc.stdin.flush()
-                if bp_state is not True:
-                    # Bracketed paste switched OFF during draft_wait: kill
-                    # `send_proc` to cancel `terminal.send` inside herdr-core!
-                    send_proc.kill()
-                    emit("ACK:ERR:multiline_unsafe:Bracketed paste disabled before submission;")
-                    sys.exit(0)
-            elif ch == obs_ch and kind == 2:
-                send_proc.kill()
-                emit("ACK:ERR:agent_not_running:terminal closed before submit;")
                 sys.exit(0)
 except Exception as e:
     msg = str(e).replace(";", " ").replace("\n", " ")
     emit(f"ACK:ERR:remote_send_failed:{msg};")
 finally:
-    for p in (send_proc, obs_proc):
-        if p is not None:
-            try:
-                p.kill()
-                p.wait(timeout=2)
-            except Exception:
-                pass
+    if send_proc is not None:
+        try:
+            send_proc.kill()
+            send_proc.wait(timeout=2)
+        except Exception:
+            pass
 "#;
 
 /// Strips ANSI CSI sequences (`\x1b[...<letter>`) from PTY output so the
@@ -644,6 +519,8 @@ impl AttachSink for Discard {
     fn closed(&mut self, _reason: Value) {}
 }
 
+type HelperAttachHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct Control {
     hc: HcClient,
     paths: Paths,
@@ -671,6 +548,10 @@ pub struct Control {
     /// handshake helper, allowing integration tests to deterministically
     /// rebind an SSH alias right before dispatch.
     before_remote_send_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Optional test hook invoked right after `run_ephemeral` returns the
+    /// helper address and immediately before `attach_checked`, allowing tests
+    /// to rebind an SSH alias between helper creation and attach.
+    before_helper_attach_hook: Option<HelperAttachHook>,
 }
 
 impl Control {
@@ -689,6 +570,7 @@ impl Control {
             host_path_resolver: None,
             manager: None,
             before_remote_send_hook: None,
+            before_helper_attach_hook: None,
         }
     }
 
@@ -698,6 +580,11 @@ impl Control {
         hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     ) {
         self.before_remote_send_hook = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_before_helper_attach_hook(&mut self, hook: Option<HelperAttachHook>) {
+        self.before_helper_attach_hook = hook;
     }
 
     /// True when this control instance is running inside an SSH host terminal.
@@ -1974,17 +1861,35 @@ impl Control {
                 }
                 stream.detach();
             } else {
+                // `herdr-core`'s `terminal.send` does not expose an atomic
+                // bracketed-paste precondition at the actual PTY write after
+                // `draft_wait`. Decline multiline auto-submit up front before
+                // touching any remote PTY so concurrent draft release and
+                // mode-off can never split lines or disagree with reported
+                // delivery state.
+                if typed.contains('\n') || typed.contains('\r') {
+                    return Err(ControlError::new(
+                        409,
+                        "multiline_unsafe",
+                        format!(
+                            "Cannot safely auto-submit a multiline batch to remote agent {}: herdr-core cannot enforce bracketed-paste mode atomically at PTY write time.",
+                            target.id
+                        ),
+                    ));
+                }
                 // Zero-disclosure bound-channel handshake send:
                 // 1. Start an ephemeral unlabeled helper terminal with ZERO
-                //    review bytes in argv/env/labels.
-                // 2. Attach to that helper's bound channel and wait for it to
-                //    prove `core.id == expected_machine_id` via `READY:...;`.
+                //    message bytes in argv/env/labels (`rm: true`, 5s self-expiry).
+                // 2. Attach to that helper's bound channel, verify its nonce
+                //    label, and wait for it to prove `core.id == expected_machine_id`
+                //    via `READY:...;`.
                 // 3. ONLY AFTER the bound channel is proven to belong to the
-                //    exact remote core, release the review payload onto that
-                //    bound channel and wait for `ACK:OK;` from `terminal.send`
-                //    (which preserves `draft_wait`, `blocked`, absolute-deadline
-                //    multiline bracketed-paste check, and live cancellation if
-                //    bracketed paste turns off during `draft_wait`).
+                //    exact remote core, release the payload onto that bound
+                //    channel and wait for `ACK:OK;` from `terminal.send`.
+                // 4. NEVER call `hc.kill(&helper.address)` (mutable alias/tN):
+                //    unattached helpers self-expire (`rm: true`), and verified
+                //    attached helpers are cancelled over their bound channel via
+                //    `ABORT\n`.
                 if let Some(hook) = &self.before_remote_send_hook {
                     hook();
                 }
@@ -2008,17 +1913,24 @@ impl Control {
                         on: Some(machine_name.to_owned()),
                     })
                     .map_err(hc_error)?;
+                if let Some(hook) = &self.before_helper_attach_hook {
+                    hook(&helper.address);
+                }
                 let (sink, events) = HelperSink::new();
+                // On attach failure, do NOT call `hc.kill(&helper.address)`:
+                // if the alias rebound after `run_ephemeral`, that mutable
+                // address could refer to an unrelated terminal on the
+                // replacement host. The ephemeral helper self-expires in 5s.
                 let (stream, bound_helper) = self
                     .hc
                     .attach_checked(&helper.address, 200, 24, 50, true, Box::new(sink))
-                    .map_err(|err| {
-                        let _ = self.hc.kill(&helper.address);
-                        hc_error(err)
-                    })?;
+                    .map_err(hc_error)?;
                 if bound_helper.labels.get("tempest.send-helper").map(String::as_str)
                     != Some(nonce.as_str())
                 {
+                    // Bound channel is NOT our helper (e.g. alias rebound to a
+                    // same-address terminal on another host): detach without
+                    // writing or killing anything!
                     stream.detach();
                     return Err(ControlError::new(
                         409,
@@ -2026,14 +1938,14 @@ impl Control {
                         format!("SSH target for {machine_name} changed; send refused."),
                     ));
                 }
-                // Wait for the helper to report its own local `core.id` BEFORE
-                // releasing a single byte of the review payload.
+                // Wait for our verified helper to report its local `core.id`
+                // BEFORE releasing a single byte of the message payload.
                 let handshake_deadline = Instant::now() + Duration::from_secs(10);
                 let verified = loop {
                     let Some(rem) = handshake_deadline.checked_duration_since(Instant::now())
                     else {
+                        let _ = stream.write_checked(b"ABORT\n");
                         stream.detach();
-                        let _ = self.hc.kill(&helper.address);
                         return Err(ControlError::new(
                             504,
                             "send_timeout",
@@ -2049,6 +1961,7 @@ impl Control {
                             return Err(ControlError::new(502, &code, message));
                         }
                         Ok(HelperEvent::Closed) | Err(_) => {
+                            let _ = stream.write_checked(b"ABORT\n");
                             stream.detach();
                             return Err(ControlError::new(
                                 502,
@@ -2064,7 +1977,6 @@ impl Control {
                 if !verified {
                     let _ = stream.write_checked(b"ABORT\n");
                     stream.detach();
-                    let _ = self.hc.kill(&helper.address);
                     return Err(ControlError::new(
                         409,
                         "target_changed",
@@ -2100,8 +2012,8 @@ impl Control {
                 let ack_deadline = Instant::now() + SEND_TIMEOUT;
                 let ack = loop {
                     let Some(rem) = ack_deadline.checked_duration_since(Instant::now()) else {
+                        let _ = stream.write_checked(b"ABORT\n");
                         stream.detach();
-                        let _ = self.hc.kill(&helper.address);
                         return Err(ControlError::new(
                             504,
                             "send_timeout",
@@ -2128,7 +2040,7 @@ impl Control {
                                     "multiline_unsafe",
                                     if message.is_empty() {
                                         format!(
-                                            "Agent {} does not have bracketed paste enabled, so a multiline batch cannot be submitted safely.",
+                                            "Cannot safely auto-submit a multiline batch to remote agent {}.",
                                             target.id
                                         )
                                     } else {
@@ -2151,6 +2063,7 @@ impl Control {
                             break Err(err);
                         }
                         Ok(HelperEvent::Closed) | Err(_) => {
+                            let _ = stream.write_checked(b"ABORT\n");
                             break Err(ControlError::new(
                                 502,
                                 "remote_send_failed",

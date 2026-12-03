@@ -112,9 +112,13 @@ See `fixtures/agents.json` for a full example.
 | `exited` | Its program ended; listed until the terminal is removed |
 | *(client only)* `unknown` | Any value the client does not know |
 
-A **worktree** carries `status`: the most urgent status among its agents,
-in the order `needsInput`, `finishedUnseen`, `working`, `idle`, `exited`.
-It is null when the worktree has no agents.
+A **worktree** carries `status`, one status for all its agents: the first
+of `needsInput`, `working`, `finishedUnseen`, `idle`, `exited` that any of
+them has. So it is `working` while any agent still is, and `finishedUnseen`
+only once none is. One exception: Antigravity and Pi never report
+`needsInput` and may be stopped at a prompt while `working`, so their
+`working` comes after `finishedUnseen`. It is null when the worktree has no
+agents.
 
 The lists are answered from the daemon's own up-to-date view, not by
 asking herdr-core for each request. While herdr-core is not running,

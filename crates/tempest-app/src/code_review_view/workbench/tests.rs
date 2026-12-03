@@ -142,6 +142,7 @@ fn guide() -> ReviewGuideV1 {
             ungrounded_claims: 1,
             ..Default::default()
         },
+        interdiff_update: None,
     }
 }
 
@@ -516,4 +517,80 @@ fn guide_diagram_renders_inline_and_expands_without_leaving_code_review(
     });
     let expanded = cx.debug_bounds("guide-diagram-inline").expect("expanded diagram drawn");
     assert!(expanded.size.height > compact.size.height);
+}
+
+#[gpui_kit::test]
+fn stale_guide_updates_incrementally_via_interdiff_and_prebuild_caches_ready_prs(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let gh = FakeGh::new(false);
+    std::fs::write(gh.dir.path().join("pr.diff"), TWO_FILE_DIFF).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+
+    // Save a guide built for an older commit so it appears stale against HEAD.
+    let mut old_guide = guide();
+    old_guide.head_oid = "old-commit-0001".into();
+    let reply = serde_json::json!({
+        "headline": "Refreshed src/b.rs after reviewer feedback",
+        "what_changed": ["Uppercased line 5 in src/b.rs"],
+        "follow_ups": ["Confirm callers expect FIVE"],
+        "updated_chapters": [{
+            "id": "c2",
+            "title": "Uppercase five (updated)",
+            "summary": "Updated constant in src/b.rs",
+            "files": [{ "path": "src/b.rs" }]
+        }]
+    })
+    .to_string();
+    let runner = Arc::new(CannedAgent { reply, prompts: Mutex::new(Vec::new()) });
+
+    let (view, cx) = open_view(cx, &gh, &paths, Some(runner.clone()));
+    // Replace the cached guide with the stale one.
+    let _ = std::fs::remove_dir_all(paths.review_cache_dir());
+    understanding::save_cached_guide(&paths, &old_guide).unwrap();
+
+    view.update(cx, |view, cx| view.select(("o".into(), "r".into(), 7), cx));
+    eventually(cx, "stale guide banner with incremental update button shows", |cx| {
+        cx.debug_bounds("guide-update-interdiff").is_some()
+    });
+
+    click(cx, "guide-update-interdiff");
+    eventually(cx, "interdiff update finishes and renders SINCE LAST GUIDE card", |cx| {
+        cx.debug_bounds("guide-interdiff-summary").is_some()
+    });
+    view.read_with(cx, |view, _| {
+        let updated = view.workbench.loaded_guide().unwrap();
+        assert_eq!(updated.head_oid, HEAD);
+        let summary = updated.interdiff_update.as_ref().unwrap();
+        assert_eq!(summary.previous_head_oid, "old-commit-0001");
+        assert!(summary.headline.contains("src/b.rs"));
+    });
+
+    // Toggling Pre-build on pre-builds a ready PR from `needs_my_review` in the background.
+    view.update(cx, |view, cx| {
+        view.lists = Some(tempest_core::pr::review::Lists {
+            needs_my_review: vec![tempest_core::pr::review::ListedPr {
+                owner: "o".into(),
+                repo: "r".into(),
+                number: 12,
+                title: "Ready for prebuild".into(),
+                url: "https://github.com/o/r/pull/12".into(),
+                author: "alice".into(),
+                is_draft: false,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            }],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "review-prebuild-toggle");
+    eventually(cx, "background prebuild marks PR #12 ready", |cx| {
+        view.read_with(cx, |view, _| {
+            view.workbench.prebuild_ready.contains(&("o".into(), "r".into(), 12))
+                && !view.workbench.prebuild_running
+        })
+    });
 }

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::review::PendingReviewComment;
 use super::unified_diff::DiffFile;
 use crate::config::{Paths, write_atomic};
 use crate::diff::RowKind;
@@ -161,6 +162,9 @@ pub struct PrReviewState {
     /// Answers from in-place Ask that the reviewer chose to keep beside the code.
     #[serde(default)]
     pub pinned_notes: Vec<PinnedNote>,
+    /// Draft inline review comments queued for atomic submission with the review.
+    #[serde(default)]
+    pub pending_comments: Vec<PendingReviewComment>,
 }
 
 /// One question asked about a selection in the diff and the answer the
@@ -219,6 +223,7 @@ impl PrReviewState {
             viewed_hunks: HashSet::new(),
             updated_at_ms: 0,
             pinned_notes: Vec::new(),
+            pending_comments: Vec::new(),
         }
     }
 
@@ -255,6 +260,36 @@ impl PrReviewState {
             self.updated_at_ms = now_ms;
         }
         removed
+    }
+
+    /// Queue a draft inline review comment for atomic submission.
+    pub fn add_pending_comment(&mut self, comment: PendingReviewComment, now_ms: u64) {
+        self.pending_comments.push(comment);
+        self.updated_at_ms = now_ms;
+    }
+
+    /// Remove a queued draft inline review comment by id.
+    pub fn remove_pending_comment(&mut self, id: &str, now_ms: u64) -> bool {
+        let before = self.pending_comments.len();
+        self.pending_comments.retain(|c| c.id != id);
+        let removed = self.pending_comments.len() != before;
+        if removed {
+            self.updated_at_ms = now_ms;
+        }
+        removed
+    }
+
+    /// Clear all queued draft inline review comments (e.g. after submitting).
+    pub fn clear_pending_comments(&mut self, now_ms: u64) {
+        if !self.pending_comments.is_empty() {
+            self.pending_comments.clear();
+            self.updated_at_ms = now_ms;
+        }
+    }
+
+    /// Queued draft comments targeting `path`, in insertion order.
+    pub fn pending_comments_for_file(&self, path: &str) -> Vec<&PendingReviewComment> {
+        self.pending_comments.iter().filter(|c| c.path == path).collect()
     }
 
     /// The notes pinned in one file, in line order (file-level notes first).

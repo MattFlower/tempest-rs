@@ -136,6 +136,33 @@ pub(crate) fn inline_composer_inner(
     on_cancel: impl Fn(&mut Window, &mut gpui_kit::App) + Clone + 'static,
     on_submit: impl Fn(&mut Window, &mut gpui_kit::App) + Clone + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    inline_composer_inner_with_action(
+        id,
+        heading,
+        hint,
+        textarea,
+        submit_label,
+        busy,
+        None,
+        on_cancel,
+        on_submit,
+    )
+}
+
+/// Shared inner inline composer with an optional extra action button placed
+/// between Cancel and Submit (used by Code Review's "Add to review").
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inline_composer_inner_with_action(
+    id: String,
+    heading: String,
+    hint: Option<String>,
+    textarea: &Entity<TextareaState>,
+    submit_label: String,
+    busy: bool,
+    extra_action: Option<AnyElement>,
+    on_cancel: impl Fn(&mut Window, &mut gpui_kit::App) + Clone + 'static,
+    on_submit: impl Fn(&mut Window, &mut gpui_kit::App) + Clone + 'static,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let submit_id = format!("{id}-submit");
     let submit_selector = submit_id.clone();
     let cancel_id = format!("{id}-cancel");
@@ -194,6 +221,7 @@ pub(crate) fn inline_composer_inner(
                         .debug_selector(move || cancel_selector.clone())
                         .on_click(move |_, window, cx| on_cancel(window, cx)),
                 )
+                .children(extra_action)
                 .child(
                     Button::new(SharedString::from(submit_id))
                         .primary()

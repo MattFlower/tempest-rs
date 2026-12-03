@@ -8,12 +8,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::unified_diff::DiffFile;
 use super::{Tools, parse_github_remote};
 use crate::config::home_dir;
 use crate::diff::{Row, RowKind};
+use crate::time::parse_iso8601;
 use crate::types::VcsType;
 use crate::vcs::git_changes::ChangeType;
 use crate::vcs::{Output, VcsError};
@@ -160,8 +162,66 @@ pub fn summarize_checks(checks: &[Check]) -> ChecksSummary {
     ChecksSummary { total: checks.len(), failing, pending, passing, rollup: Some(rollup) }
 }
 
+/// How urgently a PR is aging while waiting for review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgingTier {
+    /// Under 24 hours.
+    Fresh,
+    /// 1 to 3 days.
+    Aging,
+    /// 3+ days — likely missed and needs attention.
+    Stale,
+}
+
+const HOUR_MS: u64 = 60 * 60 * 1000;
+const DAY_MS: u64 = 24 * HOUR_MS;
+
+/// Milliseconds a PR has been waiting for review, or `None` if it is a draft
+/// or has no parseable timestamp.
+pub fn waiting_age_ms(
+    waiting_since: Option<&str>,
+    fallback_created_at: &str,
+    is_draft: bool,
+    now_ms: u64,
+) -> Option<u64> {
+    if is_draft {
+        return None;
+    }
+    let ts = waiting_since
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!fallback_created_at.is_empty()).then_some(fallback_created_at))?;
+    let then = parse_iso8601(ts)?;
+    if then < 0 {
+        return None;
+    }
+    Some(now_ms.saturating_sub(then as u64))
+}
+
+/// Classify a waiting duration into Fresh (<24h), Aging (1-3d), or Stale (>=3d).
+pub fn aging_tier(wait_ms: u64) -> AgingTier {
+    if wait_ms >= 3 * DAY_MS {
+        AgingTier::Stale
+    } else if wait_ms >= DAY_MS {
+        AgingTier::Aging
+    } else {
+        AgingTier::Fresh
+    }
+}
+
+/// Short human duration for waiting badges: `15m`, `6h`, `2d`, `14d`.
+pub fn format_waiting_duration(wait_ms: u64) -> String {
+    if wait_ms < HOUR_MS {
+        let mins = (wait_ms / 60_000).max(1);
+        format!("{mins}m")
+    } else if wait_ms < DAY_MS {
+        format!("{}h", wait_ms / HOUR_MS)
+    } else {
+        format!("{}d", wait_ms / DAY_MS)
+    }
+}
+
 /// Compact triage signals shown in the PR sidebar and header:
-/// CI status, mergeability, and who has already approved / requested changes.
+/// CI status, mergeability, approvals, and how long the PR has waited for review.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrTriage {
     pub checks: Option<ChecksRollup>,
@@ -169,6 +229,10 @@ pub struct PrTriage {
     pub review_decision: Option<String>,
     pub approved_by: Vec<String>,
     pub changes_requested_by: Vec<String>,
+    /// ISO-8601 timestamp when the PR started waiting for review (latest
+    /// review-requested or ready-for-review event, or `createdAt`).
+    pub waiting_since: Option<String>,
+    pub is_draft: bool,
 }
 
 impl PrTriage {
@@ -185,13 +249,27 @@ impl PrTriage {
                 ReviewerState::Requested | ReviewerState::Commented | ReviewerState::Dismissed => {}
             }
         }
+        let is_draft = detail.state == DetailState::Draft;
         Self {
             checks,
             mergeable: detail.mergeable,
             review_decision: detail.review_decision.clone(),
             approved_by,
             changes_requested_by,
+            waiting_since: (!is_draft && !detail.created_at.is_empty())
+                .then(|| detail.created_at.clone()),
+            is_draft,
         }
+    }
+
+    /// True when this PR passes the "ready for my review" triage bar:
+    /// not a draft, CI not failing, no merge conflicts, and not already approved.
+    pub fn is_ready_for_review(&self) -> bool {
+        !self.is_draft
+            && self.checks != Some(ChecksRollup::Failing)
+            && self.mergeable != Mergeable::Conflicting
+            && self.approved_by.is_empty()
+            && self.review_decision.as_deref() != Some("APPROVED")
     }
 }
 
@@ -477,9 +555,17 @@ fn build_triage_batch_query(prs: &[(String, String, u64)]) -> String {
         query.push_str(&format!(
             "  p{idx}: repository(owner: \"{owner}\", name: \"{repo}\") {{\n\
              \x20   pullRequest(number: {number}) {{\n\
+             \x20     isDraft\n\
+             \x20     createdAt\n\
              \x20     mergeable\n\
              \x20     reviewDecision\n\
              \x20     latestReviews(first: 20) {{ nodes {{ author {{ login }} state }} }}\n\
+             \x20     timelineItems(last: 10, itemTypes: [REVIEW_REQUESTED_EVENT, READY_FOR_REVIEW_EVENT]) {{\n\
+             \x20       nodes {{\n\
+             \x20         ... on ReviewRequestedEvent {{ createdAt }}\n\
+             \x20         ... on ReadyForReviewEvent {{ createdAt }}\n\
+             \x20       }}\n\
+             \x20     }}\n\
              \x20     commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }}\n\
              \x20   }}\n\
              \x20 }}\n"
@@ -528,6 +614,16 @@ pub fn parse_triage_batch(
                 _ => {}
             }
         }
+        let is_draft = pr["isDraft"].as_bool() == Some(true);
+        let created_at = pr["createdAt"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let latest_wait_event = pr["timelineItems"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|node| node["createdAt"].as_str().filter(|s| !s.is_empty()))
+            .max()
+            .map(str::to_owned);
+        let waiting_since = if is_draft { None } else { latest_wait_event.or(created_at) };
         let checks = pr["commits"]["nodes"].as_array().and_then(|nodes| nodes.last()).map(|node| {
             match node["commit"]["statusCheckRollup"]["state"]
                 .as_str()
@@ -543,7 +639,15 @@ pub fn parse_triage_batch(
         });
         out.insert(
             key.clone(),
-            PrTriage { checks, mergeable, review_decision, approved_by, changes_requested_by },
+            PrTriage {
+                checks,
+                mergeable,
+                review_decision,
+                approved_by,
+                changes_requested_by,
+                waiting_since,
+                is_draft,
+            },
         );
     }
     out
@@ -1195,6 +1299,93 @@ pub fn submit_review(
     action(tools, &review_args(owner, repo, number, event, body), "Could not submit the review.")
 }
 
+/// One queued inline comment awaiting atomic submission inside a batched review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReviewComment {
+    pub id: String,
+    pub path: String,
+    pub side: DiffSide,
+    pub line: u64,
+    pub body: String,
+}
+
+/// Build the `gh api` arguments and JSON body for submitting a batched GitHub
+/// review with inline line comments in one atomic notification.
+pub fn batched_review_request(
+    owner: &str,
+    repo: &str,
+    number: u64,
+    head_oid: &str,
+    event: ReviewEvent,
+    body: &str,
+    comments: &[PendingReviewComment],
+) -> (Vec<String>, String) {
+    let event_str = match event {
+        ReviewEvent::Approve => "APPROVE",
+        ReviewEvent::RequestChanges => "REQUEST_CHANGES",
+        ReviewEvent::Comment => "COMMENT",
+    };
+    let items: Vec<Value> = comments
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "path": c.path,
+                "side": c.side.as_str(),
+                "line": c.line,
+                "body": c.body,
+            })
+        })
+        .collect();
+    let mut payload = serde_json::json!({
+        "event": event_str,
+        "body": body,
+        "comments": items,
+    });
+    if is_commit_oid(head_oid) {
+        payload["commit_id"] = Value::String(head_oid.to_owned());
+    }
+    let args = vec![
+        "api".into(),
+        "--method".into(),
+        "POST".into(),
+        "-H".into(),
+        "Accept: application/vnd.github+json".into(),
+        format!("repos/{owner}/{repo}/pulls/{number}/reviews"),
+        "--input".into(),
+        "-".into(),
+    ];
+    (args, payload.to_string())
+}
+
+/// Submit an overall review together with any queued inline comments.
+/// Falls back to [`submit_review`] when `comments` is empty.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_batched_review(
+    tools: &Tools,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    head_oid: &str,
+    event: ReviewEvent,
+    body: &str,
+    comments: &[PendingReviewComment],
+) -> Result<(), String> {
+    if comments.is_empty() {
+        return submit_review(tools, owner, repo, number, event, body);
+    }
+    if let Some(invalid) = invalid_ref(owner, repo, number) {
+        return Err(invalid.to_owned());
+    }
+    let (args, payload) =
+        batched_review_request(owner, repo, number, head_oid, event, body, comments);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = gh_with_input(tools, &args, payload.as_bytes())?;
+    if output.code != 0 {
+        return Err(gh_error(&output, "Could not submit the review."));
+    }
+    Ok(())
+}
+
 /// The arguments `gh` merges a pull request with. The merge only
 /// happens if the head is still the commit that was looked at.
 pub fn merge_args(
@@ -1272,10 +1463,12 @@ pub fn add_reviewer(
 // --- Review comments on diff lines ---
 
 /// Which side of a diff a review comment sits on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DiffSide {
+    #[serde(alias = "left")]
     Left,
+    #[serde(alias = "right")]
     Right,
 }
 
@@ -3156,5 +3349,46 @@ mod tests {
         assert_eq!(second.mergeable, Mergeable::Mergeable);
         assert_eq!(second.checks, Some(ChecksRollup::Passing));
         assert_eq!(second.approved_by, vec!["alice"]);
+        assert!(!second.is_ready_for_review(), "already approved");
+
+        // Waiting-for-review duration and aging tiers.
+        let now = parse_iso8601("2026-06-10T12:00:00Z").unwrap() as u64;
+        let fresh = waiting_age_ms(Some("2026-06-10T06:00:00Z"), "", false, now).unwrap();
+        assert_eq!(aging_tier(fresh), AgingTier::Fresh);
+        assert_eq!(format_waiting_duration(fresh), "6h");
+
+        let aging = waiting_age_ms(Some("2026-06-08T12:00:00Z"), "", false, now).unwrap();
+        assert_eq!(aging_tier(aging), AgingTier::Aging);
+        assert_eq!(format_waiting_duration(aging), "2d");
+
+        let stale = waiting_age_ms(None, "2026-06-05T12:00:00Z", false, now).unwrap();
+        assert_eq!(aging_tier(stale), AgingTier::Stale);
+        assert_eq!(format_waiting_duration(stale), "5d");
+
+        assert_eq!(waiting_age_ms(Some("2026-06-05T12:00:00Z"), "", true, now), None);
+
+        // Batched review request payload.
+        let (args, body) = batched_review_request(
+            "o",
+            "r",
+            7,
+            "0123456789abcdef",
+            ReviewEvent::RequestChanges,
+            "Please check two spots",
+            &[PendingReviewComment {
+                id: "c1".into(),
+                path: "src/a.rs".into(),
+                side: DiffSide::Right,
+                line: 42,
+                body: "Guard overflow".into(),
+            }],
+        );
+        assert!(args.contains(&"repos/o/r/pulls/7/reviews".to_owned()));
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["event"], "REQUEST_CHANGES");
+        assert_eq!(parsed["commit_id"], "0123456789abcdef");
+        assert_eq!(parsed["comments"][0]["path"], "src/a.rs");
+        assert_eq!(parsed["comments"][0]["side"], "RIGHT");
+        assert_eq!(parsed["comments"][0]["line"], 42);
     }
 }

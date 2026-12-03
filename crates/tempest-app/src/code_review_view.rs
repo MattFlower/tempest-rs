@@ -22,9 +22,9 @@ use tempest_core::config::{AppConfig, Paths};
 use tempest_core::diff::{Row, RowKind};
 use tempest_core::pr::Tools;
 use tempest_core::pr::review::{
-    self, AssignedThreads, CheckState, ChecksRollup, Detail, DetailState, DiffSide,
+    self, AgingTier, AssignedThreads, CheckState, ChecksRollup, Detail, DetailState, DiffSide,
     FileThreadCounts, FileThreads, ListedPr, Lists, LocalRepo, MergeMethod, Mergeable,
-    NewLineComment, PrTriage, ReviewEvent, ReviewThread, ReviewerState,
+    NewLineComment, PendingReviewComment, PrTriage, ReviewEvent, ReviewThread, ReviewerState,
 };
 use tempest_core::pr::review_state::{
     self, FileDigest, FileReviewStatus, InterdiffSummary, PrReviewState, ReviewTelemetryEvent,
@@ -41,7 +41,7 @@ use tempest_core::pr::understanding::{CommandRunner, ProcessRunner};
 use crate::ai_context_view::{self, AiContext, History};
 use crate::code_review_guide::NoteCallbacks;
 use crate::diff_comments_ui::{
-    comment_card_frame, gutter_add_button, gutter_spacer, inline_composer_inner,
+    comment_card_frame, gutter_add_button, gutter_spacer, inline_composer_inner_with_action,
     inline_composer_outer, unplaced_banner,
 };
 use crate::theme;
@@ -77,6 +77,8 @@ pub enum CodeReviewEvent {
     OpenFile { worktree: String, path: String, line: Option<usize> },
     /// Show a Mermaid diagram (the guide's) in a browser tab.
     OpenMermaid { title: String, diagram: String },
+    /// Persist the opt-in background guide pre-build setting in `config.json`.
+    SetGuidePrebuild(bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,6 +172,10 @@ pub struct CodeReviewView {
     /// Cached triage signals (CI rollup, mergeability, approvals) per PR for the sidebar.
     triage: HashMap<PrRef, PrTriage>,
     triage_request: u64,
+    /// Hide drafts, failing CI, conflicts, and already-approved PRs from review queues.
+    queue_ready_only: bool,
+    /// Hide draft PRs across the sidebar queue.
+    queue_hide_drafts: bool,
     /// Collapse the 340px PR queue sidebar so diffs and context have room to breathe.
     list_collapsed: bool,
     filter: Entity<InputState>,
@@ -216,6 +222,8 @@ pub struct CodeReviewView {
     theme_light: bool,
     // --- Phase 0: Deterministic understanding & local review state ---
     file_filter: FileFilter,
+    /// Optional category filter in Changes (`None` = all categories).
+    category_filter: Option<FileCategory>,
     /// Which diff-size bucket the headline diff counts show (`None` = Total).
     /// Defaults to `Implementation`; clicking alternates with `Total`.
     diff_scope: Option<FileCategory>,
@@ -398,6 +406,8 @@ impl CodeReviewView {
             loading_lists: false,
             triage: HashMap::new(),
             triage_request: 0,
+            queue_ready_only: false,
+            queue_hide_drafts: false,
             list_collapsed: false,
             filter,
             selected: None,
@@ -430,6 +440,7 @@ impl CodeReviewView {
             clear_when_done: None,
             theme_light: theme::is_light(),
             file_filter: FileFilter::All,
+            category_filter: None,
             diff_scope: Some(FileCategory::Implementation),
             show_mechanical: false,
             fold_moves: true,
@@ -591,10 +602,13 @@ impl CodeReviewView {
                 .spawn(async move { review::fetch_triage_batch(&tools, &prs) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.triage_request != request || fetched.is_empty() {
+                if this.triage_request != request {
                     return;
                 }
-                this.triage.extend(fetched);
+                if !fetched.is_empty() {
+                    this.triage.extend(fetched);
+                }
+                this.maybe_start_prebuild(cx);
                 cx.notify();
             });
         })
@@ -629,6 +643,7 @@ impl CodeReviewView {
         self.diff_list.reset(0);
         self.page = Page::Summary;
         self.file_filter = FileFilter::All;
+        self.category_filter = None;
         self.show_mechanical = false;
         self.expanded_moves.clear();
         self.expanded_moves_gen += 1;
@@ -694,7 +709,16 @@ impl CodeReviewView {
                     );
                     if let Ok(detail) = &detail {
                         let key = (detail.owner.clone(), detail.repo.clone(), detail.number);
-                        this.triage.insert(key, PrTriage::from_detail(detail));
+                        let mut updated = PrTriage::from_detail(detail);
+                        // Preserve the richer GraphQL REVIEW_REQUESTED / READY_FOR_REVIEW
+                        // waiting timestamp if we already fetched it in the sidebar batch.
+                        if !updated.is_draft
+                            && let Some(prev) = this.triage.get(&key)
+                            && prev.waiting_since.is_some()
+                        {
+                            updated.waiting_since = prev.waiting_since.clone();
+                        }
+                        this.triage.insert(key, updated);
                     }
                     this.detail = Some(detail);
                     if head_moved {
@@ -1673,6 +1697,23 @@ impl CodeReviewView {
         self.pending_scroll_line = None;
     }
 
+    fn file_matches_filters(&self, index: usize) -> bool {
+        let status =
+            self.interdiff.file_statuses.get(index).copied().unwrap_or(FileReviewStatus::Unviewed);
+        let status_ok = match self.file_filter {
+            FileFilter::All => true,
+            FileFilter::Unviewed => status != FileReviewStatus::Viewed,
+            FileFilter::Changed => status == FileReviewStatus::ChangedSinceLastLook,
+        };
+        if !status_ok {
+            return false;
+        }
+        if let Some(wanted) = self.category_filter {
+            return self.signals.categories.get(index).copied() == Some(wanted);
+        }
+        true
+    }
+
     fn visible_file_indices(&self) -> Vec<usize> {
         let Some(Ok(shown)) = &self.diff else {
             return Vec::new();
@@ -1680,18 +1721,7 @@ impl CodeReviewView {
         let mut normal = Vec::new();
         let mut mechanical = Vec::new();
         for idx in 0..shown.files.len() {
-            let status = self
-                .interdiff
-                .file_statuses
-                .get(idx)
-                .copied()
-                .unwrap_or(FileReviewStatus::Unviewed);
-            let keep = match self.file_filter {
-                FileFilter::All => true,
-                FileFilter::Unviewed => status != FileReviewStatus::Viewed,
-                FileFilter::Changed => status == FileReviewStatus::ChangedSinceLastLook,
-            };
-            if !keep {
+            if !self.file_matches_filters(idx) {
                 continue;
             }
             if self.signals.is_mechanical(idx) {
@@ -2295,6 +2325,68 @@ impl CodeReviewView {
         cx.notify();
     }
 
+    /// Queues the active `NewLine` composer draft into a batched pending review
+    /// instead of posting immediately to GitHub.
+    fn queue_pending_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(InlineComposer::NewLine { path, side, line, .. }) = self.composer.clone() else {
+            return;
+        };
+        let body = self.inline_comment.read(cx).value().to_string();
+        if body.trim().is_empty() {
+            return self.show_toast("A comment is required.", true, cx);
+        }
+        let Some((owner, repo, number)) = self.selected.clone() else {
+            return;
+        };
+        let comment = PendingReviewComment {
+            id: uuid::Uuid::new_v4().to_string(),
+            path,
+            side,
+            line,
+            body: body.trim().to_owned(),
+        };
+        let state =
+            self.review_state.get_or_insert_with(|| PrReviewState::new(&owner, &repo, number));
+        state.add_pending_comment(comment, now_ms());
+        let count = state.pending_comments.len();
+        self.persist_review_state(cx);
+        let inline_comment = self.inline_comment.clone();
+        let _ = self.window.update(cx, |_, window, cx| {
+            inline_comment.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        self.close_composer(cx);
+        self.remeasure_diff_all();
+        self.show_toast(
+            format!(
+                "Added to pending review ({count} {})",
+                if count == 1 { "comment" } else { "comments" }
+            ),
+            false,
+            cx,
+        );
+    }
+
+    fn remove_pending_comment(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.review_state
+            && state.remove_pending_comment(id, now_ms())
+        {
+            self.persist_review_state(cx);
+            self.remeasure_diff_all();
+            cx.notify();
+        }
+    }
+
+    fn clear_pending_comments(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.review_state
+            && !state.pending_comments.is_empty()
+        {
+            state.clear_pending_comments(now_ms());
+            self.persist_review_state(cx);
+            self.remeasure_diff_all();
+            cx.notify();
+        }
+    }
+
     fn submit_inline_comment(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
@@ -2416,6 +2508,13 @@ impl CodeReviewView {
                         let (comment, reviewer) = (this.comment.clone(), this.reviewer.clone());
                         if matches!(sent, Some(Typed::Comment)) {
                             this.review_bar_open = false;
+                            if let Some(state) = &mut this.review_state
+                                && !state.pending_comments.is_empty()
+                            {
+                                state.clear_pending_comments(now_ms());
+                                this.persist_review_state(cx);
+                                this.remeasure_diff_all();
+                            }
                         }
                         let _ = this.window.update(cx, |_, window, cx| match sent {
                             Some(Typed::Comment) => {
@@ -2450,20 +2549,34 @@ impl CodeReviewView {
 
     fn submit_review(&mut self, event: ReviewEvent, cx: &mut Context<Self>) {
         let body = self.comment.read(cx).value().to_string();
-        if event != ReviewEvent::Approve && body.trim().is_empty() {
+        let pending =
+            self.review_state.as_ref().map(|s| s.pending_comments.clone()).unwrap_or_default();
+        if event != ReviewEvent::Approve && body.trim().is_empty() && pending.is_empty() {
             return self.show_toast("A comment is required.", true, cx);
         }
         let done = match event {
-            ReviewEvent::Approve => "Approved",
-            ReviewEvent::RequestChanges => "Changes requested",
-            ReviewEvent::Comment => "Comment posted",
+            ReviewEvent::Approve if !pending.is_empty() => {
+                format!("Approved with {} comment(s)", pending.len())
+            }
+            ReviewEvent::Approve => "Approved".to_owned(),
+            ReviewEvent::RequestChanges if !pending.is_empty() => {
+                format!("Changes requested with {} comment(s)", pending.len())
+            }
+            ReviewEvent::RequestChanges => "Changes requested".to_owned(),
+            ReviewEvent::Comment if !pending.is_empty() => {
+                format!("Posted {} review comment(s)", pending.len())
+            }
+            ReviewEvent::Comment => "Comment posted".to_owned(),
         };
         if self.busy.is_some() || self.selected.is_none() {
             return;
         }
+        let head_oid = self.current_head_oid();
         self.clear_when_done = Some(Typed::Comment);
         self.act("Submitting the review…", done, cx, move |tools, owner, repo, number| {
-            review::submit_review(tools, owner, repo, number, event, &body)
+            review::submit_batched_review(
+                tools, owner, repo, number, &head_oid, event, &body, &pending,
+            )
         });
     }
 
@@ -2524,6 +2637,8 @@ impl CodeReviewView {
         let query = self.filter.read(cx).value().to_string();
         let now = now_ms();
         let mut list = div().id("review-lists").flex_1().min_h_0().overflow_y_scroll().pb_2();
+        let mut total_all = 0usize;
+        let mut total_shown = 0usize;
         match &self.lists {
             None => {
                 list = list.child(
@@ -2541,12 +2656,34 @@ impl CodeReviewView {
                     );
                 }
                 let groups = [
-                    ("Needs my review", &lists.needs_my_review),
-                    ("Needs my team's review", &lists.needs_team_review),
-                    ("Mine", &lists.authored),
+                    ("Needs my review", &lists.needs_my_review, true),
+                    ("Needs my team's review", &lists.needs_team_review, true),
+                    ("Mine", &lists.authored, false),
                 ];
-                for (title, prs) in groups {
-                    let shown = review::filter_prs(prs, &query);
+                for (title, prs, is_review_queue) in groups {
+                    let filtered = review::filter_prs(prs, &query);
+                    total_all += filtered.len();
+                    let shown: Vec<&ListedPr> = filtered
+                        .into_iter()
+                        .filter(|pr| {
+                            if self.queue_hide_drafts && pr.is_draft {
+                                return false;
+                            }
+                            if self.queue_ready_only && is_review_queue {
+                                if pr.is_draft {
+                                    return false;
+                                }
+                                let key = (pr.owner.clone(), pr.repo.clone(), pr.number);
+                                if let Some(triage) = self.triage.get(&key)
+                                    && !triage.is_ready_for_review()
+                                {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .collect();
+                    total_shown += shown.len();
                     list =
                         list.child(section(format!("{}  {}", title.to_uppercase(), shown.len())));
                     if shown.is_empty() {
@@ -2565,6 +2702,91 @@ impl CodeReviewView {
                 }
             }
         }
+        let queue_pill = |id: &'static str, label: &'static str, active: bool| {
+            let selector = id.to_owned();
+            div()
+                .id(id)
+                .debug_selector(move || selector)
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_size(px(10.))
+                .when(active, |el| el.bg(theme::surface1()).text_color(theme::text()))
+                .when(!active, |el| el.text_color(theme::overlay()))
+                .hover(|el| el.bg(theme::surface0()))
+                .child(label)
+        };
+        let prebuild_on = self.config.pr_guide_prebuild == Some(true);
+        let prebuild_label = match self.workbench.prebuild_progress {
+            Some((done, total)) if self.workbench.prebuild_running => {
+                format!("Pre-build {done}/{total}")
+            }
+            _ if prebuild_on => "Pre-build ✓".to_owned(),
+            _ => "Pre-build".to_owned(),
+        };
+        let queue_controls = div()
+            .flex_none()
+            .px_2()
+            .pb_1p5()
+            .border_b_1()
+            .border_color(theme::surface0())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                queue_pill("review-queue-ready-only", "Ready only", self.queue_ready_only)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.queue_ready_only = !this.queue_ready_only;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                queue_pill("review-queue-hide-drafts", "Hide drafts", self.queue_hide_drafts)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.queue_hide_drafts = !this.queue_hide_drafts;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("review-prebuild-toggle")
+                    .debug_selector(|| "review-prebuild-toggle".to_owned())
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .when(prebuild_on, |el| el.bg(theme::surface1()).text_color(theme::blue()))
+                    .when(!prebuild_on, |el| el.text_color(theme::overlay()))
+                    .hover(|el| el.bg(theme::surface0()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = this.config.pr_guide_prebuild != Some(true);
+                        this.config.pr_guide_prebuild = Some(next);
+                        if !next {
+                            this.workbench.prebuild_gen += 1;
+                            this.workbench.prebuild_running = false;
+                            this.workbench.prebuild_progress = None;
+                        } else {
+                            this.maybe_start_prebuild(cx);
+                        }
+                        cx.emit(CodeReviewEvent::SetGuidePrebuild(next));
+                        cx.notify();
+                    }))
+                    .child(prebuild_label),
+            )
+            .when(
+                (self.queue_ready_only || self.queue_hide_drafts) && total_all > total_shown,
+                |row| {
+                    row.child(div().flex_1()).child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(theme::overlay())
+                            .child(format!("{total_shown}/{total_all}")),
+                    )
+                },
+            );
         div()
             .w(px(LIST_WIDTH))
             .flex_none()
@@ -2577,6 +2799,7 @@ impl CodeReviewView {
                 div()
                     .flex_none()
                     .p_2()
+                    .pb_1()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -2593,6 +2816,7 @@ impl CodeReviewView {
                             .on_click(cx.listener(|this, _, _, cx| this.load_lists(cx))),
                     ),
             )
+            .child(queue_controls)
             .child(list)
             .into_any_element()
     }
@@ -2604,7 +2828,14 @@ impl CodeReviewView {
         if pr.is_draft {
             detail.push_str(" · draft");
         }
-        let triage_row = self.triage.get(&named).and_then(|triage| {
+        let triage = self.triage.get(&named);
+        let wait_ms = review::waiting_age_ms(
+            triage.and_then(|t| t.waiting_since.as_deref()),
+            &pr.created_at,
+            pr.is_draft,
+            now,
+        );
+        let triage_row = {
             let mut pills: Vec<AnyElement> = Vec::new();
             let badge = |text: String, color: Hsla| {
                 div()
@@ -2616,38 +2847,54 @@ impl CodeReviewView {
                     .child(text)
                     .into_any_element()
             };
-            match triage.checks {
-                Some(ChecksRollup::Failing) => pills.push(badge("✗ CI".into(), theme::red())),
-                Some(ChecksRollup::Pending) => pills.push(badge("• CI".into(), theme::yellow())),
-                Some(ChecksRollup::Passing) => pills.push(badge("✓ CI".into(), theme::green())),
-                Some(ChecksRollup::None) | None => {}
-            }
-            if triage.mergeable == Mergeable::Conflicting {
-                pills.push(badge("✗ Conflicts".into(), theme::red()));
-            }
-            if !triage.approved_by.is_empty() {
-                let text = if triage.approved_by.len() == 1 {
-                    format!("✓ {}", triage.approved_by[0])
-                } else {
-                    format!("✓ {} +{}", triage.approved_by[0], triage.approved_by.len() - 1)
+            if let Some(wait_ms) = wait_ms {
+                let dur = review::format_waiting_duration(wait_ms);
+                let color = match review::aging_tier(wait_ms) {
+                    AgingTier::Stale => theme::red(),
+                    AgingTier::Aging => theme::yellow(),
+                    AgingTier::Fresh => theme::overlay(),
                 };
-                pills.push(badge(text, theme::green()));
+                pills.push(badge(format!("⏱ {dur}"), color));
             }
-            if !triage.changes_requested_by.is_empty() {
-                let text = if triage.changes_requested_by.len() == 1 {
-                    format!("✗ {}", triage.changes_requested_by[0])
-                } else {
-                    format!(
-                        "✗ {} +{}",
-                        triage.changes_requested_by[0],
-                        triage.changes_requested_by.len() - 1
-                    )
-                };
-                pills.push(badge(text, theme::red()));
+            if let Some(triage) = triage {
+                match triage.checks {
+                    Some(ChecksRollup::Failing) => pills.push(badge("✗ CI".into(), theme::red())),
+                    Some(ChecksRollup::Pending) => {
+                        pills.push(badge("• CI".into(), theme::yellow()))
+                    }
+                    Some(ChecksRollup::Passing) => pills.push(badge("✓ CI".into(), theme::green())),
+                    Some(ChecksRollup::None) | None => {}
+                }
+                if triage.mergeable == Mergeable::Conflicting {
+                    pills.push(badge("✗ Conflicts".into(), theme::red()));
+                }
+                if !triage.approved_by.is_empty() {
+                    let text = if triage.approved_by.len() == 1 {
+                        format!("✓ {}", triage.approved_by[0])
+                    } else {
+                        format!("✓ {} +{}", triage.approved_by[0], triage.approved_by.len() - 1)
+                    };
+                    pills.push(badge(text, theme::green()));
+                }
+                if !triage.changes_requested_by.is_empty() {
+                    let text = if triage.changes_requested_by.len() == 1 {
+                        format!("✗ {}", triage.changes_requested_by[0])
+                    } else {
+                        format!(
+                            "✗ {} +{}",
+                            triage.changes_requested_by[0],
+                            triage.changes_requested_by.len() - 1
+                        )
+                    };
+                    pills.push(badge(text, theme::red()));
+                }
+            }
+            if self.workbench.prebuild_ready.contains(&named) {
+                pills.push(badge("✦ Guide".into(), theme::blue()));
             }
             (!pills.is_empty())
                 .then(|| div().pt_0p5().flex().flex_wrap().items_center().gap_1().children(pills))
-        });
+        };
         div()
             .id(SharedString::from(format!("{group}-{}/{}#{}", pr.owner, pr.repo, pr.number)))
             .mx_1()
@@ -3004,7 +3251,10 @@ impl CodeReviewView {
                             .hover(|s| s.bg(theme::surface0()))
                     })
                     .when(empty && !active, |el| el.opacity(0.55))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_diff_scope(scope, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_diff_scope(scope, cx);
+                        this.category_filter = scope;
+                    }))
                     .child(
                         div()
                             .text_color(if active { theme::text() } else { theme::subtext() })
@@ -3254,6 +3504,54 @@ impl CodeReviewView {
                     }),
             );
 
+        let breakdown = self.signals.breakdown;
+        let non_empty_categories = FileCategory::ALL
+            .iter()
+            .filter(|&&c| breakdown.for_category(Some(c)).files > 0)
+            .count();
+        if non_empty_categories > 1 || self.category_filter.is_some() {
+            let cat_pill = |id: &'static str, label: String, cat: Option<FileCategory>| {
+                let active = self.category_filter == cat;
+                let selector = id.to_owned();
+                div()
+                    .id(id)
+                    .debug_selector(move || selector)
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_size(px(10.))
+                    .when(active, |el| el.bg(theme::surface1()).text_color(theme::text()))
+                    .when(!active, |el| el.text_color(theme::overlay()))
+                    .hover(|el| el.bg(theme::surface0()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.category_filter = cat;
+                        if let Some(c) = cat {
+                            this.diff_scope = Some(c);
+                        }
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
+            let mut row = div().flex().flex_wrap().items_center().gap_1().child(cat_pill(
+                "review-cat-all",
+                "All".into(),
+                None,
+            ));
+            for (id, label, cat) in [
+                ("review-cat-impl", "Impl", FileCategory::Implementation),
+                ("review-cat-tests", "Tests", FileCategory::Tests),
+                ("review-cat-docs", "Docs", FileCategory::Documentation),
+                ("review-cat-generated", "Gen", FileCategory::Generated),
+            ] {
+                let count = breakdown.for_category(Some(cat)).files;
+                if count > 0 || self.category_filter == Some(cat) {
+                    row = row.child(cat_pill(id, format!("{label} ({count})"), Some(cat)));
+                }
+            }
+            files_header = files_header.child(row);
+        }
+
         if let Some(modes) = self.render_sidebar_mode(cx) {
             files_header = files_header.child(modes);
         }
@@ -3294,18 +3592,7 @@ impl CodeReviewView {
         let mut normal_indices = Vec::new();
         let mut mechanical_indices = Vec::new();
         for index in 0..shown.files.len() {
-            let status = self
-                .interdiff
-                .file_statuses
-                .get(index)
-                .copied()
-                .unwrap_or(FileReviewStatus::Unviewed);
-            let keep = match self.file_filter {
-                FileFilter::All => true,
-                FileFilter::Unviewed => status != FileReviewStatus::Viewed,
-                FileFilter::Changed => status == FileReviewStatus::ChangedSinceLastLook,
-            };
-            if !keep {
+            if !self.file_matches_filters(index) {
                 continue;
             }
             if self.signals.is_mechanical(index) {
@@ -3616,6 +3903,7 @@ impl CodeReviewView {
                 notes: Rc::default(),
                 unplaced_notes: Rc::default(),
                 note_callbacks: self.note_callbacks(),
+                pending_comments: Rc::default(),
                 can_ask: false,
             };
             let mut list_box = div()
@@ -3684,6 +3972,15 @@ impl CodeReviewView {
         let file_notes = cache.map(|c| c.notes.clone()).unwrap_or_default();
         let unplaced_notes = cache.map(|c| c.unplaced_notes.clone()).unwrap_or_default();
         let has_notes = !self.notes_for_file(&file.path).is_empty();
+        let pending_by_line: Rc<HashMap<(DiffSide, u64), Vec<PendingReviewComment>>> = {
+            let mut map: HashMap<(DiffSide, u64), Vec<PendingReviewComment>> = HashMap::new();
+            if let Some(state) = &self.review_state {
+                for comment in state.pending_comments_for_file(&file.path) {
+                    map.entry((comment.side, comment.line)).or_default().push(comment.clone());
+                }
+            }
+            Rc::new(map)
+        };
         let ctx = DiffRenderContext {
             file_path: Rc::<str>::from(file.path.as_str()),
             commit_id: Rc::<str>::from(shown.head_oid.as_str()),
@@ -3700,6 +3997,7 @@ impl CodeReviewView {
             notes: file_notes,
             unplaced_notes,
             note_callbacks: self.note_callbacks(),
+            pending_comments: pending_by_line,
             can_ask: matches!(self.detail, Some(Ok(_))),
         };
         let body: AnyElement = if file.binary || file.rows.is_empty() {
@@ -4092,12 +4390,58 @@ impl CodeReviewView {
                 .when(on, |button| button.bg(theme::surface1()).text_color(theme::text()))
                 .on_click(cx.listener(move |this, _, _, cx| this.show_page(page, cx)))
         };
+        let pending_comments =
+            self.review_state.as_ref().map(|s| s.pending_comments.clone()).unwrap_or_default();
+        let pending_count = pending_comments.len();
         let review_bar = (self.review_bar_open && open).then(|| {
             let review = |id: &'static str, label: &'static str, event: ReviewEvent| {
                 button(id, label)
                     .debug_selector(move || id.to_owned())
                     .on_click(cx.listener(move |this, _, _, cx| this.submit_review(event, cx)))
             };
+            let pending_strip =
+                (!pending_comments.is_empty()).then(|| {
+                    let mut chips = div().flex().flex_wrap().items_center().gap_1();
+                    for (i, draft) in pending_comments.iter().enumerate() {
+                        let path = draft.path.clone();
+                        let line = draft.line as usize;
+                        let label = format!("{}:{line}", path.rsplit('/').next().unwrap_or(&path));
+                        chips = chips.child(
+                            div()
+                                .id(SharedString::from(format!("review-bar-pending-{i}")))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme::yellow().opacity(0.14))
+                                .border_1()
+                                .border_color(theme::yellow().opacity(0.4))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(theme::yellow())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.jump_to_path_line(&path, Some(line), cx);
+                                }))
+                                .child(label),
+                        );
+                    }
+                    div()
+                        .id("review-bar-pending-summary")
+                        .debug_selector(|| "review-bar-pending-summary".to_owned())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_size(px(11.)).text_color(theme::yellow()).child(format!(
+                            "{} pending inline {} will submit with this review:",
+                            pending_comments.len(),
+                            if pending_comments.len() == 1 { "comment" } else { "comments" }
+                        )))
+                        .child(chips)
+                        .child(div().flex_1())
+                        .child(button("review-bar-clear-pending", "Clear drafts").on_click(
+                            cx.listener(|this, _, _, cx| this.clear_pending_comments(cx)),
+                        ))
+                });
             let mut actions = div().flex().flex_wrap().items_center().gap_1p5();
             if !mine {
                 actions = actions
@@ -4161,6 +4505,7 @@ impl CodeReviewView {
                 .flex()
                 .flex_col()
                 .gap_2()
+                .children(pending_strip)
                 .child(
                     div()
                         .h(px(76.))
@@ -4404,6 +4749,25 @@ impl CodeReviewView {
                 );
             }
 
+            let age_pill = open
+                .then(|| {
+                    let key = (detail.owner.clone(), detail.repo.clone(), detail.number);
+                    let wait_ms = review::waiting_age_ms(
+                        self.triage.get(&key).and_then(|t| t.waiting_since.as_deref()),
+                        &detail.created_at,
+                        detail.state == DetailState::Draft,
+                        now_ms(),
+                    )?;
+                    let dur = review::format_waiting_duration(wait_ms);
+                    let (color, tint) = match review::aging_tier(wait_ms) {
+                        AgingTier::Stale => (theme::red(), true),
+                        AgingTier::Aging => (theme::yellow(), true),
+                        AgingTier::Fresh => (theme::subtext(), false),
+                    };
+                    Some(pill("review-triage-age", format!("⏱ Waiting {dur}"), color, tint))
+                })
+                .flatten();
+
             div()
                 .id("review-triage-strip")
                 .debug_selector(|| "review-triage-strip".to_owned())
@@ -4412,6 +4776,7 @@ impl CodeReviewView {
                 .flex_wrap()
                 .items_center()
                 .gap_1p5()
+                .children(age_pill)
                 .child(checks_pill)
                 .children(merge_pill)
                 .children(reviewer_pills)
@@ -4446,10 +4811,19 @@ impl CodeReviewView {
                         div().text_size(px(12.)).text_color(theme::overlay()).child(busy)
                     }))
                     .when(open, |row| {
+                        let label = if pending_count > 0 {
+                            format!("Submit Review ({pending_count})")
+                        } else {
+                            "Submit Review".to_owned()
+                        };
                         row.child(
-                            button("review-submit-toggle", "Submit Review")
+                            button("review-submit-toggle", label)
                                 .debug_selector(|| "review-submit-toggle".to_owned())
-                                .text_color(theme::green())
+                                .text_color(if pending_count > 0 {
+                                    theme::yellow()
+                                } else {
+                                    theme::green()
+                                })
                                 .when(self.review_bar_open, |b| b.bg(theme::surface1()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.review_bar_open = !this.review_bar_open;
@@ -4757,6 +5131,7 @@ struct DiffRenderContext {
     notes: Rc<HashMap<usize, Vec<PlacedNote>>>,
     unplaced_notes: Rc<Vec<PlacedNote>>,
     note_callbacks: NoteCallbacks,
+    pending_comments: Rc<HashMap<(DiffSide, u64), Vec<PendingReviewComment>>>,
     /// Lines can be asked about (the pull request has loaded).
     can_ask: bool,
 }
@@ -4905,10 +5280,12 @@ fn render_unified_item(
     );
     let attached = ctx.placed.by_row.get(&row_index);
     let notes = note_cards(row_index, ctx);
-    if attached.is_none() && active_composer.is_none() && notes.is_empty() {
+    let pending = pending_cards(target, ctx);
+    if attached.is_none() && active_composer.is_none() && notes.is_empty() && pending.is_empty() {
         return line_bar.into_any_element();
     }
-    let mut column = div().w_full().flex().flex_col().child(line_bar).children(notes);
+    let mut column =
+        div().w_full().flex().flex_col().child(line_bar).children(notes).children(pending);
     if let Some(indices) = attached {
         for &thread_index in indices {
             column = column.child(render_thread_card(thread_index, item_index, false, false, ctx));
@@ -5011,10 +5388,13 @@ fn render_split_item(
     let attached = ctx.placed.by_row.get(&row_index);
     let active_composer = left_active.or(right_active);
     let notes = note_cards(row_index, ctx);
-    if attached.is_none() && active_composer.is_none() && notes.is_empty() {
+    let mut pending = pending_cards(left_line.map(|l| (DiffSide::Left, l)), ctx);
+    pending.extend(pending_cards(right_line.map(|l| (DiffSide::Right, l)), ctx));
+    if attached.is_none() && active_composer.is_none() && notes.is_empty() && pending.is_empty() {
         return line_bar.into_any_element();
     }
-    let mut column = div().w_full().flex().flex_col().child(line_bar).children(notes);
+    let mut column =
+        div().w_full().flex().flex_col().child(line_bar).children(notes).children(pending);
     if let Some(indices) = attached {
         for &thread_index in indices {
             column = column.child(render_thread_card(thread_index, item_index, false, false, ctx));
@@ -5242,14 +5622,29 @@ fn render_inline_composer_inner(
     ctx: &DiffRenderContext,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let view_cancel = ctx.view.clone();
+    let view_queue = ctx.view.clone();
     let view_submit = ctx.view.clone();
-    inline_composer_inner(
+    let is_new_line = matches!(ctx.composer, Some(InlineComposer::NewLine { .. }));
+    let queue_button = is_new_line.then(|| {
+        let queue_id = format!("{id}-queue");
+        let queue_selector = queue_id.clone();
+        button(queue_id, "Add to review")
+            .debug_selector(move || queue_selector.clone())
+            .bg(theme::blue().opacity(0.18))
+            .text_color(theme::blue())
+            .on_click(move |_, _, cx| {
+                let _ = view_queue.update(cx, |this, cx| this.queue_pending_comment(cx));
+            })
+            .into_any_element()
+    });
+    inline_composer_inner_with_action(
         id,
         heading,
         None,
         &ctx.inline_comment,
         if ctx.busy { "Posting…".to_owned() } else { submit_label.to_owned() },
         ctx.busy,
+        queue_button,
         move |_, cx| {
             let _ = view_cancel.update(cx, |this, cx| this.close_composer(cx));
         },
@@ -5257,6 +5652,61 @@ fn render_inline_composer_inner(
             let _ = view_submit.update(cx, |this, cx| this.submit_inline_comment(cx));
         },
     )
+}
+
+fn pending_cards(target: Option<(DiffSide, u64)>, ctx: &DiffRenderContext) -> Vec<AnyElement> {
+    let Some(key) = target else {
+        return Vec::new();
+    };
+    let Some(items) = ctx.pending_comments.get(&key) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|draft| {
+            let id = draft.id.clone();
+            let view = ctx.view.clone();
+            div()
+                .id(SharedString::from(format!("review-pending-{}", draft.id)))
+                .debug_selector(|| "review-pending-card".to_owned())
+                .ml(px(26.))
+                .mr_4()
+                .my_1()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme::yellow().opacity(0.55))
+                .bg(theme::yellow().opacity(0.08))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::yellow())
+                                .child("Pending review comment · submits with review"),
+                        )
+                        .child(
+                            button(format!("review-pending-remove-{}", draft.id), "Remove")
+                                .on_click(move |_, _, cx| {
+                                    let id = id.clone();
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.remove_pending_comment(&id, cx)
+                                    });
+                                }),
+                        ),
+                )
+                .child(div().text_size(px(12.)).text_color(theme::text()).child(draft.body.clone()))
+                .into_any_element()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -5588,6 +6038,7 @@ mod tests {
                    'pr review') printf '%s\\n' \"$*\" > '{}' ;;\n\
                    'api user') echo 'me' ;;\n\
                    'api graphql') cat '{}' ;;\n\
+                   api\\ --method*) printf '%s\\n' \"$*\" > '{}'; cat >> '{}'; echo '{{}}' ;;\n\
                    api\\ repos/*/pulls/*/comments*) {post_behavior} ;;\n\
                    *) echo \"unexpected: $*\" >&2; exit 1 ;;\n\
                  esac\n",
@@ -5595,6 +6046,8 @@ mod tests {
                 diff_file.display(),
                 post_log.display(),
                 threads_file.display(),
+                post_log.display(),
+                post_log.display(),
             );
             let gh = root.join("gh");
             std::fs::write(&gh, script).unwrap();
@@ -6605,5 +7058,153 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("review-triage-strip").is_some());
         assert!(cx.debug_bounds("review-triage-mergeable").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn queue_filters_aging_badge_category_filter_and_batched_pending_review(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+
+        cx.update(gpui_kit::init);
+        let gh = FakeGh::new(false);
+        std::fs::write(
+            gh.dir.path().join("pr.diff"),
+            "diff --git a/src/logic.rs b/src/logic.rs\n\
+             --- a/src/logic.rs\n\
+             +++ b/src/logic.rs\n\
+             @@ -1,2 +1,3 @@\n\
+              fn a() {}\n\
+             +fn b() {}\n\
+              fn c() {}\n\
+             diff --git a/tests/logic_test.rs b/tests/logic_test.rs\n\
+             --- a/tests/logic_test.rs\n\
+             +++ b/tests/logic_test.rs\n\
+             @@ -1 +1,2 @@\n\
+              fn t0() {}\n\
+             +fn t1() {}\n",
+        )
+        .unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CodeReviewView::new(gh.tools.clone(), Vec::new(), window, cx)
+        });
+
+        // Seed 2 PRs in `needs_my_review`: #1 is ready & stale (5d old); #2 has failing CI.
+        view.update(cx, |view, cx| {
+            view.lists = Some(Lists {
+                needs_my_review: vec![
+                    ListedPr {
+                        owner: "o".into(),
+                        repo: "r".into(),
+                        number: 1,
+                        title: "Ready aging PR".into(),
+                        url: "https://github.com/o/r/pull/1".into(),
+                        author: "alice".into(),
+                        is_draft: false,
+                        created_at: "2026-01-01T00:00:00Z".into(),
+                        updated_at: "2026-01-01T00:00:00Z".into(),
+                    },
+                    ListedPr {
+                        owner: "o".into(),
+                        repo: "r".into(),
+                        number: 2,
+                        title: "Broken CI PR".into(),
+                        url: "https://github.com/o/r/pull/2".into(),
+                        author: "bob".into(),
+                        is_draft: false,
+                        created_at: "2026-01-01T00:00:00Z".into(),
+                        updated_at: "2026-01-01T00:00:00Z".into(),
+                    },
+                ],
+                ..Default::default()
+            });
+            view.triage.insert(
+                ("o".into(), "r".into(), 1),
+                PrTriage {
+                    checks: Some(ChecksRollup::Passing),
+                    mergeable: Mergeable::Mergeable,
+                    waiting_since: Some("2026-01-01T00:00:00Z".into()),
+                    ..Default::default()
+                },
+            );
+            view.triage.insert(
+                ("o".into(), "r".into(), 2),
+                PrTriage {
+                    checks: Some(ChecksRollup::Failing),
+                    mergeable: Mergeable::Mergeable,
+                    waiting_since: Some("2026-01-01T00:00:00Z".into()),
+                    ..Default::default()
+                },
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Toggling "Ready only" flips queue_ready_only.
+        let ready = cx.debug_bounds("review-queue-ready-only").expect("Ready only pill drawn");
+        cx.simulate_click(ready.center(), Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.queue_ready_only));
+
+        // Open Changes on PR #7 and verify category filter + batched pending review.
+        view.update(cx, |view, cx| view.open_changes(("o".into(), "r".into(), 7), cx));
+        eventually(cx, "changes diff and detail load", |cx| {
+            view.read_with(cx, |view, _| {
+                matches!(view.diff, Some(Ok(ref s)) if s.prepared[0].is_some())
+                    && matches!(view.detail, Some(Ok(_)))
+            })
+        });
+        assert!(cx.debug_bounds("review-triage-age").is_some());
+
+        // Filter Changes to Tests only -> visible files narrows to 1 file (index 1).
+        let cat_tests = cx.debug_bounds("review-cat-tests").expect("Tests category pill drawn");
+        cx.simulate_click(cat_tests.center(), Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.category_filter, Some(FileCategory::Tests));
+            assert_eq!(view.visible_file_indices(), vec![1]);
+        });
+        let cat_all = cx.debug_bounds("review-cat-all").expect("All category pill drawn");
+        cx.simulate_click(cat_all.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        // Queue a pending inline comment via "Add to review" instead of posting immediately.
+        let add_btn = cx.debug_bounds("review-add-2-RIGHT").expect("gutter + button drawn");
+        cx.simulate_click(add_btn.center(), Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.inline_comment.update(cx, |input, cx| {
+                input.set_value("Batch this comment", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let queue_btn =
+            cx.debug_bounds("review-composer-2-RIGHT-queue").expect("Add to review button drawn");
+        cx.simulate_click(queue_btn.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("review-pending-card").is_some());
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.review_state.as_ref().unwrap().pending_comments.len(), 1);
+        });
+
+        // Open Submit Review bar and submit Request Changes with the queued comment atomically.
+        let toggle = cx.debug_bounds("review-submit-toggle").unwrap();
+        cx.simulate_click(toggle.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("review-bar-pending-summary").is_some());
+        let req_changes = cx.debug_bounds("review-bar-request-changes").unwrap();
+        cx.simulate_click(req_changes.center(), Modifiers::default());
+        eventually(cx, "batched review submitted and drafts cleared", |cx| {
+            view.read_with(cx, |view, _| {
+                !view.review_bar_open
+                    && view.review_state.as_ref().is_some_and(|s| s.pending_comments.is_empty())
+            })
+        });
+        let log = gh.post_log();
+        assert!(log.contains("repos/o/r/pulls/7/reviews"), "{log}");
+        assert!(log.contains("Batch this comment"), "{log}");
+        assert!(log.contains("REQUEST_CHANGES"), "{log}");
     }
 }

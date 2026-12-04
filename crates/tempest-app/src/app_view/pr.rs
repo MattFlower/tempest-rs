@@ -8,14 +8,18 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, Focusable, Window};
 use tempest_core::config::PathResolver;
 use tempest_core::pane::{PaneTab, default_worktree_tab};
+use tempest_core::pr::review_sessions::ReviewSessions;
 use tempest_core::pr::{self, NewPr, Tools};
 use tempest_core::session_state::OpenPrState;
+use tempest_core::time::now_ms;
+use tempest_core::types::PaneTabKind;
 use tempest_core::types::VcsType;
 use tempest_core::vcs::git_changes::GitChanges;
 use tempest_core::worktree::Worktree;
 
 use super::AppView;
 use super::dialogs::Dialog;
+use crate::browser_view::PickAgent;
 
 impl AppView {
     /// The selected worktree and how its history is kept.
@@ -460,22 +464,25 @@ impl AppView {
                             let slug = Some(slug.clone());
                             this.check_out_pr(repo_id.clone(), slug, *number, window, cx)
                         }
-                        CodeReviewEvent::AskAgent { worktree, kind, label, prompt } => {
-                            // A new agent tab in the pull request's worktree,
-                            // started with the question.
-                            this.set_code_review_open(false, window, cx);
-                            this.select_worktree(&worktree.clone(), window, cx);
-                            let Some(pane_id) = this.current_pane().map(|pane| pane.id.clone())
-                            else {
-                                return;
+                        CodeReviewEvent::AskAgent {
+                            worktree,
+                            kind,
+                            label,
+                            pr,
+                            prompt,
+                            follow_up,
+                            fresh,
+                        } => {
+                            let ask = ReviewAsk {
+                                worktree: worktree.clone(),
+                                kind: *kind,
+                                label: label.clone(),
+                                pr: pr.clone(),
+                                prompt: prompt.clone(),
+                                follow_up: follow_up.clone(),
+                                fresh: *fresh,
                             };
-                            let mut tab = PaneTab::new(*kind, label.clone());
-                            tab.terminal_id = default_worktree_tab(Some(*kind)).terminal_id;
-                            if let Some(terminal) = &tab.terminal_id {
-                                this.first_prompts
-                                    .insert((worktree.clone(), terminal.clone()), prompt.clone());
-                            }
-                            this.add_tab(&pane_id, tab, window, cx);
+                            this.ask_about_pr(ask, window, cx);
                         }
                         CodeReviewEvent::OpenFile { worktree, path, line } => {
                             let full = PathBuf::from(worktree).join(path);
@@ -518,6 +525,8 @@ impl AppView {
                     }
                 })
                 .detach();
+                let sessions = self.review_sessions.clone();
+                view.update(cx, |view, cx| view.set_review_sessions(sessions, cx));
                 if let Some(pr) = pending {
                     view.update(cx, |view, cx| view.open_changes(pr, cx));
                 }
@@ -662,6 +671,162 @@ impl AppView {
     }
 }
 
+/// A question for an agent about a pull request, from Code Review.
+pub(super) struct ReviewAsk {
+    pub worktree: String,
+    pub kind: PaneTabKind,
+    pub label: String,
+    /// `owner/repo#number`.
+    pub pr: String,
+    /// For a new session: the pull request, then the question.
+    pub prompt: String,
+    /// For the session already asked about it: the question alone.
+    pub follow_up: String,
+    /// Start a new session even if there is one.
+    pub fresh: bool,
+}
+
+impl AppView {
+    /// Ask an agent about a pull request in its worktree. The session
+    /// Code Review started for it before is sent the question while it
+    /// runs, or resumed with it once its tab has gone; otherwise a new
+    /// session starts, and is remembered for the next question.
+    pub(super) fn ask_about_pr(
+        &mut self,
+        ask: ReviewAsk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_code_review_open(false, window, cx);
+        self.select_worktree(&ask.worktree, window, cx);
+        let link = (!ask.fresh)
+            .then(|| self.review_sessions.find(&ask.pr, ask.kind, &ask.worktree).cloned())
+            .flatten();
+        if let Some(link) = &link {
+            let (running, _, _) = self.resolve_worktree_agents(&ask.worktree, cx);
+            if let Some(agent) = running.into_iter().find(|agent| agent.id == link.terminal_id) {
+                self.send_to_review_session(agent, ask, window, cx);
+                return;
+            }
+        }
+        let Some(pane_id) = self.current_pane().map(|pane| pane.id.clone()) else {
+            return;
+        };
+        let mut tab = PaneTab::new(ask.kind, ask.label.clone());
+        tab.terminal_id = default_worktree_tab(Some(ask.kind)).terminal_id;
+        let Some(terminal) = tab.terminal_id.clone() else {
+            return;
+        };
+        // Its tab is gone but its session is not: picked up again, and
+        // told only what is asked now.
+        let resumed = link.and_then(|link| link.session_id);
+        let first = if resumed.is_some() { ask.follow_up } else { ask.prompt };
+        tab.session_id = resumed.clone();
+        self.first_prompts.insert((ask.worktree.clone(), terminal.clone()), first);
+        self.review_sessions.link(&ask.pr, ask.kind, &ask.worktree, &terminal, resumed, now_ms());
+        self.save_review_sessions(cx);
+        self.add_tab(&pane_id, tab, window, cx);
+    }
+
+    /// Type the question into the review session that is running, and
+    /// bring its tab forward.
+    fn send_to_review_session(
+        &mut self,
+        agent: PickAgent,
+        ask: ReviewAsk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_agent_tab(&agent.id, window, cx);
+        if self.review_asks_waiting.contains(&agent.id) {
+            // One question at a time: a second would be typed in after the
+            // first, as a copy or out of order.
+            self.notice = Some(format!(
+                "Still waiting to ask {} the last question. Send or clear what you are typing in its prompt, then ask again.",
+                agent.label
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(post) = self.agent_post() else {
+            // Not hosted by herdr-core: nothing can type into it from here.
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(ask.follow_up));
+            self.notice = Some(format!(
+                "Terminals are not hosted by herdr-core here, so the question for {} was copied to the clipboard.",
+                agent.label
+            ));
+            cx.notify();
+            return;
+        };
+        // herdr-core holds the question while something is typed in the
+        // agent's prompt (up to a minute after the last key): said now, so
+        // that the wait does not look like nothing happening.
+        self.review_asks_waiting.insert(agent.id.clone());
+        self.notice = Some(format!(
+            "Asking {}… If you are typing in its prompt, the question goes in once you send or clear it.",
+            agent.label
+        ));
+        cx.notify();
+        let (pr, kind, worktree) = (ask.pr, ask.kind, ask.worktree);
+        cx.spawn_in(window, async move |this, cx| {
+            let (id, label) = (agent.id.clone(), agent.label.clone());
+            let text = ask.follow_up;
+            let posted = cx
+                .background_executor()
+                .spawn(async move { post.post_agent(&agent, &text, true) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.review_asks_waiting.remove(&id);
+                match posted {
+                    Ok(()) => {
+                        // Used now, so kept longest.
+                        let session = this
+                            .review_sessions
+                            .find(&pr, kind, &worktree)
+                            .and_then(|link| link.session_id.clone());
+                        this.review_sessions.link(&pr, kind, &worktree, &id, session, now_ms());
+                        this.save_review_sessions(cx);
+                        this.notice = Some(format!("Asked {label}."));
+                    }
+                    Err(why) => this.notice = Some(why),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Write `review-sessions.json` off the main thread, a later state
+    /// never overwritten by an earlier one, and tell Code Review.
+    pub(super) fn save_review_sessions(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.code_review {
+            let sessions = self.review_sessions.clone();
+            view.update(cx, |view, cx| view.set_review_sessions(sessions, cx));
+        }
+        if !self.review_sessions_loaded {
+            self.review_sessions_dirty = true;
+            return;
+        }
+        self.review_sessions_saves += 1;
+        let number = self.review_sessions_saves;
+        let written = self.review_sessions_written.clone();
+        let sessions = self.review_sessions.clone();
+        let path = ReviewSessions::file(&self.paths);
+        cx.background_executor()
+            .spawn(async move {
+                let mut written = written.lock();
+                if *written > number {
+                    return;
+                }
+                if let Err(error) = sessions.save(&path) {
+                    eprintln!("tempest: could not save {}: {error}", path.display());
+                }
+                *written = number;
+            })
+            .detach();
+    }
+}
+
 /// What to ask before a pull request is checked out in a repository
 /// with this prepare script; `None` when there is nothing to run and so
 /// nothing to ask. Shows the complete script so nothing is hidden behind a
@@ -702,6 +867,7 @@ fn for_head_still_there<T>(
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::sync::Arc;
 
     use gpui_kit::TestAppContext;
 
@@ -922,7 +1088,10 @@ mod tests {
                 worktree: worktree.clone(),
                 kind: PaneTabKind::Claude,
                 label: "PR #1".to_owned(),
+                pr: "me/project#1".to_owned(),
                 prompt: "Review pull request #1 carefully.".to_owned(),
+                follow_up: "Review pull request #1 carefully.".to_owned(),
+                fresh: false,
             });
         });
 
@@ -939,6 +1108,235 @@ mod tests {
         eventually(cx, "stand-in claude received the review prompt", |_| {
             std::fs::read_to_string(&captured)
                 .is_ok_and(|text| text.contains("Review pull request #1 carefully."))
+        });
+
+        // The new session is the pull request's, and keeps the id it reports.
+        let terminal = view.read_with(cx, |app, _| {
+            let link = app
+                .review_sessions
+                .find("me/project#1", PaneTabKind::Claude, &worktree)
+                .expect("the session is linked to the pull request");
+            assert_eq!(link.session_id, None);
+            link.terminal_id.clone()
+        });
+        view.update(cx, |app, cx| {
+            app.remember_session(&terminal, &worktree, "claude", "sess-review", cx)
+        });
+        view.read_with(cx, |app, _| {
+            let link = app.review_sessions.find("me/project#1", PaneTabKind::Claude, &worktree);
+            assert_eq!(link.and_then(|link| link.session_id.as_deref()), Some("sess-review"));
+        });
+        eventually(cx, "the link is saved", |_| {
+            std::fs::read_to_string(scratch.config.join("review-sessions.json"))
+                .is_ok_and(|text| text.contains("sess-review"))
+        });
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        posted: parking_lot::Mutex<Vec<(String, String, bool)>>,
+        /// Holds sends back, as herdr-core does while a draft is typed.
+        held: std::sync::atomic::AtomicBool,
+    }
+
+    impl super::super::browser::AgentPost for Recorder {
+        fn post(&self, id: &str, _: &str, text: &str, submit: bool) -> Result<(), String> {
+            while self.held.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            self.posted.lock().push((id.to_owned(), text.to_owned(), submit));
+            Ok(())
+        }
+    }
+
+    fn ask(worktree: &str, fresh: bool) -> ReviewAsk {
+        ReviewAsk {
+            worktree: worktree.to_owned(),
+            kind: PaneTabKind::Claude,
+            label: "PR #7".to_owned(),
+            pr: "me/project#7".to_owned(),
+            prompt: "You are looking at pull request me/project#7. Please merge main.".to_owned(),
+            follow_up: "Please merge main.".to_owned(),
+            fresh,
+        }
+    }
+
+    fn claude_tabs(app: &AppView, worktree: &str) -> Vec<PaneTab> {
+        app.trees[worktree]
+            .all_panes()
+            .into_iter()
+            .flat_map(|pane| pane.tabs.clone())
+            .filter(|tab| tab.kind == PaneTabKind::Claude)
+            .collect()
+    }
+
+    /// A stand-in `claude` that writes its arguments to a file.
+    fn standin_claude(dir: &std::path::Path) -> (String, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let captured = dir.join("standin-claude-args.txt");
+        let standin = dir.join("standin-claude.sh");
+        std::fs::write(
+            &standin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", captured.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (standin.to_string_lossy().into_owned(), captured)
+    }
+
+    /// A running Claude tab that Code Review started for me/project#7, with
+    /// `recorder` standing in for herdr-core.
+    fn running_review_session(
+        view: &gpui_kit::Entity<AppView>,
+        worktree: &str,
+        recorder: &Arc<Recorder>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        let worktree = worktree.to_owned();
+        view.update(cx, |app, _| {
+            let post: Arc<dyn super::super::browser::AgentPost> = recorder.clone();
+            app.pick_post = Some(post);
+            // The session Code Review started earlier, still running.
+            let pane_id = app.current_pane().unwrap().id.clone();
+            let tree = app.trees[&worktree].updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                let mut tab = PaneTab::new(PaneTabKind::Claude, "PR #7");
+                tab.terminal_id = Some("review-claude".to_owned());
+                pane.tabs.insert(0, tab);
+                pane
+            });
+            app.trees.insert(worktree.clone(), tree);
+            app.hosted.insert(
+                "review-claude".to_owned(),
+                super::super::agents::Hosted {
+                    address: "t-review".to_owned(),
+                    worktree: worktree.clone(),
+                    kind: "claude".to_owned(),
+                    state: Some("idle".to_owned()),
+                    labelled_at: 0,
+                    turn: 1,
+                    seen_turn: 1,
+                    session: Some("sess-7".to_owned()),
+                    instance: None,
+                    created_ms: 1,
+                },
+            );
+            app.review_sessions.link(
+                "me/project#7",
+                PaneTabKind::Claude,
+                &worktree,
+                "review-claude",
+                Some("sess-7".to_owned()),
+                1,
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn asking_again_types_the_question_into_the_running_review_session(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let recorder = Arc::new(Recorder::default());
+        running_review_session(&view, &worktree, &recorder, cx);
+
+        view.update_in(cx, |app, window, cx| app.ask_about_pr(ask(&worktree, false), window, cx));
+        eventually(cx, "the question went to the running session", |_| {
+            recorder.posted.lock().clone()
+                == vec![("review-claude".to_owned(), "Please merge main.".to_owned(), true)]
+        });
+        view.read_with(cx, |app, _| {
+            // No second session, and the one asked is in front.
+            let tabs = claude_tabs(app, &worktree);
+            assert_eq!(tabs.len(), 1);
+            let front = app.current_pane().and_then(|pane| pane.selected_tab()).unwrap();
+            assert_eq!(front.terminal_id.as_deref(), Some("review-claude"));
+        });
+
+        // Asked for a new session: one starts, with the whole prompt, and
+        // becomes the pull request's.
+        let (claude, captured) = standin_claude(&scratch.config);
+        view.update_in(cx, |app, window, cx| {
+            app.config.claude_path = Some(claude);
+            app.ask_about_pr(ask(&worktree, true), window, cx)
+        });
+        eventually(cx, "a new session got the whole prompt", |_| {
+            std::fs::read_to_string(&captured)
+                .is_ok_and(|text| text.contains("You are looking at pull request me/project#7"))
+        });
+        view.read_with(cx, |app, _| {
+            assert_eq!(claude_tabs(app, &worktree).len(), 2);
+            let link = app.review_sessions.find("me/project#7", PaneTabKind::Claude, &worktree);
+            let link = link.unwrap();
+            assert_ne!(link.terminal_id, "review-claude");
+            assert_eq!(link.session_id, None);
+        });
+        assert_eq!(recorder.posted.lock().len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_question_held_back_by_a_draft_says_so_and_is_not_asked_twice(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let recorder = Arc::new(Recorder::default());
+        running_review_session(&view, &worktree, &recorder, cx);
+        recorder.held.store(true, Ordering::SeqCst);
+
+        view.update_in(cx, |app, window, cx| app.ask_about_pr(ask(&worktree, false), window, cx));
+        view.read_with(cx, |app, _| {
+            let notice = app.notice.clone().unwrap_or_default();
+            assert!(notice.starts_with("Asking PR #7"), "{notice}");
+            assert!(notice.contains("send or clear it"), "{notice}");
+        });
+        // Asked again while the first is held: not queued behind it.
+        view.update_in(cx, |app, window, cx| app.ask_about_pr(ask(&worktree, false), window, cx));
+        view.read_with(cx, |app, _| {
+            let notice = app.notice.clone().unwrap_or_default();
+            assert!(notice.starts_with("Still waiting to ask PR #7"), "{notice}");
+        });
+
+        recorder.held.store(false, Ordering::SeqCst);
+        eventually(cx, "the question went in once", |cx| {
+            view.read_with(cx, |app, _| app.notice.as_deref() == Some("Asked PR #7."))
+        });
+        assert_eq!(recorder.posted.lock().len(), 1);
+        // And the next question can be asked.
+        view.update_in(cx, |app, window, cx| app.ask_about_pr(ask(&worktree, false), window, cx));
+        eventually(cx, "the next question went in", |_| recorder.posted.lock().len() == 2);
+    }
+
+    #[gpui_kit::test]
+    fn asking_after_the_tab_closed_resumes_the_review_session(cx: &mut TestAppContext) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktree = scratch.worktree.clone();
+        let (claude, captured) = standin_claude(&scratch.config);
+        view.update(cx, |app, _| {
+            app.config.claude_path = Some(claude);
+            // Started before, its tab since closed.
+            app.review_sessions.link(
+                "me/project#7",
+                PaneTabKind::Claude,
+                &worktree,
+                "closed-terminal",
+                Some("sess-7".to_owned()),
+                1,
+            );
+        });
+
+        view.update_in(cx, |app, window, cx| app.ask_about_pr(ask(&worktree, false), window, cx));
+        eventually(cx, "the resumed session was told only the question", |_| {
+            std::fs::read_to_string(&captured).is_ok_and(|text| {
+                text.contains("Please merge main.") && !text.contains("You are looking at")
+            })
+        });
+        view.read_with(cx, |app, _| {
+            let tabs = claude_tabs(app, &worktree);
+            assert_eq!(tabs.len(), 1);
+            assert_eq!(tabs[0].session_id.as_deref(), Some("sess-7"));
+            let link =
+                app.review_sessions.find("me/project#7", PaneTabKind::Claude, &worktree).unwrap();
+            assert_eq!(link.terminal_id.as_str(), tabs[0].terminal_id.as_deref().unwrap());
+            assert_eq!(link.session_id.as_deref(), Some("sess-7"));
         });
     }
 

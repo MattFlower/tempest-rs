@@ -1570,6 +1570,11 @@ impl AppView {
         session: &str,
         cx: &mut Context<Self>,
     ) {
+        // A session Code Review started for a pull request: asking about
+        // that pull request again goes to it, even once its tab is closed.
+        if self.review_sessions.record_session(terminal_id, expected_worktree, session) {
+            self.save_review_sessions(cx);
+        }
         let Some(tree) = self.trees.get(expected_worktree) else {
             return;
         };

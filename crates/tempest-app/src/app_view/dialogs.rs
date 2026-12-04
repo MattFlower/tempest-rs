@@ -4807,7 +4807,7 @@ impl AppCore {
             #[cfg(test)]
             let post_lock_busy_probe = self.keep_post_lock_busy_probe.clone();
             #[cfg(test)]
-            let phase2_enter_hook = self.keep_phase2_enter_hook.clone();
+            let phase2_gate = self.keep_phase2_gate.take();
             cx.spawn(async move |this, cx| {
                 // Phase 1 (off main thread): verify both winner & sibling
                 // identities, run archive script, re-verify both identities,
@@ -4916,8 +4916,19 @@ impl AppCore {
                         return;
                     }
                 }
-                let gate_result: Result<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>, String> =
-                    this.update(cx, |core, cx| {
+                #[allow(clippy::type_complexity)]
+                let gate_result: Result<
+                    (
+                        Vec<(
+                            std::sync::Arc<std::sync::atomic::AtomicBool>,
+                            std::sync::Arc<std::sync::atomic::AtomicU64>,
+                            u64,
+                        )>,
+                        std::collections::HashMap<String, u64>,
+                    ),
+                    String,
+                > = this
+                    .update(cx, |core, cx| {
                         if core.keep_run_generation(&keep_context.run_id)
                             != keep_context.run_generation
                         {
@@ -4960,13 +4971,13 @@ impl AppCore {
                                 worktree.name
                             ));
                         }
-                        let dirty_atoms = core.editor_dirty_atoms_in_worktree(&worktree.path, cx);
+                        let watches = core.editor_change_watches_in_worktree(&worktree.path, cx);
                         core.keep_deleting_worktrees.insert(worktree.path.clone());
-                        Ok(dirty_atoms)
+                        Ok(watches)
                     })
                     .unwrap_or_else(|_| Err("Window closed.".to_owned()));
-                let editor_dirty_atoms = match gate_result {
-                    Ok(atoms) => atoms,
+                let (editor_watches, baseline_editor_epochs) = match gate_result {
+                    Ok(pair) => pair,
                     Err(err) => {
                         fail_gate(err, cx);
                         return;
@@ -4976,17 +4987,18 @@ impl AppCore {
                 // Phase 2 (off main thread): acquire `manager.lock()`, the
                 // exclusive per-worktree archive lock, and the `fan-out-runs.json`
                 // lock FIRST, then re-verify winner designation, winner identity,
-                // sibling identity, cross-thread editor dirty flags, authoritative
-                // local herdr-core agent quiescence, and clean status before
-                // committing removal.
+                // sibling identity, cross-thread editor dirty/change-epoch flags,
+                // authoritative local herdr-core agent quiescence, and clean status
+                // before committing removal.
                 let archived = {
                     let worktree = worktree.clone();
                     let keep_context = keep_context.clone();
                     cx.background_executor()
                         .spawn(async move {
                             #[cfg(test)]
-                            if let Some(hook) = phase2_enter_hook {
-                                hook(&worktree.path);
+                            if let Some((entered_tx, release_rx)) = phase2_gate {
+                                let _ = entered_tx.send(());
+                                let _ = release_rx.await;
                             }
                             let mut manager = manager.lock();
                             let _archive_lock =
@@ -5032,12 +5044,15 @@ impl AppCore {
                                     worktree.name
                                 )));
                             }
-                            if editor_dirty_atoms
-                                .iter()
-                                .any(|atom| atom.load(Ordering::Acquire))
-                            {
+                            let editors_changed = || {
+                                editor_watches.iter().any(|(dirty, epoch, baseline)| {
+                                    dirty.load(Ordering::Acquire)
+                                        || epoch.load(Ordering::Acquire) != *baseline
+                                })
+                            };
+                            if editors_changed() {
                                 return Err(VcsError::new(
-                                    "Cannot delete this worktree: it gained unsaved editor changes before removal.",
+                                    "Cannot delete this worktree: an open editor was modified or saved before removal.",
                                 ));
                             }
                             #[cfg(test)]
@@ -5085,12 +5100,9 @@ impl AppCore {
                             {
                                 return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
                             }
-                            if editor_dirty_atoms
-                                .iter()
-                                .any(|atom| atom.load(Ordering::Acquire))
-                            {
+                            if editors_changed() {
                                 return Err(VcsError::new(
-                                    "Cannot delete this worktree: it gained unsaved editor changes before removal.",
+                                    "Cannot delete this worktree: an open editor was modified or saved before removal.",
                                 ));
                             }
                             let archived = manager.commit_archive_worktree_checked(
@@ -5106,7 +5118,15 @@ impl AppCore {
                         .await
                 };
 
-                Self::finish_archive_worktree(this, worktree, archived, dialog, true, cx);
+                Self::finish_archive_worktree(
+                    this,
+                    worktree,
+                    archived,
+                    dialog,
+                    true,
+                    baseline_editor_epochs,
+                    cx,
+                );
             })
             .detach();
             cx.notify();
@@ -5132,7 +5152,15 @@ impl AppCore {
                     })
                     .await
             };
-            Self::finish_archive_worktree(this, worktree, archived, dialog, false, cx);
+            Self::finish_archive_worktree(
+                this,
+                worktree,
+                archived,
+                dialog,
+                false,
+                std::collections::HashMap::new(),
+                cx,
+            );
         })
         .detach();
         cx.notify();
@@ -5147,6 +5175,7 @@ impl AppCore {
         >,
         dialog: Option<(gpui_kit::WeakEntity<AppView>, u64)>,
         forget_on_ok: bool,
+        baseline_editor_epochs: std::collections::HashMap<String, u64>,
         cx: &mut gpui_kit::AsyncApp,
     ) {
         enum ArchiveFollowUp {
@@ -5169,7 +5198,11 @@ impl AppCore {
                 match archived {
                     Ok((repo_id, worktrees, archived)) => {
                         let (preserved_detached, preserved_any_dirty) = if forget_on_ok {
-                            this.forget_worktree_preserving_dirty(&worktree.path, cx)
+                            this.forget_worktree_preserving_dirty(
+                                &worktree.path,
+                                &baseline_editor_epochs,
+                                cx,
+                            )
                         } else {
                             (std::collections::HashSet::new(), false)
                         };
@@ -5392,23 +5425,39 @@ impl AppCore {
     }
 
     /// Drop everything held for a worktree while preserving any built-in editor
-    /// buffers that became dirty mid-commit (keeping dirty detached tabs open
-    /// in their window, and opening a detached recovery window for any dirty
-    /// primary tabs so no unsaved edits are ever silently discarded).
+    /// buffers that became dirty or were modified/saved mid-commit (keeping those
+    /// detached tabs open in their window, and opening a detached recovery window
+    /// for any modified primary tabs so no edits are ever silently discarded).
     fn forget_worktree_preserving_dirty(
         &mut self,
         path: &str,
+        baseline_editor_epochs: &std::collections::HashMap<String, u64>,
         cx: &mut Context<Self>,
     ) -> (std::collections::HashSet<String>, bool) {
         let mut preserved_detached = std::collections::HashSet::new();
         let mut dirty_primary_tabs = Vec::new();
         let mut preserved_any = false;
+        let should_preserve = |editors: &std::collections::HashMap<
+            String,
+            Entity<crate::editor_view::EditorView>,
+        >,
+                               tab_id: &str,
+                               cx: &gpui_kit::App|
+         -> bool {
+            editors.get(tab_id).is_some_and(|ed| {
+                let ed = ed.read(cx);
+                ed.is_dirty()
+                    || baseline_editor_epochs
+                        .get(tab_id)
+                        .is_some_and(|base| ed.change_epoch() != *base)
+            })
+        };
 
         if let Some(tree) = self.trees.remove(path) {
             for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
                 if tab.kind == tempest_core::types::PaneTabKind::Browser {
                     self.browsers.remove(&tab.id);
-                } else if self.editors.get(&tab.id).is_some_and(|ed| ed.read(cx).is_dirty()) {
+                } else if should_preserve(&self.editors, &tab.id, cx) {
                     dirty_primary_tabs.push(tab.clone());
                 }
             }
@@ -5422,7 +5471,7 @@ impl AppCore {
                 for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
                     if tab.kind == tempest_core::types::PaneTabKind::Browser {
                         self.browsers.remove(&tab.id);
-                    } else if self.editors.get(&tab.id).is_some_and(|ed| ed.read(cx).is_dirty()) {
+                    } else if should_preserve(&self.editors, &tab.id, cx) {
                         dirty_tabs.push(tab.clone());
                     }
                 }

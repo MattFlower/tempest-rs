@@ -311,6 +311,9 @@ pub struct EditorView {
     /// Cross-thread mirror of `dirty` so background Keep Phase-2 checks can
     /// detect edits made in another window before committing worktree removal.
     dirty_atom: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic cross-thread counter bumped on every buffer change and save so
+    /// Keep Phase-2 and teardown detect an edit+save sequence that cleared `dirty`.
+    change_epoch: Arc<AtomicU64>,
     /// Why the last save or format failed, shown until the next one works.
     notice: Option<String>,
     /// The settings that decide how the file is formatted.
@@ -639,6 +642,7 @@ impl EditorView {
             content: Content::Failed(error),
             dirty: false,
             dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            change_epoch: Arc::new(AtomicU64::new(0)),
             notice: None,
             vim: None,
             format: None,
@@ -815,6 +819,7 @@ impl EditorView {
             content: Content::Loading,
             dirty: false,
             dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            change_epoch: Arc::new(AtomicU64::new(0)),
             notice: None,
             vim: format
                 .as_ref()
@@ -918,6 +923,7 @@ impl EditorView {
                 return;
             }
             this.text_revision = this.text_revision.wrapping_add(1);
+            this.change_epoch.fetch_add(1, Ordering::AcqRel);
             this.said = None;
             this.revealed_first = true;
             this.clear_gutter_hover(cx);
@@ -1374,9 +1380,15 @@ impl EditorView {
     }
 
     /// Cross-thread handle reflecting whether this editor currently has
-    /// unsaved changes (for background quiescence checks before teardown).
-    pub fn dirty_atom(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        self.dirty_atom.clone()
+    /// unsaved changes or has been edited/saved since the snapshot epoch.
+    pub fn change_watch(&self) -> (Arc<std::sync::atomic::AtomicBool>, Arc<AtomicU64>, u64) {
+        let epoch = self.change_epoch.load(Ordering::Acquire);
+        (self.dirty_atom.clone(), self.change_epoch.clone(), epoch)
+    }
+
+    /// Current monotonic change/save epoch for this editor.
+    pub fn change_epoch(&self) -> u64 {
+        self.change_epoch.load(Ordering::Acquire)
     }
 
     /// Current edit revision if the editor has unsaved changes (used to detect
@@ -1423,6 +1435,7 @@ impl EditorView {
             state.update(cx, |state, cx| state.set_value(text.to_owned(), window, cx));
             self.dirty = true;
             self.dirty_atom.store(true, Ordering::Release);
+            self.change_epoch.fetch_add(1, Ordering::AcqRel);
             cx.notify();
         }
     }
@@ -1745,6 +1758,7 @@ impl EditorView {
                                 }
                                 this.dirty = false;
                                 this.dirty_atom.store(false, Ordering::Release);
+                                this.change_epoch.fetch_add(1, Ordering::AcqRel);
                             } else {
                                 // Save-time formatting may have sent a temporary snapshot
                                 // to the server; restore the authoritative live buffer.

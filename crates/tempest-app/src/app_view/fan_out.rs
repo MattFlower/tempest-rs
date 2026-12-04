@@ -1458,16 +1458,18 @@ impl AppView {
                             return;
                         }
                     };
-                this.core.update(cx, |core, cx| {
-                    core.fan_out_runs = updated_runs;
-                    cx.notify();
-                });
+                // Check generation freshness BEFORE publishing `updated_runs` so
+                // a superseded Keep scan never flashes an older winner in Compare.
                 if this.keep_generation != generation
                     || this.core.read(cx).keep_run_generation(&run_id) != run_generation
                 {
                     cx.notify();
                     return;
                 }
+                this.core.update(cx, |core, cx| {
+                    core.fan_out_runs = updated_runs;
+                    cx.notify();
+                });
                 if view_id.is_some() {
                     let same_view =
                         this.fan_out_view.as_ref().is_some_and(|v| {
@@ -3641,8 +3643,6 @@ mod tests {
     fn fan_out_keep_two_window_winner_switch_and_phase2_detached_edit_guard(
         cx: &mut TestAppContext,
     ) {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
         use tempest_core::pane::EditorType;
 
         let (scratch, win1, cx) = app_on_repo(cx);
@@ -3781,10 +3781,16 @@ mod tests {
             });
         });
 
-        // 2) Finding #2: Move win2 to `wt_b` so win1 can own `wt_a`, replace `wt_a`'s
-        //    pane tree with a plain shell tab (so no background `claude` launch starts
-        //    outside the sandbox), then open a CLEAN built-in editor in `wt_a` and pop
-        //    it into a detached window.
+        // 2) Finding #2: Reproduce the exact dirty-confirmed (`allow_dirty = true`)
+        //    edit+save race during Phase 2:
+        //    - Give `wt_a` an existing uncommitted file (`wip.txt`) so Keep requires
+        //      and receives `dirty_confirmed = true` (`allow_dirty = true`).
+        //    - Open a CLEAN detached editor on `notes.txt` in `wt_a`.
+        //    - Pause Phase 2 via async oneshot gate, perform a REAL edit + disk save
+        //      on `notes.txt` (clearing `dirty_atom` back to `false`!), then resume
+        //      Phase 2: Phase 2 MUST detect the bumped `change_epoch` and abort before
+        //      touching disk, preserving both `wt_a` and the newly saved `notes.txt`!
+        std::fs::write(Path::new(&wt_a).join("wip.txt"), "existing uncommitted work\n").unwrap();
         cx.update(|_, cx| {
             let _ = handle2.update(cx, |_, window, cx| {
                 win2.update(cx, |app, cx| {
@@ -3840,13 +3846,16 @@ mod tests {
         eventually(cx, "detached editor window opened", |cx| {
             core.read_with(cx, |c, _| c.windows.iter().any(|w| w.detached))
         });
+        let detached_handle =
+            core.read_with(cx, |c, _| c.windows.iter().find(|w| w.detached).unwrap().handle);
         win1.update_in(cx, |app, window, cx| app.select_worktree(&wt_b, window, cx));
         core.update(cx, |c, _| {
             c.terminals.clear();
             c.hosted.clear();
         });
 
-        // Window 2 runs Keep B -> Delete A dialog opens while A's detached editor is CLEAN.
+        // Window 2 runs Keep B -> Delete A dialog opens with `dirty_warning: Some`
+        // (for `wip.txt`), while A's detached `notes.txt` editor is CLEAN.
         cx.update(|_, cx| {
             let _ = handle2.update(cx, |_, window, cx| {
                 win2.update(cx, |app, cx| {
@@ -3854,7 +3863,7 @@ mod tests {
                 });
             });
         });
-        eventually(cx, "Delete A dialog ready", |cx| {
+        eventually(cx, "Delete A dirty-confirmed dialog ready", |cx| {
             win2.read_with(cx, |app, _| {
                 matches!(
                     &app.dialog,
@@ -3863,6 +3872,7 @@ mod tests {
                             worktree,
                             branch: ArchiveBranchState::Ready(_),
                             from_keep: true,
+                            dirty_warning: Some(_),
                             ..
                         },
                         ..
@@ -3871,36 +3881,70 @@ mod tests {
             })
         });
 
-        // Simulate a detached-window edit landing RIGHT as Phase 2 starts
-        // (after the UI-thread quiescence gate passed and before `commit_archive_worktree_checked`
-        // runs on disk): the editor's `dirty_atom` flips to `true`, so Phase 2
-        // MUST abort BEFORE touching disk and preserve both `wt_a` and the detached window!
-        let editor_dirty_atom = editor.read_with(cx, |ed, _| ed.dirty_atom());
-        let hook_ran = Arc::new(AtomicBool::new(false));
-        let hook_ran_bg = hook_ran.clone();
+        // Install an async oneshot gate so Phase 2 pauses right before its checks
+        // while the UI thread remains free to perform a real edit AND real save!
+        let (entered_tx, mut entered_rx) = futures::channel::oneshot::channel::<()>();
+        let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
         core.update(cx, |c, _| {
-            c.keep_phase2_enter_hook = Some(Arc::new(move |_| {
-                hook_ran_bg.store(true, Ordering::SeqCst);
-                editor_dirty_atom.store(true, Ordering::Release);
-            }));
+            c.keep_phase2_gate = Some((entered_tx, release_rx));
         });
 
+        // Confirm dirty deletion (`allow_dirty = true`) and submit.
         cx.update(|_, cx| {
             let _ = handle2.update(cx, |_, window, cx| {
-                win2.update(cx, |app, cx| app.submit_dialog(window, cx));
+                win2.update(cx, |app, cx| {
+                    if let Some(DialogState {
+                        dialog: Dialog::Archive { dirty_confirmed, .. },
+                        ..
+                    }) = &mut app.dialog
+                    {
+                        *dirty_confirmed = true;
+                    }
+                    app.submit_dialog(window, cx);
+                });
             });
         });
+        eventually(cx, "Phase 2 paused at async gate", |_| {
+            matches!(entered_rx.try_recv(), Ok(Some(())))
+        });
 
-        // Phase 2 MUST detect the cross-thread dirty flag and abort BEFORE touching disk!
-        eventually(cx, "Phase 2 aborted due to late detached edit", |cx| {
+        // Perform a REAL edit AND REAL disk save in the detached editor while Phase 2
+        // is pending! The save clears `dirty_atom` back to `false`, leaving only the
+        // incremented `change_epoch` to prove new work arrived.
+        let saved_text = "edited and saved during phase 2!\n";
+        cx.update(|_, cx| {
+            let _ = detached_handle.update(cx, |_, window, cx| {
+                editor.update(cx, |ed, cx| {
+                    ed.set_text_for_test(saved_text, window, cx);
+                    assert!(ed.is_dirty());
+                    ed.save(window, cx).detach();
+                });
+            });
+        });
+        eventually(cx, "detached editor save completed on disk", |cx| {
+            !editor.read_with(cx, |ed, _| ed.is_dirty())
+                && std::fs::read_to_string(&file_path).ok().as_deref() == Some(saved_text)
+        });
+        assert!(!editor.read_with(cx, |ed, _| ed.is_dirty()), "save cleared dirty flag");
+
+        // Resume Phase 2 -> MUST see the bumped `change_epoch` and abort before removal!
+        let _ = release_tx.send(());
+        eventually(cx, "Phase 2 aborted due to late detached edit+save", |cx| {
             win2.read_with(cx, |app, _| {
                 app.dialog.as_ref().is_some_and(|s| {
-                    !s.busy && s.error.as_deref().is_some_and(|e| e.contains("unsaved editor"))
+                    !s.busy && s.error.as_deref().is_some_and(|e| e.contains("modified or saved"))
                 })
             })
         });
-        assert!(hook_ran.load(Ordering::SeqCst), "Phase 2 enter hook must have run");
-        assert!(Path::new(&wt_a).exists(), "worktree A must NOT be deleted after Phase 2 edit");
+        assert!(
+            Path::new(&wt_a).exists(),
+            "worktree A must NOT be deleted after Phase 2 edit+save"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            saved_text,
+            "newly saved file content must remain intact on disk"
+        );
         assert!(
             core.read_with(cx, |c, _| c.windows.iter().any(|w| w.detached)),
             "detached editor window must remain open when Phase 2 aborts"

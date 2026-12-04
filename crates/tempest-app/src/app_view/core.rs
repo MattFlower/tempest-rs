@@ -348,7 +348,8 @@ pub(crate) struct AppCore {
     pub(super) keep_post_lock_busy_probe: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
-    pub(super) keep_phase2_enter_hook: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub(super) keep_phase2_gate:
+        Option<(futures::channel::oneshot::Sender<()>, futures::channel::oneshot::Receiver<()>)>,
     pub(super) repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
     pub(super) issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
     pub(super) saving_config: bool,
@@ -598,7 +599,7 @@ impl AppCore {
             #[cfg(test)]
             keep_post_lock_busy_probe: None,
             #[cfg(test)]
-            keep_phase2_enter_hook: None,
+            keep_phase2_gate: None,
             repo_settings: HashMap::new(),
             issue_links: BTreeMap::new(),
             saving_config: false,
@@ -1030,22 +1031,30 @@ impl AppCore {
         self.keep_deleting_worktrees.iter().any(|wt| wt == path || p.starts_with(wt))
     }
 
-    /// Collect cross-thread dirty flags for every open editor belonging to
-    /// `worktree_path` (in its primary tree, detached windows, or by path prefix).
-    pub(super) fn editor_dirty_atoms_in_worktree(
+    /// Snapshot cross-thread dirty + change-epoch watches (plus per-tab baseline
+    /// epochs for teardown recovery) for every open editor belonging to
+    /// `worktree_path` across primary trees, detached windows, and path prefixes.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn editor_change_watches_in_worktree(
         &self,
         worktree_path: &str,
         cx: &App,
-    ) -> Vec<Arc<std::sync::atomic::AtomicBool>> {
+    ) -> (
+        Vec<(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicU64>, u64)>,
+        HashMap<String, u64>,
+    ) {
         let mut seen = HashSet::new();
-        let mut atoms = Vec::new();
+        let mut watches = Vec::new();
+        let mut baseline_epochs = HashMap::new();
         for (_, tree) in self.all_trees().into_iter().filter(|(wt, _)| *wt == worktree_path) {
             for pane in tree.all_panes() {
                 for tab in &pane.tabs {
                     if seen.insert(tab.id.clone())
                         && let Some(ed) = self.editors.get(&tab.id)
                     {
-                        atoms.push(ed.read(cx).dirty_atom());
+                        let (dirty, epoch_atom, epoch) = ed.read(cx).change_watch();
+                        baseline_epochs.insert(tab.id.clone(), epoch);
+                        watches.push((dirty, epoch_atom, epoch));
                     }
                 }
             }
@@ -1055,11 +1064,13 @@ impl AppCore {
             if !seen.contains(tab_id) {
                 let editor = ed.read(cx);
                 if editor.path().starts_with(wt_root) {
-                    atoms.push(editor.dirty_atom());
+                    let (dirty, epoch_atom, epoch) = editor.change_watch();
+                    baseline_epochs.insert(tab_id.clone(), epoch);
+                    watches.push((dirty, epoch_atom, epoch));
                 }
             }
         }
-        atoms
+        (watches, baseline_epochs)
     }
 
     pub(super) fn update_window_frame(

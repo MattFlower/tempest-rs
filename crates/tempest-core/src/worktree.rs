@@ -23,6 +23,7 @@ use crate::types::VcsType;
 use crate::vcs::{
     BranchHealth, DiffStats, Tool, VcsError, VcsProvider, detect_vcs, detect_vcs_type,
 };
+use crate::worktree_include::{CopyLimits, WorktreeIncludeReport, copy_worktree_includes};
 
 /// A repository in the sidebar.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,12 +91,29 @@ impl SidebarTarget {
     }
 }
 
-/// A created worktree, and what went wrong afterwards if anything did.
+/// A created worktree, and what happened afterwards (`.worktreeinclude`
+/// copies and any prepare-script failure).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreatedWorktree {
     pub worktree: Worktree,
+    /// Files copied or skipped from `.worktreeinclude`, when present.
+    pub include_report: Option<WorktreeIncludeReport>,
     /// The prepare script failed. The worktree exists all the same.
     pub prepare_error: Option<String>,
+}
+
+impl CreatedWorktree {
+    /// A single user-facing notice combining `.worktreeinclude` and any
+    /// prepare-script failure.
+    pub fn notice(&self) -> Option<String> {
+        let include = self.include_report.as_ref().and_then(WorktreeIncludeReport::summary);
+        match (include, &self.prepare_error) {
+            (Some(include), Some(error)) => Some(format!("{include}\n{error}")),
+            (Some(include), None) => Some(include),
+            (None, Some(error)) => Some(error.clone()),
+            (None, None) => None,
+        }
+    }
 }
 
 /// The result of archiving a worktree, and what went wrong afterwards if
@@ -254,6 +272,14 @@ impl WorktreeManager {
 
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    pub fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    pub fn resolver(&self) -> &PathResolver {
+        &self.resolver
     }
 
     pub fn save_config(&mut self, config: AppConfig) -> std::io::Result<()> {
@@ -501,12 +527,65 @@ impl WorktreeManager {
             entry.worktrees.push(worktree.clone());
         }
 
-        let prepare = self.repo_settings.get(&repo_path).prepare_script;
+        let settings = self.repo_settings.get(&repo_path);
+        let include_enabled = self.config.worktree_include_disabled != Some(true)
+            && settings.disable_worktree_include != Some(true);
+        let include_report = if include_enabled {
+            let vcs_type = provider.vcs_type();
+            let vcs_tool = match vcs_type {
+                VcsType::Git => {
+                    Tool::new("git", self.config.git_path.clone(), self.resolver.clone())
+                }
+                VcsType::Jj => Tool::new("jj", self.config.jj_path.clone(), self.resolver.clone()),
+            };
+            copy_worktree_includes(
+                Path::new(&repo_path),
+                &root,
+                vcs_type,
+                &vcs_tool,
+                CopyLimits::default(),
+            )
+        } else {
+            None
+        };
+
+        let prepare = settings.prepare_script;
         let prepare_error = (!prepare.trim().is_empty())
             .then(|| run_script(&prepare, &root))
             .filter(|result| result.exit_code != 0)
             .map(|result| script_failure("Prepare", &result));
-        Ok(CreatedWorktree { worktree, prepare_error })
+        Ok(CreatedWorktree { worktree, include_report, prepare_error })
+    }
+
+    /// Create a worktree for a tracked issue on a new branch named from the
+    /// issue, persist the issue link, and return the created worktree.
+    pub fn create_worktree_from_issue(
+        &mut self,
+        repo_id: &str,
+        name_override: Option<&str>,
+        branch_override: Option<&str>,
+        issue: &crate::issue::IssueDetail,
+    ) -> Result<CreatedWorktree, VcsError> {
+        let default_name = crate::issue::issue_worktree_name(issue.number, &issue.title);
+        let name = name_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_name);
+        let default_branch = crate::issue::issue_branch_name(issue.number, &issue.title);
+        let branch =
+            branch_override.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_branch);
+        let vcs_type = self.entry(repo_id).map(|e| e.provider.vcs_type());
+        let created = self.create_worktree(repo_id, name, Some(branch), false)?;
+        // For Jujutsu workspaces, create a local bookmark matching the issue
+        // branch name (best-effort so an existing bookmark never fails setup).
+        if vcs_type == Some(VcsType::Jj) {
+            let jj = Tool::new("jj", self.config.jj_path.clone(), self.resolver.clone());
+            let _ = jj.output(
+                &["bookmark", "create", "--", branch, "-r", "@"],
+                Path::new(&created.worktree.path),
+            );
+        }
+        let mut links = crate::issue::IssueLinkStore::load(&self.paths);
+        links.set(&created.worktree.path, issue.to_linked());
+        let _ = links.save();
+        Ok(created)
     }
 
     /// Rename a worktree and move its directory. The worktree gets a new
@@ -548,6 +627,10 @@ impl WorktreeManager {
         // Page previews are filed under the worktree id.
         let previews = self.paths.webpage_previews_dir();
         let _ = std::fs::rename(previews.join(&worktree.id), previews.join(&renamed.id));
+        let mut issue_links = crate::issue::IssueLinkStore::load(&self.paths);
+        if issue_links.migrate(&worktree.path, &new_path) {
+            let _ = issue_links.save();
+        }
 
         let entry = &mut self.repos[repo_index];
         entry.worktrees[index] = renamed.clone();
@@ -641,6 +724,10 @@ impl WorktreeManager {
         };
         provider.archive_worktree(&worktree.name, path)?;
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
+        let mut issue_links = crate::issue::IssueLinkStore::load(&self.paths);
+        if issue_links.remove(&worktree.path) {
+            let _ = issue_links.save();
+        }
         self.repos[repo_index].worktrees.remove(index);
 
         let branch_delete_error = match branch_to_delete {
@@ -1267,5 +1354,94 @@ mod tests {
         let archived = manager.archive_worktree(&keep_ws.worktree.id, false).unwrap();
         assert_eq!(archived.branch_delete_error, None);
         assert!(jj_local_bookmarks(&repo_path).contains(&"topic-b".to_owned()));
+    }
+
+    #[test]
+    fn worktreeinclude_copies_before_prepare_script_and_respects_disable_settings() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        std::fs::write(repo_path.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(repo_path.join(".worktreeinclude"), ".env\n").unwrap();
+        sh(&repo_path, "git add .gitignore .worktreeinclude && git commit -q -m setup");
+        std::fs::write(repo_path.join(".env"), "TOKEN=hello\n").unwrap();
+
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        // Prepare script verifies `.env` is already copied before it runs.
+        manager
+            .save_repo_settings(
+                &repo.path,
+                &RepoSettings {
+                    prepare_script: "grep -q TOKEN=hello .env && echo ok > prepared.txt".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let created = manager.create_worktree(&repo.id, "with-include", None, false).unwrap();
+        assert_eq!(created.prepare_error, None);
+        let report = created.include_report.as_ref().expect("include report present");
+        assert_eq!(report.copied, [".env"]);
+        assert!(Path::new(&created.worktree.path).join("prepared.txt").exists());
+        assert_eq!(created.notice().as_deref(), Some("Copied 1 file from .worktreeinclude"));
+
+        // Per-repository disable stops copying.
+        manager
+            .save_repo_settings(
+                &repo.path,
+                &RepoSettings { disable_worktree_include: Some(true), ..Default::default() },
+            )
+            .unwrap();
+        let repo_off = manager.create_worktree(&repo.id, "repo-off", None, false).unwrap();
+        assert_eq!(repo_off.include_report, None);
+        assert!(!Path::new(&repo_off.worktree.path).join(".env").exists());
+
+        // Re-enable repo, disable globally.
+        manager.save_repo_settings(&repo.path, &RepoSettings::default()).unwrap();
+        let mut config = manager.config().clone();
+        config.worktree_include_disabled = Some(true);
+        manager.save_config(config).unwrap();
+        let global_off = manager.create_worktree(&repo.id, "global-off", None, false).unwrap();
+        assert_eq!(global_off.include_report, None);
+        assert!(!Path::new(&global_off.worktree.path).join(".env").exists());
+    }
+
+    #[test]
+    fn create_worktree_from_issue_persists_migrates_and_cleans_issue_link() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+
+        let detail = crate::issue::IssueDetail {
+            source: crate::issue::IssueSource::Github,
+            repo_slug: "owner/repo".into(),
+            number: 42,
+            title: "Fix login timeout!".into(),
+            body: "Details here.".into(),
+            url: "https://github.com/owner/repo/issues/42".into(),
+            state: "OPEN".into(),
+            author: "alice".into(),
+            labels: vec![],
+        };
+        let created = manager.create_worktree_from_issue(&repo.id, None, None, &detail).unwrap();
+        assert_eq!(created.worktree.name, "issue-42-fix-login-timeout");
+        assert_eq!(
+            manager.branch_name(&created.worktree.path).as_deref(),
+            Some("issue-42-fix-login-timeout")
+        );
+        let links = crate::issue::IssueLinkStore::load(&fixture.paths);
+        assert_eq!(links.get(&created.worktree.path), Some(&detail.to_linked()));
+
+        // Renaming moves the issue link with the worktree.
+        let renamed = manager.rename_worktree(&created.worktree.id, "issue-42-renamed").unwrap();
+        let links = crate::issue::IssueLinkStore::load(&fixture.paths);
+        assert_eq!(links.get(&created.worktree.path), None);
+        assert_eq!(links.get(&renamed.new_path), Some(&detail.to_linked()));
+
+        // Archiving removes the issue link.
+        manager.archive_worktree(&renamed.worktree.id, true).unwrap();
+        let links = crate::issue::IssueLinkStore::load(&fixture.paths);
+        assert_eq!(links.get(&renamed.new_path), None);
     }
 }

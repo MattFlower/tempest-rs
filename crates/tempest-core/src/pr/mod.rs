@@ -75,6 +75,12 @@ pub fn parse_github_remote(remote: &str) -> Option<String> {
 }
 
 /// `owner/repo` of a repository's `origin`.
+pub fn origin_slug(tools: &Tools, repo_path: &Path) -> Option<String> {
+    let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path).ok()?;
+    parse_github_remote(&remote)
+}
+
+/// `owner/repo` of a repository's `origin`.
 fn origin(tools: &Tools, repo_path: &Path) -> Result<String, VcsError> {
     let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path)?;
     parse_github_remote(&remote)

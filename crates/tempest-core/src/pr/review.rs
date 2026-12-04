@@ -322,7 +322,9 @@ pub fn parse_review_target(text: &str) -> Option<(Option<String>, u64)> {
     if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return digits.parse().ok().filter(|number| *number > 0).map(|number| (None, number));
     }
-    parse_pr_reference(text).map(|(owner, repo, number)| (Some(format!("{owner}/{repo}")), number))
+    parse_pr_reference(text)
+        .filter(|(owner, repo, number)| invalid_ref(owner, repo, *number).is_none())
+        .map(|(owner, repo, number)| (Some(format!("{owner}/{repo}")), number))
 }
 
 /// The one address a pull request is known by, however it was written:

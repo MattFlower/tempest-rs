@@ -111,7 +111,15 @@ fn execute(
             let worktrees = connect()?.worktrees(repo.as_deref())?;
             io.show(json, &json!({ "worktrees": worktrees }), format::worktrees(&worktrees));
         }
-        Command::WorktreeCreate { name, repo, branch, use_existing_branch, launch } => {
+        Command::WorktreeCreate {
+            name,
+            repo,
+            branch,
+            use_existing_branch,
+            from_pr,
+            from_issue,
+            launch,
+        } => {
             let agent = match &launch {
                 Some(launch) => Some(launch_params(launch, None, io)?),
                 None => None,
@@ -124,6 +132,8 @@ fn execute(
                 cwd_fallback: None,
                 branch,
                 use_existing_branch,
+                from_pr,
+                from_issue,
                 agent: agent.agent,
                 prompt: agent.prompt,
                 model: agent.model,

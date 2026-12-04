@@ -75,6 +75,15 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
         format!("  id:   {}", worktree.id),
         format!("  path: {}", worktree.path),
     ];
+    if let Some(issue) = &result.issue {
+        lines.push(format!("  issue: #{} {} ({})", issue.number, issue.title, issue.url));
+    }
+    if let Some(url) = &result.pr_url {
+        lines.push(format!("  pr:   {url}"));
+    }
+    if let Some(summary) = result.worktree_include.as_ref().and_then(|r| r.summary()) {
+        lines.push(format!("  .worktreeinclude: {summary}"));
+    }
     if let Some(error) = &result.prepare_script_error {
         lines.push(format!("  warning: {error}"));
     }
@@ -311,7 +320,10 @@ mod tests {
         };
         let result = CreateWorktreeResult {
             worktree,
+            worktree_include: None,
             prepare_script_error: Some("prepare failed".into()),
+            issue: None,
+            pr_url: None,
             agent: None,
         };
         assert_eq!(

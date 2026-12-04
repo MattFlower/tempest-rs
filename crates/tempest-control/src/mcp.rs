@@ -133,13 +133,15 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
         ),
         tool(
             "create_worktree",
-            "Create a new Tempest worktree (git worktree or jj workspace) and optionally launch a coding agent inside it.",
+            "Create a new Tempest worktree (git worktree or jj workspace), optionally from a GitHub pull request or issue, and optionally launch a coding agent inside it.",
             false,
             json!({
-                "name": text("Name for the new worktree."),
+                "name": text("Name for the new worktree. Required unless from_pr or from_issue is provided."),
                 "repo": text("Optional repository ID, name, or path. Defaults to your current worktree's repository."),
                 "branch": text("Optional base or existing branch name."),
                 "use_existing_branch": flag("When true, check out the existing branch instead of creating a new one."),
+                "from_pr": text("Optional GitHub pull request number, owner/repo#n, or URL to check out into the new worktree."),
+                "from_issue": text("Optional GitHub issue number, owner/repo#n, or URL. Creates a branch named from the issue, links the issue to the worktree, and builds a quoted issue prompt if agent is set without prompt."),
                 "agent": agent_choice("Optional coding agent to launch immediately in the new worktree."),
                 "prompt": text("Optional initial prompt for the launched agent (requires agent)."),
                 "model": text("Optional model name passed to the launched agent CLI."),
@@ -149,7 +151,7 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "focus": flag("When true, switch Tempest's UI focus to the new worktree/tab. Defaults to false (background)."),
                 "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
             }),
-            &["name"],
+            &[],
         ),
         tool(
             "launch_agent",
@@ -470,6 +472,8 @@ fn call_tool(
                 cwd_fallback: None,
                 branch: args.text("branch")?,
                 use_existing_branch: args.flag("use_existing_branch")?,
+                from_pr: args.text("from_pr")?,
+                from_issue: args.text("from_issue")?,
                 agent: args.agent("agent")?,
                 prompt: args.text("prompt")?,
                 model: args.text("model")?,
@@ -801,6 +805,13 @@ mod tests {
         let listed = tools(None);
         let old = listed.iter().find(|tool| tool["name"] == "create_workspace").unwrap();
         assert!(old["description"].as_str().unwrap().starts_with("Old name of create_worktree."));
+        let new = listed.iter().find(|tool| tool["name"] == "create_worktree").unwrap();
+        for tool in [new, old] {
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            assert!(props.contains_key("from_pr"));
+            assert!(props.contains_key("from_issue"));
+            assert_eq!(tool["inputSchema"]["required"], json!([]));
+        }
     }
 
     #[test]

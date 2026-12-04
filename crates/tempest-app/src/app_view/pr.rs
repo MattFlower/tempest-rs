@@ -139,6 +139,8 @@ impl AppView {
         };
         let tools = self.pr_tools();
         let path = PathBuf::from(&worktree.path);
+        let repo_path = PathBuf::from(&worktree.repo_path);
+        let linked_issue = self.issue_links.get(&worktree.path).cloned();
         let bookmark = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. my-feature"));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("PR title"));
         let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("PR description"));
@@ -157,8 +159,16 @@ impl AppView {
             let (defaults, uncommitted) = cx
                 .background_executor()
                 .spawn(async move {
-                    let defaults =
+                    let mut defaults =
                         pr::default_title_and_body(&tools, &path, vcs).unwrap_or_default();
+                    if let Some(issue) = linked_issue {
+                        let origin_slug = pr::origin_slug(&tools, &repo_path);
+                        defaults.body = tempest_core::issue::prefill_pr_body(
+                            &defaults.body,
+                            &issue,
+                            origin_slug.as_deref(),
+                        );
+                    }
                     // jj commits as it goes; only git can leave work behind.
                     let uncommitted = match vcs {
                         VcsType::Git => {
@@ -604,7 +614,8 @@ impl AppView {
                                 true,
                             )
                             .map_err(|error| error.0)?;
-                        Ok::<_, String>((created, manager.worktrees(&repo_id)))
+                        let pr_url = (!review.url.is_empty()).then_some(review.url);
+                        Ok::<_, String>((created, manager.worktrees(&repo_id), pr_url))
                     })
                     .await
             };
@@ -620,19 +631,29 @@ impl AppView {
     fn finish_check_out(
         &mut self,
         repo_id: String,
-        made: Result<(tempest_core::worktree::CreatedWorktree, Vec<Worktree>), String>,
+        made: Result<
+            (tempest_core::worktree::CreatedWorktree, Vec<Worktree>, Option<String>),
+            String,
+        >,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let this = self;
         {
             match made {
-                Ok((created, worktrees)) => {
+                Ok((created, worktrees, pr_url)) => {
                     this.worktrees.insert(repo_id, worktrees);
                     this.set_code_review_open(false, window, cx);
                     this.select_worktree(&created.worktree.path, window, cx);
+                    if let Some(pr_url) = pr_url {
+                        this.remember_pr(
+                            &created.worktree.path,
+                            OpenPrState { bookmark_name: None, pr_url },
+                            cx,
+                        );
+                    }
                     // The worktree exists even if its prepare script failed.
-                    this.notice = created.prepare_error;
+                    this.notice = created.notice();
                     cx.notify();
                 }
                 Err(error) => {

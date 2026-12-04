@@ -70,6 +70,8 @@ paths! {
     repo_settings_file => "repo-settings.json";
     bookmarks_dir => "bookmarks";
     session_state_file => "session-state.json";
+    /// Links from worktree paths to the issues they were started from.
+    issue_links_file => "issue-links.json";
     ccusage_state_file => "ccusage-state.json";
     subscription_usage_file => "subscription-usage.json";
     history_cache_file => "history-cache.json";

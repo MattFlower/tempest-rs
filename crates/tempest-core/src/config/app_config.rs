@@ -366,6 +366,10 @@ pub struct AppConfig {
     /// in the background for triage-ready PRs waiting on your review.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_guide_prebuild: Option<bool>,
+    /// Turn off copying gitignored files matched by `.worktreeinclude` into
+    /// newly created worktrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_include_disabled: Option<bool>,
     /// Top-level keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -405,6 +409,7 @@ impl Default for AppConfig {
             check_for_updates: None,
             install_updates_on_quit: None,
             pr_guide_prebuild: None,
+            worktree_include_disabled: None,
             unknown: Map::new(),
         }
     }
@@ -454,6 +459,7 @@ const KNOWN_KEYS: &[&str] = &[
     "checkForUpdates",
     "installUpdatesOnQuit",
     "prGuidePrebuild",
+    "worktreeIncludeDisabled",
 ];
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -652,6 +658,7 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.check_for_updates = boolean(raw, "checkForUpdates");
     config.install_updates_on_quit = boolean(raw, "installUpdatesOnQuit");
     config.pr_guide_prebuild = boolean(raw, "prGuidePrebuild");
+    config.worktree_include_disabled = boolean(raw, "worktreeIncludeDisabled");
 
     config.unknown = raw
         .iter()

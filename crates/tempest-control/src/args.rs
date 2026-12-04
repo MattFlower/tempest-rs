@@ -24,6 +24,8 @@ pub enum Command {
         repo: Option<String>,
         branch: Option<String>,
         use_existing_branch: bool,
+        from_pr: Option<String>,
+        from_issue: Option<String>,
         launch: Option<Launch>,
     },
     AgentLaunch {
@@ -316,6 +318,8 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 Flag("repo", Some('r'), true),
                 Flag("branch", Some('b'), true),
                 Flag("use-existing-branch", None, false),
+                Flag("from-pr", None, true),
+                Flag("from-issue", None, true),
                 Flag("title", None, true),
                 Flag("agent", Some('a'), true),
                 JSON,
@@ -323,13 +327,43 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             spec.extend(LAUNCH_FLAGS);
             let mut flags = parse_flags(rest, &spec)?;
             let json = flags.has("json");
-            let Some(name) = flags.positionals.first().cloned() else {
+            let from_pr = flags.take("from-pr").filter(|s| !s.trim().is_empty());
+            let from_issue = flags.take("from-issue").filter(|s| !s.trim().is_empty());
+            if from_pr.is_some() && from_issue.is_some() {
                 return Err(ArgError {
-                    message: "Usage: tempest worktree create <name> [options]".into(),
+                    message: "Pass either --from-pr or --from-issue, not both".into(),
                     json,
                 });
+            }
+            let name = match flags.positionals.first().cloned() {
+                Some(name) => {
+                    no_extra(&flags.positionals[1..], json)?;
+                    name
+                }
+                None if from_pr.is_some() || from_issue.is_some() => String::new(),
+                None => {
+                    return Err(ArgError {
+                        message: "Usage: tempest worktree create <name> [options]".into(),
+                        json,
+                    });
+                }
             };
-            no_extra(&flags.positionals[1..], json)?;
+            let branch = flags.take("branch");
+            let use_existing_branch = flags.has("use-existing-branch");
+            if from_pr.is_some() && (branch.is_some() || use_existing_branch) {
+                return Err(ArgError {
+                    message: "--from-pr cannot be combined with --branch or --use-existing-branch"
+                        .into(),
+                    json,
+                });
+            }
+            if from_issue.is_some() && use_existing_branch {
+                return Err(ArgError {
+                    message: "--from-issue creates a new branch and cannot be combined with --use-existing-branch"
+                        .into(),
+                    json,
+                });
+            }
             let agent = flags.take("agent").map(|agent| agent_kind(&agent, json)).transpose()?;
             let options = launch_options(&mut flags, json)?;
             let wants_agent = options.prompt.is_some()
@@ -349,8 +383,10 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                     name,
                     title: flags.take("title"),
                     repo: flags.take("repo"),
-                    branch: flags.take("branch"),
-                    use_existing_branch: flags.has("use-existing-branch"),
+                    branch,
+                    use_existing_branch,
+                    from_pr,
+                    from_issue,
                     launch: agent.map(|agent| Launch { agent: Some(agent), ..options }),
                 },
                 json,
@@ -688,8 +724,42 @@ mod tests {
                 repo: Some("api".into()),
                 branch: Some("main".into()),
                 use_existing_branch: true,
+                from_pr: None,
+                from_issue: None,
                 launch: None,
             }
+        );
+        assert_eq!(
+            command("worktree create --from-pr 42 --repo api"),
+            Command::WorktreeCreate {
+                name: String::new(),
+                title: None,
+                repo: Some("api".into()),
+                branch: None,
+                use_existing_branch: false,
+                from_pr: Some("42".into()),
+                from_issue: None,
+                launch: None,
+            }
+        );
+        assert_eq!(
+            command("workspace create custom --from-issue owner/repo#9 --agent claude"),
+            Command::WorktreeCreate {
+                name: "custom".into(),
+                title: None,
+                repo: None,
+                branch: None,
+                use_existing_branch: false,
+                from_pr: None,
+                from_issue: Some("owner/repo#9".into()),
+                launch: Some(Launch { agent: Some(AgentKind::Claude), ..Default::default() }),
+            }
+        );
+        assert!(error("worktree create --from-pr 1 --from-issue 2").contains("not both"));
+        assert!(error("worktree create --from-pr 1 --branch x").contains("cannot be combined"));
+        assert!(
+            error("worktree create --from-issue 2 --use-existing-branch")
+                .contains("cannot be combined")
         );
         let Command::WorktreeCreate { launch: Some(launch), .. } =
             command("worktree create x --agent codex --prompt go --focus")

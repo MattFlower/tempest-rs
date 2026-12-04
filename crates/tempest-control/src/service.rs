@@ -1039,8 +1039,29 @@ impl Control {
             ));
         }
         let name = params.name.trim().to_owned();
-        if name.is_empty() {
+        let from_pr =
+            params.from_pr.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let from_issue = params
+            .from_issue
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if from_pr.is_some() && from_issue.is_some() {
+            return Err(ControlError::bad_request("Pass either from_pr or from_issue, not both"));
+        }
+        if name.is_empty() && from_pr.is_none() && from_issue.is_none() {
             return Err(ControlError::bad_request("Worktree name is required"));
+        }
+        if from_pr.is_some() && (params.branch.is_some() || params.use_existing_branch) {
+            return Err(ControlError::bad_request(
+                "from_pr cannot be combined with branch or use_existing_branch",
+            ));
+        }
+        if from_issue.is_some() && params.use_existing_branch {
+            return Err(ControlError::bad_request(
+                "from_issue creates a new branch and cannot be combined with use_existing_branch",
+            ));
         }
         if params.plan_mode && params.agent.is_some_and(|agent| agent != AgentKind::Claude) {
             return Err(ControlError::new(
@@ -1056,10 +1077,82 @@ impl Control {
             .or(params.cwd_fallback.clone())
             .unwrap_or_else(|| self.caller.context_path().to_owned());
         let repo = resolve::repo(&repos, &all, params.repo.as_deref(), Some(&context))?.clone();
-        let mut created = self
-            .manager()
-            .create_worktree(&repo.id, &name, params.branch.as_deref(), params.use_existing_branch)
-            .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?;
+        let mut linked_issue = None;
+        let mut pr_url = None;
+        let mut default_issue_prompt = None;
+
+        let mut created = if let Some(pr_spec) = from_pr {
+            if !name.is_empty() && !tempest_core::worktree::is_valid_worktree_name(&name) {
+                return Err(ControlError::bad_request("Worktree name contains invalid characters"));
+            }
+            let (slug, number) = tempest_core::pr::review::parse_review_target(&pr_spec)
+                .ok_or_else(|| {
+                    ControlError::bad_request(format!(
+                        "Invalid pull request reference '{pr_spec}'. Expected a number, owner/repo#n, or GitHub PR URL."
+                    ))
+                })?;
+            let manager = self.manager();
+            let tools = tempest_core::pr::Tools::new(manager.config(), manager.resolver());
+            let review = tempest_core::pr::review::fetch_review_branch(
+                &tools,
+                Path::new(&repo.path),
+                slug.as_deref(),
+                number,
+            )
+            .map_err(|error| ControlError::new(400, "workspace_create_failed", error))?;
+            if !review.url.is_empty() {
+                pr_url = Some(review.url.clone());
+            }
+            // Noninteractive PR checkout (CLI / MCP) skips the repository's
+            // prepare script so untrusted PR code is never executed without
+            // explicit interactive user approval.
+            manager
+                .create_worktree_from_pr(
+                    &repo.id,
+                    (!name.is_empty()).then_some(name.as_str()),
+                    &review,
+                    tempest_core::worktree::CreateWorktreeOptions {
+                        prepare: tempest_core::worktree::PreparePolicy::Skip,
+                    },
+                )
+                .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?
+        } else if let Some(issue_spec) = from_issue {
+            let issue_ref = tempest_core::issue::parse_issue_target(&issue_spec).ok_or_else(|| {
+                ControlError::bad_request(format!(
+                    "Invalid issue reference '{issue_spec}'. Expected a number, owner/repo#n, or GitHub issue URL."
+                ))
+            })?;
+            let manager = self.manager();
+            let tools = tempest_core::pr::Tools::new(manager.config(), manager.resolver());
+            let provider = tempest_core::issue::GithubIssueProvider::new(tools);
+            let detail = tempest_core::issue::IssueProvider::fetch_issue(
+                &provider,
+                Path::new(&repo.path),
+                &issue_ref,
+            )
+            .map_err(|error| ControlError::new(400, "workspace_create_failed", error))?;
+            let created = manager
+                .create_worktree_from_issue(
+                    &repo.id,
+                    (!name.is_empty()).then_some(name.as_str()),
+                    params.branch.as_deref(),
+                    &detail,
+                )
+                .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?;
+            default_issue_prompt = Some(tempest_core::issue::issue_agent_prompt(&detail));
+            linked_issue = Some(detail.to_linked());
+            created
+        } else {
+            self.manager()
+                .create_worktree(
+                    &repo.id,
+                    &name,
+                    params.branch.as_deref(),
+                    params.use_existing_branch,
+                )
+                .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?
+        };
+
         // Titled before any agent starts in it, so the app reads the title
         // when the agent's terminal makes it look. The worktree exists
         // whether or not the title could be saved.
@@ -1075,10 +1168,12 @@ impl Control {
                 }
             }
         }
+
+        let prompt = params.prompt.filter(|p| !p.trim().is_empty()).or(default_issue_prompt);
         let agent = match params.agent {
             Some(agent) => Some(self.launch(LaunchAgentParams {
                 agent: Some(agent),
-                prompt: params.prompt,
+                prompt,
                 worktree: Some(created.worktree.path.clone()),
                 cwd_fallback: None,
                 model: params.model,
@@ -1093,7 +1188,12 @@ impl Control {
         };
         Ok(CreateWorktreeResult {
             worktree: Self::worktree_info(&repo, &created.worktree, &[]),
+            worktree_include: created.include_report,
             prepare_script_error: created.prepare_error,
+            prepare_script_skipped: created.prepare_skipped,
+            warnings: created.warnings,
+            issue: linked_issue,
+            pr_url,
             title_note,
             agent,
         })

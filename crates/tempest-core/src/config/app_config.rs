@@ -41,15 +41,25 @@ pub struct McpToolConfig {
     pub show_markdown: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_control: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_control: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_eval: Option<bool>,
 }
 
 impl McpToolConfig {
     /// True when at least one tool is enabled.
     pub fn any_enabled(config: Option<&McpToolConfig>) -> bool {
         config.is_none_or(|c| {
-            [c.show_webpage, c.show_mermaid_diagram, c.show_markdown, c.agent_control]
-                .iter()
-                .any(|tool| *tool != Some(false))
+            [
+                c.show_webpage,
+                c.show_mermaid_diagram,
+                c.show_markdown,
+                c.agent_control,
+                c.browser_control,
+            ]
+            .iter()
+            .any(|tool| *tool != Some(false))
         })
     }
 
@@ -61,6 +71,8 @@ impl McpToolConfig {
             show_mermaid_diagram: Some(false),
             show_markdown: Some(false),
             agent_control: Some(false),
+            browser_control: Some(false),
+            browser_eval: Some(false),
         }
     }
 
@@ -71,13 +83,16 @@ impl McpToolConfig {
             show_mermaid_diagram: Some(config.and_then(|c| c.show_mermaid_diagram) != Some(false)),
             show_markdown: Some(config.and_then(|c| c.show_markdown) != Some(false)),
             agent_control: Some(config.and_then(|c| c.agent_control) != Some(false)),
+            browser_control: Some(config.and_then(|c| c.browser_control) != Some(false)),
+            browser_eval: Some(config.and_then(|c| c.browser_eval) != Some(false)),
         }
     }
 
     /// Strictly parse a host-propagated `TEMPEST_MCP_TOOLS` JSON object.
-    /// Requires all four boolean fields to be present and non-null with no
+    /// Requires the core four boolean fields to be present and non-null with no
     /// unknown keys so structurally incomplete or misspelled policies never
-    /// fail open.
+    /// fail open. `browserControl` and `browserEval` default to `false` when
+    /// omitted by older Mac builds (browser driving is refused on hosts anyway).
     pub fn parse_strict_host_policy(raw: &str) -> Option<Self> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -86,6 +101,10 @@ impl McpToolConfig {
             show_mermaid_diagram: bool,
             show_markdown: bool,
             agent_control: bool,
+            #[serde(default)]
+            browser_control: bool,
+            #[serde(default)]
+            browser_eval: bool,
         }
         let parsed: StrictHostMcpPolicy = serde_json::from_str(raw).ok()?;
         Some(Self {
@@ -93,8 +112,70 @@ impl McpToolConfig {
             show_mermaid_diagram: Some(parsed.show_mermaid_diagram),
             show_markdown: Some(parsed.show_markdown),
             agent_control: Some(parsed.agent_control),
+            browser_control: Some(parsed.browser_control),
+            browser_eval: Some(parsed.browser_eval),
         })
     }
+}
+
+/// Which origins an agent-driven browser tab may visit without a user handoff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserOriginPolicy {
+    /// Local development origins (`localhost`, `127.0.0.1`, `[::1]`, `*.localhost`)
+    /// plus explicitly allowlisted origins and origins handed back by the user.
+    #[default]
+    Localhost,
+    /// Any `http:` or `https:` origin (opt-in; never unlocks dangerous schemes or `file:`).
+    Any,
+}
+
+/// Settings for agent-driven browser panes (`browserAutomation` in `config.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserAutomationConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_policy: Option<BrowserOriginPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_origins: Option<Vec<String>>,
+    /// CSS hex color (`#RRGGBB`) for the agent-driving border and cursor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlay_color: Option<String>,
+    /// Animate cursor glide, highlight, and click ripple (default `true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlay_animations: Option<bool>,
+    /// Allow `browser_eval` on non-localhost origins that are otherwise permitted (default `false`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_on_remote_origins: Option<bool>,
+}
+
+/// [`BrowserAutomationConfig`] with every default applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedBrowserAutomationConfig {
+    pub origin_policy: BrowserOriginPolicy,
+    pub allowed_origins: Vec<String>,
+    pub overlay_color: Option<String>,
+    pub overlay_animations: bool,
+    pub eval_on_remote_origins: bool,
+}
+
+impl BrowserAutomationConfig {
+    pub fn resolve(config: Option<&BrowserAutomationConfig>) -> ResolvedBrowserAutomationConfig {
+        let default = BrowserAutomationConfig::default();
+        let config = config.unwrap_or(&default);
+        ResolvedBrowserAutomationConfig {
+            origin_policy: config.origin_policy.unwrap_or_default(),
+            allowed_origins: config.allowed_origins.clone().unwrap_or_default(),
+            overlay_color: config.overlay_color.clone().filter(|c| is_hex_color(c)),
+            overlay_animations: config.overlay_animations != Some(false),
+            eval_on_remote_origins: config.eval_on_remote_origins == Some(true),
+        }
+    }
+}
+
+fn is_hex_color(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -336,6 +417,8 @@ pub struct AppConfig {
     pub theme: Option<Theme>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_tools: Option<McpToolConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_automation: Option<BrowserAutomationConfig>,
     /// Command id → keystroke ("cmd+shift+p", or a chord "cmd+k cmd+s").
     /// `None` unbinds the command's default.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -366,6 +449,10 @@ pub struct AppConfig {
     /// in the background for triage-ready PRs waiting on your review.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_guide_prebuild: Option<bool>,
+    /// Turn off copying gitignored files matched by `.worktreeinclude` into
+    /// newly created worktrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_include_disabled: Option<bool>,
     /// Top-level keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -394,6 +481,7 @@ impl Default for AppConfig {
             monaco_vim_mode: None,
             theme: None,
             mcp_tools: None,
+            browser_automation: None,
             keybindings: None,
             lsp_disabled: None,
             subscription_quotas_disabled: None,
@@ -405,6 +493,7 @@ impl Default for AppConfig {
             check_for_updates: None,
             install_updates_on_quit: None,
             pr_guide_prebuild: None,
+            worktree_include_disabled: None,
             unknown: Map::new(),
         }
     }
@@ -443,6 +532,7 @@ const KNOWN_KEYS: &[&str] = &[
     "monacoVimMode",
     "theme",
     "mcpTools",
+    "browserAutomation",
     "keybindings",
     "lspDisabled",
     "subscriptionQuotasDisabled",
@@ -454,6 +544,7 @@ const KNOWN_KEYS: &[&str] = &[
     "checkForUpdates",
     "installUpdatesOnQuit",
     "prGuidePrebuild",
+    "worktreeIncludeDisabled",
 ];
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -492,6 +583,36 @@ fn normalize_mcp_tools(raw: &Map<String, Value>) -> Option<McpToolConfig> {
         show_mermaid_diagram: boolean(raw, "showMermaidDiagram"),
         show_markdown: boolean(raw, "showMarkdown"),
         agent_control: boolean(raw, "agentControl"),
+        browser_control: boolean(raw, "browserControl"),
+        browser_eval: boolean(raw, "browserEval"),
+    })
+}
+
+fn normalize_browser_automation(raw: &Map<String, Value>) -> Option<BrowserAutomationConfig> {
+    let origin_policy = match raw.get("originPolicy").and_then(Value::as_str) {
+        Some("localhost") => Some(BrowserOriginPolicy::Localhost),
+        Some("any") => Some(BrowserOriginPolicy::Any),
+        _ => None,
+    };
+    let allowed_origins = raw.get("allowedOrigins").and_then(Value::as_array).map(|items| {
+        let mut unique = Vec::new();
+        for item in items.iter().filter_map(Value::as_str) {
+            if let Some(origin) = crate::browser::policy::canonical_origin(item)
+                && !unique.contains(&origin)
+            {
+                unique.push(origin);
+            }
+        }
+        unique
+    });
+    let overlay_color =
+        string(raw, "overlayColor").map(|s| s.trim().to_owned()).filter(|s| is_hex_color(s));
+    unless_empty(BrowserAutomationConfig {
+        origin_policy,
+        allowed_origins,
+        overlay_color,
+        overlay_animations: boolean(raw, "overlayAnimations"),
+        eval_on_remote_origins: boolean(raw, "evalOnRemoteOrigins"),
     })
 }
 
@@ -635,6 +756,8 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         _ => None,
     };
     config.mcp_tools = section(raw, "mcpTools").and_then(normalize_mcp_tools);
+    config.browser_automation =
+        section(raw, "browserAutomation").and_then(normalize_browser_automation);
     config.keybindings = section(raw, "keybindings").map(normalize_keybindings);
     config.lsp_disabled = boolean(raw, "lspDisabled");
     config.subscription_quotas_disabled = boolean(raw, "subscriptionQuotasDisabled");
@@ -652,6 +775,7 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
     config.check_for_updates = boolean(raw, "checkForUpdates");
     config.install_updates_on_quit = boolean(raw, "installUpdatesOnQuit");
     config.pr_guide_prebuild = boolean(raw, "prGuidePrebuild");
+    config.worktree_include_disabled = boolean(raw, "worktreeIncludeDisabled");
 
     config.unknown = raw
         .iter()
@@ -1043,15 +1167,41 @@ mod tests {
     #[test]
     fn mcp_is_enabled_unless_every_tool_is_off() {
         assert!(McpToolConfig::any_enabled(None));
-        let all_off = McpToolConfig {
-            show_webpage: Some(false),
-            show_mermaid_diagram: Some(false),
-            show_markdown: Some(false),
-            agent_control: Some(false),
-        };
+        let all_off = McpToolConfig::all_disabled();
         assert!(!McpToolConfig::any_enabled(Some(&all_off)));
-        let one_unset = McpToolConfig { agent_control: None, ..all_off };
+        let one_unset = McpToolConfig { agent_control: None, ..all_off.clone() };
         assert!(McpToolConfig::any_enabled(Some(&one_unset)));
+        let browser_only = McpToolConfig { browser_control: Some(true), ..all_off };
+        assert!(McpToolConfig::any_enabled(Some(&browser_only)));
+    }
+
+    #[test]
+    fn normalizes_browser_automation_and_mcp_browser_flags() {
+        let cfg = normalize_config(&json!({
+            "mcpTools": {
+                "browserControl": false,
+                "browserEval": true
+            },
+            "browserAutomation": {
+                "originPolicy": "localhost",
+                "allowedOrigins": ["https://Staging.Example.com:443/app", "javascript:alert(1)", "https://staging.example.com"],
+                "overlayColor": "#c4a7e7",
+                "overlayAnimations": false,
+                "evalOnRemoteOrigins": true
+            }
+        }));
+        let mcp = cfg.mcp_tools.as_ref().unwrap();
+        assert_eq!(mcp.browser_control, Some(false));
+        assert_eq!(mcp.browser_eval, Some(true));
+        let ba = cfg.browser_automation.as_ref().unwrap();
+        assert_eq!(ba.origin_policy, Some(BrowserOriginPolicy::Localhost));
+        assert_eq!(
+            ba.allowed_origins.as_deref(),
+            Some(&["https://staging.example.com".to_owned()][..])
+        );
+        assert_eq!(ba.overlay_color.as_deref(), Some("#c4a7e7"));
+        assert_eq!(ba.overlay_animations, Some(false));
+        assert_eq!(ba.eval_on_remote_origins, Some(true));
     }
 
     #[test]

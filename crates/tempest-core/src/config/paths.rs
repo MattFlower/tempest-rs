@@ -60,14 +60,46 @@ impl Paths {
     pub fn root(&self) -> &Path {
         &self.root
     }
+
+    /// Unix domain socket for agent-to-browser RPC (`browser.sock`, `0600`).
+    ///
+    /// macOS limits `sockaddr_un.sun_path` to 104 bytes. When `<root>/browser.sock`
+    /// exceeds 96 bytes (common in scratch test directories), falls back to a
+    /// deterministic per-user directory under `/tmp/tempest-b-<uid>/<hash>.sock`.
+    pub fn browser_socket(&self) -> PathBuf {
+        let direct = self.root.join("browser.sock");
+        if direct.as_os_str().len() <= 96 {
+            return direct;
+        }
+        let canonical = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let hash = fnv1a_64(canonical.to_string_lossy().as_bytes());
+        #[cfg(unix)]
+        let uid = unsafe { libc::geteuid() };
+        #[cfg(not(unix))]
+        let uid = 0u32;
+        PathBuf::from(format!("/tmp/tempest-b-{uid}/{hash:016x}.sock"))
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 paths! {
     config_file => "config.json";
     repos_file => "repos.json";
+    /// The titles worktrees have been given, by path.
+    worktree_titles_file => "worktree-titles.json";
     repo_settings_file => "repo-settings.json";
     bookmarks_dir => "bookmarks";
     session_state_file => "session-state.json";
+    /// Links from worktree paths to the issues they were started from.
+    issue_links_file => "issue-links.json";
     ccusage_state_file => "ccusage-state.json";
     subscription_usage_file => "subscription-usage.json";
     history_cache_file => "history-cache.json";
@@ -127,5 +159,16 @@ mod tests {
             assert!(path.starts_with("/data/tempest"), "{path:?}");
         }
         assert_eq!(paths.perf_log_file(), Path::new("/data/tempest/perf/backend.jsonl"));
+        assert_eq!(paths.browser_socket(), Path::new("/data/tempest/browser.sock"));
+    }
+
+    #[test]
+    fn browser_socket_falls_back_when_root_is_long() {
+        let long = "/tmp/".to_owned() + &"a".repeat(110);
+        let paths = Paths::new(&long);
+        let sock = paths.browser_socket();
+        assert!(sock.as_os_str().len() <= 96, "fallback socket too long: {sock:?}");
+        assert_eq!(sock, Paths::new(&long).browser_socket());
+        assert_ne!(sock, Paths::new(format!("{long}-other")).browser_socket());
     }
 }

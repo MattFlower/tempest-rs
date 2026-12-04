@@ -240,6 +240,7 @@ struct Loaded {
     running: Option<BTreeMap<String, HcTerminal>>,
     layout: layout::Layout,
     host_folders: tempest_core::hosts::HostFolders,
+    issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
     diff_comments: tempest_core::diff_comments::DiffCommentStore,
     diff_comments_warning: Option<String>,
     review_sessions: tempest_core::pr::review_sessions::ReviewSessions,
@@ -302,6 +303,7 @@ fn load(paths: Paths, live: bool) -> Loaded {
     }
     let layout = layout::Layout::load(&load_paths);
     let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
+    let issue_links = tempest_core::issue::IssueLinkStore::load(&load_paths).all().clone();
     let (diff_comments, diff_comments_warning) =
         tempest_core::diff_comments::DiffCommentStore::load_checked(
             tempest_core::diff_comments::DiffCommentStore::file(&load_paths),
@@ -323,6 +325,7 @@ fn load(paths: Paths, live: bool) -> Loaded {
         running,
         layout,
         host_folders,
+        issue_links,
         diff_comments,
         diff_comments_warning,
         review_sessions,
@@ -437,6 +440,9 @@ pub struct AppView {
     repos: Vec<SourceRepo>,
     worktrees: HashMap<String, Vec<Worktree>>,
     sidebar_info: HashMap<String, SidebarInfo>,
+    /// The last `tempest.titled` seen on each terminal: a new one means an
+    /// agent has given a worktree a title, to be read now.
+    titles_read: HashMap<String, String>,
     selected: Option<String>,
     /// Pane trees by worktree path, built when a worktree is first opened.
     trees: HashMap<String, PaneNode>,
@@ -538,6 +544,21 @@ pub struct AppView {
     browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
     /// The session's browser downloads, shared by every browser tab.
     browser_downloads: Entity<tempest_core::browser::DownloadHistory>,
+    /// Narrow local-only `browser.sock` server (`PLAN.md` Phase 4 exception), active when `live`.
+    browser_server: Option<crate::browser_server::BrowserServer>,
+    /// In-memory per-terminal capability tokens (`TEMPEST_BROWSER_TOKEN`) minted
+    /// when `AppView` launches local terminals/agents. Never written to disk.
+    browser_tokens: HashMap<String, browser::BrowserTokenGrant>,
+    /// Immutable worktree pin per live local terminal ID. Populated once at launch
+    /// or initial adoption so subsequent mutable `herdr-core` `WORKTREE` label
+    /// changes can NEVER redirect a terminal's browser authority to another worktree.
+    trusted_terminal_worktrees: HashMap<String, String>,
+    /// Optional explicit external CLI capability token (`TEMPEST_BROWSER_CLI_TOKEN`)
+    /// for controlled non-terminal CLI automation / smoke runs.
+    browser_cli_token: Option<String>,
+    /// Cached canonicalized local worktree paths so `browser.sock` matching never
+    /// performs blocking `std::fs::canonicalize` on the GUI thread.
+    worktree_canon_cache: HashMap<String, PathBuf>,
     /// Chat History views, by tab id, so split panes keep their own layout state.
     history_views: HashMap<String, Entity<crate::history_view::HistoryView>>,
     /// The Code Review view, made the first time it is shown.
@@ -584,6 +605,9 @@ pub struct AppView {
     first_prompts: HashMap<(String, String), String>,
     /// Each repository's settings, as last read or saved.
     repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
+    /// Linked issue per worktree path (`issue-links.json`), kept fresh off the
+    /// main thread alongside worktree refreshes.
+    issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
     /// The settings are being written; and they changed again meanwhile.
     saving_config: bool,
     config_changed_while_saving: bool,
@@ -750,6 +774,48 @@ impl AppView {
 
         let diff_comments_path = tempest_core::diff_comments::DiffCommentStore::file(&paths);
         let perf_log_file = paths.perf_log_file();
+        let mut extra_tasks = vec![load_task];
+        if live {
+            let socket_path = paths.browser_socket();
+            let server_task = cx.spawn_in(window, async move |this, cx| {
+                let started = cx
+                    .background_executor()
+                    .spawn(async move { crate::browser_server::BrowserServer::start(socket_path) })
+                    .await;
+                let (server, mut rx) = match started {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("tempest: browser.sock unavailable: {err}");
+                        return;
+                    }
+                };
+                if this
+                    .update(cx, |app, _| {
+                        app.browser_server = Some(server);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                use futures::StreamExt as _;
+                while let Some(rpc) = rx.next().await {
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            app.handle_browser_rpc(rpc, window, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            extra_tasks.push(server_task);
+        }
+        let browser_cli_token = std::env::var("TEMPEST_BROWSER_CLI_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
         Self {
             focus,
             manager: None,
@@ -786,6 +852,7 @@ impl AppView {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
+            titles_read: HashMap::new(),
             selected: None,
             trees: HashMap::new(),
             focused_panes: HashMap::new(),
@@ -835,6 +902,11 @@ impl AppView {
             host_reattach_ready: HashSet::new(),
             browsers: HashMap::new(),
             browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
+            browser_server: None,
+            browser_tokens: HashMap::new(),
+            trusted_terminal_worktrees: HashMap::new(),
+            browser_cli_token,
+            worktree_canon_cache: HashMap::new(),
             history_views: HashMap::new(),
             code_review: None,
             code_review_open: false,
@@ -859,6 +931,7 @@ impl AppView {
             layout_written: Arc::new(parking_lot::Mutex::new(0)),
             layout_unwritten: None,
             repo_settings: HashMap::new(),
+            issue_links: BTreeMap::new(),
             saving_config: false,
             config_changed_while_saving: false,
             git_list_width: None,
@@ -921,7 +994,7 @@ impl AppView {
             file_menu: None,
             focus_request: None,
             split_widths: Rc::default(),
-            _tasks: vec![load_task],
+            _tasks: extra_tasks,
         }
     }
 
@@ -935,6 +1008,7 @@ impl AppView {
             running,
             layout,
             host_folders,
+            issue_links,
             diff_comments,
             diff_comments_warning,
             review_sessions,
@@ -947,6 +1021,7 @@ impl AppView {
             self.save_review_sessions(cx);
         }
         self.host_folders = host_folders;
+        self.issue_links = issue_links;
         self.diff_comments.merge_from_disk(diff_comments);
         self.diff_comments_loaded = true;
         if let Some(warning) = diff_comments_warning {
@@ -961,6 +1036,10 @@ impl AppView {
             self.sync_vcs_comments(&worktree, cx);
         }
         self.apply_layout(layout);
+        // Seed trusted terminal->worktree bindings strictly from Tempest's own
+        // persisted `session-state.json` pane trees BEFORE adopting any herdr-core
+        // snapshot so mutable herdr-core labels can never establish trust.
+        self.seed_trusted_terminal_worktrees_from_session(&session);
         self.host = host;
         // Known before anything is drawn, so a tab whose terminal is still
         // running attaches to it rather than preparing to start it. When the
@@ -995,6 +1074,7 @@ impl AppView {
             theme::set_light(light, cx);
         }
         self.start_lsp(cx);
+        self.refresh_worktree_canon_cache(cx);
         if self.live {
             self.watch_usage(cx);
             self.watch_subscriptions(cx);
@@ -1083,11 +1163,13 @@ impl AppView {
         // Keep the sidebar's branch names and diff counts fresh, and notice
         // worktrees added or removed outside Tempest.
         let perf_trace = self.perf_trace.clone();
+        let refresh_paths = self.paths.clone();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
                 let manager = manager.clone();
                 let trace = perf_trace.clone();
-                let (changes, infos) = cx
+                let paths = refresh_paths.clone();
+                let (changes, infos, issue_links) = cx
                     .background_executor()
                     .spawn(async move {
                         trace.measure_sync("sidebar.refresh", None, || {
@@ -1101,13 +1183,18 @@ impl AppView {
                                     Some((target.worktree_path.clone(), target.info()?))
                                 })
                                 .collect();
-                            (changes, infos)
+                            let issue_links =
+                                tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
+                            (changes, infos, issue_links)
                         })
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
                     this.apply_worktree_changes(changes, cx);
                     this.sidebar_info.extend(infos);
+                    if this.issue_links != issue_links {
+                        this.issue_links = issue_links;
+                    }
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -1481,19 +1568,28 @@ impl AppView {
         let Some(manager) = self.manager.clone() else {
             return;
         };
+        let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
-            let changes = cx
+            let (changes, issue_links) = cx
                 .background_executor()
-                .spawn(async move { manager.lock().check_for_worktree_changes() })
+                .spawn(async move {
+                    let changes = manager.lock().check_for_worktree_changes();
+                    let links = tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
+                    (changes, links)
+                })
                 .await;
-            if changes.is_empty() {
-                return;
-            }
             let _ = this.update(cx, |this, cx| {
+                let mut changed = !changes.is_empty();
                 for (repo_id, worktrees) in changes {
                     this.worktrees.insert(repo_id, worktrees);
                 }
-                cx.notify();
+                if this.issue_links != issue_links {
+                    this.issue_links = issue_links;
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1588,6 +1684,9 @@ impl AppView {
             .cloned()
             .collect();
         if !closed_unique_ids.is_empty() {
+            for id in &closed_unique_ids {
+                self.revoke_terminal_browser_grant(id);
+            }
             self.forget_terminals(&closed_unique_ids, cx);
         }
         // A hosted terminal outlives its view, so closing its tab has to
@@ -1934,6 +2033,21 @@ impl AppView {
             repo.map(|repo| repo.id.as_str()),
             kind,
         ));
+        // Mint a worktree-scoped capability token, pin `trusted_terminal_worktrees`,
+        // and persist positive `gui_launched_terminal` provenance ONLY when Tempest GUI
+        // is launching a brand-new terminal process. Attaching a view to an already-running,
+        // adopted, or legacy `herdr-core` terminal never upgrades it into trusted authority.
+        let attaching_existing = self.hosted.contains_key(&id) || tab.reattach;
+        if !attaching_existing {
+            let browser_token = self.mint_browser_token(
+                worktree_path.to_owned(),
+                id.clone(),
+                kind,
+                tab.label.clone(),
+            );
+            launch.env.insert("TEMPEST_BROWSER_TOKEN".to_owned(), browser_token);
+            self.mark_tab_gui_launched(worktree_path, &id, cx);
+        }
         // So the `tempest` command line inside finds the same data.
         launch.env.insert(
             "TEMPEST_CONFIG_DIR".to_owned(),
@@ -4248,7 +4362,8 @@ impl AppView {
     }
 
     /// A worktree under its repository: a dot for how its agents are
-    /// doing, its name and what has changed, and under them its branch.
+    /// doing, its title (or failing one its name) and what has changed, and
+    /// under them its branch.
     fn render_worktree_row(&self, worktree: &Worktree, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected.as_deref() == Some(worktree.path.as_str());
         let info = self.sidebar_info.get(&worktree.path);
@@ -4269,7 +4384,15 @@ impl AppView {
                 },
             );
         let stats = info.and_then(|info| info.diff_stats).filter(|stats| stats.files_changed > 0);
-        let branch = info.and_then(|info| info.bookmark_name.clone());
+        // Under a title, a worktree with no branch to show still says which
+        // one it is, by its folder.
+        let branch = info
+            .and_then(|info| info.bookmark_name.clone())
+            .map(|branch| (IconName::GitBranch, branch))
+            .or_else(|| {
+                worktree.title.is_some().then(|| (IconName::Folder, worktree.name.clone()))
+            });
+        let linked_issue = self.issue_links.get(&worktree.path).cloned();
 
         div()
             .id(SharedString::from(format!("worktree-{}", worktree.id)))
@@ -4329,7 +4452,7 @@ impl AppView {
                             .gap_2()
                             .text_size(px(13.))
                             .text_color(if selected { theme::text() } else { theme::subtext1() })
-                            .child(div().flex_1().truncate().child(worktree.name.clone()))
+                            .child(div().flex_1().truncate().child(worktree.label().to_owned()))
                             .children(stats.map(|stats| {
                                 // In a box of their own, apart from the name.
                                 div()
@@ -4353,17 +4476,41 @@ impl AppView {
                                     )
                             })),
                     )
-                    .children(branch.map(|branch| {
-                        div()
-                            .h(px(16.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_size(px(11.))
-                            .text_color(theme::overlay())
-                            .child(Icon::new(IconName::GitBranch).with_size(px(10.)))
-                            .child(div().truncate().child(branch))
-                    })),
+                    .when(branch.is_some() || linked_issue.is_some(), |col| {
+                        let worktree_id = worktree.id.clone();
+                        col.child(
+                            div()
+                                .h(px(16.))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .children(branch.map(|(icon, branch)| {
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(Icon::new(icon).with_size(px(10.)))
+                                        .child(div().truncate().child(branch))
+                                }))
+                                .children(linked_issue.map(|issue| {
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("worktree-issue-{worktree_id}")
+                                        })
+                                        .flex_none()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(theme::surface0())
+                                        .text_size(px(10.))
+                                        .text_color(theme::blue())
+                                        .child(format!("#{}", issue.number))
+                                })),
+                        )
+                    }),
             )
     }
 
@@ -4575,6 +4722,45 @@ impl AppView {
                             div().text_size(px(10.)).text_color(color).child(text)
                         },
                     ))
+                    .children(self.browsers.get(&tab.id).and_then(|view| {
+                        let view = view.read(cx);
+                        match view.control_state() {
+                            tempest_core::browser::control::ControlState::AgentDriving(_) => Some(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(theme::mauve().opacity(0.22))
+                                    .text_size(px(10.))
+                                    .text_color(theme::mauve())
+                                    .child("Agent"),
+                            ),
+                            tempest_core::browser::control::ControlState::UserDriving {
+                                pending_handoff: true,
+                                ..
+                            } => Some(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(theme::yellow().opacity(0.22))
+                                    .text_size(px(10.))
+                                    .text_color(theme::yellow())
+                                    .child("Needs you"),
+                            ),
+                            tempest_core::browser::control::ControlState::UserDriving {
+                                pending_handoff: false,
+                                ..
+                            } => Some(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(theme::surface1())
+                                    .text_size(px(10.))
+                                    .text_color(theme::subtext())
+                                    .child("You"),
+                            ),
+                            _ => None,
+                        }
+                    }))
                     .child(
                         div()
                             .id(SharedString::from(format!("close-{}", tab.id)))
@@ -4652,30 +4838,45 @@ impl AppView {
         };
 
         let shows_terminal = pane.selected_tab().is_none_or(PaneTab::needs_terminal);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme::pane_background(shows_terminal))
-            .child(tab_bar)
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .relative()
-                    .pl_2()
-                    .pt_1()
-                    .child(content)
-                    // A tab dropped on a side of the pane makes a pane of
-                    // its own there. The zones are only there during a
-                    // drag: GPUI counts any hitbox over a native view as
-                    // covering it, so at other times they would keep
-                    // clicks from a browser page's left and right quarters.
-                    .when(cx.has_active_drag(), |area| {
-                        area.child(self.split_drop_zone(&pane.id, true, cx))
-                            .child(self.split_drop_zone(&pane.id, false, cx))
-                    }),
-            )
+        // Active background `AgentDriving` tabs stay painted behind GPUI's
+        // content in their pane for a short idle window so screenshots of
+        // unselected tabs remain live without stealing focus (`docs/phase0-spikes.md`).
+        let selected_id = pane.selected_tab().map(|t| t.id.as_str());
+        let hidden_live_browsers: Vec<Entity<crate::browser_view::BrowserView>> = pane
+            .tabs
+            .iter()
+            .filter(|tab| tab.kind == PaneTabKind::Browser && Some(tab.id.as_str()) != selected_id)
+            .filter_map(|tab| self.browsers.get(&tab.id))
+            .filter(|view| view.read(cx).should_paint_behind())
+            .cloned()
+            .collect();
+        let pane_bg = theme::pane_background(shows_terminal);
+        let mut area = div().flex_1().overflow_hidden().relative();
+        if hidden_live_browsers.is_empty() {
+            area = area.pl_2().pt_1().child(content);
+        } else {
+            area = area
+                .children(
+                    hidden_live_browsers
+                        .into_iter()
+                        .map(|view| div().absolute().inset_0().child(view)),
+                )
+                .child(
+                    div().absolute().inset_0().occlude().bg(pane_bg).pl_2().pt_1().child(content),
+                );
+        }
+        div().size_full().flex().flex_col().bg(pane_bg).child(tab_bar).child(
+            area
+                // A tab dropped on a side of the pane makes a pane of
+                // its own there. The zones are only there during a
+                // drag: GPUI counts any hitbox over a native view as
+                // covering it, so at other times they would keep
+                // clicks from a browser page's left and right quarters.
+                .when(cx.has_active_drag(), |area| {
+                    area.child(self.split_drop_zone(&pane.id, true, cx))
+                        .child(self.split_drop_zone(&pane.id, false, cx))
+                }),
+        )
     }
 
     /// The window right of the activity bar when neither Code Review nor

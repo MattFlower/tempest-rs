@@ -7,8 +7,10 @@
 //! It learns the daemon's state from launchd, from the files here, and from
 //! `GET /v1/hello` on loopback, and nothing else.
 
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+pub mod store;
+pub mod tls;
+
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -70,15 +72,17 @@ impl Files {
         &self.dir
     }
 
-    /// Make the folder, readable by its owner only: the token is in it.
+    /// Make the folder, readable by its owner only: the TLS key and the
+    /// paired phones are in it.
     pub fn ensure_dir(&self) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(&self.dir)?;
         std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))
     }
 
-    /// The development token, until pairing exists.
-    pub fn token(&self) -> PathBuf {
+    /// Where the development token was kept before phones could be
+    /// paired. The daemon deletes it; nothing reads it.
+    pub fn old_token(&self) -> PathBuf {
         self.dir.join("dev-token")
     }
 
@@ -92,11 +96,6 @@ impl Files {
         self.dir.join("companion.log")
     }
 
-    pub fn read_token(&self) -> Option<String> {
-        let token = std::fs::read_to_string(self.token()).ok()?;
-        Some(token.trim().to_owned()).filter(|token| !token.is_empty())
-    }
-
     pub fn read_state(&self) -> Option<DaemonState> {
         serde_json::from_slice(&std::fs::read(self.state()).ok()?).ok()
     }
@@ -105,9 +104,7 @@ impl Files {
     pub fn write_state(&self, state: &DaemonState) -> std::io::Result<()> {
         self.ensure_dir()?;
         let text = serde_json::to_vec_pretty(state).map_err(std::io::Error::other)?;
-        let partial = self.dir.join("state.json.partial");
-        std::fs::write(&partial, text)?;
-        std::fs::rename(partial, self.state())
+        store::write_private(&self.state(), &text)
     }
 
     /// Add a line to the log, with the time in front, moving the log
@@ -141,7 +138,8 @@ fn append_with_rotation(log: &Path, line: &str, max_bytes: u64) -> std::io::Resu
         rotated.push(".1");
         let _ = std::fs::rename(log, rotated);
     }
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(log)?;
     file.write_all(line.as_bytes())
 }
 
@@ -158,6 +156,21 @@ pub struct DaemonState {
     /// Set when this run could not start serving, with the reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The fingerprint of the certificate it serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// The addresses it listens on, as `address:port`.
+    #[serde(default)]
+    pub listening: Vec<String>,
+    /// Chosen addresses it could not listen on, with the reason.
+    #[serde(default)]
+    pub listen_errors: Vec<String>,
+    /// The pairing in progress, or the last one and how it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<store::PairingState>,
+    /// When each paired phone last did something, in ms since 1970.
+    #[serde(default)]
+    pub seen: store::Seen,
 }
 
 /// What `GET /v1/hello` said.
@@ -165,6 +178,8 @@ pub struct DaemonState {
 #[serde(rename_all = "camelCase")]
 pub struct Hello {
     pub name: String,
+    /// Empty when the daemon keeps it to itself; never so on loopback.
+    #[serde(default)]
     pub version: String,
     #[serde(default)]
     pub api_versions: Vec<String>,
@@ -172,30 +187,23 @@ pub struct Hello {
     pub features: Vec<String>,
 }
 
-/// Ask whatever listens on `127.0.0.1:port` for `/v1/hello`. Plain
-/// HTTP/1.1 by hand, so that nothing here needs an HTTP client.
-pub fn probe_hello(port: u16, timeout: Duration) -> Result<Hello, String> {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&address, timeout).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::ConnectionRefused {
-            format!("nothing is listening on 127.0.0.1:{port}")
-        } else {
-            format!("127.0.0.1:{port}: {error}")
-        }
-    })?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+/// Ask whatever listens on `127.0.0.1:port` for `/v1/hello`, over TLS
+/// pinned to the certificate in `files`: an answer is this channel's
+/// daemon and nothing else. HTTP/1.1 by hand, so that nothing here needs
+/// an HTTP client.
+pub fn probe_hello(files: &Files, port: u16, timeout: Duration) -> Result<Hello, String> {
+    let fingerprint = files
+        .read_fingerprint()
+        .ok_or_else(|| "the daemon has not made its certificate yet".to_owned())?;
     let request = format!(
         "GET /v1/hello HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(request.as_bytes()).map_err(|error| error.to_string())?;
-    let mut reply = Vec::new();
-    stream.take(64 * 1024).read_to_end(&mut reply).map_err(|error| error.to_string())?;
+    let reply = tls::exchange(port, &fingerprint, request.as_bytes(), timeout)?;
     parse_hello_reply(&reply, port)
 }
 
 fn parse_hello_reply(reply: &[u8], port: u16) -> Result<Hello, String> {
-    let other = || format!("something other than Tempest's phone daemon is on port {port}");
+    let other = || format!("something other than this Tempest's phone daemon is on port {port}");
     let text = String::from_utf8_lossy(reply);
     let (head, body) = text.split_once("\r\n\r\n").ok_or_else(other)?;
     if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
@@ -351,6 +359,7 @@ pub fn status(
     job: Option<&LaunchdJob>,
     enabled_for: Duration,
     now_ms: u64,
+    port: u16,
 ) -> Status {
     match registration {
         Registration::NotRegistered | Registration::NotFound => return Status::Off,
@@ -359,7 +368,7 @@ pub fn status(
     }
     let error = match hello {
         Ok(hello) => {
-            return Status::Running { port: default_port(), version: hello.version.clone() };
+            return Status::Running { port, version: hello.version.clone() };
         }
         Err(error) => error,
     };
@@ -393,6 +402,8 @@ pub struct Report {
     pub data_dir: PathBuf,
     pub job: Option<LaunchdJob>,
     pub hello: Result<Hello, String>,
+    /// How many phones are paired; `None` when `phones.json` cannot be read.
+    pub phones: Option<usize>,
     pub state: Option<DaemonState>,
     pub log: PathBuf,
     pub log_tail: Vec<String>,
@@ -402,13 +413,15 @@ impl Report {
     /// Look now. `paths` is the data directory the daemon uses.
     pub fn gather(paths: &Paths) -> Self {
         let files = Files::of(paths);
+        let port = files.read_settings().port;
         Self {
             channel: crate::config::CHANNEL,
             label: launchd_label(),
-            port: default_port(),
+            port,
             data_dir: files.dir().to_path_buf(),
             job: launchd_job(launchd_label()),
-            hello: probe_hello(default_port(), Duration::from_secs(2)),
+            hello: probe_hello(&files, port, Duration::from_secs(2)),
+            phones: files.read_phones().map(|phones| phones.len()).ok(),
             state: files.read_state(),
             log: files.log(),
             log_tail: files.log_tail(5),
@@ -441,7 +454,7 @@ impl Report {
             }
         };
         out.push_str(&format!("launchd:  {} — {launchd}\n", self.label));
-        out.push_str(&format!("address:  http://127.0.0.1:{}/v1\n", self.port));
+        out.push_str(&format!("address:  https://127.0.0.1:{}/v1\n", self.port));
         match &self.hello {
             Ok(hello) => out.push_str(&format!(
                 "hello:    {} {} (api {}; {})\n",
@@ -460,6 +473,21 @@ impl Report {
                 crate::time::iso8601(state.started_at),
                 state.error.as_ref().map(|error| format!(", failed: {error}")).unwrap_or_default()
             ));
+        }
+        if let Some(state) = self.state.as_ref().filter(|state| state.error.is_none()) {
+            if !state.listening.is_empty() {
+                out.push_str(&format!("listens:  {}\n", state.listening.join(", ")));
+            }
+            for error in &state.listen_errors {
+                out.push_str(&format!("          not on {error}\n"));
+            }
+            if let Some(fingerprint) = &state.fingerprint {
+                out.push_str(&format!("cert:     sha256 {fingerprint}\n"));
+            }
+        }
+        match self.phones {
+            Some(count) => out.push_str(&format!("phones:   {count} paired\n")),
+            None => out.push_str("phones:   phones.json cannot be read, so none is let in\n"),
         }
         out.push_str(&format!("data:     {}\n", self.data_dir.display()));
         out.push_str(&format!("log:      {}\n", self.log.display()));
@@ -482,6 +510,7 @@ impl Report {
                 "lastExit": job.last_exit,
             })),
             "answering": self.answering(),
+            "phones": self.phones,
             "version": self.hello.as_ref().ok().map(|hello| hello.version.clone()),
             "error": self.hello.as_ref().err(),
             "state": self.state,
@@ -526,6 +555,7 @@ mod tests {
                 ..Default::default()
             }),
             hello: Err("nothing is listening on 127.0.0.1:7420".into()),
+            phones: Some(2),
             state: None,
             log: dir.path().join("companion/companion.log"),
             log_tail: vec!["a line".into()],
@@ -534,6 +564,7 @@ mod tests {
         assert!(text.contains("running, pid 42, started 2 times"), "{text}");
         assert!(text.contains("no answer: nothing is listening"), "{text}");
         assert!(text.contains("  a line"), "{text}");
+        assert!(text.contains("phones:   2 paired"), "{text}");
         assert_eq!(report.json()["registered"], true);
         assert_eq!(report.json()["answering"], false);
     }
@@ -567,6 +598,9 @@ mod tests {
             port: 7420,
             started_at: 5,
             error: Some("port taken".into()),
+            fingerprint: Some("ab".into()),
+            listening: vec!["127.0.0.1:7420".into()],
+            ..Default::default()
         };
         files.write_state(&state).unwrap();
         assert_eq!(files.read_state(), Some(state));
@@ -584,10 +618,37 @@ mod tests {
 
     #[test]
     fn nothing_listening_is_said_plainly() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files::of(&Paths::new(dir.path()));
         // Bind and drop, to find a port nothing listens on.
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let error = probe_hello(port, Duration::from_millis(300)).unwrap_err();
+        // With no certificate there is no daemon to know.
+        let error = probe_hello(&files, port, Duration::from_millis(300)).unwrap_err();
+        assert!(error.contains("certificate"), "{error}");
+        files.ensure_dir().unwrap();
+        std::fs::write(files.tls_certificate(), b"a certificate").unwrap();
+        let error = probe_hello(&files, port, Duration::from_millis(300)).unwrap_err();
         assert!(error.contains("nothing is listening"), "{error}");
+    }
+
+    #[test]
+    fn a_stranger_on_the_port_is_not_taken_for_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = Files::of(&Paths::new(dir.path()));
+        files.ensure_dir().unwrap();
+        std::fs::write(files.tls_certificate(), b"a certificate").unwrap();
+        // Something that answers in plain HTTP, as the daemon once did.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\n\r\n{\"name\":\"tempest-companion\",\"version\":\"1\"}",
+                );
+            }
+        });
+        let error = probe_hello(&files, port, Duration::from_millis(500)).unwrap_err();
+        assert!(error.contains("something other"), "{error}");
     }
 
     #[test]
@@ -618,7 +679,7 @@ mod tests {
             version: "1.0.0".into(),
             port: 7420,
             started_at: 1_000,
-            error: None,
+            ..Default::default()
         };
         assert!(needs_restart(&hello("0.9.0"), Some(&state), Some(500), "1.0.0"));
         assert!(!needs_restart(&hello("1.0.0"), Some(&state), Some(500), "1.0.0"));
@@ -634,20 +695,23 @@ mod tests {
         let short = Duration::from_secs(2);
         let long = Duration::from_secs(60);
         assert_eq!(
-            status(Registration::NotRegistered, &refused, None, None, long, now),
+            status(Registration::NotRegistered, &refused, None, None, long, now, DEV_PORT),
             Status::Off
         );
-        assert_eq!(status(Registration::NotFound, &refused, None, None, long, now), Status::Off);
         assert_eq!(
-            status(Registration::RequiresApproval, &refused, None, None, long, now),
+            status(Registration::NotFound, &refused, None, None, long, now, DEV_PORT),
+            Status::Off
+        );
+        assert_eq!(
+            status(Registration::RequiresApproval, &refused, None, None, long, now, DEV_PORT),
             Status::NeedsApproval
         );
         assert_eq!(
-            status(Registration::Enabled, &refused, None, None, short, now),
+            status(Registration::Enabled, &refused, None, None, short, now, DEV_PORT),
             Status::Starting
         );
         assert_eq!(
-            status(Registration::Enabled, &Ok(hello("1.0.0")), None, None, short, now),
+            status(Registration::Enabled, &Ok(hello("1.0.0")), None, None, short, now, DEV_PORT),
             Status::Running { port: DEV_PORT, version: "1.0.0".into() }
         );
         // The daemon's own reason, when it is recent.
@@ -657,16 +721,17 @@ mod tests {
             port: 7420,
             started_at: now - 1_000,
             error: Some("port 7420 is in use".into()),
+            ..Default::default()
         };
         assert_eq!(
-            status(Registration::Enabled, &refused, Some(&failed), None, short, now),
+            status(Registration::Enabled, &refused, Some(&failed), None, short, now, DEV_PORT),
             Status::Failed { reason: "port 7420 is in use".into() }
         );
         // An old reason is not trusted; launchd's word is added.
         let old = DaemonState { started_at: 0, ..failed };
         let job = LaunchdJob { last_exit: Some("1".into()), ..Default::default() };
         let Status::Failed { reason } =
-            status(Registration::Enabled, &refused, Some(&old), Some(&job), long, now)
+            status(Registration::Enabled, &refused, Some(&old), Some(&job), long, now, DEV_PORT)
         else {
             panic!("failed")
         };

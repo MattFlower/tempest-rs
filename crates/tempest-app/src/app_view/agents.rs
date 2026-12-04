@@ -68,6 +68,7 @@ pub(super) fn tab_for_stray(terminal_id: &str, terminal: &HcTerminal) -> PaneTab
     }
     tab.terminal_id = Some(terminal_id.to_owned());
     tab.reattach = true;
+    tab.gui_launched_terminal = false;
     tab
 }
 
@@ -92,6 +93,9 @@ pub(super) struct Hosted {
     pub address: String,
     pub worktree: String,
     pub kind: String,
+    /// Root OS PID of the terminal process reported by `herdr-core` (used with
+    /// macOS `LOCAL_PEERPID` to bind `browser.sock` callers to their terminal).
+    pub pid: Option<u32>,
     /// The reported status word, if the program reports one.
     pub state: Option<String>,
     /// When the hook helper last left a status in the labels, having no
@@ -219,6 +223,7 @@ impl Hosted {
             worktree,
             session,
             kind,
+            pid: if remote { None } else { terminal.pid },
             state: terminal.reported_state().map(str::to_owned),
             labelled_at: terminal.labelled_state().map_or(0, |(at, _)| at),
             turn: terminal.turn,
@@ -249,9 +254,34 @@ impl AppView {
             !tempest_term::hosted::is_remote(&entry.address)
                 || !self.has_local_tab_with_terminal(id)
         });
+        // Detect terminal replacement (same terminal_id under a different core
+        // address) and revoke its old capability grants before swapping `self.hosted`.
+        let replaced_ids: Vec<String> = self
+            .hosted
+            .iter()
+            .filter_map(|(id, prev)| {
+                let next = hosted.get(id)?;
+                (prev.address != next.address).then(|| id.clone())
+            })
+            .collect();
+        for id in &replaced_ids {
+            self.revoke_terminal_browser_grant(id);
+        }
+
         self.hosted = hosted;
         self.hosted_addresses =
             self.hosted.iter().map(|(id, hosted)| (hosted.address.clone(), id.clone())).collect();
+        // Never seed `trusted_terminal_worktrees` from mutable `herdr-core` labels!
+        // Only prune grants/pins for terminals no longer alive.
+        let live_local_ids: std::collections::HashSet<&str> = self
+            .hosted
+            .iter()
+            .filter(|(_, h)| !tempest_term::hosted::is_remote(&h.address))
+            .map(|(id, _)| id.as_str())
+            .chain(self.terminals.keys().map(|(_, id)| id.as_str()))
+            .collect();
+        self.trusted_terminal_worktrees.retain(|id, _| live_local_ids.contains(id.as_str()));
+        self.browser_tokens.retain(|_, grant| live_local_ids.contains(grant.terminal_id.as_str()));
         // Drop any remote-show state whose terminal vanished or was replaced by
         // a different core address under the same terminal id.
         self.remote_show.retain(|id, state| {
@@ -374,6 +404,9 @@ impl AppView {
                 {
                     self.hosted_addresses.remove(&previous.address);
                     self.remote_show.remove(&id);
+                    // Different core instance reusing the same terminal ID: revoke
+                    // any old capability token / worktree pin from the prior process.
+                    self.revoke_terminal_browser_grant(&id);
                 }
                 self.hosted_addresses.insert(address, id.clone());
                 let created_worktree =
@@ -408,6 +441,7 @@ impl AppView {
                 let removed = self.hosted.remove(&id);
                 self.hosted_addresses.remove(&address);
                 self.remote_show.remove(&id);
+                self.revoke_terminal_browser_grant(&id);
                 if removed.is_some_and(|h| {
                     self.pending_launch_comments.get(&id).is_some_and(|p| p.worktree == h.worktree)
                 }) {
@@ -415,6 +449,7 @@ impl AppView {
                         event.data.get("exit_code").and_then(|v| v.as_u64()).map(|c| c as u32);
                     self.on_launch_terminal_exited(&id, exit_code, cx);
                 }
+                self.titles_read.remove(&id);
             }
             "status" => {
                 let worktree = if let Some(hosted) = self.hosted.get_mut(&id) {
@@ -486,6 +521,12 @@ impl AppView {
                     .then(|| event.data["labels"][labels::SHOW].as_str())
                     .flatten()
                     .and_then(tempest_core::host_helpers::parse_remote_show_label);
+                // An agent here has given a worktree a title: read them now
+                // rather than at the next look round.
+                let titled = (!remote)
+                    .then(|| event.data["labels"][labels::TITLED].as_str())
+                    .flatten()
+                    .map(str::to_owned);
                 if let Some(session) = session {
                     self.remember_session(&id, &worktree, &kind, &session, cx);
                 }
@@ -495,6 +536,11 @@ impl AppView {
                     .is_some_and(|h| h.state.is_some() || h.turn > 0 || h.session.is_some())
                 {
                     self.confirm_hosted_agent_ready(&worktree, &id, cx);
+                }
+                if let Some(titled) = titled
+                    && self.titles_read.insert(id.clone(), titled.clone()) != Some(titled)
+                {
+                    self.refresh_worktrees(cx);
                 }
                 if let Some(page) = local_page {
                     self.pages_to_show.push(page);
@@ -821,7 +867,7 @@ impl AppView {
             .values()
             .flatten()
             .find(|ws| ws.path == hosted.worktree)
-            .map(|worktree| worktree.name.clone())
+            .map(|worktree| worktree.label().to_owned())
             .or_else(|| {
                 let (machine, path) = tempest_core::hosts::parse_host_path(&hosted.worktree)?;
                 let folder = self
@@ -947,7 +993,7 @@ impl AppView {
         let worktree = self.worktrees.values().flatten().find(|ws| ws.path == worktree_path);
         Subject {
             worktree_path: worktree_path.to_owned(),
-            worktree_name: worktree.map(|worktree| worktree.name.clone()),
+            worktree_name: worktree.map(|worktree| worktree.label().to_owned()),
             // Without herdr-core hooks cannot drive notifications, so never
             // suppress OSC 9/99 as hook-covered.
             kind: "shell".to_owned(),
@@ -1454,7 +1500,12 @@ impl AppView {
     /// A terminal appeared that this window did not start: the `tempest`
     /// command line launched an agent. Give it a tab, so nothing runs out
     /// of sight.
-    fn adopt_created(&mut self, terminal_id: &str, terminal: HcTerminal, cx: &mut Context<Self>) {
+    pub(super) fn adopt_created(
+        &mut self,
+        terminal_id: &str,
+        terminal: HcTerminal,
+        cx: &mut Context<Self>,
+    ) {
         if self.locate_terminal(terminal_id).is_some() {
             return;
         }

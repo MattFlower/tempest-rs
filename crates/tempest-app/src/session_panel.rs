@@ -69,6 +69,8 @@ pub struct Target {
     pub label: String,
     /// The pull request opened from the worktree, if one was.
     pub pr_url: Option<String>,
+    /// The tracked issue the worktree was started from, if any.
+    pub issue: Option<tempest_core::issue::LinkedIssue>,
     /// The worktree's branch (or bookmark), and its changes from the trunk.
     pub branch: Option<String>,
     pub diff: Option<tempest_core::vcs::DiffStats>,
@@ -487,6 +489,10 @@ impl SessionPanel {
                 .child(div().flex_none().child(split)),
         );
 
+        if let Some(issue) = &target.issue {
+            section = section.child(self.render_issue_row(issue, cx));
+        }
+
         let urls = self.listed_prs(insights);
         let shown = if self.show_all_prs { urls.len() } else { urls.len().min(PRS_SHOWN) };
         for (index, url) in urls.iter().take(shown).enumerate() {
@@ -512,6 +518,81 @@ impl SessionPanel {
             );
         }
         section.into_any_element()
+    }
+
+    fn render_issue_row(
+        &self,
+        issue: &tempest_core::issue::LinkedIssue,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+        use gpui_kit::component::{Icon, Sizable as _};
+
+        let view = cx.entity().downgrade();
+        let menu_url = issue.url.clone();
+        let more =
+            Button::new("issue-menu").ghost().xsmall().icon(IconName::Ellipsis).dropdown_menu(
+                move |menu, _, _| {
+                    let open_ext = {
+                        let (view, url) = (view.clone(), menu_url.clone());
+                        PopupMenuItem::new("Open on GitHub").on_click(move |_, window, cx| {
+                            let (view, url) = (view.clone(), url.clone());
+                            window.defer(cx, move |_, cx| {
+                                let _ = view.update(cx, |_, cx| {
+                                    cx.emit(SessionPanelEvent::OpenExternally(url))
+                                });
+                            });
+                        })
+                    };
+                    let copy = {
+                        let url = menu_url.clone();
+                        PopupMenuItem::new("Copy link").on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url.clone()))
+                        })
+                    };
+                    menu.item(open_ext).item(copy)
+                },
+            );
+
+        let subtitle = match &issue.repo_slug {
+            Some(slug) if !slug.is_empty() => format!("{slug}#{} · issue", issue.number),
+            _ => format!("#{} · issue", issue.number),
+        };
+        let open_url = issue.url.clone();
+        div()
+            .id("panel-linked-issue")
+            .debug_selector(|| "panel-linked-issue".to_owned())
+            .mx_1()
+            .px_2()
+            .py_1()
+            .flex()
+            .items_start()
+            .gap_2()
+            .rounded_sm()
+            .text_size(px(12.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::surface0()))
+            .on_click(
+                cx.listener(move |_, _, _, cx| {
+                    cx.emit(SessionPanelEvent::OpenUrl(open_url.clone()))
+                }),
+            )
+            .child(div().pt(px(2.)).flex_none().child(
+                Icon::new(IconName::CircleAlert).with_size(px(14.)).text_color(theme::green()),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(issue.title.clone()))
+                    .child(div().text_size(px(11.)).text_color(theme::overlay()).child(subtitle)),
+            )
+            .child(div().flex_none().child(more))
+            .into_any_element()
     }
 
     fn render_pr_row(
@@ -1019,6 +1100,13 @@ mod tests {
         let (panel, cx) = cx
             .add_window_view(|_, cx| SessionPanel::new(history, Arc::new(Mutex::new(service)), cx));
         let linked = "https://github.com/o/r/pull/12".to_owned();
+        let linked_issue = tempest_core::issue::LinkedIssue {
+            source: tempest_core::issue::IssueSource::Github,
+            number: 42,
+            title: "Fix login timeout".into(),
+            url: "https://github.com/o/r/issues/42".into(),
+            repo_slug: Some("o/r".into()),
+        };
         let target = Target {
             request: Request {
                 workspace_path: dir.path().to_string_lossy().into_owned(),
@@ -1027,6 +1115,7 @@ mod tests {
             },
             label: "ws".into(),
             pr_url: Some(linked.clone()),
+            issue: Some(linked_issue.clone()),
             branch: Some("feature".into()),
             diff: None,
             statuses: Default::default(),
@@ -1082,8 +1171,8 @@ mod tests {
         assert_eq!(listed, [linked.as_str(), "https://github.com/o/r/pull/14"]);
         assert!(cx.debug_bounds("pr-row-2").is_none());
         // A search is run again in a browser; a page that is open is gone
-        // to; a pull request is shown.
-        for name in ["source-0", "browser-source-0", "pr-row-1"] {
+        // to; the linked issue and a pull request are shown.
+        for name in ["source-0", "browser-source-0", "panel-linked-issue", "pr-row-1"] {
             let at = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is drawn")).center();
             cx.simulate_click(at, Modifiers::default());
         }
@@ -1092,6 +1181,7 @@ mod tests {
             [
                 "https://www.google.com/search?q=gpui%20list%20%26%20scroll",
                 "https://bun.sh/docs",
+                linked_issue.url.as_str(),
                 "https://github.com/o/r/pull/14"
             ]
         );
@@ -1132,6 +1222,7 @@ mod tests {
             request: request.clone(),
             label: "Claude".into(),
             pr_url: None,
+            issue: None,
             branch: Some("main".into()),
             diff: None,
             statuses: Default::default(),

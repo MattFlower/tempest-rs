@@ -11,6 +11,7 @@ mod ai_context_view;
 mod app_view;
 mod assets;
 mod bench;
+mod browser_server;
 mod browser_view;
 mod code_review_guide;
 mod code_review_panels;

@@ -1,0 +1,6 @@
+{
+  "error": {
+    "kind": "pairing_closed",
+    "message": "No pairing code is open for this. Show a new one in Settings → Phone."
+  }
+}

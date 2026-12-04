@@ -1,0 +1,8 @@
+{
+  "fingerprint": "e462565a8800aa9d8a282cb5f0bab264c5b8b58d829df0db25e64376a47e7df0",
+  "publicKey": "BIgkMqPGTqOEEemMtQSClndCRC0Xgx3xdjHynYQTXUO2SX02JiqlcvhMWs6cRbVqg2rIAU9qdvudBXItGmMISIA=",
+  "phoneId": "8bcd1f4b349c4718747d32b3856224d5",
+  "challenge": "m3dYS6sXD3zhbkMotG1zevHMQiQ82IlQeMjpa65Eb1s=",
+  "message": "tempest-companion auth v1\ne462565a8800aa9d8a282cb5f0bab264c5b8b58d829df0db25e64376a47e7df0\n8bcd1f4b349c4718747d32b3856224d5\nm3dYS6sXD3zhbkMotG1zevHMQiQ82IlQeMjpa65Eb1s=",
+  "signature": "MEYCIQCo3Q39mbTCcxrt5cyXNdqu06yehimYy6One4hDKHZ/fwIhAJyMQX6M6Lka3G1i2Gh4F3A9sQwaWdRtEB+Ykaa2z9S9"
+}

@@ -283,10 +283,12 @@ fn main() {
     if args.first().map(String::as_str) == Some("mcp") {
         let mcp_config = if host_machine.is_some() { mcp_tools_override } else { config.mcp_tools };
         let pages = paths.root().join("mcp-pages");
+        let browser = tempest_control::browser::BrowserClient::from_env(&paths, on_host, true);
         let mut server = tempest_control::mcp::Server {
             config: mcp_config,
             pages: &pages,
             host_machine,
+            browser: Some(browser),
             connect: &mut connect,
         };
         let served = server.serve(std::io::stdin().lock(), std::io::stdout().lock());
@@ -294,7 +296,8 @@ fn main() {
     }
     let (stdout, stderr, stdin) = (std::io::stdout(), std::io::stderr(), std::io::stdin());
     let mut io = Io { out: &mut stdout.lock(), err: &mut stderr.lock(), stdin: &mut stdin.lock() };
-    let code = cli::run(&args, &mut io, &mut connect);
+    let browser = tempest_control::browser::BrowserClient::from_env(&paths, on_host, false);
+    let code = cli::run_with_browser(&args, &mut io, &mut connect, Some(browser));
     std::process::exit(code);
 }
 

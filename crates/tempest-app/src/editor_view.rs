@@ -308,6 +308,9 @@ pub struct EditorView {
     store: FileStore,
     content: Content,
     dirty: bool,
+    /// Cross-thread mirror of `dirty` so background Keep Phase-2 checks can
+    /// detect edits made in another window before committing worktree removal.
+    dirty_atom: Arc<std::sync::atomic::AtomicBool>,
     /// Why the last save or format failed, shown until the next one works.
     notice: Option<String>,
     /// The settings that decide how the file is formatted.
@@ -635,6 +638,7 @@ impl EditorView {
             path,
             content: Content::Failed(error),
             dirty: false,
+            dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             notice: None,
             vim: None,
             format: None,
@@ -810,6 +814,7 @@ impl EditorView {
             store,
             content: Content::Loading,
             dirty: false,
+            dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             notice: None,
             vim: format
                 .as_ref()
@@ -921,6 +926,7 @@ impl EditorView {
             this.schedule_marks(cx);
             if !this.dirty {
                 this.dirty = true;
+                this.dirty_atom.store(true, Ordering::Release);
                 cx.emit(EditorViewEvent::DirtyChanged);
                 cx.notify();
             }
@@ -1367,6 +1373,12 @@ impl EditorView {
         self.dirty
     }
 
+    /// Cross-thread handle reflecting whether this editor currently has
+    /// unsaved changes (for background quiescence checks before teardown).
+    pub fn dirty_atom(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.dirty_atom.clone()
+    }
+
     /// Current edit revision if the editor has unsaved changes (used to detect
     /// edits made while an async close/quit confirmation sheet is open).
     pub fn dirty_revision(&self) -> Option<u64> {
@@ -1410,6 +1422,7 @@ impl EditorView {
         if let Content::Ready(state) = &self.content {
             state.update(cx, |state, cx| state.set_value(text.to_owned(), window, cx));
             self.dirty = true;
+            self.dirty_atom.store(true, Ordering::Release);
             cx.notify();
         }
     }
@@ -1731,6 +1744,7 @@ impl EditorView {
                                     this.pending_saved_text = Some((revision, text.clone()));
                                 }
                                 this.dirty = false;
+                                this.dirty_atom.store(false, Ordering::Release);
                             } else {
                                 // Save-time formatting may have sent a temporary snapshot
                                 // to the server; restore the authoritative live buffer.

@@ -336,9 +336,19 @@ pub(crate) struct AppCore {
     pub(super) first_prompts: HashMap<(String, String), String>,
     pub(super) launch_overrides: HashMap<(String, String), super::fan_out::AgentLaunchOverride>,
     pub(super) fan_out_runs: Vec<tempest_core::fan_out::FanOutRun>,
+    /// Process-wide per-run monotonic generation bumped on every Keep start so
+    /// a new Keep designation in another window invalidates stale Keep dialogs
+    /// and in-flight teardowns for that run.
+    pub(super) keep_run_generations: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
+    /// Worktree paths currently in Phase 2 Keep deletion; prevents another
+    /// window from designating them as a winner or opening new editors in them.
+    pub(super) keep_deleting_worktrees: HashSet<String>,
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(super) keep_post_lock_busy_probe: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(super) keep_phase2_enter_hook: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     pub(super) repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
     pub(super) issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
     pub(super) saving_config: bool,
@@ -583,8 +593,12 @@ impl AppCore {
             first_prompts: HashMap::new(),
             launch_overrides: HashMap::new(),
             fan_out_runs: Vec::new(),
+            keep_run_generations: HashMap::new(),
+            keep_deleting_worktrees: HashSet::new(),
             #[cfg(test)]
             keep_post_lock_busy_probe: None,
+            #[cfg(test)]
+            keep_phase2_enter_hook: None,
             repo_settings: HashMap::new(),
             issue_links: BTreeMap::new(),
             saving_config: false,
@@ -989,6 +1003,63 @@ impl AppCore {
         if let Some(w) = self.window_by_id_mut(window_id) {
             w.fan_out_view_open = open;
         }
+    }
+
+    pub(super) fn bump_keep_run_generation(
+        &mut self,
+        run_id: &str,
+    ) -> (u64, Arc<std::sync::atomic::AtomicU64>) {
+        let atom = self
+            .keep_run_generations
+            .entry(run_id.to_owned())
+            .or_insert_with(|| Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .clone();
+        let next = atom.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
+        (next, atom)
+    }
+
+    pub(super) fn keep_run_generation(&self, run_id: &str) -> u64 {
+        self.keep_run_generations
+            .get(run_id)
+            .map(|a| a.load(std::sync::atomic::Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    pub(super) fn is_path_in_deleting_worktree(&self, path: &str) -> bool {
+        let p = std::path::Path::new(path);
+        self.keep_deleting_worktrees.iter().any(|wt| wt == path || p.starts_with(wt))
+    }
+
+    /// Collect cross-thread dirty flags for every open editor belonging to
+    /// `worktree_path` (in its primary tree, detached windows, or by path prefix).
+    pub(super) fn editor_dirty_atoms_in_worktree(
+        &self,
+        worktree_path: &str,
+        cx: &App,
+    ) -> Vec<Arc<std::sync::atomic::AtomicBool>> {
+        let mut seen = HashSet::new();
+        let mut atoms = Vec::new();
+        for (_, tree) in self.all_trees().into_iter().filter(|(wt, _)| *wt == worktree_path) {
+            for pane in tree.all_panes() {
+                for tab in &pane.tabs {
+                    if seen.insert(tab.id.clone())
+                        && let Some(ed) = self.editors.get(&tab.id)
+                    {
+                        atoms.push(ed.read(cx).dirty_atom());
+                    }
+                }
+            }
+        }
+        let wt_root = std::path::Path::new(worktree_path);
+        for (tab_id, ed) in &self.editors {
+            if !seen.contains(tab_id) {
+                let editor = ed.read(cx);
+                if editor.path().starts_with(wt_root) {
+                    atoms.push(editor.dirty_atom());
+                }
+            }
+        }
+        atoms
     }
 
     pub(super) fn update_window_frame(

@@ -1505,7 +1505,9 @@ impl AppView {
                         );
                     }
                     if let Some(ctx) = &keep_context {
-                        if self.keep_generation != ctx.generation {
+                        if self.keep_generation != ctx.generation
+                            || core.keep_run_generation(&ctx.run_id) != ctx.run_generation
+                        {
                             return self.fail_dialog(
                                 "Stopped cleanup: this Keep operation is no longer current.",
                                 cx,
@@ -4804,6 +4806,8 @@ impl AppCore {
             let live_mode = self.live;
             #[cfg(test)]
             let post_lock_busy_probe = self.keep_post_lock_busy_probe.clone();
+            #[cfg(test)]
+            let phase2_enter_hook = self.keep_phase2_enter_hook.clone();
             cx.spawn(async move |this, cx| {
                 // Phase 1 (off main thread): verify both winner & sibling
                 // identities, run archive script, re-verify both identities,
@@ -4912,27 +4916,35 @@ impl AppCore {
                         return;
                     }
                 }
-                let gate_err: Option<String> = this
-                    .read_with(cx, |core, cx| {
+                let gate_result: Result<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>, String> =
+                    this.update(cx, |core, cx| {
+                        if core.keep_run_generation(&keep_context.run_id)
+                            != keep_context.run_generation
+                        {
+                            return Err(
+                                "Stopped cleanup: another Keep operation superseded this one."
+                                    .to_owned(),
+                            );
+                        }
                         if !core
                             .worktrees
                             .values()
                             .flatten()
                             .any(|wt| wt.path == keep_context.winner_path)
                         {
-                            return Some(format!(
+                            return Err(format!(
                                 "Stopped cleanup: kept worktree {} is missing or was replaced.",
                                 keep_context.winner_name
                             ));
                         }
                         if hc_busy || core.is_worktree_agent_busy(&worktree.path) {
-                            return Some(
+                            return Err(
                                 "Cannot delete this worktree: it still has a running or busy agent. Stop the agent first."
                                     .to_owned(),
                             );
                         }
                         if core.has_unsaved_editors_in_worktree(&worktree.path, cx) {
-                            return Some(
+                            return Err(
                                 "Cannot delete this worktree: it gained unsaved editor changes while preparing deletion."
                                     .to_owned(),
                             );
@@ -4943,30 +4955,39 @@ impl AppCore {
                             .flatten()
                             .any(|other| holds(&worktree.path, &other.path))
                         {
-                            return Some(format!(
+                            return Err(format!(
                                 "Kept {}: it holds other worktrees.",
                                 worktree.name
                             ));
                         }
-                        None
+                        let dirty_atoms = core.editor_dirty_atoms_in_worktree(&worktree.path, cx);
+                        core.keep_deleting_worktrees.insert(worktree.path.clone());
+                        Ok(dirty_atoms)
                     })
-                    .unwrap_or_else(|_| Some("Window closed.".to_owned()));
-                if let Some(err) = gate_err {
-                    fail_gate(err, cx);
-                    return;
-                }
+                    .unwrap_or_else(|_| Err("Window closed.".to_owned()));
+                let editor_dirty_atoms = match gate_result {
+                    Ok(atoms) => atoms,
+                    Err(err) => {
+                        fail_gate(err, cx);
+                        return;
+                    }
+                };
 
-                // Phase 2 (off main thread): acquire `manager.lock()` AND the
-                // exclusive per-worktree archive lock FIRST, then re-verify
-                // winner identity, sibling identity, authoritative local
-                // herdr-core agent quiescence (failing closed on ANY live local
-                // coding agent or herdr-core error), and clean status before
+                // Phase 2 (off main thread): acquire `manager.lock()`, the
+                // exclusive per-worktree archive lock, and the `fan-out-runs.json`
+                // lock FIRST, then re-verify winner designation, winner identity,
+                // sibling identity, cross-thread editor dirty flags, authoritative
+                // local herdr-core agent quiescence, and clean status before
                 // committing removal.
                 let archived = {
                     let worktree = worktree.clone();
                     let keep_context = keep_context.clone();
                     cx.background_executor()
                         .spawn(async move {
+                            #[cfg(test)]
+                            if let Some(hook) = phase2_enter_hook {
+                                hook(&worktree.path);
+                            }
                             let mut manager = manager.lock();
                             let _archive_lock =
                                 tempest_core::fan_out::acquire_worktree_archive_lock(
@@ -4979,6 +5000,23 @@ impl AppCore {
                                         worktree.name
                                     ))
                                 })?;
+                            let (_runs_lock, store) =
+                                tempest_core::fan_out::FanOutStore::read_locked(&paths).map_err(
+                                    |err| {
+                                        VcsError::new(format!(
+                                            "Stopped cleanup: could not verify kept contestant ({err})."
+                                        ))
+                                    },
+                                )?;
+                            if store
+                                .find(&keep_context.run_id)
+                                .and_then(|r| r.kept_worktree_path.as_deref())
+                                != Some(keep_context.winner_path.as_str())
+                            {
+                                return Err(VcsError::new(
+                                    "Stopped cleanup: another Keep operation changed the kept contestant.",
+                                ));
+                            }
                             if !keep_context
                                 .winner_identity
                                 .matches(std::path::Path::new(&keep_context.winner_path))
@@ -4993,6 +5031,14 @@ impl AppCore {
                                     "Refused to remove {}: directory identity changed before removal.",
                                     worktree.name
                                 )));
+                            }
+                            if editor_dirty_atoms
+                                .iter()
+                                .any(|atom| atom.load(Ordering::Acquire))
+                            {
+                                return Err(VcsError::new(
+                                    "Cannot delete this worktree: it gained unsaved editor changes before removal.",
+                                ));
                             }
                             #[cfg(test)]
                             if let Some(probe) = post_lock_busy_probe
@@ -5038,6 +5084,14 @@ impl AppCore {
                                 && manager.worktree_has_uncommitted_changes(&worktree.id)?
                             {
                                 return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+                            }
+                            if editor_dirty_atoms
+                                .iter()
+                                .any(|atom| atom.load(Ordering::Acquire))
+                            {
+                                return Err(VcsError::new(
+                                    "Cannot delete this worktree: it gained unsaved editor changes before removal.",
+                                ));
                             }
                             let archived = manager.commit_archive_worktree_checked(
                                 &worktree.id,
@@ -5110,61 +5164,77 @@ impl AppCore {
             },
         }
         let follow_up = this
-            .update(cx, |this, cx| match archived {
-                Ok((repo_id, worktrees, archived)) => {
-                    if forget_on_ok {
-                        this.forget_worktree(&worktree.path, cx);
-                    }
-                    this.worktrees.insert(repo_id, worktrees);
-                    let warnings: Vec<String> =
-                        [archived.branch_delete_error, archived.issue_link_error]
-                            .into_iter()
-                            .flatten()
-                            .collect();
-                    let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
+            .update(cx, |this, cx| {
+                this.keep_deleting_worktrees.remove(&worktree.path);
+                match archived {
+                    Ok((repo_id, worktrees, archived)) => {
+                        let (preserved_detached, preserved_any_dirty) = if forget_on_ok {
+                            this.forget_worktree_preserving_dirty(&worktree.path, cx)
+                        } else {
+                            (std::collections::HashSet::new(), false)
+                        };
+                        this.worktrees.insert(repo_id, worktrees);
+                        let mut warnings: Vec<String> =
+                            [archived.branch_delete_error, archived.issue_link_error]
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                        if preserved_any_dirty {
+                            warnings.push(format!(
+                                "Worktree {} was deleted, but unsaved editor edits were preserved in an open window so you can copy or save them elsewhere.",
+                                worktree.name
+                            ));
+                        }
+                        let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
 
-                    let affected: Vec<_> = this
-                        .windows
-                        .iter()
-                        .filter(|w| w.worktree.as_deref() == Some(worktree.path.as_str()))
-                        .map(|w| (w.handle, w.view.clone(), w.detached))
-                        .collect();
-                    let total_windows = this.windows.len();
-                    let next_candidate = this
-                        .worktrees
-                        .values()
-                        .flatten()
-                        .find(|ws| this.primary_window_for(&ws.path).is_none())
-                        .or_else(|| this.worktrees.values().flatten().next())
-                        .map(|ws| ws.path.clone());
-                    let dialog_owner = dialog.as_ref().and_then(|(view, dialog_id)| {
-                        let handle = this
+                        let affected: Vec<_> = this
                             .windows
                             .iter()
-                            .find(|w| w.view.entity_id() == view.entity_id())
-                            .map(|w| w.handle)?;
-                        Some((handle, view.clone(), *dialog_id))
-                    });
-                    if dialog.is_none()
-                        && affected.iter().all(|(_, _, detached)| *detached)
-                        && let Some(warn) = warning.clone()
-                    {
-                        this.show_notice(warn, cx);
+                            .filter(|w| {
+                                w.worktree.as_deref() == Some(worktree.path.as_str())
+                                    && !preserved_detached.contains(&w.id)
+                            })
+                            .map(|w| (w.handle, w.view.clone(), w.detached))
+                            .collect();
+                        let total_windows = this.windows.len();
+                        // Only assign an unowned worktree so a surviving window never
+                        // triggers `select_worktree`'s one-owner shortcut onto another
+                        // window and leaves its own `WindowRecord` stale.
+                        let next_candidate = this
+                            .worktrees
+                            .values()
+                            .flatten()
+                            .find(|ws| this.primary_window_for(&ws.path).is_none())
+                            .map(|ws| ws.path.clone());
+                        let dialog_owner = dialog.as_ref().and_then(|(view, dialog_id)| {
+                            let handle = this
+                                .windows
+                                .iter()
+                                .find(|w| w.view.entity_id() == view.entity_id())
+                                .map(|w| w.handle)?;
+                            Some((handle, view.clone(), *dialog_id))
+                        });
+                        if dialog.is_none()
+                            && affected.iter().all(|(_, _, detached)| *detached)
+                            && let Some(warn) = warning.clone()
+                        {
+                            this.show_notice(warn, cx);
+                        }
+                        cx.notify();
+                        ArchiveFollowUp::Ok {
+                            affected,
+                            total_windows,
+                            next_candidate,
+                            dialog_owner,
+                            warning,
+                        }
                     }
-                    cx.notify();
-                    ArchiveFollowUp::Ok {
-                        affected,
-                        total_windows,
-                        next_candidate,
-                        dialog_owner,
-                        warning,
+                    Err(error) => {
+                        if dialog.is_none() {
+                            this.show_notice(error.0.clone(), cx);
+                        }
+                        ArchiveFollowUp::Err { dialog_owner: dialog, error: error.0 }
                     }
-                }
-                Err(error) => {
-                    if dialog.is_none() {
-                        this.show_notice(error.0.clone(), cx);
-                    }
-                    ArchiveFollowUp::Err { dialog_owner: dialog, error: error.0 }
                 }
             })
             .ok();
@@ -5172,7 +5242,7 @@ impl AppCore {
             Some(ArchiveFollowUp::Ok {
                 affected,
                 total_windows,
-                next_candidate,
+                mut next_candidate,
                 dialog_owner,
                 warning,
             }) => {
@@ -5190,7 +5260,7 @@ impl AppCore {
                         remaining_windows -= 1;
                         let _ = handle.update(cx, |_, window, _| window.remove_window());
                     } else {
-                        let next = next_candidate.clone();
+                        let next = next_candidate.take();
                         if dialog_id.is_some() {
                             handled_dialog_owner = true;
                         }
@@ -5319,6 +5389,94 @@ impl AppCore {
             }
             Some(ArchiveFollowUp::Err { dialog_owner: None, .. }) | None => {}
         }
+    }
+
+    /// Drop everything held for a worktree while preserving any built-in editor
+    /// buffers that became dirty mid-commit (keeping dirty detached tabs open
+    /// in their window, and opening a detached recovery window for any dirty
+    /// primary tabs so no unsaved edits are ever silently discarded).
+    fn forget_worktree_preserving_dirty(
+        &mut self,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> (std::collections::HashSet<String>, bool) {
+        let mut preserved_detached = std::collections::HashSet::new();
+        let mut dirty_primary_tabs = Vec::new();
+        let mut preserved_any = false;
+
+        if let Some(tree) = self.trees.remove(path) {
+            for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
+                if tab.kind == tempest_core::types::PaneTabKind::Browser {
+                    self.browsers.remove(&tab.id);
+                } else if self.editors.get(&tab.id).is_some_and(|ed| ed.read(cx).is_dirty()) {
+                    dirty_primary_tabs.push(tab.clone());
+                }
+            }
+        }
+        for win in &mut self.windows {
+            if win.detached
+                && win.worktree.as_deref() == Some(path)
+                && let Some(tree) = win.detached_tree.take()
+            {
+                let mut dirty_tabs = Vec::new();
+                for tab in tree.all_panes().into_iter().flat_map(|p| p.tabs.iter()) {
+                    if tab.kind == tempest_core::types::PaneTabKind::Browser {
+                        self.browsers.remove(&tab.id);
+                    } else if self.editors.get(&tab.id).is_some_and(|ed| ed.read(cx).is_dirty()) {
+                        dirty_tabs.push(tab.clone());
+                    }
+                }
+                if !dirty_tabs.is_empty() {
+                    let selected = dirty_tabs.first().map(|t| t.id.clone());
+                    let mut pane = tempest_core::pane::Pane::new(None);
+                    pane.tabs = dirty_tabs;
+                    pane.selected_tab_id = selected;
+                    win.detached_tree = Some(tempest_core::pane::PaneNode::Leaf(pane));
+                    preserved_detached.insert(win.id.clone());
+                    preserved_any = true;
+                }
+            }
+        }
+        if !dirty_primary_tabs.is_empty() {
+            preserved_any = true;
+            let selected = dirty_primary_tabs.first().map(|t| t.id.clone());
+            let mut pane = tempest_core::pane::Pane::new(None);
+            pane.tabs = dirty_primary_tabs;
+            pane.selected_tab_id = selected;
+            let recovery_tree = tempest_core::pane::PaneNode::Leaf(pane);
+            let init =
+                super::core::WindowInit::detached_with(path.to_owned(), recovery_tree.clone());
+            self.pending_detached_trees.insert(
+                init.id.clone(),
+                super::core::PendingDetachedMove {
+                    source_window_id: String::new(),
+                    source_pane_id: String::new(),
+                    worktree: path.to_owned(),
+                    tree: recovery_tree,
+                },
+            );
+            self.open_new_window(init, None, cx);
+        }
+        self.forget_run_pane(path, cx);
+        self.sidebar_info.remove(path);
+        self.issue_links.remove(path);
+        self.browser_tokens.retain(|_, grant| grant.worktree != path);
+        self.trusted_terminal_worktrees.retain(|_, wt| wt != path);
+        self.worktree_canon_cache.remove(path);
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        let owned = path.to_owned();
+        cx.defer(move |cx| {
+            for view in views {
+                let _ = view.update(cx, |app, _| {
+                    app.focused_panes.remove(&owned);
+                    app.maximized_panes.remove(&owned);
+                });
+            }
+        });
+        // Views for this worktree have been dropped above, so identifier removal is safe.
+        crate::browser_view::clear_worktree_agent_logins(path, true, |_| {});
+        self.drop_closed_terminals(cx);
+        (preserved_detached, preserved_any)
     }
 
     /// Drop everything held for a worktree, ending its terminals.

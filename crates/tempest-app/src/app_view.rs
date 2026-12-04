@@ -2431,6 +2431,17 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.core.read(cx).is_path_in_deleting_worktree(path)
+            || self
+                .selected
+                .as_deref()
+                .is_some_and(|wt| self.core.read(cx).is_path_in_deleting_worktree(wt))
+        {
+            self.notice =
+                Some("Cannot open file: this worktree is currently being deleted.".to_owned());
+            cx.notify();
+            return;
+        }
         // A file is opened to be seen.
         self.set_code_review_open(false, window, cx);
         self.managing = None;
@@ -2572,6 +2583,14 @@ impl AppView {
         let Some(agent_kind) = request.agent_kind else {
             return self.open_file(path, None, Some(EditorType::BuiltIn), window, cx);
         };
+        if self.core.read(cx).is_path_in_deleting_worktree(path)
+            || self.core.read(cx).is_path_in_deleting_worktree(&request.workspace_path)
+        {
+            self.notice =
+                Some("Cannot open file: this worktree is currently being deleted.".to_owned());
+            cx.notify();
+            return;
+        }
         let tab_kind = match agent_kind {
             AgentKind::Claude => PaneTabKind::Claude,
             AgentKind::Codex => PaneTabKind::Codex,

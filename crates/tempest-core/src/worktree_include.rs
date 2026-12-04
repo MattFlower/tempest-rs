@@ -9,8 +9,11 @@
 //! worktree are copied.
 //!
 //! Safety invariants enforced on every copy:
-//! - Refuse patterns containing `..` segments or absolute paths (leading `/`
-//!   or `\` or drive prefixes) and record them as skipped.
+//! - Treat a single leading `/` as repository-root-anchored (matching gitignore,
+//!   Claude Code, and Codex semantics), while refusing `..` segments (including
+//!   `/../`), backslashes (other than leading `\#`/`\!` marker escapes),
+//!   Windows drive prefixes, double leading `//`, and `.git`/`.jj` segments,
+//!   recording any refused pattern as skipped.
 //! - Anchor directory traversal, source opens, destination creation, `fchmod`,
 //!   and error-path `unlinkat` to validated directory file descriptors on Unix
 //!   so concurrent symlink swaps cannot escape either worktree.
@@ -222,7 +225,12 @@ fn trim_unescaped_trailing_space(line: &str) -> &str {
 }
 
 /// Validate one non-comment pattern line from `.worktreeinclude`.
-/// Returns `Err(reason)` if the pattern must be refused for safety.
+///
+/// A single leading `/` is accepted as repository-root-anchored (standard
+/// `.gitignore` semantics, matching Claude Code and Codex), while `..`
+/// segments (including `/../`), backslashes (except leading `\#`/`\!`
+/// marker escapes), Windows drive prefixes, double leading `//`, and
+/// `.git`/`.jj` segments are refused.
 fn validate_pattern(raw_line: &str) -> Result<(), &'static str> {
     if raw_line.contains('\0') {
         return Err("contains NUL byte");
@@ -233,34 +241,41 @@ fn validate_pattern(raw_line: &str) -> Result<(), &'static str> {
     if inner.is_empty() {
         return Err("empty pattern");
     }
-    let unescaped = unescape_gitignore(inner);
+    let (anchored, body) = match inner.strip_prefix('/') {
+        Some(rest) => {
+            if rest.is_empty() || rest.starts_with('/') {
+                return Err("invalid root-anchored pattern");
+            }
+            (true, rest)
+        }
+        None => (false, inner),
+    };
     let is_windows_drive = |text: &str| {
         let b = text.as_bytes();
         b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
     };
-    // Allow gitignore backslash escapes for literal `#` or `!` (e.g. `\#notes`,
-    // `\!important.env`), while rejecting leading `/`, Windows UNC `\\...`,
-    // drive prefixes (`C:\...`), or an escaped leading slash (`\/...`).
-    let is_escaped_marker = inner.starts_with("\\#") || inner.starts_with("\\!");
-    if inner.starts_with('/')
-        || (!is_escaped_marker && inner.starts_with('\\'))
-        || inner.starts_with("\\\\")
-        || unescaped.starts_with('/')
-        || unescaped.starts_with('\\')
-        || Path::new(inner).is_absolute()
-        || Path::new(&unescaped).is_absolute()
-        || is_windows_drive(inner)
-        || is_windows_drive(&unescaped)
-    {
-        return Err("absolute pattern refused");
+    let unescaped = unescape_gitignore(body);
+    if is_windows_drive(inner) || is_windows_drive(body) || is_windows_drive(&unescaped) {
+        return Err("drive-prefixed pattern refused");
     }
-    let has_parent_segment = |text: &str| text.split(['/', '\\']).any(|segment| segment == "..");
-    if has_parent_segment(inner) || has_parent_segment(&unescaped) {
+    // Allow gitignore backslash escapes ONLY for a leading `#` or `!` marker
+    // when unanchored (e.g. `\#notes`, `\!important.env`); refuse every other
+    // backslash (Windows path separators, UNC `\\...`, `\/...`, `/\...`, etc.).
+    let rest_after_escape = if !anchored && (body.starts_with("\\#") || body.starts_with("\\!")) {
+        &body[2..]
+    } else {
+        body
+    };
+    if rest_after_escape.contains('\\') {
+        return Err("backslash pattern refused");
+    }
+    let has_parent_segment = |text: &str| text.split('/').any(|segment| segment == "..");
+    if has_parent_segment(body) || has_parent_segment(&unescaped) {
         return Err("'..' pattern refused");
     }
-    let is_vcs_metadata =
-        |text: &str| matches!(text.split(['/', '\\']).next().unwrap_or(""), ".git" | ".jj");
-    if is_vcs_metadata(inner) || is_vcs_metadata(&unescaped) {
+    let has_vcs_metadata =
+        |text: &str| text.split('/').any(|segment| matches!(segment, ".git" | ".jj"));
+    if has_vcs_metadata(body) || has_vcs_metadata(&unescaped) {
         return Err("VCS metadata is never copied");
     }
     Ok(())
@@ -275,13 +290,14 @@ struct IncludeRule {
 }
 
 impl IncludeRule {
-    fn matches(&self, rel: &Path, is_dir: bool) -> bool {
-        matches!(self.matcher.matched(rel, is_dir), Match::Ignore(_))
+    fn matches(&self, virtual_path: &Path, is_dir: bool) -> bool {
+        matches!(self.matcher.matched(virtual_path, is_dir), Match::Ignore(_))
     }
 }
 
 /// Compiled `.worktreeinclude` rules.
 struct IncludeMatcher {
+    root: PathBuf,
     rules: Vec<IncludeRule>,
     has_positive_rules: bool,
     /// If true, at least one positive pattern can match inside arbitrary
@@ -346,8 +362,19 @@ impl IncludeMatcher {
             rules.push(IncludeRule { is_negation, matcher });
             if !is_negation {
                 has_positive_rules = true;
-                let normalized = trimmed.trim_end_matches('/');
-                if let Some((first, _)) = normalized.split_once('/') {
+                let (anchored, body) = match trimmed.strip_prefix('/') {
+                    Some(rest) => (true, rest.trim_end_matches('/')),
+                    None => (false, trimmed.trim_end_matches('/')),
+                };
+                if anchored {
+                    let first = body.split('/').next().unwrap_or("");
+                    let has_glob = first.contains(['*', '?', '[', '\\']);
+                    if has_glob || first.is_empty() {
+                        can_match_anywhere = true;
+                    } else {
+                        anchored_prefixes.push(first.to_owned());
+                    }
+                } else if let Some((first, _)) = body.split_once('/') {
                     let has_glob = first.contains(['*', '?', '[', '\\']);
                     if has_glob || first.is_empty() {
                         can_match_anywhere = true;
@@ -360,7 +387,13 @@ impl IncludeMatcher {
             }
         }
 
-        Self { rules, has_positive_rules, can_match_anywhere, anchored_prefixes }
+        Self {
+            root: root.to_path_buf(),
+            rules,
+            has_positive_rules,
+            can_match_anywhere,
+            anchored_prefixes,
+        }
     }
 
     /// Whether a file at `rel_path` (relative to the repository root) is
@@ -369,16 +402,18 @@ impl IncludeMatcher {
     /// Evaluates rules in reverse file order (last matching rule wins), checking
     /// both the file itself and every ancestor directory against each rule so:
     /// - `config/local/` followed by `!config/local/prod.json` excludes `prod.json`,
-    /// - `*.env` followed by `!private/` excludes `private/credentials.env`, and
+    /// - `*.env` followed by `!private/` excludes `private/credentials.env`,
+    /// - `/.env` matches only `.env` at the repository root (not `sub/.env`), and
     /// - a later positive rule `private/ok.env` re-includes `private/ok.env`.
     fn is_file_included(&self, rel_path: &Path) -> bool {
+        let abs_file = self.root.join(rel_path);
         for rule in self.rules.iter().rev() {
-            let matched = rule.matches(rel_path, false)
+            let matched = rule.matches(&abs_file, false)
                 || rel_path
                     .ancestors()
                     .skip(1)
                     .filter(|ancestor| !ancestor.as_os_str().is_empty())
-                    .any(|ancestor| rule.matches(ancestor, true));
+                    .any(|ancestor| rule.matches(&self.root.join(ancestor), true));
             if matched {
                 return !rule.is_negation;
             }
@@ -397,7 +432,7 @@ impl IncludeMatcher {
             let dir_matched = rel_dir
                 .ancestors()
                 .filter(|ancestor| !ancestor.as_os_str().is_empty())
-                .any(|ancestor| rule.matches(ancestor, true));
+                .any(|ancestor| rule.matches(&self.root.join(ancestor), true));
             if dir_matched {
                 if !rule.is_negation {
                     return true;
@@ -3334,7 +3369,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_parent_traversal_absolute_patterns_and_git_metadata() {
+    fn refuses_parent_traversal_backslashes_drives_and_git_metadata() {
         let (_guard, root) = scratch();
         let repo = git_repo(&root, "app");
         fs::write(root.join("outside.secret"), "TOP_SECRET").unwrap();
@@ -3342,13 +3377,25 @@ mod tests {
         fs::write(
             repo.join(".worktreeinclude"),
             "../outside.secret\n\
+             /../outside.secret\n\
+             /sub/../../outside.secret\n\
+             !/../outside.secret\n\
              sub/../../outside.secret\n\
-             /etc/passwd\n\
-             /.env\n\
              C:\\Windows\\win.ini\n\
+             /C:/Windows/win.ini\n\
+             \\\\server\\share\\.env\n\
+             \\etc\\passwd\n\
+             sub\\file.env\n\
+             \\/etc/passwd\n\
+             //etc/passwd\n\
+             /\n\
              .git/config\n\
+             /.git/config\n\
+             sub/.git/config\n\
              .jj/repo\n\
-             .env\n",
+             /.jj/repo\n\
+             /etc/passwd\n\
+             /.env\n",
         )
         .unwrap();
         sh(&repo, "git add .gitignore .worktreeinclude && git commit -q -m setup");
@@ -3361,18 +3408,117 @@ mod tests {
             copy_worktree_includes(&repo, &dst, VcsType::Git, &tool("git"), CopyLimits::default())
                 .unwrap();
 
+        // `/.env` is valid root-anchored gitignore syntax; `/etc/passwd` is
+        // root-anchored to `<repo>/etc/passwd` (never touches host `/etc/passwd`!).
         assert_eq!(report.copied, [".env"]);
-        assert_eq!(report.skipped.len(), 7);
-        assert!(
-            report.skipped.iter().any(|s| s.path == "../outside.secret" && s.reason.contains(".."))
-        );
-        assert!(
-            report.skipped.iter().any(|s| s.path == "/etc/passwd" && s.reason.contains("absolute"))
-        );
-        assert!(report.skipped.iter().any(|s| s.path == "/.env" && s.reason.contains("absolute")));
-        assert!(report.skipped.iter().any(|s| s.path == ".git/config" && s.reason.contains("VCS")));
-        assert!(report.skipped.iter().any(|s| s.path == ".jj/repo" && s.reason.contains("VCS")));
+        assert!(!dst.join("etc/passwd").exists(), "/etc/passwd must never read host filesystem");
+        assert!(!dst.join("outside.secret").exists());
+        assert_eq!(report.skipped.len(), 18, "unexpected skipped: {:?}", report.skipped);
+        for pat in [
+            "../outside.secret",
+            "/../outside.secret",
+            "/sub/../../outside.secret",
+            "!/../outside.secret",
+            "sub/../../outside.secret",
+        ] {
+            assert!(
+                report.skipped.iter().any(|s| s.path == pat && s.reason.contains("..")),
+                "expected '..' skip for {pat}: {:?}",
+                report.skipped
+            );
+        }
+        for pat in ["C:\\Windows\\win.ini", "/C:/Windows/win.ini"] {
+            assert!(
+                report.skipped.iter().any(|s| s.path == pat && s.reason.contains("drive")),
+                "expected drive skip for {pat}: {:?}",
+                report.skipped
+            );
+        }
+        for pat in ["\\\\server\\share\\.env", "\\etc\\passwd", "sub\\file.env", "\\/etc/passwd"] {
+            assert!(
+                report.skipped.iter().any(|s| s.path == pat && s.reason.contains("backslash")),
+                "expected backslash skip for {pat}: {:?}",
+                report.skipped
+            );
+        }
+        for pat in ["//etc/passwd", "/"] {
+            assert!(
+                report.skipped.iter().any(|s| s.path == pat && s.reason.contains("root-anchored")),
+                "expected invalid root-anchored skip for {pat}: {:?}",
+                report.skipped
+            );
+        }
+        for pat in [".git/config", "/.git/config", "sub/.git/config", ".jj/repo", "/.jj/repo"] {
+            assert!(
+                report.skipped.iter().any(|s| s.path == pat && s.reason.contains("VCS")),
+                "expected VCS metadata skip for {pat}: {:?}",
+                report.skipped
+            );
+        }
         assert!(dst.join(".git").is_file(), "worktree .git pointer must stay untouched");
+    }
+
+    #[test]
+    fn root_anchored_leading_slash_vs_unanchored_patterns() {
+        let (_guard, root) = scratch();
+        let repo = git_repo(&root, "app");
+        fs::write(repo.join(".gitignore"), ".env\n*.secret\nconfig/\npackages/\nprivate/\n")
+            .unwrap();
+        fs::write(
+            repo.join(".worktreeinclude"),
+            "# Root-anchored file: matches only root `.env`, NOT `packages/web/.env`\n\
+             /.env\n\
+             # Root-anchored nested file: matches only `config/local.json`, NOT `packages/config/local.json`\n\
+             /config/local.json\n\
+             # Unanchored glob: matches anywhere, with root-anchored negation `!/private/`\n\
+             *.secret\n\
+             !/private/\n",
+        )
+        .unwrap();
+        sh(&repo, "git add .gitignore .worktreeinclude && git commit -q -m setup");
+
+        // Root `.env` vs nested `packages/web/.env`
+        fs::write(repo.join(".env"), "ROOT_ENV=1\n").unwrap();
+        fs::create_dir_all(repo.join("packages/web")).unwrap();
+        fs::write(repo.join("packages/web/.env"), "NESTED_ENV=1\n").unwrap();
+
+        // Root `config/local.json` vs nested `packages/config/local.json`
+        fs::create_dir_all(repo.join("config")).unwrap();
+        fs::write(repo.join("config/local.json"), "{\"root\":true}\n").unwrap();
+        fs::create_dir_all(repo.join("packages/config")).unwrap();
+        fs::write(repo.join("packages/config/local.json"), "{\"nested\":true}\n").unwrap();
+
+        // Root `private/top.secret` (excluded by `!/private/`) vs nested `packages/private/ok.secret` (kept!)
+        fs::create_dir_all(repo.join("private")).unwrap();
+        fs::write(repo.join("private/top.secret"), "EXCLUDED\n").unwrap();
+        fs::create_dir_all(repo.join("packages/private")).unwrap();
+        fs::write(repo.join("packages/private/ok.secret"), "INCLUDED\n").unwrap();
+
+        let dst = root.join("wt");
+        make_worktree(&repo, &dst);
+
+        let report =
+            copy_worktree_includes(&repo, &dst, VcsType::Git, &tool("git"), CopyLimits::default())
+                .unwrap();
+
+        assert_eq!(
+            report.copied,
+            [".env", "config/local.json", "packages/private/ok.secret"],
+            "unexpected copied/skipped: {report:?}"
+        );
+        assert!(report.skipped.is_empty(), "unexpected skipped: {:?}", report.skipped);
+        assert!(dst.join(".env").exists());
+        assert!(!dst.join("packages/web/.env").exists(), "/.env must NOT match nested .env");
+        assert!(dst.join("config/local.json").exists());
+        assert!(
+            !dst.join("packages/config/local.json").exists(),
+            "/config/local.json must NOT match nested path"
+        );
+        assert!(!dst.join("private/top.secret").exists(), "!/private/ must exclude root private/");
+        assert!(
+            dst.join("packages/private/ok.secret").exists(),
+            "!/private/ must NOT exclude nested packages/private/"
+        );
     }
 
     #[test]

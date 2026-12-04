@@ -11,8 +11,14 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tempest_companion::api::{AgentList, ErrorReply, Event, Hello, WorktreeList};
+use tempest_companion::api::{
+    AgentList, ChallengeReply, ErrorReply, Event, Hello, PairReply, PairRequest, PairingCode,
+    SessionReply, SessionRequest, WorktreeList,
+};
 use tempest_companion::schema;
+use tempest_core::companion::store::{
+    auth_message, base64_decode, check_digits, pair_message, phone_id,
+};
 
 fn dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("schema")
@@ -62,7 +68,7 @@ fn every_fixture_decodes() {
         .filter(|name| name.ends_with(".json"))
         .collect();
     names.sort();
-    assert!(names.len() >= 10, "fixtures are missing: {names:?}");
+    assert!(names.len() >= 24, "fixtures are missing: {names:?}");
     for name in names {
         let text = std::fs::read_to_string(dir().join("fixtures").join(&name)).unwrap();
         let fixture: Value = serde_json::from_str(&text).unwrap();
@@ -70,9 +76,51 @@ fn every_fixture_decodes() {
             "hello.json" => round_trip::<Hello>(&name, &fixture),
             "worktrees.json" => round_trip::<WorktreeList>(&name, &fixture),
             "agents.json" => round_trip::<AgentList>(&name, &fixture),
+            "pairing-code.json" => round_trip::<PairingCode>(&name, &fixture),
+            "pair-request.json" => round_trip::<PairRequest>(&name, &fixture),
+            "pair-reply.json" => round_trip::<PairReply>(&name, &fixture),
+            "auth-challenge.json" => round_trip::<ChallengeReply>(&name, &fixture),
+            "auth-session-request.json" => round_trip::<SessionRequest>(&name, &fixture),
+            "auth-session.json" => round_trip::<SessionReply>(&name, &fixture),
+            "vector-pair.json" | "vector-auth.json" => vector_holds(&name, &fixture),
             name if name.starts_with("event-") => round_trip::<Event>(name, &fixture),
             name if name.starts_with("error-") => round_trip::<ErrorReply>(name, &fixture),
             other => panic!("no type for fixture {other}"),
         }
     }
+}
+
+/// A signing vector says what a phone signs and shows a signature the
+/// daemon accepts. Everything in it must follow from its inputs, by the
+/// same functions the daemon uses.
+fn vector_holds(name: &str, vector: &Value) {
+    let text = |field: &str| vector[field].as_str().unwrap_or_else(|| panic!("{name}: {field}"));
+    let key = base64_decode(text("publicKey")).unwrap();
+    assert_eq!((key.len(), key[0]), (65, 4), "{name}: an uncompressed P-256 point");
+    assert_eq!(phone_id(&key), text("phoneId"), "{name}");
+    let message = if name.starts_with("vector-pair") {
+        assert_eq!(check_digits(text("publicKey")), text("checkDigits"), "{name}");
+        pair_message(text("fingerprint"), text("code"), text("publicKey"))
+    } else {
+        auth_message(text("fingerprint"), text("phoneId"), text("challenge"))
+    };
+    assert_eq!(message, text("message"), "{name}");
+    let signature = base64_decode(text("signature")).unwrap();
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, &key)
+        .verify(message.as_bytes(), &signature)
+        .unwrap_or_else(|_| panic!("{name}: the signature does not verify"));
+}
+
+#[test]
+fn the_qr_code_the_app_makes_is_the_one_in_the_schema() {
+    let made = tempest_core::companion::store::pairing_code(
+        "Studio Mac",
+        &["192.168.1.20".to_owned()],
+        7419,
+        &"ab".repeat(32),
+        &"cd".repeat(16),
+    );
+    let decoded: PairingCode = serde_json::from_value(made.clone()).unwrap();
+    assert_eq!(decoded.tempest, 1);
+    assert_eq!(serde_json::to_value(decoded).unwrap(), made);
 }

@@ -21,6 +21,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::{AppConfig, PathResolver};
 use crate::types::VcsType;
 
+/// Error message marker returned when a clean-only removal encounters
+/// uncommitted changes, so the UI can re-prompt with explicit confirmation.
+pub const DIRTY_WORKTREE_ERROR: &str = "Worktree has uncommitted changes";
+
 /// A failed VCS or worktree operation, with a message fit to show the user.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 #[error("{0}")]
@@ -89,6 +93,54 @@ pub enum BranchHealth {
     HasConflicts,
 }
 
+/// Which commit a fan-out run starts every contestant's worktree from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum BaseSpec {
+    /// The repository's trunk (`main`/`master` or `origin/HEAD` in Git; `trunk()` in Jujutsu).
+    #[default]
+    Trunk,
+    /// The current worktree's `HEAD` (Git) or `@` (Jujutsu).
+    CurrentHead,
+    /// A specific branch, bookmark, tag, or commit reference.
+    Ref(String),
+}
+
+impl BaseSpec {
+    /// Parse a CLI `--base` value (`trunk`, `head`/`HEAD`, or a branch/ref).
+    pub fn parse_cli(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Base reference cannot be empty".to_owned());
+        }
+        if trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+            return Err(format!("Invalid base reference: {trimmed}"));
+        }
+        if trimmed.eq_ignore_ascii_case("trunk") {
+            Ok(Self::Trunk)
+        } else if trimmed.eq_ignore_ascii_case("head") {
+            Ok(Self::CurrentHead)
+        } else {
+            Ok(Self::Ref(trimmed.to_owned()))
+        }
+    }
+}
+
+/// A resolved immutable base commit for a fan-out run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedBase {
+    /// Human-readable label (e.g. `"main"`, `"feature-x"`, `"HEAD"`).
+    pub label: String,
+    /// Exact immutable commit identifier (40/64 hex chars).
+    pub commit: String,
+}
+
+/// Whether `text` is a valid hexadecimal commit identifier (Git SHA-1/SHA-256 or jj commit id).
+pub fn is_commit_id(text: &str) -> bool {
+    (7..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// What Tempest asks of a version control system for one repository.
 pub trait VcsProvider: Send + Sync {
     fn vcs_type(&self) -> VcsType;
@@ -104,6 +156,43 @@ pub trait VcsProvider: Send + Sync {
         branch: Option<&str>,
         use_existing_branch: bool,
     ) -> Result<(), VcsError>;
+
+    /// Resolve a [`BaseSpec`] to one exact immutable commit id so every
+    /// contestant in a fan-out run starts from the identical revision.
+    fn resolve_base(
+        &self,
+        base: &BaseSpec,
+        current_worktree: Option<&Path>,
+    ) -> Result<ResolvedBase, VcsError>;
+
+    /// Create a worktree at `at_path` on a brand-new branch/bookmark named
+    /// `branch`, starting at the exact resolved commit `start_point`.
+    fn create_worktree_at(
+        &self,
+        name: &str,
+        at_path: &Path,
+        branch: &str,
+        start_point: &str,
+    ) -> Result<(), VcsError>;
+
+    /// Changes in `worktree_path` relative to a specific base commit
+    /// (including committed, staged, unstaged, and untracked files).
+    fn diff_stats_from(
+        &self,
+        worktree_path: &Path,
+        base_commit: &str,
+    ) -> Result<DiffStats, VcsError>;
+
+    /// Paths of files changed in `worktree_path` relative to `base_commit`
+    /// (sorted, unique, repository-relative).
+    fn changed_files_from(
+        &self,
+        worktree_path: &Path,
+        base_commit: &str,
+    ) -> Result<Vec<String>, VcsError>;
+
+    /// Whether `worktree_path` currently has uncommitted working-tree changes.
+    fn has_uncommitted_changes(&self, worktree_path: &Path) -> Result<bool, VcsError>;
 
     /// Create a worktree at `at_path` with a fresh branch named `name`,
     /// starting from `base_branch` (or the repository's current HEAD when `None`).
@@ -128,13 +217,27 @@ pub trait VcsProvider: Send + Sync {
         start_point: &str,
         head_oid: &str,
     ) -> Result<(), VcsError>;
-
     /// Every worktree the VCS knows. `worktree_root` is where Tempest
     /// keeps this repository's worktrees; Jujutsu needs it because it does
     /// not record worktree paths.
     fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError>;
 
     fn archive_worktree(&self, name: &str, path: &Path) -> Result<(), VcsError>;
+
+    /// Like [`Self::archive_worktree`], but when `allow_dirty` is `false`,
+    /// refuses with [`DIRTY_WORKTREE_ERROR`] if the worktree has uncommitted
+    /// changes and avoids forced removal.
+    fn archive_worktree_checked(
+        &self,
+        name: &str,
+        path: &Path,
+        allow_dirty: bool,
+    ) -> Result<(), VcsError> {
+        if !allow_dirty && self.has_uncommitted_changes(path)? {
+            return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+        }
+        self.archive_worktree(name, path)
+    }
 
     fn rename_worktree(&self, path: &Path, new_name: &str, new_path: &Path)
     -> Result<(), VcsError>;

@@ -16,6 +16,7 @@ mod cutover;
 mod dialogs;
 pub(crate) mod diff_comments;
 pub(crate) use dialogs::about_key_bindings;
+mod fan_out;
 mod files;
 mod find;
 mod history;
@@ -64,7 +65,7 @@ use tempest_core::session_state::SessionStateStore;
 use tempest_core::types::PaneTabKind;
 use tempest_core::worktree::{SidebarInfo, SourceRepo, Worktree, WorktreeManager};
 use tempest_hc::{HcNotice, HcTerminal};
-use tempest_term::hosted::{self, OpenSpec, SessionHost};
+use tempest_term::hosted::{self, OpenSpec, PreLaunchLock, SessionHost};
 use tempest_term::osc::ProgressState;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
 
@@ -95,6 +96,7 @@ const COVERED_COMMANDS: &[&str] = &[
     "vcs.next-hunk",
     "vcs.prev-hunk",
     "worktree-manager",
+    "fan-out.compare",
     "session-manager",
     "scheduled-work",
     "help.keymap",
@@ -157,6 +159,8 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "vcs.next-hunk",
     "vcs.prev-hunk",
     "worktree-manager",
+    "fan-out.start",
+    "fan-out.compare",
     "session-manager",
     "scheduled-work",
     "open-with-neovim",
@@ -270,6 +274,8 @@ struct Loaded {
     previous: Vec<tempest_core::previous_sessions::PreviousDaemon>,
     /// herdr-core is not on this machine.
     core_missing: bool,
+    /// Recorded multi-agent fan-out runs.
+    fan_out_runs: Vec<tempest_core::fan_out::FanOutRun>,
 }
 
 /// On first run of a development build, start from a copy of the installed
@@ -325,6 +331,7 @@ fn load(paths: Paths, live: bool) -> Loaded {
     }
     let layout = layout::Layout::load(&load_paths);
     let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
+    let fan_out_runs = tempest_core::fan_out::FanOutStore::load(&load_paths).runs;
     let issue_links = tempest_core::issue::IssueLinkStore::load(&load_paths).all().clone();
     let (diff_comments, diff_comments_warning) =
         tempest_core::diff_comments::DiffCommentStore::load_checked(
@@ -353,6 +360,7 @@ fn load(paths: Paths, live: bool) -> Loaded {
         review_sessions,
         previous,
         core_missing,
+        fan_out_runs,
     }
 }
 
@@ -405,6 +413,17 @@ pub struct AppView {
     /// The Worktree or Session Manager, shown in place of the worktree's
     /// panes while open.
     managing: Option<worktree_manager::Managing>,
+    /// Compare Agent Runs overlay view, shown in place of the worktree's panes while open.
+    fan_out_view: Option<Entity<crate::fan_out_view::FanOutView>>,
+    /// Recorded multi-agent fan-out runs, newest first.
+    fan_out_runs: Vec<tempest_core::fan_out::FanOutRun>,
+    /// Monotonic counter incremented on every Keep start, run switch, or Compare
+    /// close so stale queued Keep completions never fire across run switches.
+    keep_generation: u64,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(super) keep_post_lock_busy_probe:
+        Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     /// Scheduled Work, shown in place of the worktree's panes while open.
     scheduled_work: Option<Entity<crate::scheduled_work_view::ScheduledWorkView>>,
     session: Option<SessionStateStore>,
@@ -628,6 +647,8 @@ pub struct AppView {
     layout_unwritten: Option<(u64, layout::Layout, Arc<Vec<u8>>)>,
     /// What agents about to be started are to be told first, scoped to `(worktree_path, terminal_id)`.
     first_prompts: HashMap<(String, String), String>,
+    /// Per-tab launch overrides (prompt, model, effort) for fan-out tabs started locally.
+    launch_overrides: HashMap<(String, String), fan_out::AgentLaunchOverride>,
     /// Each repository's settings, as last read or saved.
     repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
     /// Linked issue per worktree path (`issue-links.json`), kept fresh off the
@@ -748,6 +769,23 @@ pub struct AppView {
     _tasks: Vec<Task<()>>,
 }
 
+/// Build a `PreLaunchLock` for `SessionHost::open` that takes the shared
+/// per-worktree launch lock (`try_acquire_worktree_launch_lock`) before
+/// `client.run` creates a local terminal and holds it through registration.
+pub(crate) fn local_worktree_launch_lock(paths: Paths, worktree_path: String) -> PreLaunchLock {
+    PreLaunchLock(Arc::new(move || {
+        let guard = tempest_core::fan_out::try_acquire_worktree_launch_lock(&paths, &worktree_path)
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    "Cannot start terminal: this worktree is currently being deleted.".to_owned()
+                } else {
+                    format!("Could not verify archive lock for worktree: {err}")
+                }
+            })?;
+        Ok(Box::new(guard) as Box<dyn std::any::Any + Send>)
+    }))
+}
+
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::with_paths(Paths::from_env(), true, window, cx)
@@ -845,6 +883,11 @@ impl AppView {
             focus,
             manager: None,
             managing: None,
+            fan_out_view: None,
+            fan_out_runs: Vec::new(),
+            keep_generation: 0,
+            #[cfg(test)]
+            keep_post_lock_busy_probe: None,
             scheduled_work: None,
             session: None,
             scrollback_store: None,
@@ -991,6 +1034,7 @@ impl AppView {
             subscription_service: Arc::default(),
             usage: None,
             first_prompts: HashMap::new(),
+            launch_overrides: HashMap::new(),
             session_panel_tabs: HashMap::new(),
             diff_comments: tempest_core::diff_comments::DiffCommentStore::empty(diff_comments_path),
             diff_comments_loaded: false,
@@ -1040,6 +1084,7 @@ impl AppView {
             review_sessions,
             previous,
             core_missing,
+            fan_out_runs,
         } = loaded;
         self.review_sessions.merge_from_disk(review_sessions);
         self.review_sessions_loaded = true;
@@ -1047,6 +1092,7 @@ impl AppView {
             self.save_review_sessions(cx);
         }
         self.host_folders = host_folders;
+        self.fan_out_runs = fan_out_runs;
         self.issue_links = issue_links;
         self.diff_comments.merge_from_disk(diff_comments);
         self.diff_comments_loaded = true;
@@ -1216,6 +1262,9 @@ impl AppView {
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
+                    if !changes.is_empty() || this.fan_out_view.is_some() {
+                        this.reload_fan_out_runs(cx);
+                    }
                     this.apply_worktree_changes(changes, cx);
                     this.sidebar_info.extend(infos);
                     if this.issue_links != issue_links {
@@ -1609,6 +1658,7 @@ impl AppView {
                 for (repo_id, worktrees) in changes {
                     this.worktrees.insert(repo_id, worktrees);
                 }
+                this.reload_fan_out_runs(cx);
                 if this.issue_links != issue_links {
                     this.issue_links = issue_links;
                     changed = true;
@@ -1622,8 +1672,9 @@ impl AppView {
     }
 
     fn select_worktree(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // Going to a worktree is going to see it, not a manager or Scheduled Work.
+        // Going to a worktree is going to see it, not an overlay view.
         self.managing = None;
+        self.fan_out_view = None;
         self.scheduled_work = None;
         self.file_menu = None;
         self.ensure_worktree_tree(path, cx);
@@ -1932,10 +1983,11 @@ impl AppView {
         let (selected_path, visible_ids): (Option<String>, HashSet<String>) = match self
             .current_tree()
         {
-            // Code Review, the Worktree Manager and Scheduled Work cover every pane, the
-            // Git view the worktree's.
+            // Code Review, Worktree Manager, Compare Agent Runs and Scheduled
+            // Work cover every pane, the Git view the worktree's.
             _ if self.code_review_open
                 || self.managing.is_some()
+                || self.fan_out_view.is_some()
                 || self.scheduled_work.is_some() =>
             {
                 (None, HashSet::new())
@@ -2122,6 +2174,10 @@ impl AppView {
                     attach_only: false,
                     expected_machine_target: None,
                     launch_guard: None,
+                    pre_launch_lock: Some(local_worktree_launch_lock(
+                        self.paths.clone(),
+                        worktree_path.to_owned(),
+                    )),
                 };
                 host.open(spec, size)
             }
@@ -2285,8 +2341,8 @@ impl AppView {
         if self.palette.is_some() || self.code_review_open || self.scheduled_work.is_some() {
             return;
         }
-        // Nothing behind the Worktree Manager may take the keys.
-        if self.managing.is_some() {
+        // Nothing behind a manager or Compare Agent Runs may take the keys.
+        if self.managing.is_some() || self.fan_out_view.is_some() {
             self.focus.focus(window, cx);
             return;
         }
@@ -2328,6 +2384,7 @@ impl AppView {
     ) {
         // A tab is selected to be seen, not left behind an overlay.
         self.managing = None;
+        self.fan_out_view = None;
         self.scheduled_work = None;
         let Some((path, tree)) = self.current_tree() else {
             return;
@@ -2496,6 +2553,20 @@ impl AppView {
             cx.stop_propagation();
             return;
         }
+        if event.keystroke.key == "escape"
+            && !event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.shift
+            && let Some(view) = self.fan_out_view.clone()
+        {
+            let closed_diff = view.update(cx, |view, cx| view.close_shared_diff(cx));
+            if !closed_diff {
+                self.close_fan_out_view(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         let Some(chord) = chord_from_event(event) else {
             return;
         };
@@ -2535,6 +2606,7 @@ impl AppView {
             || self.find.is_some()
             || self.code_review_open
             || self.managing.is_some()
+            || self.fan_out_view.is_some()
             || self.scheduled_work.is_some()
         {
             return None;
@@ -2565,6 +2637,7 @@ impl AppView {
             || self.find.is_some()
             || self.code_review_open
             || self.managing.is_some()
+            || self.fan_out_view.is_some()
             || self.scheduled_work.is_some()
         {
             return None;
@@ -2616,6 +2689,18 @@ impl AppView {
                 _ => {}
             }
         }
+        if self.fan_out_view.is_some() {
+            match command_id {
+                "close-tab" => return self.close_fan_out_view(window, cx),
+                "vcs.refresh" => {
+                    if let Some(view) = self.fan_out_view.clone() {
+                        view.update(cx, |view, cx| view.refresh(cx));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.scheduled_work.is_some() {
             match command_id {
                 "close-tab" => return self.close_scheduled_work(window, cx),
@@ -2629,12 +2714,13 @@ impl AppView {
             }
         }
         // What a command shows in the worktree's place would be hidden
-        // behind the Worktree or Session Manager, or Scheduled Work.
-        let was_managing =
-            !worktree_manager::keeps_worktree_manager(command_id) && self.managing.take().is_some();
-        let was_scheduled = !scheduled_work::keeps_scheduled_work(command_id)
-            && self.scheduled_work.take().is_some();
-        if was_managing || was_scheduled {
+        // behind the Worktree or Session Manager, Compare Agent Runs, or Scheduled Work.
+        let was_managing = (!worktree_manager::keeps_worktree_manager(command_id)
+            && self.managing.take().is_some())
+            || (!fan_out::keeps_fan_out_view(command_id) && self.fan_out_view.take().is_some())
+            || (!scheduled_work::keeps_scheduled_work(command_id)
+                && self.scheduled_work.take().is_some());
+        if was_managing {
             self.focus_current_tab(window, cx);
             cx.notify();
         }
@@ -2726,6 +2812,8 @@ impl AppView {
                 self.command_vcs_hunk(command_id, window, cx)
             }
             "worktree-manager" => self.toggle_worktree_manager(window, cx),
+            "fan-out.start" => self.open_fan_out_dialog(None, window, cx),
+            "fan-out.compare" => self.toggle_fan_out_view(window, cx),
             "session-manager" => self.toggle_session_manager(window, cx),
             "scheduled-work" => self.toggle_scheduled_work(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
@@ -3242,6 +3330,7 @@ impl AppView {
         // A file is opened to be seen.
         self.set_code_review_open(false, window, cx);
         self.managing = None;
+        self.fan_out_view = None;
         self.scheduled_work = None;
         // Remembered for "Open Recent File".
         if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
@@ -3333,6 +3422,7 @@ impl AppView {
 
         self.set_code_review_open(false, window, cx);
         self.managing = None;
+        self.fan_out_view = None;
         self.scheduled_work = None;
         if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
             session.record_recent_file(&worktree, path);
@@ -4565,7 +4655,8 @@ impl AppView {
                                         .child(format!("#{}", issue.number))
                                 })),
                         )
-                    }),
+                    })
+                    .children(self.render_sidebar_run_badge(&worktree.path, cx)),
             )
     }
 
@@ -5137,6 +5228,7 @@ impl Render for AppView {
         self.ensure_scripts(cx);
         self.sync_code_review(window, cx);
         self.sync_worktree_manager(cx);
+        self.sync_fan_out_view(cx);
         self.sync_scheduled_work(cx);
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
@@ -5193,6 +5285,7 @@ impl Render for AppView {
         let covering = review
             .map(IntoElement::into_any_element)
             .or_else(|| self.managing.as_ref().map(worktree_manager::Managing::element))
+            .or_else(|| self.fan_out_view.clone().map(IntoElement::into_any_element))
             .or_else(|| self.scheduled_work.clone().map(IntoElement::into_any_element));
         let body = div().flex_1().min_h_0().w_full().flex().child(self.render_activity_bar(cx));
         let body = match covering {

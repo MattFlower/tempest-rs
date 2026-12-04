@@ -82,7 +82,31 @@ impl ScheduledAgent {
             ScheduledAgent::Antigravity => "antigravity",
         }
     }
+}
 
+impl From<ScheduledAgent> for crate::types::AgentKind {
+    fn from(agent: ScheduledAgent) -> Self {
+        match agent {
+            ScheduledAgent::Claude => crate::types::AgentKind::Claude,
+            ScheduledAgent::Codex => crate::types::AgentKind::Codex,
+            ScheduledAgent::Pi => crate::types::AgentKind::Pi,
+            ScheduledAgent::Antigravity => crate::types::AgentKind::Antigravity,
+        }
+    }
+}
+
+impl From<crate::types::AgentKind> for ScheduledAgent {
+    fn from(kind: crate::types::AgentKind) -> Self {
+        match kind {
+            crate::types::AgentKind::Claude => ScheduledAgent::Claude,
+            crate::types::AgentKind::Codex => ScheduledAgent::Codex,
+            crate::types::AgentKind::Pi => ScheduledAgent::Pi,
+            crate::types::AgentKind::Antigravity => ScheduledAgent::Antigravity,
+        }
+    }
+}
+
+impl ScheduledAgent {
     pub fn label(self) -> &'static str {
         match self {
             ScheduledAgent::Claude => "Claude",

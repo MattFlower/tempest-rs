@@ -26,7 +26,8 @@ impl AppView {
         if self.session_manager_view().is_some() {
             return;
         }
-        // Scheduled Work covers the same place: one at a time.
+        // Other full-window overlays cover the same place: one at a time.
+        self.fan_out_view = None;
         self.scheduled_work = None;
         let own = self.host.as_ref().map(|host| host.client().clone());
         let links = self.session_links();

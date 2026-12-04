@@ -386,6 +386,7 @@ impl AppView {
         self.code_review_open = open;
         if open {
             // These cover the same place: one at a time.
+            self.fan_out_view = None;
             self.managing = None;
             self.scheduled_work = None;
             // Out of the tab behind, which would go on taking the keys.

@@ -13,15 +13,19 @@ use gpui_kit::{
     Pixels, Point, SharedString, Window, actions, anchored, deferred, div, img, prelude::*, px,
 };
 use tempest_core::config::RepoSettings;
+use tempest_core::fan_out::{
+    MAX_CONTESTANTS, MIN_CONTESTANTS, WorktreeIdentity, effective_agent_cap,
+};
 use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
-use tempest_core::types::VcsType;
-use tempest_core::vcs::VcsError;
+use tempest_core::types::{AgentKind, VcsType};
+use tempest_core::vcs::{DIRTY_WORKTREE_ERROR, VcsError};
 use tempest_core::worktree::{SourceRepo, Worktree, holds};
 use tempest_core::worktree_titles::TitleSource;
 
 use super::AppView;
+use super::fan_out::{KeepContext, KeepDeleteCandidate};
 use crate::palette::ScriptChoice;
 use crate::theme;
 
@@ -113,6 +117,21 @@ pub(super) struct ScriptEditorState {
     pub test_run: Option<TestRunState>,
 }
 
+/// Base commit option in the "Run with Several Agents" dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FanOutBaseChoice {
+    Trunk,
+    CurrentHead,
+    Branch,
+}
+
+/// One contestant row in the "Run with Several Agents" dialog.
+pub(super) struct FanOutContestantRow {
+    pub agent: AgentKind,
+    pub model: Entity<InputState>,
+    pub effort: Entity<InputState>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NewWorktreeMode {
     Blank,
@@ -156,8 +175,25 @@ pub(super) enum Dialog {
         branch: ArchiveBranchState,
         /// Checked by default; only takes effect when `branch` is `Ready(Some(_))`.
         delete_branch: bool,
-        /// Asked from the Worktree Manager, which calls it deleting.
+        /// Asked from the Worktree Manager or Compare Agent Runs, which calls it deleting.
         deleting: bool,
+        /// True when opened by "Keep this one" from Compare Agent Runs, so
+        /// submit enforces busy-agent, unsaved-editor, clean-unless-confirmed,
+        /// and worktree-identity checks even for the last clean sibling.
+        from_keep: bool,
+        /// Recorded filesystem identity of the contestant worktree being
+        /// deleted from "Keep this one", so a reused path is never removed.
+        expected_identity: Option<WorktreeIdentity>,
+        /// Run, winner identity, and operation generation for "Keep this one"
+        /// so stale queues never cross run switches or outlive a missing winner.
+        keep_context: Option<KeepContext>,
+        /// Shown when "Keep this one" offers to delete a worktree with uncommitted
+        /// changes (or whose clean state could not be checked). Requires explicit confirmation.
+        dirty_warning: Option<String>,
+        /// Must be checked before deleting when `dirty_warning` is `Some`.
+        dirty_confirmed: bool,
+        /// Remaining sibling worktrees queued by "Keep this one" after this dialog.
+        keep_queue: Vec<KeepDeleteCandidate>,
     },
     /// A repository's settings, edited in a copy until saved.
     RepoSettings {
@@ -223,6 +259,18 @@ pub(super) enum Dialog {
         /// Changes that are not committed, and so will not be in it.
         uncommitted: usize,
     },
+    /// Run one prompt across two to five coding agents in sibling worktrees.
+    FanOut {
+        repo: SourceRepo,
+        prompt: Entity<TextareaState>,
+        name: Entity<InputState>,
+        base_choice: FanOutBaseChoice,
+        branch: Entity<InputState>,
+        branches: Vec<String>,
+        current_worktree: Option<Worktree>,
+        contestants: Vec<FanOutContestantRow>,
+        scroll: gpui_kit::ScrollHandle,
+    },
 }
 
 pub(super) struct DialogState {
@@ -254,6 +302,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut focused_child = false;
         let input = match &dialog {
             Dialog::New { name, branch, from, .. } => {
                 self.submit_on_enter(branch, window, cx);
@@ -284,6 +333,11 @@ impl AppView {
                 self.submit_on_enter(bookmark, window, cx);
                 Some(title.clone())
             }
+            Dialog::FanOut { prompt, .. } => {
+                prompt.update(cx, |textarea, cx| textarea.focus(window, cx));
+                focused_child = true;
+                None
+            }
         };
         let focus = cx.focus_handle();
         match input {
@@ -291,7 +345,8 @@ impl AppView {
                 self.submit_on_enter(&input, window, cx);
                 input.update(cx, |input, cx| input.focus(window, cx));
             }
-            None => focus.focus(window, cx),
+            None if !focused_child => focus.focus(window, cx),
+            None => {}
         }
         self.context_menu = None;
         self.dialog = Some(DialogState {
@@ -320,6 +375,14 @@ impl AppView {
     }
 
     pub(super) fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Keep destructive teardown modal while busy so the user cannot dismiss
+        // it and edit the sibling worktree while its archive/removal is running.
+        if matches!(
+            &self.dialog,
+            Some(DialogState { busy: true, dialog: Dialog::Archive { from_keep: true, .. }, .. })
+        ) {
+            return;
+        }
         if self.dialog.take().is_some() {
             self.focus_current_tab(window, cx);
             cx.notify();
@@ -421,6 +484,27 @@ impl AppView {
                     }
                     return false;
                 }
+                if let Some(DialogState {
+                    focus,
+                    dialog: Dialog::FanOut { name, branch, contestants, .. },
+                    ..
+                }) = &self.dialog
+                {
+                    // Inside the fan-out dialog, only submit on Return when a
+                    // single-line text field or the dialog container itself is
+                    // focused — never override a focused base/agent button.
+                    let input_focused = name.read(cx).focus_handle(cx).is_focused(window)
+                        || branch.read(cx).focus_handle(cx).is_focused(window)
+                        || contestants.iter().any(|row| {
+                            row.model.read(cx).focus_handle(cx).is_focused(window)
+                                || row.effort.read(cx).focus_handle(cx).is_focused(window)
+                        });
+                    if input_focused || focus.is_focused(window) {
+                        self.submit_dialog(window, cx);
+                        return true;
+                    }
+                    return false;
+                }
                 self.submit_dialog(window, cx);
                 true
             }
@@ -441,6 +525,7 @@ impl AppView {
                     })
             }
             Dialog::OpenPr { body, .. } => body.read(cx).focus_handle(cx).is_focused(window),
+            Dialog::FanOut { prompt, .. } => prompt.read(cx).focus_handle(cx).is_focused(window),
             _ => false,
         }
     }
@@ -575,7 +660,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ask_to_archive(worktree, false, window, cx);
+        self.ask_to_archive(worktree, false, false, None, None, None, Vec::new(), window, cx);
     }
 
     /// Archive under the name the Worktree Manager gives it: the same
@@ -586,13 +671,46 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ask_to_archive(worktree, true, window, cx);
+        self.ask_to_archive(worktree, true, false, None, None, None, Vec::new(), window, cx);
     }
 
+    /// Offer to delete a sibling contestant worktree from "Keep this one",
+    /// carrying any uncommitted-changes warning, recorded worktree identity,
+    /// keep context, and the remaining confirmation queue.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_delete_worktree_for_keep(
+        &mut self,
+        worktree: Worktree,
+        dirty_warning: Option<String>,
+        expected_identity: WorktreeIdentity,
+        keep_context: KeepContext,
+        keep_queue: Vec<KeepDeleteCandidate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask_to_archive(
+            worktree,
+            true,
+            true,
+            Some(expected_identity),
+            Some(keep_context),
+            dirty_warning,
+            keep_queue,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn ask_to_archive(
         &mut self,
         worktree: Worktree,
         deleting: bool,
+        from_keep: bool,
+        expected_identity: Option<WorktreeIdentity>,
+        keep_context: Option<KeepContext>,
+        dirty_warning: Option<String>,
+        keep_queue: Vec<KeepDeleteCandidate>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -615,12 +733,7 @@ impl AppView {
             cx.notify();
             return;
         }
-        let vcs = self
-            .repos
-            .iter()
-            .find(|repo| repo.path == worktree.repo_path)
-            .map(|repo| repo.vcs_type)
-            .unwrap_or(VcsType::Git);
+        let vcs = self.vcs_type_for_repo_path(&worktree.repo_path);
         let worktree_path = worktree.path.clone();
         let Some(manager) = self.manager.clone() else {
             self.open_dialog(
@@ -630,6 +743,12 @@ impl AppView {
                     branch: ArchiveBranchState::Ready(None),
                     delete_branch: true,
                     deleting,
+                    from_keep,
+                    expected_identity,
+                    keep_context,
+                    dirty_warning,
+                    dirty_confirmed: false,
+                    keep_queue,
                 },
                 window,
                 cx,
@@ -643,6 +762,12 @@ impl AppView {
                 branch: ArchiveBranchState::Pending,
                 delete_branch: true,
                 deleting,
+                from_keep,
+                expected_identity,
+                keep_context,
+                dirty_warning,
+                dirty_confirmed: false,
+                keep_queue,
             },
             window,
             cx,
@@ -1296,18 +1421,94 @@ impl AppView {
                 state.error = None;
                 self.create_pr(worktree, vcs, new, window, cx);
             }
-            Dialog::Archive { worktree, branch, delete_branch, .. } => {
+            Dialog::Archive {
+                worktree,
+                branch,
+                delete_branch,
+                from_keep,
+                expected_identity,
+                keep_context,
+                dirty_warning,
+                dirty_confirmed,
+                ..
+            } => {
                 let ArchiveBranchState::Ready(branch) = branch else {
                     // Do not archive before the branch lookup completes, or
                     // branch deletion would be silently skipped.
                     return;
                 };
+                if dirty_warning.is_some() && !*dirty_confirmed {
+                    return self.fail_dialog(
+                        "Confirm discarding uncommitted changes before deleting this worktree.",
+                        cx,
+                    );
+                }
+                let from_keep = *from_keep;
+                let allow_dirty = !from_keep || (dirty_warning.is_some() && *dirty_confirmed);
+                let expected_identity = expected_identity.clone();
+                let keep_context = keep_context.clone();
                 let worktree = worktree.clone();
                 let expected_branch = (*delete_branch).then(|| branch.clone()).flatten();
                 let dialog_id = state.id;
-                state.busy = true;
-                state.error = None;
-                self.archive_worktree_now(worktree, expected_branch, Some(dialog_id), window, cx);
+                if from_keep && (expected_identity.is_none() || keep_context.is_none()) {
+                    return self.fail_dialog(
+                        "Cannot delete this worktree from Keep: its creation identity was not recorded.",
+                        cx,
+                    );
+                }
+                if from_keep && self.live && self.host.is_none() {
+                    return self.fail_dialog(
+                        "Cannot delete this worktree from Keep without a connected terminal session (herdr-core).",
+                        cx,
+                    );
+                }
+                if let Some(ctx) = &keep_context {
+                    if self.keep_generation != ctx.generation {
+                        return self.fail_dialog(
+                            "Stopped cleanup: this Keep operation is no longer current.",
+                            cx,
+                        );
+                    }
+                    if !self.worktrees.values().flatten().any(|wt| wt.path == ctx.winner_path) {
+                        return self.fail_dialog(
+                            format!(
+                                "Stopped cleanup: kept worktree {} is missing or was replaced.",
+                                ctx.winner_name
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                if from_keep && self.is_worktree_agent_busy(&worktree.path) {
+                    return self.fail_dialog(
+                        "Cannot delete this worktree while its agent is still running or busy.",
+                        cx,
+                    );
+                }
+                if from_keep && self.has_unsaved_editors_in_worktree(&worktree.path, cx) {
+                    return self.fail_dialog(
+                        "Cannot delete this worktree while it has unsaved editor changes. Save or close them first.",
+                        cx,
+                    );
+                }
+                if let Some(state) = &mut self.dialog {
+                    state.busy = true;
+                    state.error = None;
+                }
+                self.archive_worktree_now_checked(
+                    worktree,
+                    expected_branch,
+                    Some(dialog_id),
+                    from_keep,
+                    allow_dirty,
+                    expected_identity,
+                    keep_context,
+                    window,
+                    cx,
+                );
+            }
+            Dialog::FanOut { .. } => {
+                return self.submit_fan_out_dialog(window, cx);
             }
         }
         cx.notify();
@@ -1357,6 +1558,32 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.archive_worktree_now_checked(
+            worktree,
+            expected_branch,
+            dialog_id,
+            false,
+            true,
+            None,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn archive_worktree_now_checked(
+        &mut self,
+        worktree: Worktree,
+        expected_branch: Option<String>,
+        dialog_id: Option<u64>,
+        from_keep: bool,
+        allow_dirty: bool,
+        expected_identity: Option<WorktreeIdentity>,
+        keep_context: Option<KeepContext>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(manager) = self.manager.clone() else {
             return;
         };
@@ -1384,8 +1611,343 @@ impl AppView {
             }
             return;
         }
-        // Its terminals go first, so nothing is running inside the
-        // directory while it is removed.
+        // For regular archive, stop terminals up front so nothing holds the
+        // directory open while it is removed. For "Keep this one", run two-phase
+        // teardown: Phase 1 verifies identity & runs any archive script, then we
+        // re-check authoritative busy/unsaved-editor quiescence on the main
+        // thread BEFORE Phase 2 commits removal and forgets the worktree.
+        if from_keep {
+            let (Some(expected_identity), Some(keep_context)) = (expected_identity, keep_context)
+            else {
+                let msg =
+                    "Cannot delete this worktree from Keep: its creation identity was not recorded."
+                        .to_owned();
+                if dialog_id.is_some() {
+                    self.fail_dialog(msg, cx);
+                } else {
+                    self.notice = Some(msg);
+                    cx.notify();
+                }
+                return;
+            };
+            let host = self.host.clone();
+            let paths = self.paths.clone();
+            let live_mode = self.live;
+            #[cfg(test)]
+            let post_lock_busy_probe = self.keep_post_lock_busy_probe.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                // Phase 1 (off main thread): verify both winner & sibling
+                // identities, run archive script, re-verify both identities,
+                // and query authoritative herdr-core agent state.
+                let phase1 = {
+                    let manager = manager.clone();
+                    let worktree = worktree.clone();
+                    let expected_identity = expected_identity.clone();
+                    let keep_context = keep_context.clone();
+                    let host = host.clone();
+                    let paths = paths.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if !keep_context
+                                .winner_identity
+                                .matches(std::path::Path::new(&keep_context.winner_path))
+                            {
+                                return Err(VcsError::new(format!(
+                                    "Stopped cleanup: kept worktree {} is missing or was replaced.",
+                                    keep_context.winner_name
+                                )));
+                            }
+                            manager
+                                .lock()
+                                .prepare_archive_worktree_checked(&worktree.id, &expected_identity)?;
+                            if !keep_context
+                                .winner_identity
+                                .matches(std::path::Path::new(&keep_context.winner_path))
+                            {
+                                return Err(VcsError::new(format!(
+                                    "Stopped cleanup: kept worktree {} is missing or was replaced.",
+                                    keep_context.winner_name
+                                )));
+                            }
+                            let hc_busy = if let Some(session_host) = &host {
+                                let caller = tempest_control::service::Caller {
+                                    agent_id: None,
+                                    worktree_path: Some(worktree.path.clone()),
+                                    cwd: worktree.path.clone(),
+                                    hc_terminal: None,
+                                    host: None,
+                                };
+                                let control = tempest_control::service::Control::new(
+                                    session_host.client().clone(),
+                                    paths,
+                                    caller,
+                                );
+                                // Fail closed on any live local agent or if herdr-core
+                                // cannot establish quiescence.
+                                control
+                                    .has_live_local_agent_in_worktree(&worktree.path)
+                                    .unwrap_or(true)
+                            } else if live_mode {
+                                return Err(VcsError::new(
+                                    "Cannot delete this worktree from Keep without a connected terminal session (herdr-core).",
+                                ));
+                            } else {
+                                false
+                            };
+                            Ok::<bool, VcsError>(hc_busy)
+                        })
+                        .await
+                };
+
+                // Quiescence gate on main thread AFTER archive script, BEFORE destructive commit.
+                let proceed = this
+                    .update_in(cx, |this, _, cx| -> bool {
+                        let same_dialog =
+                            this.dialog.as_ref().is_some_and(|state| Some(state.id) == dialog_id);
+                        let hc_busy = match phase1 {
+                            Ok(busy) => busy,
+                            Err(error) => {
+                                if same_dialog {
+                                    this.fail_dialog(error.0, cx);
+                                } else {
+                                    this.notice = Some(error.0);
+                                    cx.notify();
+                                }
+                                return false;
+                            }
+                        };
+                        if dialog_id.is_some() && !same_dialog {
+                            return false;
+                        }
+                        if this.keep_generation != keep_context.generation {
+                            this.fail_dialog(
+                                "Stopped cleanup: this Keep operation is no longer current.",
+                                cx,
+                            );
+                            return false;
+                        }
+                        if !this
+                            .worktrees
+                            .values()
+                            .flatten()
+                            .any(|wt| wt.path == keep_context.winner_path)
+                        {
+                            this.fail_dialog(
+                                format!(
+                                    "Stopped cleanup: kept worktree {} is missing or was replaced.",
+                                    keep_context.winner_name
+                                ),
+                                cx,
+                            );
+                            return false;
+                        }
+                        if hc_busy || this.is_worktree_agent_busy(&worktree.path) {
+                            this.fail_dialog(
+                                "Cannot delete this worktree: it still has a running or busy agent. Stop the agent first.",
+                                cx,
+                            );
+                            return false;
+                        }
+                        if this.has_unsaved_editors_in_worktree(&worktree.path, cx) {
+                            this.fail_dialog(
+                                "Cannot delete this worktree: it gained unsaved editor changes while preparing deletion.",
+                                cx,
+                            );
+                            return false;
+                        }
+                        let still_nested = this
+                            .worktrees
+                            .values()
+                            .flatten()
+                            .any(|other| holds(&worktree.path, &other.path));
+                        if still_nested {
+                            this.fail_dialog(
+                                format!("Kept {}: it holds other worktrees.", worktree.name),
+                                cx,
+                            );
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !proceed {
+                    return;
+                }
+
+                // Phase 2 (off main thread): acquire `manager.lock()` AND the
+                // exclusive per-worktree archive lock FIRST, then re-verify
+                // winner identity, sibling identity, authoritative local
+                // herdr-core agent quiescence (failing closed on ANY live local
+                // coding agent or herdr-core error), and clean status before
+                // committing removal. Because the exclusive archive lock is
+                // held across verification and removal, no concurrent
+                // `tempest agent launch` can start a new agent into this
+                // worktree during teardown.
+                let archived = {
+                    let worktree = worktree.clone();
+                    let keep_context = keep_context.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let mut manager = manager.lock();
+                            let _archive_lock =
+                                tempest_core::fan_out::acquire_worktree_archive_lock(
+                                    &paths,
+                                    &worktree.path,
+                                )
+                                .map_err(|err| {
+                                    VcsError::new(format!(
+                                        "Could not lock {} for deletion: {err}",
+                                        worktree.name
+                                    ))
+                                })?;
+                            if !keep_context
+                                .winner_identity
+                                .matches(std::path::Path::new(&keep_context.winner_path))
+                            {
+                                return Err(VcsError::new(format!(
+                                    "Stopped cleanup: kept worktree {} is missing or was replaced.",
+                                    keep_context.winner_name
+                                )));
+                            }
+                            if !expected_identity.matches(std::path::Path::new(&worktree.path)) {
+                                return Err(VcsError::new(format!(
+                                    "Refused to remove {}: directory identity changed before removal.",
+                                    worktree.name
+                                )));
+                            }
+                            #[cfg(test)]
+                            if let Some(probe) = post_lock_busy_probe
+                                && probe(&worktree.path)
+                            {
+                                return Err(VcsError::new(
+                                    "Cannot delete this worktree: its agent is still running or busy.",
+                                ));
+                            }
+                            if let Some(session_host) = &host {
+                                let caller = tempest_control::service::Caller {
+                                    agent_id: None,
+                                    worktree_path: Some(worktree.path.clone()),
+                                    cwd: worktree.path.clone(),
+                                    hc_terminal: None,
+                                    host: None,
+                                };
+                                let control = tempest_control::service::Control::new(
+                                    session_host.client().clone(),
+                                    paths,
+                                    caller,
+                                );
+                                match control.has_live_local_agent_in_worktree(&worktree.path) {
+                                    Ok(true) => {
+                                        return Err(VcsError::new(
+                                            "Cannot delete this worktree: it still has a running or busy agent. Stop the agent first.",
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        return Err(VcsError::new(format!(
+                                            "Cannot delete this worktree: could not verify agent status ({}).",
+                                            err.message
+                                        )));
+                                    }
+                                    Ok(false) => {}
+                                }
+                            } else if live_mode {
+                                return Err(VcsError::new(
+                                    "Cannot delete this worktree from Keep without a connected terminal session (herdr-core).",
+                                ));
+                            }
+                            if !allow_dirty
+                                && manager.worktree_has_uncommitted_changes(&worktree.id)?
+                            {
+                                return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+                            }
+                            let archived = manager.commit_archive_worktree_checked(
+                                &worktree.id,
+                                expected_branch.as_deref(),
+                                allow_dirty,
+                                &expected_identity,
+                            )?;
+                            let repo_id = tempest_core::worktree::stable_id(&worktree.repo_path);
+                            let worktrees = manager.worktrees(&repo_id);
+                            Ok::<_, VcsError>((repo_id, worktrees, archived))
+                        })
+                        .await
+                };
+
+                let _ = this.update_in(cx, |this, window, cx| match archived {
+                    Ok((repo_id, worktrees, archived)) => {
+                        this.forget_worktree(&worktree.path, cx);
+                        this.worktrees.insert(repo_id, worktrees);
+                        let same_dialog =
+                            this.dialog.as_ref().is_some_and(|state| Some(state.id) == dialog_id);
+                        let (next_keep_context, next_keep_queue) = if same_dialog {
+                            match this.dialog.take() {
+                                Some(DialogState {
+                                    dialog: Dialog::Archive { keep_context, keep_queue, .. },
+                                    ..
+                                }) => (keep_context, keep_queue),
+                                _ => (None, Vec::new()),
+                            }
+                        } else {
+                            (None, Vec::new())
+                        };
+                        if this.selected.as_deref() == Some(worktree.path.as_str()) {
+                            this.selected = None;
+                            let next =
+                                this.worktrees.values().flatten().next().map(|ws| ws.path.clone());
+                            if let Some(next) = next {
+                                let managing = this.managing.take();
+                                let comparing = this.fan_out_view.take();
+                                this.select_worktree(&next, window, cx);
+                                this.managing = managing;
+                                this.fan_out_view = comparing;
+                            }
+                        }
+                        if let Some(error) = archived.branch_delete_error {
+                            this.notice = Some(error);
+                        }
+                        if let Some(ctx) = next_keep_context
+                            && !next_keep_queue.is_empty()
+                        {
+                            this.advance_keep_queue(ctx, next_keep_queue, window, cx);
+                        } else if same_dialog {
+                            this.focus_current_tab(window, cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        if let Some(state) = &mut this.dialog
+                            && Some(state.id) == dialog_id
+                        {
+                            if error.0 == DIRTY_WORKTREE_ERROR
+                                && let Dialog::Archive { dirty_warning, dirty_confirmed, .. } =
+                                    &mut state.dialog
+                            {
+                                *dirty_warning = Some(
+                                    "Uncommitted changes appeared in this worktree before it was deleted. Confirm below to discard them."
+                                        .to_owned(),
+                                );
+                                *dirty_confirmed = false;
+                                state.busy = false;
+                                state.error = Some(
+                                    "Worktree now has uncommitted changes; confirm below to delete."
+                                        .to_owned(),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            this.fail_dialog(error.0, cx);
+                        } else {
+                            this.notice = Some(error.0);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
         self.forget_worktree(&worktree.path, cx);
         cx.spawn_in(window, async move |this, cx| {
             let archived = {
@@ -1416,10 +1978,12 @@ impl AppView {
                         let next =
                             this.worktrees.values().flatten().next().map(|ws| ws.path.clone());
                         if let Some(next) = next {
-                            // Deleted from the Worktree Manager: it stays open.
+                            // Deleted from Worktree Manager or Compare Agent Runs: keep it open.
                             let managing = this.managing.take();
+                            let comparing = this.fan_out_view.take();
                             this.select_worktree(&next, window, cx);
                             this.managing = managing;
+                            this.fan_out_view = comparing;
                         }
                     }
                     let warnings: Vec<String> =
@@ -1877,13 +2441,25 @@ impl AppView {
                         "Check Out",
                     ),
                 };
-
+                let repo_id_fan_out = repo.id.clone();
                 let body = div()
                     .flex()
                     .flex_col()
                     .gap_2p5()
                     .child(mode_bar)
                     .child(content)
+                    .child(
+                        div().pt_1().flex().items_center().child(
+                            Button::new("new-worktree-fan-out")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Columns2)
+                                .label("Run with several agents instead…")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_fan_out_dialog(Some(&repo_id_fan_out), window, cx);
+                                })),
+                        ),
+                    )
                     .into_any_element();
                 (format!("New Worktree in {}", repo.name).into(), body, confirm_label)
             }
@@ -1912,7 +2488,16 @@ impl AppView {
                     .into_any_element();
                 (format!("Rename Directory of {}", worktree.label()).into(), body, "Rename")
             }
-            Dialog::Archive { worktree, vcs, branch, delete_branch, deleting } => {
+            Dialog::Archive {
+                worktree,
+                vcs,
+                branch,
+                delete_branch,
+                deleting,
+                dirty_warning,
+                dirty_confirmed,
+                ..
+            } => {
                 let branch_row = match branch {
                     ArchiveBranchState::Pending => Some(
                         div()
@@ -1948,6 +2533,46 @@ impl AppView {
                     }
                     ArchiveBranchState::Ready(None) => None,
                 };
+                let dirty_block = dirty_warning.as_ref().map(|warning| {
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::yellow().opacity(0.6))
+                        .bg(theme::yellow().opacity(0.12))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::yellow())
+                                .child(warning.clone()),
+                        )
+                        .child(
+                            Checkbox::new("archive-confirm-dirty")
+                                .debug_selector(|| "archive-confirm-dirty".to_owned())
+                                .small()
+                                .checked(*dirty_confirmed)
+                                .disabled(state.busy)
+                                .label("Discard uncommitted changes and delete this worktree")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(DialogState {
+                                        dialog: Dialog::Archive { dirty_confirmed, .. },
+                                        error,
+                                        ..
+                                    }) = &mut this.dialog
+                                    {
+                                        *dirty_confirmed = *checked;
+                                        if *dirty_confirmed {
+                                            *error = None;
+                                        }
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .into_any_element()
+                });
                 let body = div()
                     .flex()
                     .flex_col()
@@ -1956,6 +2581,7 @@ impl AppView {
                         "This removes the worktree and its directory, including uncommitted changes:\n{}",
                         worktree.path
                     )))
+                    .children(dirty_block)
                     .children(branch_row)
                     .into_any_element();
                 let (verb, confirm) =
@@ -2813,13 +3439,256 @@ impl AppView {
                     .into_any_element();
                 (format!("Open PR for {}", worktree.label()).into(), body, "Open PR")
             }
+            Dialog::FanOut {
+                repo,
+                prompt,
+                name,
+                base_choice,
+                branch,
+                branches,
+                current_worktree,
+                contestants,
+                scroll,
+            } => {
+                let busy = state.busy;
+                let count = contestants.len();
+                let running = self.live_agent_count();
+                let cap = effective_agent_cap(self.config.max_concurrent_agents);
+                let over_cap = running.saturating_add(count) > cap;
+
+                let cost_banner = div()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if over_cap {
+                        theme::red().opacity(0.6)
+                    } else {
+                        theme::yellow().opacity(0.45)
+                    })
+                    .bg(if over_cap {
+                        theme::red().opacity(0.12)
+                    } else {
+                        theme::yellow().opacity(0.10)
+                    })
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .with_size(px(14.))
+                            .text_color(if over_cap { theme::red() } else { theme::yellow() }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.))
+                            .text_color(if over_cap { theme::red() } else { theme::subtext1() })
+                            .child(format!(
+                                "Starting {count} agents spends model quota {count}× over. Limit: {MIN_CONTESTANTS}–{MAX_CONTESTANTS} contestants (global concurrent cap: {cap}, {running} running now)."
+                            )),
+                    );
+
+                let base_pill = |id: &'static str,
+                                 text: String,
+                                 choice: FanOutBaseChoice,
+                                 enabled: bool,
+                                 cx: &mut Context<Self>| {
+                    let active = *base_choice == choice;
+                    let button = Button::new(id)
+                        .debug_selector(move || id.to_owned())
+                        .xsmall()
+                        .disabled(!enabled || busy)
+                        .label(text)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(DialogState {
+                                busy: false,
+                                dialog: Dialog::FanOut { base_choice, .. },
+                                ..
+                            }) = &mut this.dialog
+                            {
+                                *base_choice = choice;
+                                cx.notify();
+                            }
+                        }));
+                    if active { button.primary() } else { button.outline() }
+                };
+
+                let head_label = current_worktree
+                    .as_ref()
+                    .map(|wt| format!("Current head ({})", wt.name))
+                    .unwrap_or_else(|| "Current head".to_owned());
+
+                let base_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(base_pill(
+                        "fan-out-base-trunk",
+                        "Trunk".into(),
+                        FanOutBaseChoice::Trunk,
+                        true,
+                        cx,
+                    ))
+                    .child(base_pill(
+                        "fan-out-base-head",
+                        head_label,
+                        FanOutBaseChoice::CurrentHead,
+                        current_worktree.is_some(),
+                        cx,
+                    ))
+                    .child(base_pill(
+                        "fan-out-base-branch",
+                        "Branch / ref".into(),
+                        FanOutBaseChoice::Branch,
+                        true,
+                        cx,
+                    ));
+
+                let typed_branch = branch.read(cx).value();
+                let typed_branch = typed_branch.trim();
+                let branch_picker = (*base_choice == FanOutBaseChoice::Branch).then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(field(branch))
+                        .children(branch_suggestions(branches, typed_branch, branch, cx))
+                });
+
+                let mut rows_col = div().flex().flex_col().gap_2();
+                for (row_idx, row) in contestants.iter().enumerate() {
+                    let mut kind_pills = div().flex().items_center().gap_1();
+                    for kind in AgentKind::ALL {
+                        let selected = row.agent == kind;
+                        let pill_id = format!("fan-out-kind-{row_idx}-{}", kind.as_str());
+                        let selector = pill_id.clone();
+                        let button = Button::new(SharedString::from(pill_id))
+                            .debug_selector(move || selector.clone())
+                            .xsmall()
+                            .disabled(busy)
+                            .label(kind.default_label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(DialogState {
+                                    busy: false,
+                                    dialog: Dialog::FanOut { contestants, .. },
+                                    ..
+                                }) = &mut this.dialog
+                                    && let Some(target) = contestants.get_mut(row_idx)
+                                {
+                                    target.agent = kind;
+                                    cx.notify();
+                                }
+                            }));
+                        kind_pills = kind_pills.child(if selected {
+                            button.primary()
+                        } else {
+                            button.outline()
+                        });
+                    }
+                    rows_col =
+                        rows_col.child(
+                            div()
+                                .p_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme::surface1())
+                                .bg(theme::mantle())
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(kind_pills)
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "fan-out-remove-{row_idx}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::X)
+                                            .tooltip("Remove contestant")
+                                            .disabled(busy || count <= MIN_CONTESTANTS)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.fan_out_remove_contestant(row_idx, cx);
+                                            })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().flex_1().child(field(&row.model)))
+                                        .child(div().w(px(120.)).child(field(&row.effort))),
+                                ),
+                        );
+                }
+
+                let body = div()
+                    .id("fan-out-dialog-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .pr_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(cost_banner)
+                    .child(label("Prompt"))
+                    .child(
+                        div()
+                            .h(px(88.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::surface1())
+                            .overflow_hidden()
+                            .child(Textarea::new(prompt).appearance(false).h(px(88.))),
+                    )
+                    .child(label("Run name (optional)"))
+                    .child(field(name))
+                    .child(label("Base commit"))
+                    .child(base_row)
+                    .children(branch_picker)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::subtext())
+                                    .child(format!("Contestants ({count}/{MAX_CONTESTANTS})")),
+                            )
+                            .child(
+                                Button::new("fan-out-add-contestant")
+                                    .debug_selector(|| "fan-out-add-contestant".to_owned())
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("Add contestant")
+                                    .disabled(busy || count >= MAX_CONTESTANTS)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.fan_out_add_contestant(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(rows_col)
+                    .into_any_element();
+                (format!("Run with Several Agents in {}", repo.name).into(), body, "Start Run")
+            }
         };
 
-        let is_repo_settings = matches!(state.dialog, Dialog::RepoSettings { .. });
+        let is_tall = matches!(state.dialog, Dialog::RepoSettings { .. } | Dialog::FanOut { .. });
         let card = div()
             .track_focus(&state.focus)
-            .w(if is_repo_settings { px(560.) } else { px(440.) })
-            .when(is_repo_settings, |card| card.max_h_full())
+            .w(if is_tall { px(580.) } else { px(440.) })
+            .when(is_tall, |card| card.max_h_full())
             .p_4()
             .flex()
             .flex_col()
@@ -2846,6 +3715,14 @@ impl AppView {
                     state.dialog,
                     Dialog::Archive { branch: ArchiveBranchState::Pending, .. }
                 );
+                let dirty_unconfirmed = matches!(
+                    state.dialog,
+                    Dialog::Archive { dirty_warning: Some(_), dirty_confirmed: false, .. }
+                );
+                let has_keep_queue = matches!(
+                    &state.dialog,
+                    Dialog::Archive { keep_queue, .. } if !keep_queue.is_empty()
+                );
                 let confirm_label = if state.busy {
                     "Working…"
                 } else if pending {
@@ -2858,18 +3735,39 @@ impl AppView {
                     .flex()
                     .justify_end()
                     .gap_2()
+                    .when(has_keep_queue && !state.busy, |row| {
+                        row.child(self.button(
+                            "dialog-skip",
+                            "Skip",
+                            false,
+                            cx,
+                            |this, window, cx| {
+                                if let Some(DialogState {
+                                    busy: false,
+                                    dialog: Dialog::Archive { keep_context, keep_queue, .. },
+                                    ..
+                                }) = this.dialog.take()
+                                    && let Some(ctx) = keep_context
+                                {
+                                    this.advance_keep_queue(ctx, keep_queue, window, cx);
+                                }
+                            },
+                        ))
+                    })
                     .child(self.button("dialog-cancel", "Cancel", false, cx, |this, window, cx| {
                         this.close_dialog(window, cx)
                     }))
-                    .child(div().when(state.busy || pending, |el| el.opacity(0.5)).child(
-                        self.button(
-                            "dialog-confirm",
-                            confirm_label,
-                            true,
-                            cx,
-                            |this, window, cx| this.submit_dialog(window, cx),
-                        ),
-                    ))
+                    .child(
+                        div()
+                            .when(state.busy || pending || dirty_unconfirmed, |el| el.opacity(0.5))
+                            .child(self.button(
+                                "dialog-confirm",
+                                confirm_label,
+                                true,
+                                cx,
+                                |this, window, cx| this.submit_dialog(window, cx),
+                            )),
+                    )
             });
 
         Some(
@@ -2880,8 +3778,8 @@ impl AppView {
                 .flex()
                 .items_start()
                 .justify_center()
-                .when(is_repo_settings, |backdrop| backdrop.py_6())
-                .when(!is_repo_settings, |backdrop| backdrop.pt(px(120.)))
+                .when(is_tall, |backdrop| backdrop.py_6())
+                .when(!is_tall, |backdrop| backdrop.pt(px(120.)))
                 .bg(gpui_kit::black().opacity(0.4))
                 .occlude()
                 .on_mouse_down(

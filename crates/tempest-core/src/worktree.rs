@@ -22,7 +22,8 @@ use crate::config::{
 };
 use crate::types::VcsType;
 use crate::vcs::{
-    BranchHealth, DiffStats, Tool, VcsError, VcsProvider, detect_vcs, detect_vcs_type,
+    BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, detect_vcs,
+    detect_vcs_type,
 };
 use crate::worktree_include::{
     CopyLimits, DirIdentity, ExpectedWorktreeIdentity, PinnedDir, WORKTREE_INCLUDE_FILE,
@@ -104,6 +105,21 @@ impl SidebarTarget {
             diff_stats: Some(self.provider.diff_stats(path).ok()?),
             branch_health: self.provider.branch_health(path),
         })
+    }
+
+    /// Diff stats against a specific base commit, without holding the manager's lock.
+    pub fn diff_stats_from(&self, base_commit: &str) -> Result<DiffStats, VcsError> {
+        self.provider.diff_stats_from(Path::new(&self.worktree_path), base_commit)
+    }
+
+    /// Changed files against a specific base commit, without holding the manager's lock.
+    pub fn changed_files_from(&self, base_commit: &str) -> Result<Vec<String>, VcsError> {
+        self.provider.changed_files_from(Path::new(&self.worktree_path), base_commit)
+    }
+
+    /// Whether the worktree currently has uncommitted changes, without holding the manager's lock.
+    pub fn has_uncommitted_changes(&self) -> Result<bool, VcsError> {
+        self.provider.has_uncommitted_changes(Path::new(&self.worktree_path))
     }
 }
 
@@ -549,6 +565,96 @@ impl WorktreeManager {
         self.entry(repo_id)
             .and_then(|entry| entry.provider.list_branches().ok())
             .unwrap_or_default()
+    }
+
+    /// Resolve a base specification for `repo_id` to an exact immutable commit.
+    pub fn resolve_base(
+        &self,
+        repo_id: &str,
+        base: &BaseSpec,
+        current_worktree: Option<&Path>,
+    ) -> Result<ResolvedBase, VcsError> {
+        let entry = self.entry(repo_id).ok_or_else(|| VcsError::new("Repository not found"))?;
+        entry.provider.resolve_base(base, current_worktree)
+    }
+
+    /// Create a worktree at an exact resolved base commit on a new branch of
+    /// its own, copy `.worktreeinclude` files, then run the repository's
+    /// prepare script in it.
+    pub fn create_worktree_at(
+        &mut self,
+        repo_id: &str,
+        name: &str,
+        branch: &str,
+        start_point: &str,
+    ) -> Result<CreatedWorktree, VcsError> {
+        if !is_valid_worktree_name(name) {
+            return Err(VcsError::new("Name contains invalid characters"));
+        }
+        if branch.is_empty() || branch.starts_with('-') || branch.chars().any(char::is_control) {
+            return Err(VcsError::new("That is not a branch's name"));
+        }
+        let entry = self.entry(repo_id).ok_or_else(|| VcsError::new("Repository not found"))?;
+        let repo_path = entry.repo.path.clone();
+        let provider = entry.provider.clone();
+        let root = self.worktree_root(&repo_path).join(name);
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
+        }
+        let src_pinned = open_pinned_dir(Path::new(&repo_path));
+        let pre_existing_gitdirs = src_pinned
+            .as_ref()
+            .ok()
+            .filter(|_| provider.vcs_type() == VcsType::Git)
+            .and_then(snapshot_git_worktree_dirs);
+        let parent_pinned = root
+            .parent()
+            .ok_or_else(|| "missing worktree parent".to_owned())
+            .and_then(open_pinned_dir);
+        let reserved_dst: Result<PinnedDir, String> = match &parent_pinned {
+            Ok(parent) => match parent.reserve_empty_child(OsStr::new(name)) {
+                Ok(Some(reserved)) => Ok(reserved),
+                Ok(None) => Err(
+                    "destination directory already existed before creation; skipped .worktreeinclude for safety"
+                        .to_owned(),
+                ),
+                Err(err) => {
+                    Err(format!("could not reserve destination directory before creation: {err}"))
+                }
+            },
+            Err(err) => Err(err.clone()),
+        };
+        let expected_dir_id: Result<DirIdentity, String> =
+            reserved_dst.as_ref().map(PinnedDir::id).map_err(Clone::clone);
+        if let Err(err) = provider.create_worktree_at(name, &root, branch, start_point) {
+            drop(reserved_dst);
+            if expected_dir_id.is_ok()
+                && let Ok(parent) = &parent_pinned
+            {
+                parent.remove_empty_child(OsStr::new(name));
+            }
+            return Err(err);
+        }
+        let dst_pinned = parent_pinned.and_then(|parent| {
+            parent
+                .open_child(OsStr::new(name))
+                .map_err(|e| format!("destination worktree not found inside pinned root: {e}"))
+        });
+        let created = self.finish_created_worktree(
+            repo_id,
+            &repo_path,
+            provider,
+            name,
+            &root,
+            src_pinned,
+            dst_pinned,
+            None,
+            expected_dir_id,
+            pre_existing_gitdirs,
+            CreateWorktreeOptions::default(),
+        );
+        drop(reserved_dst);
+        Ok(created)
     }
 
     /// Create a worktree, copy `.worktreeinclude` files, then run the
@@ -1106,7 +1212,7 @@ impl WorktreeManager {
         delete_branch: bool,
     ) -> Result<ArchivedWorktree, VcsError> {
         let policy = if delete_branch { ArchiveBranch::Current } else { ArchiveBranch::Keep };
-        self.archive_worktree_with_policy(worktree_id, policy)
+        self.archive_worktree_with_policy(worktree_id, policy, true, None)
     }
 
     /// Like [`Self::archive_worktree`], but deletes `expected_branch` only if
@@ -1123,13 +1229,138 @@ impl WorktreeManager {
             Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
             None => ArchiveBranch::Keep,
         };
-        self.archive_worktree_with_policy(worktree_id, policy)
+        self.archive_worktree_with_policy(worktree_id, policy, true, None)
+    }
+
+    /// Return whether `worktree_id` currently has uncommitted changes according
+    /// to its VCS provider.
+    pub fn worktree_has_uncommitted_changes(&self, worktree_id: &str) -> Result<bool, VcsError> {
+        let (repo_index, index) =
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+        let entry = &self.repos[repo_index];
+        let path = Path::new(&entry.worktrees[index].path);
+        entry.provider.has_uncommitted_changes(path)
+    }
+
+    /// Phase 1 of checked Keep deletion: verifies `expected_identity`, runs the
+    /// repository's archive script (if configured), and re-verifies identity
+    /// afterwards WITHOUT removing the worktree yet. This lets the caller
+    /// re-establish agent/editor quiescence before Phase 2 commits removal.
+    pub fn prepare_archive_worktree_checked(
+        &self,
+        worktree_id: &str,
+        expected_identity: &crate::fan_out::WorktreeIdentity,
+    ) -> Result<(), VcsError> {
+        let (repo_index, index) =
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+        let worktree = &self.repos[repo_index].worktrees[index];
+        let path = Path::new(&worktree.path);
+        if !expected_identity.matches(path) {
+            return Err(VcsError::new(format!(
+                "Refused to remove {}: a different directory now exists at that path.",
+                worktree.name
+            )));
+        }
+        let archive = self.repo_settings.get(&worktree.repo_path).archive_script;
+        if !archive.trim().is_empty() {
+            let result = run_script(&archive, path);
+            if result.exit_code != 0 {
+                return Err(VcsError::new(script_failure("Archive", &result)));
+            }
+        }
+        if !expected_identity.matches(path) {
+            return Err(VcsError::new(format!(
+                "Refused to remove {}: directory identity changed before removal.",
+                worktree.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Phase 2 of checked Keep deletion: re-verifies `expected_identity`, checks
+    /// clean status when `allow_dirty` is `false`, removes the worktree via
+    /// `provider.archive_worktree_checked`, and deletes `expected_branch` if
+    /// still exclusively checked out.
+    pub fn commit_archive_worktree_checked(
+        &mut self,
+        worktree_id: &str,
+        expected_branch: Option<&str>,
+        allow_dirty: bool,
+        expected_identity: &crate::fan_out::WorktreeIdentity,
+    ) -> Result<ArchivedWorktree, VcsError> {
+        let policy = match expected_branch {
+            Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
+            None => ArchiveBranch::Keep,
+        };
+        self.commit_archive_worktree_with_policy(
+            worktree_id,
+            policy,
+            allow_dirty,
+            Some(expected_identity),
+        )
+    }
+
+    /// Checked archive used by multi-agent fan-out cleanup ("Keep this one"):
+    /// verifies `expected_identity` (preventing deletion of a replacement
+    /// worktree that reused the same path) before running the archive script
+    /// and again before removal, and when `allow_dirty` is `false` refuses
+    /// with [`crate::vcs::DIRTY_WORKTREE_ERROR`] if the tree has uncommitted
+    /// changes after the archive script runs.
+    pub fn archive_worktree_checked(
+        &mut self,
+        worktree_id: &str,
+        expected_branch: Option<&str>,
+        allow_dirty: bool,
+        expected_identity: Option<&crate::fan_out::WorktreeIdentity>,
+    ) -> Result<ArchivedWorktree, VcsError> {
+        let policy = match expected_branch {
+            Some(branch) => ArchiveBranch::Expected(branch.to_owned()),
+            None => ArchiveBranch::Keep,
+        };
+        self.archive_worktree_with_policy(worktree_id, policy, allow_dirty, expected_identity)
     }
 
     fn archive_worktree_with_policy(
         &mut self,
         worktree_id: &str,
         policy: ArchiveBranch,
+        allow_dirty: bool,
+        expected_identity: Option<&crate::fan_out::WorktreeIdentity>,
+    ) -> Result<ArchivedWorktree, VcsError> {
+        let (repo_index, index) =
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+        let worktree = self.repos[repo_index].worktrees[index].clone();
+        let path = Path::new(&worktree.path);
+        if let Some(expected) = expected_identity
+            && !expected.matches(path)
+        {
+            return Err(VcsError::new(format!(
+                "Refused to remove {}: a different directory now exists at that path.",
+                worktree.name
+            )));
+        }
+
+        let archive = self.repo_settings.get(&worktree.repo_path).archive_script;
+        if !archive.trim().is_empty() {
+            let result = run_script(&archive, path);
+            if result.exit_code != 0 {
+                return Err(VcsError::new(script_failure("Archive", &result)));
+            }
+        }
+        self.commit_archive_worktree_with_policy(
+            worktree_id,
+            policy,
+            allow_dirty,
+            expected_identity,
+        )
+    }
+
+    fn commit_archive_worktree_with_policy(
+        &mut self,
+        worktree_id: &str,
+        policy: ArchiveBranch,
+        allow_dirty: bool,
+        expected_identity: Option<&crate::fan_out::WorktreeIdentity>,
     ) -> Result<ArchivedWorktree, VcsError> {
         let (repo_index, index) =
             self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
@@ -1141,13 +1372,16 @@ impl WorktreeManager {
             VcsType::Git => "branch",
             VcsType::Jj => "bookmark",
         };
-
-        let archive = self.repo_settings.get(&worktree.repo_path).archive_script;
-        if !archive.trim().is_empty() {
-            let result = run_script(&archive, path);
-            if result.exit_code != 0 {
-                return Err(VcsError::new(script_failure("Archive", &result)));
-            }
+        if let Some(expected) = expected_identity
+            && !expected.matches(path)
+        {
+            return Err(VcsError::new(format!(
+                "Refused to remove {}: directory identity changed before removal.",
+                worktree.name
+            )));
+        }
+        if !allow_dirty && provider.has_uncommitted_changes(path)? {
+            return Err(VcsError::new(crate::vcs::DIRTY_WORKTREE_ERROR));
         }
         // Re-check the branch right before removing the worktree, since its
         // directory will no longer exist afterwards and the archive script or
@@ -1175,7 +1409,7 @@ impl WorktreeManager {
                 }
             }
         };
-        provider.archive_worktree(&worktree.name, path)?;
+        provider.archive_worktree_checked(&worktree.name, path, allow_dirty)?;
         let _ = std::fs::remove_dir_all(self.paths.webpage_previews_dir().join(&worktree.id));
         let issue_link_error =
             crate::issue::IssueLinkStore::update_if_changed(&self.paths, |links| {

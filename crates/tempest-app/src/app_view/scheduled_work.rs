@@ -72,6 +72,7 @@ impl AppView {
         }
         self.set_code_review_open(false, window, cx);
         self.managing = None;
+        self.fan_out_view = None;
 
         let paths = self.paths.clone();
         let live = self.live;

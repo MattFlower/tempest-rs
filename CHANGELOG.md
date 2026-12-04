@@ -18,6 +18,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Fixed
 
+- With more than one window open, asking an agent from Code Review (**Ask Claude**, **Ask Codex**, **Ask Pi**, **Ask Antigravity**, or **Address in New Session** on an AI Critique finding) about a pull request whose worktree is shown in another window started the agent in whatever worktree the current window showed, without its question. The agent now starts in the pull request's worktree, in the window that shows it, and that window comes forward. A question for a review session that is already running there now reaches it too.
+
 ### Changed
 
 ### Removed

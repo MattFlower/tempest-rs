@@ -256,7 +256,7 @@ impl AppView {
         let worktree = self.worktrees.values().flatten().find(|ws| ws.path == worktree_path);
         Some(tempest_core::attention::Subject {
             worktree_path: worktree_path.to_owned(),
-            worktree_name: worktree.map(|worktree| worktree.name.clone()),
+            worktree_name: worktree.map(|worktree| worktree.label().to_owned()),
             kind: "run".to_owned(),
             label: Some(tab.label.clone()),
         })

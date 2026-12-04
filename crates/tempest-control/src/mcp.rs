@@ -23,6 +23,10 @@ const PROTOCOL_VERSION: &str = "2025-03-26";
 const DEFAULT_WAIT_SECONDS: f64 = 120.0;
 const MAX_WAIT_SECONDS: f64 = 300.0;
 
+/// Told to agents working in a worktree of Tempest's, and not to those on an
+/// SSH host, whose folders have no titles.
+pub const TITLE_INSTRUCTIONS: &str = "Naming your worktree: the user finds this session in Tempest's sidebar by its worktree, which is listed under a branch-like name that often says little. Once you know what the work here is about (usually after the user's first real request), call set_worktree_title once with a short, specific title of two to six words, such as \"Fix login redirect loop\". Do it without asking and without announcing it. Call it again only if the work turns into something else. Skip it when another agent launched you to help with its task (the worktree is that agent's to name), and when the result says the user's own title was kept. When you create a worktree for a task with create_worktree, pass its title there.";
+
 pub const INSTRUCTIONS: &str = "You are running inside Tempest, a developer tool with a pane-based UI.
 
 Agent control & multi-agent coordination (works inside sandboxed shells without needing shell permissions):
@@ -136,7 +140,8 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
             "Create a new Tempest worktree (git worktree or jj workspace) and optionally launch a coding agent inside it.",
             false,
             json!({
-                "name": text("Name for the new worktree."),
+                "name": text("Name for the new worktree: one plain directory name, without spaces."),
+                "title": text("Optional short descriptive title (two to six words, e.g. 'Fix login redirect loop') shown in the sidebar in place of the name, so the user can tell what the worktree is for."),
                 "repo": text("Optional repository ID, name, or path. Defaults to your current worktree's repository."),
                 "branch": text("Optional base or existing branch name."),
                 "use_existing_branch": flag("When true, check out the existing branch instead of creating a new one."),
@@ -150,6 +155,16 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
                 "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
             }),
             &["name"],
+        ),
+        tool(
+            "set_worktree_title",
+            "Give a worktree a short descriptive title, shown in Tempest's sidebar in place of its name so the user can find the session. Defaults to your current worktree. Only what it is called on screen changes: its directory, branch and name stay as they are. A title the user chose themselves is kept, and the result says so.",
+            false,
+            json!({
+                "title": text("The title: two to six words saying what the work is, e.g. 'Fix login redirect loop'. An empty string removes the title."),
+                "worktree": text("Optional worktree ID, name, repo/name, or path. Defaults to your current worktree."),
+            }),
+            &["title"],
         ),
         tool(
             "launch_agent",
@@ -465,6 +480,7 @@ fn call_tool(
         "create_worktree" => {
             let params = CreateWorktreeParams {
                 name: args.text("name")?.unwrap_or_default(),
+                title: args.text("title")?,
                 repo: args.text("repo")?,
                 caller_worktree: None,
                 cwd_fallback: None,
@@ -480,7 +496,19 @@ fn call_tool(
                 from_agent_id: None,
                 no_header: args.flag("no_header")?,
             };
-            done(serde_json::to_value(connect()?.create_worktree(params)?).unwrap_or_default())
+            let mut control = connect()?;
+            control.serving_agent = true;
+            done(serde_json::to_value(control.create_worktree(params)?).unwrap_or_default())
+        }
+        "set_worktree_title" => {
+            let Some(title) = args.text("title")? else {
+                return Err(invalid("Argument 'title' is required".into()));
+            };
+            let worktree = args.text("worktree")?;
+            let mut control = connect()?;
+            control.serving_agent = true;
+            let set = control.set_worktree_title(worktree.as_deref(), Some(&title))?;
+            done(serde_json::to_value(set).unwrap_or_default())
         }
         "launch_agent" => {
             let params = LaunchAgentParams {
@@ -578,10 +606,15 @@ impl Server<'_> {
         id.as_ref()?;
         match method {
             "initialize" => {
+                let agent_control =
+                    self.config.as_ref().and_then(|config| config.agent_control) != Some(false);
                 let instructions = match &self.host_machine {
                     Some(machine) => format!(
-                        "{INSTRUCTIONS}\n\nSSH host note: You are running on SSH host '{machine}'. Agent-control tools operate on agents on this host, launch_agent launches in your current folder or an absolute path on this host, and pages shown with show_* open in a pane on the Mac. list_repos, list_worktrees and create_worktree are not available on SSH hosts."
+                        "{INSTRUCTIONS}\n\nSSH host note: You are running on SSH host '{machine}'. Agent-control tools operate on agents on this host, launch_agent launches in your current folder or an absolute path on this host, and pages shown with show_* open in a pane on the Mac. list_repos, list_worktrees, create_worktree and set_worktree_title are not available on SSH hosts."
                     ),
+                    // Only where the tool is: with agent control switched
+                    // off there is nothing to call.
+                    None if agent_control => format!("{INSTRUCTIONS}\n\n{TITLE_INSTRUCTIONS}"),
                     None => INSTRUCTIONS.to_owned(),
                 };
                 reply(json!({
@@ -708,6 +741,7 @@ mod tests {
                 "list_repos",
                 "list_worktrees",
                 "create_worktree",
+                "set_worktree_title",
                 "launch_agent",
                 "list_agents",
                 "send_agent_message",
@@ -725,7 +759,19 @@ mod tests {
             assert!(tool["description"].as_str().unwrap().len() > 20);
         }
         assert_eq!(listed[3]["annotations"]["readOnlyHint"], true);
-        assert_eq!(listed[6]["inputSchema"]["required"], json!(["agent"]));
+        assert_eq!(listed[7]["inputSchema"]["required"], json!(["agent"]));
+        // Agents are told to give their worktree a title, where they can.
+        let instructions = answers[0]["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("call set_worktree_title once"), "{instructions}");
+        let off = McpToolConfig { agent_control: Some(false), ..Default::default() };
+        let quiet = serve(
+            Some(off),
+            dir.path(),
+            &[json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" })],
+        );
+        assert!(
+            !quiet[0]["result"]["instructions"].as_str().unwrap().contains("set_worktree_title")
+        );
         assert_eq!(answers[2], json!({ "jsonrpc": "2.0", "id": "p", "result": {} }));
         assert_eq!(answers[3]["error"]["code"], -32601);
     }
@@ -738,14 +784,14 @@ mod tests {
             ["show_webpage", "show_mermaid_diagram", "show_markdown"]
         );
         let no_pages = McpToolConfig { show_webpage: Some(false), ..Default::default() };
-        assert_eq!(tools(Some(&no_pages)).len(), 15);
+        assert_eq!(tools(Some(&no_pages)).len(), 16);
         let only_control = McpToolConfig {
             show_webpage: Some(false),
             show_mermaid_diagram: Some(false),
             show_markdown: Some(false),
             ..Default::default()
         };
-        assert_eq!(tools(Some(&only_control)).len(), 13);
+        assert_eq!(tools(Some(&only_control)).len(), 14);
         assert!(!names(&tools(Some(&no_pages))).contains(&"show_webpage"));
 
         // A tool that is switched off cannot be called either.

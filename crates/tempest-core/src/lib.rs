@@ -43,3 +43,4 @@ pub mod usage;
 pub mod vcs;
 pub mod vim;
 pub mod worktree;
+pub mod worktree_titles;

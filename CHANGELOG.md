@@ -17,6 +17,8 @@ here. `PORTING.md` has the full account of what was carried over and how.
 
 ### Changed
 
+- **Code Review has a tidier layout.** The header above a pull request now reads top to bottom: its state, title and number, with **Submit Review**, Open in Browser and Beta Feedback at the right; then who wants to merge which branch into which; then one line of status (how long it has waited, checks, whether it merges, reviewers) without the coloured boxes. Clicking the checks line still shows the checks. **Summary** and **Changes** are tabs, with the number of changed files on Changes. **Build Guide** is one split button that names the agent writing the guide; its menu picks a different agent, instead of the agent's name being a button you clicked through. The bar above the diff keeps the file's name, its lines and its threads at the left, and puts the view toggles at the right as buttons that show when they are on: **Notes**, **Fold Moves**, **Full File** (formerly **Full Context** and **Hunks**) and **Agent History**. One-column or two-column, Find and Open in Editor are icons, and **Viewed** sits by itself at the end. Approve, Request Changes and Comment are laid out the same in the Submit Review bar and at the foot of the Summary, and the three ways to merge are one **Squash and Merge** button whose menu offers a merge commit or a rebase. The file list shows how many files you have viewed as a bar. Its filters, and those over the pull request list, are one style, and Refresh is an icon. The duplicate line count above the file list is gone; the one beside the tabs remains.
+
 ### Removed
 
 ## [0.31.0] - 2026-12-03

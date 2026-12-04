@@ -43,6 +43,17 @@ gpui_kit::assets::icon_assets!(
         // Scheduled Work.
         Clock,
         Pencil,
+        // Code Review's toolbars.
+        GitMerge,
+        Users,
+        Rows2,
+        StickyNote,
+        FoldVertical,
+        UnfoldVertical,
+        Sparkles,
+        CircleDot,
+        Timer,
+        MessageSquare,
     ]
 );
 

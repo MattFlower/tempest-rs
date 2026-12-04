@@ -2110,9 +2110,31 @@ pub fn agent_prompt(detail: &Detail, question: &str) -> String {
     )
 }
 
+/// What the agent already asked about a pull request is told when asked
+/// again: it has the pull request in front of it, so only the question,
+/// or for no question a short request for a review. Always one line, as
+/// an agent on another machine can only be sent one.
+pub fn agent_follow_up(question: &str) -> String {
+    let question = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !question.is_empty() {
+        return question;
+    }
+    "Review this pull request again: look for correctness bugs, risky changes and missing tests, \
+     and report findings ranked by severity with file:line references. Do not post anything to GitHub."
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_follow_up_is_one_line() {
+        assert_eq!(agent_follow_up("  Please merge\nmain  "), "Please merge main");
+        let review = agent_follow_up(" \n ");
+        assert!(review.starts_with("Review this pull request again"));
+        assert!(!review.contains('\n'));
+    }
 
     #[test]
     fn the_remote_that_is_the_pull_requests_repository_is_found() {

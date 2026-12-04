@@ -242,6 +242,7 @@ struct Loaded {
     host_folders: tempest_core::hosts::HostFolders,
     diff_comments: tempest_core::diff_comments::DiffCommentStore,
     diff_comments_warning: Option<String>,
+    review_sessions: tempest_core::pr::review_sessions::ReviewSessions,
     /// Sessions an earlier Tempest's daemon still keeps.
     previous: Vec<tempest_core::previous_sessions::PreviousDaemon>,
     /// herdr-core is not on this machine.
@@ -305,6 +306,9 @@ fn load(paths: Paths, live: bool) -> Loaded {
         tempest_core::diff_comments::DiffCommentStore::load_checked(
             tempest_core::diff_comments::DiffCommentStore::file(&load_paths),
         );
+    let review_sessions = tempest_core::pr::review_sessions::ReviewSessions::load(
+        &tempest_core::pr::review_sessions::ReviewSessions::file(&load_paths),
+    );
     let previous = if live {
         tempest_core::previous_sessions::find(&load_paths, std::time::Duration::from_secs(2))
     } else {
@@ -321,6 +325,7 @@ fn load(paths: Paths, live: bool) -> Loaded {
         host_folders,
         diff_comments,
         diff_comments_warning,
+        review_sessions,
         previous,
         core_missing,
     }
@@ -655,6 +660,16 @@ pub struct AppView {
     /// Comment IDs currently in flight per worktree; edits/deletes are blocked
     /// until delivery succeeds or fails.
     diff_comments_in_flight: HashMap<String, HashSet<String>>,
+    /// The agent sessions Code Review started, by pull request
+    /// (`review-sessions.json`).
+    review_sessions: tempest_core::pr::review_sessions::ReviewSessions,
+    review_sessions_loaded: bool,
+    review_sessions_dirty: bool,
+    review_sessions_saves: u64,
+    review_sessions_written: Arc<parking_lot::Mutex<u64>>,
+    /// Review sessions a question is on its way to, by terminal id: herdr-core
+    /// holds it while the user has something typed in the agent's prompt.
+    review_asks_waiting: HashSet<String>,
     /// Comment batches waiting for a newly launched agent tab to start.
     pending_launch_comments: HashMap<String, diff_comments::PendingLaunchComments>,
     /// What GitHub last said about each worktree's pull request, and when it was asked.
@@ -888,6 +903,12 @@ impl AppView {
             diff_comments_sending: HashSet::new(),
             diff_comments_in_flight: HashMap::new(),
             pending_launch_comments: HashMap::new(),
+            review_sessions: Default::default(),
+            review_sessions_loaded: false,
+            review_sessions_dirty: false,
+            review_sessions_saves: 0,
+            review_sessions_written: Arc::new(parking_lot::Mutex::new(0)),
+            review_asks_waiting: HashSet::new(),
             pr_details: HashMap::new(),
             pr_watch: Default::default(),
             pr_work: Default::default(),
@@ -916,9 +937,15 @@ impl AppView {
             host_folders,
             diff_comments,
             diff_comments_warning,
+            review_sessions,
             previous,
             core_missing,
         } = loaded;
+        self.review_sessions.merge_from_disk(review_sessions);
+        self.review_sessions_loaded = true;
+        if std::mem::take(&mut self.review_sessions_dirty) {
+            self.save_review_sessions(cx);
+        }
         self.host_folders = host_folders;
         self.diff_comments.merge_from_disk(diff_comments);
         self.diff_comments_loaded = true;

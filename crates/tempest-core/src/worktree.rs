@@ -8,6 +8,7 @@
 //! [`SidebarTarget::info`] on each.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -23,7 +24,10 @@ use crate::types::VcsType;
 use crate::vcs::{
     BranchHealth, DiffStats, Tool, VcsError, VcsProvider, detect_vcs, detect_vcs_type,
 };
-use crate::worktree_include::{CopyLimits, WorktreeIncludeReport, copy_worktree_includes};
+use crate::worktree_include::{
+    CopyLimits, PinnedDir, WORKTREE_INCLUDE_FILE, WorktreeIncludeReport,
+    copy_worktree_includes_pinned, open_pinned_dir,
+};
 
 /// A repository in the sidebar.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -570,8 +574,23 @@ impl WorktreeManager {
         if let Some(parent) = root.parent() {
             std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
         }
+        // Pin source checkout and worktree parent BEFORE creation so the new
+        // worktree leaf is opened directly via `openat(parent_fd, name, O_NOFOLLOW)`
+        // without re-traversing any ancestor pathname.
+        let src_pinned = open_pinned_dir(Path::new(&repo_path));
+        let parent_pinned = root
+            .parent()
+            .ok_or_else(|| "missing worktree parent".to_owned())
+            .and_then(open_pinned_dir);
         provider.create_worktree(name, &root, branch, use_existing_branch)?;
-        Ok(self.finish_created_worktree(repo_id, &repo_path, provider, name, &root, options))
+        let dst_pinned = parent_pinned.and_then(|parent| {
+            parent
+                .open_child(OsStr::new(name))
+                .map_err(|e| format!("destination worktree not found inside pinned root: {e}"))
+        });
+        Ok(self.finish_created_worktree(
+            repo_id, &repo_path, provider, name, &root, src_pinned, dst_pinned, options,
+        ))
     }
 
     /// Create a worktree checked out at a fetched pull request's verified
@@ -598,6 +617,11 @@ impl WorktreeManager {
         if let Some(parent) = root.parent() {
             std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
         }
+        let src_pinned = open_pinned_dir(Path::new(&repo_path));
+        let parent_pinned = root
+            .parent()
+            .ok_or_else(|| "missing worktree parent".to_owned())
+            .and_then(open_pinned_dir);
         provider.create_worktree_at_ref(
             name,
             &root,
@@ -605,9 +629,17 @@ impl WorktreeManager {
             &review.start_point,
             &review.head_oid,
         )?;
-        Ok(self.finish_created_worktree(repo_id, &repo_path, provider, name, &root, options))
+        let dst_pinned = parent_pinned.and_then(|parent| {
+            parent
+                .open_child(OsStr::new(name))
+                .map_err(|e| format!("destination worktree not found inside pinned root: {e}"))
+        });
+        Ok(self.finish_created_worktree(
+            repo_id, &repo_path, provider, name, &root, src_pinned, dst_pinned, options,
+        ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_created_worktree(
         &mut self,
         repo_id: &str,
@@ -615,6 +647,8 @@ impl WorktreeManager {
         provider: Arc<dyn VcsProvider>,
         name: &str,
         root: &Path,
+        src_pinned: Result<PinnedDir, String>,
+        dst_pinned: Result<PinnedDir, String>,
         options: CreateWorktreeOptions,
     ) -> CreatedWorktree {
         let path = root.to_string_lossy().into_owned();
@@ -639,13 +673,41 @@ impl WorktreeManager {
                 }
                 VcsType::Jj => Tool::new("jj", self.config.jj_path.clone(), self.resolver.clone()),
             };
-            copy_worktree_includes(
-                Path::new(repo_path),
-                root,
-                vcs_type,
-                &vcs_tool,
-                CopyLimits::default(),
-            )
+            match (src_pinned, dst_pinned) {
+                (Ok(src), Ok(dst)) => copy_worktree_includes_pinned(
+                    src,
+                    dst,
+                    vcs_type,
+                    &vcs_tool,
+                    CopyLimits::default(),
+                ),
+                (Err(reason), _) => {
+                    if !reason.contains("symlink")
+                        && !Path::new(repo_path).join(WORKTREE_INCLUDE_FILE).exists()
+                    {
+                        None
+                    } else {
+                        let mut report = WorktreeIncludeReport::default();
+                        report.skipped.push(crate::worktree_include::SkippedEntry {
+                            path: WORKTREE_INCLUDE_FILE.to_owned(),
+                            reason: format!("could not open source checkout: {reason}"),
+                        });
+                        Some(report)
+                    }
+                }
+                (Ok(_), Err(reason)) => {
+                    if !Path::new(repo_path).join(WORKTREE_INCLUDE_FILE).exists() {
+                        None
+                    } else {
+                        let mut report = WorktreeIncludeReport::default();
+                        report.skipped.push(crate::worktree_include::SkippedEntry {
+                            path: WORKTREE_INCLUDE_FILE.to_owned(),
+                            reason: format!("could not open destination worktree: {reason}"),
+                        });
+                        Some(report)
+                    }
+                }
+            }
         } else {
             None
         };

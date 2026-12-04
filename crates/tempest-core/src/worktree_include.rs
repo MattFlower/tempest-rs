@@ -29,12 +29,12 @@
 //!   `node_modules/` stop promptly with a clear message.
 //! - Never fail worktree creation: copy errors are reported as skipped items.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 
@@ -456,6 +456,106 @@ struct DirIdentity {
     ino: libc::ino_t,
 }
 
+/// POSIX mode (`0o777`) and group ownership (`st_gid`) of a directory or file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirPerm {
+    mode: u32,
+    gid: u32,
+}
+
+/// Effective non-owner traversal set of a directory chain under POSIX rules:
+/// for each directory `d`, a non-owner user `u` can traverse `d` iff:
+/// - `u ∈ d.gid` and `(d.mode & 0o010) != 0`, or
+/// - `u ∉ d.gid` and `(d.mode & 0o001) != 0`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DirTraversal {
+    /// No non-owner can traverse the chain.
+    OwnerOnly,
+    /// Non-owner `u` can traverse iff `u` belongs to every group in
+    /// `required_groups` and to no group in `denied_groups`.
+    Constrained { required_groups: BTreeSet<u32>, denied_groups: BTreeSet<u32> },
+}
+
+fn effective_traversal(dirs: &[DirPerm]) -> DirTraversal {
+    let mut required_groups = BTreeSet::new();
+    let mut denied_groups = BTreeSet::new();
+    for dir in dirs {
+        let group_x = (dir.mode & 0o010) != 0;
+        let other_x = (dir.mode & 0o001) != 0;
+        match (group_x, other_x) {
+            (false, false) => return DirTraversal::OwnerOnly,
+            (true, true) => {}
+            (true, false) => {
+                required_groups.insert(dir.gid);
+            }
+            (false, true) => {
+                denied_groups.insert(dir.gid);
+            }
+        }
+    }
+    if !required_groups.is_disjoint(&denied_groups) {
+        return DirTraversal::OwnerOnly;
+    }
+    DirTraversal::Constrained { required_groups, denied_groups }
+}
+
+/// True when POSIX group bits differ from other bits on a file or directory,
+/// meaning `st_gid` changes which non-owner users have access.
+fn group_bits_affect_access(mode: u32) -> bool {
+    ((mode >> 3) & 0o7) != (mode & 0o7)
+}
+
+/// Verify that the destination directory chain (`dst_dirs`) does not permit
+/// non-owner traversal by any user who could not traverse `src_dirs` whenever
+/// the file grants any non-owner permission bits (`mode & 0o077 != 0`).
+fn check_dest_traversal_policy(
+    src_dirs: &[DirPerm],
+    src_file_mode: u32,
+    dst_dirs: &[DirPerm],
+) -> Result<(), &'static str> {
+    if (src_file_mode & 0o077) == 0 {
+        return Ok(());
+    }
+    let src_trav = effective_traversal(src_dirs);
+    let dst_trav = effective_traversal(dst_dirs);
+    let allowed = match (&src_trav, &dst_trav) {
+        (_, DirTraversal::OwnerOnly) => true,
+        (DirTraversal::OwnerOnly, _) => false,
+        (
+            DirTraversal::Constrained { required_groups: req_s, denied_groups: den_s },
+            DirTraversal::Constrained { required_groups: req_d, denied_groups: den_d },
+        ) => req_s.is_subset(req_d) && den_s.is_subset(den_d),
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(
+            "destination directory permissions or group ownership are broader than source directory",
+        )
+    }
+}
+
+/// Verify that when `src_file`'s group bits differ from its other bits (e.g.
+/// `0640` or `0664`), the staged destination file carries the exact same
+/// `st_gid` so a different group cannot read or modify it.
+fn check_staged_file_gid(src_file: DirPerm, staged_file_gid: u32) -> Result<(), &'static str> {
+    if group_bits_affect_access(src_file.mode) && staged_file_gid != src_file.gid {
+        return Err("destination file group ownership differs from source");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn check_dest_access_policy(
+    src_dirs: &[DirPerm],
+    src_file: DirPerm,
+    dst_dirs: &[DirPerm],
+    staged_file_gid: u32,
+) -> Result<(), &'static str> {
+    check_dest_traversal_policy(src_dirs, src_file.mode, dst_dirs)?;
+    check_staged_file_gid(src_file, staged_file_gid)
+}
+
 fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
     let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::fstat(fd, &mut stat_buf) };
@@ -463,6 +563,14 @@ fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
         return Err(io::Error::last_os_error());
     }
     Ok(stat_buf)
+}
+
+fn dup_fd_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
 }
 
 #[cfg(test)]
@@ -477,15 +585,47 @@ fn open_dir_fd(path: &Path) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-struct PinnedDir {
+/// Validated, symlink-free directory handle for a worktree root or its parent.
+pub(crate) struct PinnedDir {
     fd: OwnedFd,
-    /// Validated handle to the parent directory of `fd`, used to create a
-    /// VCS-invisible sibling staging directory on the same filesystem without
-    /// reopening any pathname.
+    /// Validated handle to the parent directory of `fd`, used for same-FS
+    /// staging when outside any VCS checkout without reopening any pathname.
     parent_fd: Option<OwnedFd>,
     canon_path: PathBuf,
     id: DirIdentity,
-    mode: u32,
+    perm: DirPerm,
+}
+
+impl PinnedDir {
+    /// Open a direct child directory `name` strictly inside this pinned parent
+    /// via `openat(self.fd, name, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` without
+    /// traversing any multi-component pathname.
+    pub(crate) fn open_child(&self, name: &OsStr) -> Result<Self, String> {
+        if name.is_empty() || name == "." || name == ".." || name.as_bytes().contains(&b'/') {
+            return Err("invalid child directory name".to_owned());
+        }
+        let child_fd = match openat_dir_nofollow(self.fd.as_raw_fd(), name) {
+            Ok(fd) => fd,
+            Err(err)
+                if err.raw_os_error() == Some(libc::ELOOP)
+                    || (err.raw_os_error() == Some(libc::ENOTDIR)
+                        && is_symlink_at(self.fd.as_raw_fd(), name)) =>
+            {
+                return Err("worktree root is a symlink".to_owned());
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        let canon_path = fd_real_path(child_fd.as_raw_fd()).map_err(|e| e.to_string())?;
+        let expected = self.canon_path.join(name);
+        if canon_path != expected {
+            return Err("worktree root path does not match pinned parent".to_owned());
+        }
+        let st = fstat_fd(child_fd.as_raw_fd()).map_err(|e| e.to_string())?;
+        let id = DirIdentity { dev: st.st_dev, ino: st.st_ino };
+        let perm = DirPerm { mode: (st.st_mode as u32) & 0o777, gid: st.st_gid };
+        let parent_fd = dup_fd_cloexec(self.fd.as_raw_fd()).ok();
+        Ok(Self { fd: child_fd, parent_fd, canon_path, id, perm })
+    }
 }
 
 /// Resolve the canonical path of an already-opened directory FD directly from
@@ -508,42 +648,265 @@ fn fd_real_path(fd: RawFd) -> io::Result<PathBuf> {
     }
 }
 
-/// Open a worktree root directory directly with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
-/// (refusing any symlink at the root leaf), query its canonical path from the
-/// kernel via `fd_real_path` (no pathname reopen), and open its exact parent
-/// directory via `openat(fd, "..", ...)` for VCS-invisible sibling staging.
-fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
-    let cpath = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| "path contains NUL byte".to_owned())?;
-    let raw_fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
+/// Normalize an absolute path lexically (rejecting `..`) and map macOS's
+/// fixed system root symlinks (`/var`, `/tmp`, `/etc` → `/private/...`) so
+/// component-wise `O_NOFOLLOW` traversal accepts standard macOS paths while
+/// still rejecting any user/ancestor symlink.
+fn normalize_pin_path(path: &Path) -> Result<(PathBuf, Vec<OsString>), String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| e.to_string())?.join(path)
     };
-    if raw_fd < 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP)
-            || (err.raw_os_error() == Some(libc::ENOTDIR)
-                && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()))
-        {
-            return Err("worktree root is a symlink".to_owned());
+    let mut comps: Vec<OsString> = Vec::new();
+    for c in abs.components() {
+        match c {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(s) => comps.push(s.to_os_string()),
+            Component::ParentDir => return Err("path contains '..'".to_owned()),
+            Component::Prefix(_) => return Err("unsupported path prefix".to_owned()),
         }
-        return Err(err.to_string());
     }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    let canon_path = fd_real_path(fd.as_raw_fd()).map_err(|e| e.to_string())?;
-    let st = fstat_fd(fd.as_raw_fd()).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    if let Some(first) = comps.first()
+        && (first == "var" || first == "tmp" || first == "etc")
+    {
+        comps.insert(0, OsString::from("private"));
+    }
+    let mut normalized = PathBuf::from("/");
+    for c in &comps {
+        normalized.push(c);
+    }
+    Ok((normalized, comps))
+}
+
+/// Lexically resolve `target` relative to `base` (handling `..` without touching
+/// the filesystem), used for reading Git `commondir` and JJ `.jj/repo` pointers.
+fn resolve_relative_clean(base: &Path, target: &Path) -> Option<PathBuf> {
+    let mut stack: Vec<OsString> = Vec::new();
+    let iter = if target.is_absolute() {
+        target.components().collect::<Vec<_>>()
+    } else {
+        base.components().chain(target.components()).collect::<Vec<_>>()
+    };
+    for c in iter {
+        match c {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(s) => stack.push(s.to_os_string()),
+            Component::ParentDir => {
+                stack.pop()?;
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    let mut out = PathBuf::from("/");
+    for s in stack {
+        out.push(s);
+    }
+    Some(out)
+}
+
+/// Open a directory component-by-component with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+/// from the highest readable ancestor (normally `/`), refusing any symlinked
+/// ancestor or leaf, and verifying that the opened FD's kernel real path
+/// (`F_GETPATH` / `/proc/self/fd`) matches the normalized input path so an
+/// ancestor swap above a sandbox or execute-only boundary cannot redirect it.
+pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
+    let (expected_path, comps) = normalize_pin_path(path)?;
+
+    let mut cur_fd: Option<OwnedFd> = {
+        let raw_fd = unsafe {
+            libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        };
+        if raw_fd >= 0 {
+            Some(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+        } else {
+            let err = io::Error::last_os_error();
+            if !matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) || comps.is_empty() {
+                return Err(err.to_string());
+            }
+            None
+        }
+    };
+    let mut prev_fd: Option<OwnedFd> = None;
+
+    for (idx, comp) in comps.iter().enumerate() {
+        let is_last = idx + 1 == comps.len();
+        if let Some(parent_fd) = cur_fd.take() {
+            match openat_dir_nofollow(parent_fd.as_raw_fd(), comp) {
+                Ok(next_fd) => {
+                    prev_fd = Some(parent_fd);
+                    cur_fd = Some(next_fd);
+                }
+                Err(err)
+                    if err.raw_os_error() == Some(libc::ELOOP)
+                        || (err.raw_os_error() == Some(libc::ENOTDIR)
+                            && is_symlink_at(parent_fd.as_raw_fd(), comp)) =>
+                {
+                    return Err(if is_last {
+                        "worktree root is a symlink".to_owned()
+                    } else {
+                        "worktree ancestor is a symlink".to_owned()
+                    });
+                }
+                Err(err)
+                    if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+                        && !is_last =>
+                {
+                    // Unreadable ancestor (e.g. `0111` execute-only dir or sandbox
+                    // boundary): drop handle and step to the next deeper prefix;
+                    // `fd_real_path == expected_path` below still rejects any
+                    // symlink above the re-anchored prefix.
+                    prev_fd = None;
+                    cur_fd = None;
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        } else {
+            let mut prefix = PathBuf::from("/");
+            for c in &comps[..=idx] {
+                prefix.push(c);
+            }
+            let cprefix = CString::new(prefix.as_os_str().as_bytes())
+                .map_err(|_| "path contains NUL byte".to_owned())?;
+            let raw_fd = unsafe {
+                libc::open(
+                    cprefix.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw_fd >= 0 {
+                prev_fd = None;
+                cur_fd = Some(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+            } else {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ELOOP)
+                    || (err.raw_os_error() == Some(libc::ENOTDIR)
+                        && fs::symlink_metadata(&prefix).is_ok_and(|m| m.file_type().is_symlink()))
+                {
+                    return Err(if is_last {
+                        "worktree root is a symlink".to_owned()
+                    } else {
+                        "worktree ancestor is a symlink".to_owned()
+                    });
+                }
+                if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) && !is_last {
+                    continue;
+                }
+                return Err(err.to_string());
+            }
+        }
+    }
+
+    let cur_fd = cur_fd.ok_or_else(|| "could not open directory".to_owned())?;
+    let canon_path = fd_real_path(cur_fd.as_raw_fd()).map_err(|e| e.to_string())?;
+    if canon_path != expected_path {
+        return Err("worktree ancestor is a symlink".to_owned());
+    }
+    let st = fstat_fd(cur_fd.as_raw_fd()).map_err(|e| e.to_string())?;
     let id = DirIdentity { dev: st.st_dev, ino: st.st_ino };
-    let mode = (st.st_mode as u32) & 0o777;
-    // Open the exact parent directory via `openat(fd, "..", ...)` without
-    // re-traversing any pathname (unavailable only if `fd` is `/`).
-    let parent_fd = if canon_path == Path::new("/") {
+    let perm = DirPerm { mode: (st.st_mode as u32) & 0o777, gid: st.st_gid };
+    let parent_fd = if prev_fd.is_some() {
+        prev_fd
+    } else if canon_path == Path::new("/") {
         None
     } else {
-        openat_dir_nofollow(fd.as_raw_fd(), OsStr::new("..")).ok()
+        openat_dir_nofollow(cur_fd.as_raw_fd(), OsStr::new("..")).ok()
     };
-    Ok(PinnedDir { fd, parent_fd, canon_path, id, mode })
+    Ok(PinnedDir { fd: cur_fd, parent_fd, canon_path, id, perm })
+}
+
+/// Resolve the Git common directory identity (`st_dev`, `st_ino`) anchored to
+/// `root_fd` (handles both main `.git/` directories and linked-worktree `.git`
+/// files pointing via `gitdir:` and `commondir`).
+fn git_common_dir_id(root_fd: RawFd, root_canon: &Path) -> Option<DirIdentity> {
+    if let Ok(git_fd) = openat_dir_nofollow(root_fd, OsStr::new(".git")) {
+        let st = fstat_fd(git_fd.as_raw_fd()).ok()?;
+        return Some(DirIdentity { dev: st.st_dev, ino: st.st_ino });
+    }
+    let git_file_fd = openat_file_nofollow(root_fd, OsStr::new(".git")).ok()?;
+    let git_file = File::from(git_file_fd);
+    if !git_file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    git_file.take(4096).read_to_string(&mut text).ok()?;
+    let raw_gitdir = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+    let gitdir_path = resolve_relative_clean(root_canon, Path::new(raw_gitdir))?;
+    let gitdir_pinned = open_pinned_dir(&gitdir_path).ok()?;
+    if let Ok(common_fd) =
+        openat_file_nofollow(gitdir_pinned.fd.as_raw_fd(), OsStr::new("commondir"))
+    {
+        let common_file = File::from(common_fd);
+        if common_file.metadata().ok()?.is_file() {
+            let mut common_text = String::new();
+            common_file.take(4096).read_to_string(&mut common_text).ok()?;
+            let rel = common_text.trim();
+            if !rel.is_empty() {
+                let common_path =
+                    resolve_relative_clean(&gitdir_pinned.canon_path, Path::new(rel))?;
+                return Some(open_pinned_dir(&common_path).ok()?.id);
+            }
+        }
+    }
+    Some(gitdir_pinned.id)
+}
+
+/// Resolve the Jujutsu repository store identity (`st_dev`, `st_ino`) anchored
+/// to `root_fd` (handles both primary `.jj/repo/` directories and secondary
+/// workspace `.jj/repo` pointer files).
+fn jj_repo_store_id(root_fd: RawFd, root_canon: &Path) -> Option<DirIdentity> {
+    let jj_fd = openat_dir_nofollow(root_fd, OsStr::new(".jj")).ok()?;
+    if let Ok(repo_fd) = openat_dir_nofollow(jj_fd.as_raw_fd(), OsStr::new("repo")) {
+        let st = fstat_fd(repo_fd.as_raw_fd()).ok()?;
+        return Some(DirIdentity { dev: st.st_dev, ino: st.st_ino });
+    }
+    let repo_file_fd = openat_file_nofollow(jj_fd.as_raw_fd(), OsStr::new("repo")).ok()?;
+    let repo_file = File::from(repo_file_fd);
+    if !repo_file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    repo_file.take(4096).read_to_string(&mut text).ok()?;
+    let target = text.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let store_path = resolve_relative_clean(&root_canon.join(".jj"), Path::new(target))?;
+    Some(open_pinned_dir(&store_path).ok()?.id)
+}
+
+/// Confirm that the pinned destination checkout belongs to the same Git or
+/// Jujutsu repository as the pinned source checkout (refuses unrelated or
+/// substituted directories).
+fn verify_worktree_belongs_to_source(
+    src: &PinnedDir,
+    dst: &PinnedDir,
+    vcs_type: VcsType,
+) -> Result<(), String> {
+    match vcs_type {
+        VcsType::Git => {
+            let src_common = git_common_dir_id(src.fd.as_raw_fd(), &src.canon_path);
+            let dst_common = git_common_dir_id(dst.fd.as_raw_fd(), &dst.canon_path);
+            if src_common.is_some() && src_common == dst_common {
+                Ok(())
+            } else {
+                Err("destination worktree does not belong to source repository".to_owned())
+            }
+        }
+        VcsType::Jj => {
+            let src_store = jj_repo_store_id(src.fd.as_raw_fd(), &src.canon_path);
+            let dst_store = jj_repo_store_id(dst.fd.as_raw_fd(), &dst.canon_path);
+            if src_store.is_some() && src_store == dst_store {
+                Ok(())
+            } else {
+                Err("destination workspace does not belong to source repository".to_owned())
+            }
+        }
+    }
 }
 
 fn openat_dir_nofollow(parent_fd: RawFd, name: &OsStr) -> io::Result<OwnedFd> {
@@ -622,13 +985,13 @@ fn readlinkat_os(parent_fd: RawFd, name: &OsStr) -> io::Result<OsString> {
 /// `openat(..., O_NOFOLLOW)` and `readlinkat`. Never escapes `src_root_fd`,
 /// never enters `.git` or `.jj`, and returns the opened [`File`], its resolved
 /// relative path inside `src_canon`, its `fstat` metadata, whether any symlink
-/// was traversed, and the bitwise-AND permission mask of all traversed source
-/// parent directories.
+/// was traversed, and the `(mode, gid)` of every traversed source parent
+/// directory.
 fn open_contained_source_file(
     src_root_fd: RawFd,
     src_canon: &Path,
     rel: &Path,
-) -> Result<(File, PathBuf, fs::Metadata, bool, u32), String> {
+) -> Result<(File, PathBuf, fs::Metadata, bool, Vec<DirPerm>), String> {
     let mut queue: VecDeque<OsString> = VecDeque::new();
     for comp in rel.components() {
         match comp {
@@ -701,14 +1064,17 @@ fn open_contained_source_file(
                         });
                     }
                     let mut resolved_rel = PathBuf::new();
-                    let mut parents_mask = 0o777u32;
+                    let mut parents_perms = Vec::with_capacity(dir_stack.len());
                     for (part, dir_fd) in &dir_stack {
                         resolved_rel.push(part);
                         let dir_st = fstat_fd(dir_fd.as_raw_fd()).map_err(|e| e.to_string())?;
-                        parents_mask &= (dir_st.st_mode as u32) & 0o777;
+                        parents_perms.push(DirPerm {
+                            mode: (dir_st.st_mode as u32) & 0o777,
+                            gid: dir_st.st_gid,
+                        });
                     }
                     resolved_rel.push(&comp);
-                    return Ok((file, resolved_rel, meta, followed_symlink, parents_mask));
+                    return Ok((file, resolved_rel, meta, followed_symlink, parents_perms));
                 }
                 Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
                     expand_symlink(
@@ -793,24 +1159,27 @@ fn expand_symlink(
 }
 
 /// Walk and create parent directory components strictly inside `dst_root_fd`
-/// using `mkdirat` (starting at `0700`, then `fchmod` to preserve restrictive
-/// source permissions) and `openat(..., O_DIRECTORY | O_NOFOLLOW)`. Refuses
-/// when pre-existing destination parent permissions would broaden group/other
-/// access compared to the source directory chain.
+/// using `mkdirat` (starting at `0700`, attempting to match group ownership
+/// when needed, then `fchmod` to preserve restrictive source permissions) and
+/// `openat(..., O_DIRECTORY | O_NOFOLLOW)`. Refuses when pre-existing
+/// destination parent permissions or group ownership would broaden non-owner
+/// traversal compared to the source directory chain.
 #[allow(clippy::too_many_arguments)]
 fn open_or_create_dest_parent(
     dst_root_fd: RawFd,
-    dst_root_mode: u32,
+    dst_root_perm: DirPerm,
     src_root_fd: RawFd,
-    src_root_mode: u32,
+    src_root_perm: DirPerm,
     rel_parent: &Path,
-    src_parents_mask: u32,
+    src_parents: &[DirPerm],
     src_file_mode: u32,
 ) -> Result<OwnedFd, String> {
     let mut dst_current: Option<OwnedFd> = None;
     let mut src_current: Option<OwnedFd> = None;
     let mut src_walk_alive = true;
-    let mut dst_parents_mask = 0o777u32;
+    let src_parents_mask = src_parents.iter().fold(0o777u32, |acc, p| acc & p.mode);
+    let mut dst_dirs = Vec::with_capacity(src_parents.len() + 1);
+    dst_dirs.push(dst_root_perm);
 
     for component in rel_parent.components() {
         let Component::Normal(name) = component else {
@@ -821,25 +1190,27 @@ fn open_or_create_dest_parent(
         }
         // Inspect the corresponding source parent directory (when not behind a
         // symlink) so newly created destination directories inherit restrictive
-        // permissions like `0700` instead of defaulting to `0755`.
-        let src_comp_mode = if src_walk_alive {
+        // permissions and group ownership instead of widening to 0755 or a
+        // different group.
+        let src_comp_perm = if src_walk_alive {
             let src_parent_fd = src_current.as_ref().map_or(src_root_fd, AsRawFd::as_raw_fd);
             match openat_dir_nofollow(src_parent_fd, name) {
                 Ok(fd) => {
-                    let mode = fstat_fd(fd.as_raw_fd())
-                        .map(|st| (st.st_mode as u32) & 0o777)
-                        .unwrap_or(src_parents_mask);
+                    let perm = fstat_fd(fd.as_raw_fd())
+                        .map(|st| DirPerm { mode: (st.st_mode as u32) & 0o777, gid: st.st_gid })
+                        .ok();
                     src_current = Some(fd);
-                    mode
+                    perm
                 }
                 Err(_) => {
                     src_walk_alive = false;
-                    src_parents_mask
+                    None
                 }
             }
         } else {
-            src_parents_mask
+            None
         };
+        let src_comp_mode = src_comp_perm.map_or(src_parents_mask, |p| p.mode);
 
         let parent_fd = dst_current.as_ref().map_or(dst_root_fd, AsRawFd::as_raw_fd);
         let cname = cstring_os(name)?;
@@ -870,12 +1241,32 @@ fn open_or_create_dest_parent(
             }
             Err(err) => return Err(err.to_string()),
         };
-        let actual_mode = if created_here {
-            // Preserve owner access (at least 0700 so files can be staged) while
-            // never granting group/other bits absent in source or dst_root.
-            let target_mode = ((src_comp_mode & src_root_mode & src_parents_mask & dst_root_mode)
-                & 0o077)
-                | ((src_comp_mode & 0o700) | 0o700);
+        let actual_perm = if created_here {
+            let mut st = fstat_fd(next_fd.as_raw_fd()).map_err(|e| e.to_string())?;
+            if let Some(sp) = src_comp_perm
+                && st.st_gid != sp.gid
+                && group_bits_affect_access(sp.mode)
+            {
+                unsafe {
+                    libc::fchown(next_fd.as_raw_fd(), (!0u32) as libc::uid_t, sp.gid);
+                }
+                st = fstat_fd(next_fd.as_raw_fd()).map_err(|e| e.to_string())?;
+            }
+            // If the source directory granted group-only traversal and the
+            // newly created destination directory could not take the same GID,
+            // keep it owner-only (0700) rather than granting a different group
+            // traversal.
+            let target_mode = if let Some(sp) = src_comp_perm
+                && st.st_gid != sp.gid
+                && (sp.mode & 0o010) != 0
+                && (sp.mode & 0o001) == 0
+            {
+                0o700
+            } else {
+                ((src_comp_mode & src_root_perm.mode & src_parents_mask & dst_root_perm.mode)
+                    & 0o077)
+                    | ((src_comp_mode & 0o700) | 0o700)
+            };
             let fchmod_rc =
                 unsafe { libc::fchmod(next_fd.as_raw_fd(), target_mode as libc::mode_t) };
             if fchmod_rc < 0 {
@@ -884,66 +1275,157 @@ fn open_or_create_dest_parent(
                     io::Error::last_os_error()
                 ));
             }
-            target_mode
+            DirPerm { mode: target_mode, gid: st.st_gid }
         } else {
             let st = fstat_fd(next_fd.as_raw_fd()).map_err(|e| e.to_string())?;
-            (st.st_mode as u32) & 0o777
+            DirPerm { mode: (st.st_mode as u32) & 0o777, gid: st.st_gid }
         };
-        dst_parents_mask &= actual_mode;
+        dst_dirs.push(actual_perm);
         dst_current = Some(next_fd);
     }
 
-    // Refuse if destination directory traversal (`x` bit) would let a permission
-    // class reach the file that was blocked by a restrictive source directory
-    // (for example, a 0644 credential inside a 0700 source folder copied into
-    // a pre-existing 0755 or 0711 destination folder). POSIX checks directory
-    // search/execute (`0o010` group, `0o001` other) separately from file access.
-    let src_group_traverse = (src_root_mode & src_parents_mask & 0o010) != 0;
-    let dst_group_traverse = (dst_root_mode & dst_parents_mask & 0o010) != 0;
-    let src_other_traverse = (src_root_mode & src_parents_mask & 0o001) != 0;
-    let dst_other_traverse = (dst_root_mode & dst_parents_mask & 0o001) != 0;
-    let group_broadened = dst_group_traverse && !src_group_traverse && (src_file_mode & 0o070) != 0;
-    let other_broadened = dst_other_traverse && !src_other_traverse && (src_file_mode & 0o007) != 0;
-    if group_broadened || other_broadened {
-        return Err(
-            "destination directory permissions are broader than source directory".to_owned()
-        );
-    }
+    let mut src_dirs = Vec::with_capacity(src_parents.len() + 1);
+    src_dirs.push(src_root_perm);
+    src_dirs.extend_from_slice(src_parents);
+    check_dest_traversal_policy(&src_dirs, src_file_mode, &dst_dirs).map_err(str::to_owned)?;
 
     match dst_current {
         Some(fd) => Ok(fd),
-        None => {
-            let dup = unsafe { libc::fcntl(dst_root_fd, libc::F_DUPFD_CLOEXEC, 0) };
-            if dup < 0 {
-                Err(io::Error::last_os_error().to_string())
-            } else {
-                Ok(unsafe { OwnedFd::from_raw_fd(dup) })
+        None => dup_fd_cloexec(dst_root_fd).map_err(|e| e.to_string()),
+    }
+}
+
+/// True if `dir_fd` directly contains a `.git` or `.jj` entry (file or dir).
+fn dir_has_vcs_marker(dir_fd: RawFd) -> io::Result<bool> {
+    for marker in [c".git", c".jj"] {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc =
+            unsafe { libc::fstatat(dir_fd, marker.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound && err.raw_os_error() != Some(libc::ENOTDIR) {
+            return Err(err);
+        }
+    }
+    Ok(false)
+}
+
+/// True if `dir_fd` or any of its ancestor directories up to `/` contains a
+/// `.git` or `.jj` marker (meaning a temporary file created there could be seen
+/// by an enclosing Git or Jujutsu checkout). Fails closed (`true`) on any
+/// unexpected inspection error.
+fn is_inside_any_vcs(dir_fd: RawFd) -> bool {
+    let Ok(mut cur_fd) = dup_fd_cloexec(dir_fd) else {
+        return true;
+    };
+    loop {
+        match dir_has_vcs_marker(cur_fd.as_raw_fd()) {
+            Ok(true) | Err(_) => return true,
+            Ok(false) => {}
+        }
+        let Ok(cur_st) = fstat_fd(cur_fd.as_raw_fd()) else {
+            return true;
+        };
+        match openat_dir_nofollow(cur_fd.as_raw_fd(), OsStr::new("..")) {
+            Ok(parent_fd) => {
+                let Ok(parent_st) = fstat_fd(parent_fd.as_raw_fd()) else {
+                    return true;
+                };
+                if parent_st.st_dev == cur_st.st_dev && parent_st.st_ino == cur_st.st_ino {
+                    return false;
+                }
+                cur_fd = parent_fd;
             }
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+                // Inside a sandbox or execute-only (`0111`) ancestor, `open("..")`
+                // may fail while `lstat("<ancestor>/.git")` still succeeds.
+                let Ok(cur_canon) = fd_real_path(cur_fd.as_raw_fd()) else {
+                    return true;
+                };
+                for anc in cur_canon.ancestors().skip(1) {
+                    for marker in [".git", ".jj"] {
+                        match fs::symlink_metadata(anc.join(marker)) {
+                            Ok(_) => return true,
+                            Err(e)
+                                if e.kind() == io::ErrorKind::NotFound
+                                    || e.raw_os_error() == Some(libc::ENOTDIR) => {}
+                            Err(_) => return true,
+                        }
+                    }
+                }
+                return false;
+            }
+            Err(_) => return true,
         }
     }
 }
 
-/// Private `0700` staging directory created beside the destination worktree
-/// (anchored to `dst_parent_fd`, on the same filesystem, completely outside
-/// the worktree so Git/Jujutsu can never snapshot or stage an in-flight secret
-/// even on interruption). Removed automatically on drop.
+/// Open `dst`'s own Git admin directory (`.git/` or its `gitdir:` target) if
+/// it lives on the same filesystem (`dst_dev`) and inside a `.git` directory
+/// (which is unconditionally invisible to both Git and Jujutsu).
+fn open_git_admin_dir_same_dev(
+    dst_root_fd: RawFd,
+    dst_canon: &Path,
+    dst_dev: libc::dev_t,
+) -> Option<OwnedFd> {
+    if let Ok(git_fd) = openat_dir_nofollow(dst_root_fd, OsStr::new(".git"))
+        && fstat_fd(git_fd.as_raw_fd()).is_ok_and(|st| st.st_dev == dst_dev)
+    {
+        return Some(git_fd);
+    }
+    let git_file_fd = openat_file_nofollow(dst_root_fd, OsStr::new(".git")).ok()?;
+    let git_file = File::from(git_file_fd);
+    if !git_file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    git_file.take(4096).read_to_string(&mut text).ok()?;
+    let raw_gitdir = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+    let gitdir_path = resolve_relative_clean(dst_canon, Path::new(raw_gitdir))?;
+    let pinned = open_pinned_dir(&gitdir_path).ok()?;
+    if pinned.id.dev != dst_dev {
+        return None;
+    }
+    if !pinned.canon_path.components().any(|c| matches!(c, Component::Normal(s) if s == ".git")) {
+        return None;
+    }
+    Some(pinned.fd)
+}
+
+/// Private `0700` staging directory created in a same-filesystem location that
+/// is excluded from EVERY Git and Jujutsu working copy (neither inside `dst`
+/// nor inside any enclosing repository), so neither a concurrent VCS snapshot
+/// nor a sudden crash can ever expose an in-flight secret. Removed on drop.
 struct StagingDir {
-    parent_fd: RawFd,
+    parent_fd: OwnedFd,
     name: CString,
     fd: OwnedFd,
 }
 
 impl StagingDir {
-    fn create_in(parent_fd: RawFd) -> Result<Self, String> {
+    fn create_in_owned(parent_fd: OwnedFd) -> Result<Self, String> {
         let pid = std::process::id();
         let ts = crate::time::now_ms();
+        let euid = unsafe { libc::geteuid() };
         for attempt in 0u32..64 {
             let raw_name = format!(".tempest-inc-stage-{pid}-{ts}-{attempt}");
             let cname = CString::new(raw_name.as_str()).expect("ascii staging dir name");
-            let rc = unsafe { libc::mkdirat(parent_fd, cname.as_ptr(), 0o700) };
+            let rc = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), cname.as_ptr(), 0o700) };
             if rc == 0 {
-                let fd = openat_dir_nofollow(parent_fd, OsStr::new(&raw_name))
+                let fd = openat_dir_nofollow(parent_fd.as_raw_fd(), OsStr::new(&raw_name))
                     .map_err(|e| format!("could not open staging directory: {e}"))?;
+                let st = fstat_fd(fd.as_raw_fd()).map_err(|e| e.to_string())?;
+                if st.st_uid != euid || (st.st_mode as u32 & 0o077) != 0 {
+                    unsafe {
+                        libc::unlinkat(parent_fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR);
+                    }
+                    return Err("staging directory permissions were not private".to_owned());
+                }
                 return Ok(Self { parent_fd, name: cname, fd });
             }
             let err = io::Error::last_os_error();
@@ -953,12 +1435,53 @@ impl StagingDir {
         }
         Err("could not allocate unique staging directory".to_owned())
     }
+
+    /// Pick a same-filesystem staging location invisible to BOTH `dst` and any
+    /// enclosing Git or Jujutsu checkout:
+    /// 1. `dst_parent_fd` when on `dst_dev` and outside every VCS checkout.
+    /// 2. `temp_dirs` (normally `std::env::temp_dir()`) when on `dst_dev` and
+    ///    outside every VCS checkout.
+    /// 3. `dst`'s own Git admin directory (`.git/` or `gitdir:`) when on
+    ///    `dst_dev` (unconditionally ignored by both Git and Jujutsu).
+    /// 4. Otherwise fail closed so an in-flight secret is never placed inside
+    ///    any working tree.
+    fn create_for_dest(
+        dst_root_fd: RawFd,
+        dst_canon: &Path,
+        dst_parent_fd: Option<RawFd>,
+        dst_dev: libc::dev_t,
+        temp_dirs: &[PathBuf],
+    ) -> Result<Self, String> {
+        if let Some(pfd) = dst_parent_fd
+            && fstat_fd(pfd).is_ok_and(|st| st.st_dev == dst_dev)
+            && !is_inside_any_vcs(pfd)
+            && let Ok(owned) = dup_fd_cloexec(pfd)
+            && let Ok(dir) = Self::create_in_owned(owned)
+        {
+            return Ok(dir);
+        }
+        for tmp_path in temp_dirs {
+            if let Ok(pinned) = open_pinned_dir(tmp_path)
+                && pinned.id.dev == dst_dev
+                && !is_inside_any_vcs(pinned.fd.as_raw_fd())
+                && let Ok(dir) = Self::create_in_owned(pinned.fd)
+            {
+                return Ok(dir);
+            }
+        }
+        if let Some(git_admin_fd) = open_git_admin_dir_same_dev(dst_root_fd, dst_canon, dst_dev)
+            && let Ok(dir) = Self::create_in_owned(git_admin_fd)
+        {
+            return Ok(dir);
+        }
+        Err("no VCS-invisible same-filesystem staging directory available".to_owned())
+    }
 }
 
 impl Drop for StagingDir {
     fn drop(&mut self) {
         unsafe {
-            libc::unlinkat(self.parent_fd, self.name.as_ptr(), libc::AT_REMOVEDIR);
+            libc::unlinkat(self.parent_fd.as_raw_fd(), self.name.as_ptr(), libc::AT_REMOVEDIR);
         }
     }
 }
@@ -1014,18 +1537,19 @@ enum StagePublishOutcome {
     Failed(String),
 }
 
-/// Stage `src_file` into `stage_dir_fd` (outside the worktree) with initial
-/// mode `0600`, apply `final_mode` via `fchmod`, publish atomically into
+/// Stage `src_file` into `stage_dir_fd` (outside every VCS working copy) with
+/// initial mode `0600`, preserve/verify `st_gid` whenever group bits affect
+/// access, apply `src_file_perm.mode` via `fchmod`, publish atomically into
 /// `dst_parent_fd/leaf` via exclusive `linkat`, and unconditionally unlink the
 /// staging entry so neither a competing destination file nor an unignored temp
-/// file can ever be left inside the worktree.
+/// file can ever be left inside any checkout.
 fn stage_and_publish_file(
     stage_dir_fd: RawFd,
     dst_parent_fd: RawFd,
     leaf: &CString,
     src_file: File,
     max_bytes: u64,
-    final_mode: u32,
+    src_file_perm: DirPerm,
     seq: &mut u64,
 ) -> StagePublishOutcome {
     let (mut staging_file, staging_name) = match create_staging_file_at(stage_dir_fd, seq) {
@@ -1047,7 +1571,38 @@ fn stage_and_publish_file(
         }
     };
 
-    if let Err(error) = fchmod_file(&staging_file, final_mode) {
+    if group_bits_affect_access(src_file_perm.mode) {
+        let mut st = match fstat_fd(staging_file.as_raw_fd()) {
+            Ok(st) => st,
+            Err(error) => {
+                drop(staging_file);
+                unlink_at(stage_dir_fd, &staging_name);
+                return StagePublishOutcome::Failed(format!("could not stat staged file: {error}"));
+            }
+        };
+        if st.st_gid != src_file_perm.gid {
+            unsafe {
+                libc::fchown(staging_file.as_raw_fd(), (!0u32) as libc::uid_t, src_file_perm.gid);
+            }
+            st = match fstat_fd(staging_file.as_raw_fd()) {
+                Ok(st) => st,
+                Err(error) => {
+                    drop(staging_file);
+                    unlink_at(stage_dir_fd, &staging_name);
+                    return StagePublishOutcome::Failed(format!(
+                        "could not stat staged file: {error}"
+                    ));
+                }
+            };
+        }
+        if let Err(reason) = check_staged_file_gid(src_file_perm, st.st_gid) {
+            drop(staging_file);
+            unlink_at(stage_dir_fd, &staging_name);
+            return StagePublishOutcome::Failed(reason.to_owned());
+        }
+    }
+
+    if let Err(error) = fchmod_file(&staging_file, src_file_perm.mode) {
         drop(staging_file);
         unlink_at(stage_dir_fd, &staging_name);
         return StagePublishOutcome::Failed(format!("could not set permissions: {error}"));
@@ -1122,6 +1677,19 @@ pub fn copy_worktree_includes(
         }
     };
 
+    copy_worktree_includes_pinned(src_pinned, dst_pinned, vcs_type, vcs_tool, limits)
+}
+
+/// Like [`copy_worktree_includes`], using pre-pinned directory handles acquired
+/// directly from worktree creation (preventing ancestor replacement between
+/// worktree creation and include copying).
+pub(crate) fn copy_worktree_includes_pinned(
+    src_pinned: PinnedDir,
+    dst_pinned: PinnedDir,
+    vcs_type: VcsType,
+    vcs_tool: &Tool,
+    limits: CopyLimits,
+) -> Option<WorktreeIncludeReport> {
     if src_pinned.id == dst_pinned.id || src_pinned.canon_path == dst_pinned.canon_path {
         return None;
     }
@@ -1137,6 +1705,11 @@ pub fn copy_worktree_includes(
             return Some(report);
         }
     };
+
+    if let Err(reason) = verify_worktree_belongs_to_source(&src_pinned, &dst_pinned, vcs_type) {
+        report.record_skip(WORKTREE_INCLUDE_FILE, reason);
+        return Some(report);
+    }
 
     let matcher = IncludeMatcher::parse(&src_pinned.canon_path, &contents, &mut report.skipped);
     if !matcher.has_positive_rules {
@@ -1155,14 +1728,16 @@ pub fn copy_worktree_includes(
         src_root_fd: src_pinned.fd.as_raw_fd(),
         dst_root_fd: dst_pinned.fd.as_raw_fd(),
         dst_parent_fd: dst_pinned.parent_fd.as_ref().map(AsRawFd::as_raw_fd),
-        src_root_mode: src_pinned.mode,
-        dst_root_mode: dst_pinned.mode,
+        dst_dev: dst_pinned.id.dev,
+        src_root_perm: src_pinned.perm,
+        dst_root_perm: dst_pinned.perm,
         dst_rel_in_src: dst_rel_in_src.as_deref(),
         matcher: &matcher,
         limits,
         copied_bytes: 0,
         staging_dir: None,
         staging_seq: 0,
+        staging_temp_dirs: vec![std::env::temp_dir()],
         report: &mut report,
     };
 
@@ -1236,7 +1811,7 @@ impl IgnoreAuthority<'_> {
                     return Ok(false);
                 }
                 let base = if is_dest { dst_base } else { src_base };
-                Ok(is_gitignored_in_tree(root_canon, base, rel))
+                Ok(is_gitignored_in_tree_fd(root_fd, root_canon, base, rel))
             }
         }
     }
@@ -1248,14 +1823,16 @@ struct Copier<'a> {
     src_root_fd: RawFd,
     dst_root_fd: RawFd,
     dst_parent_fd: Option<RawFd>,
-    src_root_mode: u32,
-    dst_root_mode: u32,
+    dst_dev: libc::dev_t,
+    src_root_perm: DirPerm,
+    dst_root_perm: DirPerm,
     dst_rel_in_src: Option<&'a Path>,
     matcher: &'a IncludeMatcher,
     limits: CopyLimits,
     copied_bytes: u64,
     staging_dir: Option<StagingDir>,
     staging_seq: u64,
+    staging_temp_dirs: Vec<PathBuf>,
     report: &'a mut WorktreeIncludeReport,
 }
 
@@ -1272,10 +1849,13 @@ impl Copier<'_> {
         if let Some(dir) = &self.staging_dir {
             return Ok(dir.fd.as_raw_fd());
         }
-        let parent_fd = self.dst_parent_fd.ok_or_else(|| {
-            "cannot create sibling staging directory at filesystem root".to_owned()
-        })?;
-        let dir = StagingDir::create_in(parent_fd)?;
+        let dir = StagingDir::create_for_dest(
+            self.dst_root_fd,
+            self.dst_canon,
+            self.dst_parent_fd,
+            self.dst_dev,
+            &self.staging_temp_dirs,
+        )?;
         let raw = dir.fd.as_raw_fd();
         self.staging_dir = Some(dir);
         Ok(raw)
@@ -1396,27 +1976,41 @@ impl Copier<'_> {
         self.flush_git_batch(git, &mut pending);
     }
 
+    /// Open a relative subdirectory strictly inside `self.src_root_fd`
+    /// component-by-component with `O_DIRECTORY | O_NOFOLLOW` (never following
+    /// symlinks or escaping `src_root_fd`).
+    fn open_src_subdir_nofollow(&self, rel_dir: &Path) -> Option<OwnedFd> {
+        let mut cur: Option<OwnedFd> = None;
+        for comp in rel_dir.components() {
+            let Component::Normal(name) = comp else {
+                return None;
+            };
+            if name == ".git" || name == ".jj" {
+                return None;
+            }
+            let parent_fd = cur.as_ref().map_or(self.src_root_fd, AsRawFd::as_raw_fd);
+            cur = Some(openat_dir_nofollow(parent_fd, name).ok()?);
+        }
+        cur.or_else(|| dup_fd_cloexec(self.src_root_fd).ok())
+    }
+
     fn stream_ignored_dir_git(&mut self, root_rel: &Path, git: &Tool, pending: &mut Vec<PathBuf>) {
-        let mut stack: Vec<PathBuf> = vec![root_rel.to_path_buf()];
-        while let Some(rel_dir) = stack.pop() {
+        let Some(root_fd) = self.open_src_subdir_nofollow(root_rel) else {
+            return;
+        };
+        let mut stack: Vec<(OwnedFd, PathBuf)> = vec![(root_fd, root_rel.to_path_buf())];
+        while let Some((dir_fd, rel_dir)) = stack.pop() {
             if self.stopped() {
                 break;
             }
             if self.is_inside_dest(&rel_dir) {
                 continue;
             }
-            let abs_dir = self.src_canon.join(&rel_dir);
-            let Ok(dir_meta) = fs::symlink_metadata(&abs_dir) else {
-                continue;
-            };
-            if !dir_meta.file_type().is_dir() {
-                continue;
-            }
-            let Ok(entries) = sorted_dir_entries(&abs_dir) else {
+            let Ok(entries) = sorted_dir_entries_fd(dir_fd.as_raw_fd()) else {
                 continue;
             };
             let mut subdirs = Vec::new();
-            for (name, file_type) in entries {
+            for (name, kind) in entries {
                 if self.stopped() {
                     break;
                 }
@@ -1427,9 +2021,11 @@ impl Copier<'_> {
                 if !is_safe_relative_path(&rel) || self.is_inside_dest(&rel) {
                     continue;
                 }
-                if file_type.is_dir() {
-                    if self.matcher.could_match_inside(&rel) {
-                        subdirs.push(rel);
+                if kind == DirEntryKind::Dir {
+                    if self.matcher.could_match_inside(&rel)
+                        && let Ok(child_fd) = openat_dir_nofollow(dir_fd.as_raw_fd(), &name)
+                    {
+                        subdirs.push((child_fd, rel));
                     }
                 } else if self.matcher.is_file_included(&rel) {
                     pending.push(rel);
@@ -1446,8 +2042,8 @@ impl Copier<'_> {
 
     /// Discover ignored untracked files in a Jujutsu repository (colocated or
     /// non-colocated) by reading tracked files from `jj file list` bound to the
-    /// pinned directory FDs (failing closed on error) and walking with
-    /// `.gitignore` rules.
+    /// pinned directory FDs (failing closed on error) and walking strictly via
+    /// the held FDs and `.gitignore` rules read from those same FDs.
     fn run_jj(&mut self, jj: &Tool) {
         let src_tracked = match jj_tracked_files_fd(jj, self.src_root_fd) {
             Ok(tracked) => tracked,
@@ -1475,16 +2071,24 @@ impl Copier<'_> {
             .filter(|dir| !dir.as_os_str().is_empty())
             .collect();
 
-        let src_base = base_gitignores(self.src_canon);
-        let dst_base = base_gitignores(self.dst_canon);
+        let src_base = base_gitignores_fd(self.src_root_fd, self.src_canon);
+        let dst_base = base_gitignores_fd(self.dst_root_fd, self.dst_canon);
         let mut ignore_stack = src_base.clone();
         let authority = IgnoreAuthority::Jj { src_tracked, dst_tracked, src_base, dst_base };
 
-        self.walk_jj_dir(Path::new(""), false, &tracked_dirs, &mut ignore_stack, &authority);
+        self.walk_jj_dir(
+            self.src_root_fd,
+            Path::new(""),
+            false,
+            &tracked_dirs,
+            &mut ignore_stack,
+            &authority,
+        );
     }
 
     fn walk_jj_dir(
         &mut self,
+        dir_fd: RawFd,
         rel_dir: &Path,
         parent_ignored: bool,
         tracked_dirs: &HashSet<PathBuf>,
@@ -1494,29 +2098,20 @@ impl Copier<'_> {
         if self.stopped() {
             return;
         }
-        let abs_dir = if rel_dir.as_os_str().is_empty() {
+        let virtual_dir = if rel_dir.as_os_str().is_empty() {
             self.src_canon.to_path_buf()
         } else {
             self.src_canon.join(rel_dir)
         };
 
-        // Load `.gitignore` in this directory if it is a safe regular file.
+        // Load `.gitignore` directly from `dir_fd` (`O_NOFOLLOW`, no pathname I/O).
         let mut pushed_ignore = false;
-        let gi_path = abs_dir.join(".gitignore");
-        if let Ok(meta) = fs::symlink_metadata(&gi_path)
-            && meta.file_type().is_file()
-        {
-            let mut builder = GitignoreBuilder::new(&abs_dir);
-            let _ = builder.add(&gi_path);
-            if let Ok(gi) = builder.build()
-                && !gi.is_empty()
-            {
-                ignore_stack.push(gi);
-                pushed_ignore = true;
-            }
+        if let Some(gi) = load_gitignore_at_fd(dir_fd, &virtual_dir) {
+            ignore_stack.push(gi);
+            pushed_ignore = true;
         }
 
-        let entries = match sorted_dir_entries(&abs_dir) {
+        let entries = match sorted_dir_entries_fd(dir_fd) {
             Ok(entries) => entries,
             Err(_) => {
                 if pushed_ignore {
@@ -1531,7 +2126,7 @@ impl Copier<'_> {
             IgnoreAuthority::Git { .. } => unreachable!(),
         };
 
-        for (name, file_type) in entries {
+        for (name, kind) in entries {
             if self.stopped() {
                 break;
             }
@@ -1546,19 +2141,29 @@ impl Copier<'_> {
             if !is_safe_relative_path(&rel) || self.is_inside_dest(&rel) {
                 continue;
             }
-            let abs = self.src_canon.join(&rel);
-            let is_dir = file_type.is_dir();
+            let virtual_path = self.src_canon.join(&rel);
+            let is_dir = kind == DirEntryKind::Dir;
             // Carry inherited directory exclusion into subdirectories that hold
             // a force-tracked file so ignored untracked siblings are not lost.
-            let ignored = parent_ignored || is_gitignored(ignore_stack, &abs, is_dir);
+            let ignored = parent_ignored || is_gitignored(ignore_stack, &virtual_path, is_dir);
 
             if is_dir {
+                let Ok(child_fd) = openat_dir_nofollow(dir_fd, &name) else {
+                    continue;
+                };
                 if ignored && !tracked_dirs.contains(&rel) {
                     if self.matcher.could_match_inside(&rel) {
-                        self.walk_ignored_dir_direct(&rel, authority);
+                        self.walk_ignored_dir_direct(child_fd, &rel, authority);
                     }
                 } else {
-                    self.walk_jj_dir(&rel, ignored, tracked_dirs, ignore_stack, authority);
+                    self.walk_jj_dir(
+                        child_fd.as_raw_fd(),
+                        &rel,
+                        ignored,
+                        tracked_dirs,
+                        ignore_stack,
+                        authority,
+                    );
                 }
             } else if ignored && !src_tracked.contains(&rel) && self.matcher.is_file_included(&rel)
             {
@@ -1572,29 +2177,27 @@ impl Copier<'_> {
     }
 
     /// Recursively walk and copy matched files inside a directory known to be
-    /// entirely ignored and untracked, stopping immediately once copy caps are
-    /// reached.
-    fn walk_ignored_dir_direct(&mut self, root_rel: &Path, authority: &IgnoreAuthority) {
-        let mut stack: Vec<PathBuf> = vec![root_rel.to_path_buf()];
-        while let Some(rel_dir) = stack.pop() {
+    /// entirely ignored and untracked, strictly via held directory FDs and
+    /// stopping immediately once copy caps are reached.
+    fn walk_ignored_dir_direct(
+        &mut self,
+        start_fd: OwnedFd,
+        root_rel: &Path,
+        authority: &IgnoreAuthority,
+    ) {
+        let mut stack: Vec<(OwnedFd, PathBuf)> = vec![(start_fd, root_rel.to_path_buf())];
+        while let Some((dir_fd, rel_dir)) = stack.pop() {
             if self.stopped() {
                 break;
             }
             if self.is_inside_dest(&rel_dir) {
                 continue;
             }
-            let abs_dir = self.src_canon.join(&rel_dir);
-            let Ok(dir_meta) = fs::symlink_metadata(&abs_dir) else {
-                continue;
-            };
-            if !dir_meta.file_type().is_dir() {
-                continue;
-            }
-            let Ok(entries) = sorted_dir_entries(&abs_dir) else {
+            let Ok(entries) = sorted_dir_entries_fd(dir_fd.as_raw_fd()) else {
                 continue;
             };
             let mut subdirs = Vec::new();
-            for (name, file_type) in entries {
+            for (name, kind) in entries {
                 if self.stopped() {
                     break;
                 }
@@ -1605,9 +2208,11 @@ impl Copier<'_> {
                 if !is_safe_relative_path(&rel) || self.is_inside_dest(&rel) {
                     continue;
                 }
-                if file_type.is_dir() {
-                    if self.matcher.could_match_inside(&rel) {
-                        subdirs.push(rel);
+                if kind == DirEntryKind::Dir {
+                    if self.matcher.could_match_inside(&rel)
+                        && let Ok(child_fd) = openat_dir_nofollow(dir_fd.as_raw_fd(), &name)
+                    {
+                        subdirs.push((child_fd, rel));
                     }
                 } else if self.matcher.is_file_included(&rel) {
                     self.copy_candidate(&rel, authority, false);
@@ -1637,7 +2242,7 @@ impl Copier<'_> {
         }
 
         // Open source strictly via `openat(..., O_NOFOLLOW)` anchored to `src_root_fd`.
-        let (src_file, resolved_rel, src_meta, followed_symlink, src_parents_mask) =
+        let (src_file, resolved_rel, src_meta, followed_symlink, src_parents) =
             match open_contained_source_file(self.src_root_fd, self.src_canon, rel) {
                 Ok(opened) => opened,
                 Err(reason) => {
@@ -1684,20 +2289,22 @@ impl Copier<'_> {
             }
         }
 
-        let final_mode = src_meta.permissions().mode() & 0o777;
+        let src_file_perm =
+            DirPerm { mode: src_meta.permissions().mode() & 0o777, gid: src_meta.gid() };
 
         // Anchor parent directory traversal/creation strictly to `dst_root_fd`,
         // preserving restrictive source parent directory modes and rejecting
-        // pre-existing destination parents that would broaden traversal access.
+        // pre-existing destination parents whose permissions or group ownership
+        // would broaden non-owner traversal access.
         let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
         let dst_parent_fd = match open_or_create_dest_parent(
             self.dst_root_fd,
-            self.dst_root_mode,
+            self.dst_root_perm,
             self.src_root_fd,
-            self.src_root_mode,
+            self.src_root_perm,
             rel_parent,
-            src_parents_mask,
-            final_mode,
+            &src_parents,
+            src_file_perm.mode,
         ) {
             Ok(fd) => fd,
             Err(reason) => {
@@ -1760,7 +2367,7 @@ impl Copier<'_> {
             &leaf_cstr,
             src_file,
             remaining_bytes,
-            final_mode,
+            src_file_perm,
             &mut self.staging_seq,
         ) {
             StagePublishOutcome::Published(copied) => {
@@ -1804,16 +2411,66 @@ fn copy_bounded(mut src: File, dst: &mut File, max_bytes: u64) -> io::Result<Cop
     }
 }
 
-fn sorted_dir_entries(dir: &Path) -> io::Result<Vec<(OsString, fs::FileType)>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirEntryKind {
+    Dir,
+    Other,
+}
+
+/// List directory entries strictly from the already-opened `dir_fd` using
+/// `fdopendir`/`readdir` (never following symlinks and never re-opening by
+/// pathname).
+fn sorted_dir_entries_fd(dir_fd: RawFd) -> io::Result<Vec<(OsString, DirEntryKind)>> {
+    let dup_fd = dup_fd_cloexec(dir_fd)?;
+    let raw_dup = dup_fd.as_raw_fd();
+    unsafe {
+        libc::lseek(raw_dup, 0, libc::SEEK_SET);
+    }
+    // `fdopendir` takes ownership of `raw_dup` on success; release `OwnedFd`
+    // only after `fdopendir` succeeds so it is always closed on failure.
+    let dirp = unsafe { libc::fdopendir(raw_dup) };
+    if dirp.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    std::mem::forget(dup_fd);
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let _guard = DirGuard(dirp);
+
     let mut out = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let Ok(entry) = entry else {
+    loop {
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            break;
+        }
+        let d = unsafe { &*entry };
+        let name_bytes = unsafe { std::ffi::CStr::from_ptr(d.d_name.as_ptr()) }.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
             continue;
+        }
+        let name = OsStr::from_bytes(name_bytes).to_os_string();
+        let kind = match d.d_type {
+            libc::DT_DIR => DirEntryKind::Dir,
+            libc::DT_UNKNOWN => {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::fstatat(dir_fd, d.d_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                };
+                if rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                    DirEntryKind::Dir
+                } else {
+                    DirEntryKind::Other
+                }
+            }
+            _ => DirEntryKind::Other,
         };
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        out.push((entry.file_name(), file_type));
+        out.push((name, kind));
     }
     out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     Ok(out)
@@ -1882,31 +2539,59 @@ fn git_is_path_ignored_fd(git: &Tool, dir_fd: RawFd, rel: &Path) -> Result<bool,
     }
 }
 
-fn base_gitignores(root: &Path) -> Vec<Gitignore> {
+/// Parse a `.gitignore` or `.git/info/exclude` file from an already-opened FD
+/// (strictly regular file, bounded read, zero pathname I/O).
+fn load_gitignore_from_file_fd(file_fd: OwnedFd, virtual_dir: &Path) -> Option<Gitignore> {
+    let file = File::from(file_fd);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_INCLUDE_FILE_BYTES).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut builder = GitignoreBuilder::new(virtual_dir);
+    for line in text.lines() {
+        let _ = builder.add_line(None, line);
+    }
+    let gi = builder.build().ok()?;
+    (!gi.is_empty()).then_some(gi)
+}
+
+/// Load `.gitignore` directly inside `dir_fd` (`O_NOFOLLOW`, regular file only).
+fn load_gitignore_at_fd(dir_fd: RawFd, virtual_dir: &Path) -> Option<Gitignore> {
+    let file_fd = openat_file_nofollow(dir_fd, OsStr::new(".gitignore")).ok()?;
+    load_gitignore_from_file_fd(file_fd, virtual_dir)
+}
+
+/// Load global gitignore plus `.git/info/exclude` anchored strictly to `root_fd`.
+fn base_gitignores_fd(root_fd: RawFd, virtual_root: &Path) -> Vec<Gitignore> {
     let mut base = Vec::new();
     let (global_ignore, _) = Gitignore::global();
     if !global_ignore.is_empty() {
         base.push(global_ignore);
     }
-    let info_exclude = root.join(".git/info/exclude");
-    if info_exclude.is_file() {
-        let mut builder = GitignoreBuilder::new(root);
-        let _ = builder.add(&info_exclude);
-        if let Ok(gi) = builder.build()
-            && !gi.is_empty()
-        {
-            base.push(gi);
-        }
+    if let Ok(git_fd) = openat_dir_nofollow(root_fd, OsStr::new(".git"))
+        && let Ok(info_fd) = openat_dir_nofollow(git_fd.as_raw_fd(), OsStr::new("info"))
+        && let Ok(excl_fd) = openat_file_nofollow(info_fd.as_raw_fd(), OsStr::new("exclude"))
+        && let Some(gi) = load_gitignore_from_file_fd(excl_fd, virtual_root)
+    {
+        base.push(gi);
     }
     base
 }
 
-/// Evaluate whether `rel` is ignored in `root` by loading `.gitignore` files
-/// along `rel`'s ancestor directories on top of `base`.
-fn is_gitignored_in_tree(root: &Path, base: &[Gitignore], rel: &Path) -> bool {
+/// Evaluate whether `rel` is ignored in the pinned checkout `root_fd` by
+/// walking ancestor directories and reading `.gitignore` files strictly through
+/// `openat(..., O_NOFOLLOW)` anchored to `root_fd` (zero pathname I/O, immune
+/// to root replacement after pinning).
+fn is_gitignored_in_tree_fd(
+    root_fd: RawFd,
+    virtual_root: &Path,
+    base: &[Gitignore],
+    rel: &Path,
+) -> bool {
     let mut stack = base.to_vec();
-    let mut current = root.to_path_buf();
-    // Root `.gitignore` first, then each parent directory of `rel`.
+    let mut virtual_current = virtual_root.to_path_buf();
     let parents: Vec<&OsStr> = rel
         .parent()
         .map(|p| {
@@ -1919,31 +2604,33 @@ fn is_gitignored_in_tree(root: &Path, base: &[Gitignore], rel: &Path) -> bool {
         })
         .unwrap_or_default();
 
-    let load_at = |dir: &Path, stack: &mut Vec<Gitignore>| {
-        let gi_path = dir.join(".gitignore");
-        if let Ok(meta) = fs::symlink_metadata(&gi_path)
-            && meta.file_type().is_file()
-        {
-            let mut builder = GitignoreBuilder::new(dir);
-            let _ = builder.add(&gi_path);
-            if let Ok(gi) = builder.build()
-                && !gi.is_empty()
-            {
-                stack.push(gi);
-            }
-        }
-    };
-
-    load_at(&current, &mut stack);
-    let abs_file = root.join(rel);
+    if let Some(gi) = load_gitignore_at_fd(root_fd, &virtual_current) {
+        stack.push(gi);
+    }
+    let mut cur_dir_fd: Option<OwnedFd> = None;
+    let mut dir_walk_alive = true;
     for comp in &parents {
-        current.push(comp);
-        if is_gitignored(&stack, &current, true) {
+        virtual_current.push(comp);
+        if is_gitignored(&stack, &virtual_current, true) {
             return true;
         }
-        load_at(&current, &mut stack);
+        if dir_walk_alive {
+            let parent_fd = cur_dir_fd.as_ref().map_or(root_fd, AsRawFd::as_raw_fd);
+            match openat_dir_nofollow(parent_fd, comp) {
+                Ok(child_fd) => {
+                    if let Some(gi) = load_gitignore_at_fd(child_fd.as_raw_fd(), &virtual_current) {
+                        stack.push(gi);
+                    }
+                    cur_dir_fd = Some(child_fd);
+                }
+                Err(_) => {
+                    dir_walk_alive = false;
+                }
+            }
+        }
     }
-    is_gitignored(&stack, &abs_file, false)
+    let virtual_file = virtual_root.join(rel);
+    is_gitignored(&stack, &virtual_file, false)
 }
 
 /// Evaluate a stack of `.gitignore` matchers from deepest directory to root.
@@ -2251,11 +2938,11 @@ mod tests {
         let src_fd = open_dir_fd(&repo).unwrap();
         let err = open_or_create_dest_parent(
             dst_fd.as_raw_fd(),
-            0o755,
+            DirPerm { mode: 0o755, gid: 0 },
             src_fd.as_raw_fd(),
-            0o755,
+            DirPerm { mode: 0o755, gid: 0 },
             Path::new("dst-escape"),
-            0o755,
+            &[DirPerm { mode: 0o755, gid: 0 }],
             0o644,
         )
         .expect_err("FD-anchored parent walk must reject destination symlink");
@@ -2612,8 +3299,14 @@ mod tests {
         let dst = root.join("wt");
         make_worktree(&repo, &dst);
         let dst_pinned = open_pinned_dir(&dst).unwrap();
-        let stage_dir =
-            StagingDir::create_in(dst_pinned.parent_fd.as_ref().unwrap().as_raw_fd()).unwrap();
+        let stage_dir = StagingDir::create_for_dest(
+            dst_pinned.fd.as_raw_fd(),
+            &dst_pinned.canon_path,
+            dst_pinned.parent_fd.as_ref().map(AsRawFd::as_raw_fd),
+            dst_pinned.id.dev,
+            &[std::env::temp_dir()],
+        )
+        .unwrap();
 
         // 1. While a secret is staged in `stage_dir`, the worktree itself has
         //    ZERO untracked files (invisible to Git/JJ snapshots even on crash).
@@ -2639,6 +3332,7 @@ mod tests {
         //    return `AlreadyExists`, preserve the competing file, and clean up staging.
         fs::write(dst.join(".env"), "COMPETING_USER_EDIT\n").unwrap();
         let src_file = File::open(repo.join(".env")).unwrap();
+        let src_gid = src_file.metadata().unwrap().gid();
         let leaf = CString::new(".env").unwrap();
         let outcome = stage_and_publish_file(
             stage_dir.fd.as_raw_fd(),
@@ -2646,7 +3340,7 @@ mod tests {
             &leaf,
             src_file,
             1024,
-            0o600,
+            DirPerm { mode: 0o600, gid: src_gid },
             &mut seq,
         );
         assert!(matches!(outcome, StagePublishOutcome::AlreadyExists));
@@ -2772,5 +3466,359 @@ mod tests {
         assert_eq!(report.copied, ["cfg/secret.env"]);
         assert_eq!(fs::read_to_string(dst.join("cfg/secret.env")).unwrap(), "S=1\n");
         assert_eq!(fs::read_to_string(dst.join("cfg/tracked.txt")).unwrap(), "tracked\n");
+    }
+
+    #[test]
+    fn group_ownership_mismatch_in_traversal_and_staged_file_is_refused() {
+        let group_a = 100u32;
+        let group_b = 200u32;
+
+        // 0640 secret under 0750 group A -> pre-existing 0750 group B: REFUSED!
+        let err = check_dest_access_policy(
+            &[DirPerm { mode: 0o755, gid: group_a }, DirPerm { mode: 0o750, gid: group_a }],
+            DirPerm { mode: 0o640, gid: group_a },
+            &[DirPerm { mode: 0o755, gid: group_b }, DirPerm { mode: 0o750, gid: group_b }],
+            group_b,
+        )
+        .expect_err("distinct destination directory group must be refused");
+        assert!(err.contains("broader"), "unexpected error: {err}");
+
+        // 0644 file under 0750 group A -> pre-existing 0750 group B: ALSO REFUSED
+        // because group B could traverse and open via `other` (`0o004`).
+        check_dest_access_policy(
+            &[DirPerm { mode: 0o755, gid: group_a }, DirPerm { mode: 0o750, gid: group_a }],
+            DirPerm { mode: 0o644, gid: group_a },
+            &[DirPerm { mode: 0o755, gid: group_b }, DirPerm { mode: 0o750, gid: group_b }],
+            group_b,
+        )
+        .expect_err("0644 under 0750 group A must not copy under 0750 group B");
+
+        // 0640 file under 0755 -> 0755, but staged file inherited group B: REFUSED!
+        let err = check_dest_access_policy(
+            &[DirPerm { mode: 0o755, gid: group_a }],
+            DirPerm { mode: 0o640, gid: group_a },
+            &[DirPerm { mode: 0o755, gid: group_b }],
+            group_b,
+        )
+        .expect_err("staged file with different GID must be refused for 0640");
+        assert!(err.contains("group ownership"), "unexpected error: {err}");
+
+        // 0640 file under 0750 group A -> 0750 group A with staged file group A: ALLOWED.
+        check_dest_access_policy(
+            &[DirPerm { mode: 0o755, gid: group_a }, DirPerm { mode: 0o750, gid: group_a }],
+            DirPerm { mode: 0o640, gid: group_a },
+            &[DirPerm { mode: 0o755, gid: group_b }, DirPerm { mode: 0o750, gid: group_a }],
+            group_a,
+        )
+        .expect("matching group traversal and file GID should be allowed");
+
+        // 0640 file under 0750 group A -> 0700 (OwnerOnly) with matching file GID: ALLOWED.
+        check_dest_access_policy(
+            &[DirPerm { mode: 0o755, gid: group_a }, DirPerm { mode: 0o750, gid: group_a }],
+            DirPerm { mode: 0o640, gid: group_a },
+            &[DirPerm { mode: 0o755, gid: group_b }, DirPerm { mode: 0o700, gid: group_b }],
+            group_a,
+        )
+        .expect("stricter 0700 destination dir with matching file GID should be allowed");
+
+        // 0644 file (group == other) under 0755 -> 0755: ALLOWED regardless of GID.
+        check_dest_access_policy(
+            &[DirPerm { mode: 0o755, gid: group_a }],
+            DirPerm { mode: 0o644, gid: group_a },
+            &[DirPerm { mode: 0o755, gid: group_b }],
+            group_b,
+        )
+        .expect("0644 under 0755 has identical group and other access");
+
+        // 0600 file under 0750 group A -> 0750 group B: ALLOWED (no non-owner bits).
+        check_dest_access_policy(
+            &[DirPerm { mode: 0o755, gid: group_a }, DirPerm { mode: 0o750, gid: group_a }],
+            DirPerm { mode: 0o600, gid: group_a },
+            &[DirPerm { mode: 0o755, gid: group_b }, DirPerm { mode: 0o750, gid: group_b }],
+            group_b,
+        )
+        .expect("0600 file grants no non-owner access");
+
+        // Real OS-level check when the current user belongs to >=2 distinct groups.
+        let mut gids = [0 as libc::gid_t; 64];
+        let count = unsafe { libc::getgroups(gids.len() as libc::c_int, gids.as_mut_ptr()) };
+        if count >= 2 {
+            let mut distinct: Vec<u32> = gids[..count as usize].to_vec();
+            distinct.sort_unstable();
+            distinct.dedup();
+            if distinct.len() >= 2 {
+                let (ga, gb) = (distinct[0], distinct[1]);
+                let (_guard, root) = scratch();
+                let repo = git_repo(&root, "app");
+                fs::write(repo.join(".gitignore"), "grp/\n").unwrap();
+                fs::write(repo.join(".worktreeinclude"), "grp/**\n").unwrap();
+                sh(&repo, "git add .gitignore .worktreeinclude && git commit -q -m setup");
+
+                let src_grp = repo.join("grp");
+                fs::create_dir_all(&src_grp).unwrap();
+                fs::write(src_grp.join("cred.env"), "GROUP_SECRET=1\n").unwrap();
+                let c_src = CString::new(src_grp.as_os_str().as_bytes()).unwrap();
+                let c_file = CString::new(src_grp.join("cred.env").as_os_str().as_bytes()).unwrap();
+                let rc1 = unsafe { libc::chown(c_src.as_ptr(), (!0u32) as libc::uid_t, ga) };
+                let rc2 = unsafe { libc::chown(c_file.as_ptr(), (!0u32) as libc::uid_t, ga) };
+                fs::set_permissions(&src_grp, fs::Permissions::from_mode(0o750)).unwrap();
+                fs::set_permissions(src_grp.join("cred.env"), fs::Permissions::from_mode(0o640))
+                    .unwrap();
+
+                let dst = root.join("wt");
+                make_worktree(&repo, &dst);
+                let dst_grp = dst.join("grp");
+                fs::create_dir_all(&dst_grp).unwrap();
+                let c_dst = CString::new(dst_grp.as_os_str().as_bytes()).unwrap();
+                let rc3 = unsafe { libc::chown(c_dst.as_ptr(), (!0u32) as libc::uid_t, gb) };
+                fs::set_permissions(&dst_grp, fs::Permissions::from_mode(0o750)).unwrap();
+
+                if rc1 == 0 && rc2 == 0 && rc3 == 0 {
+                    let report = copy_worktree_includes(
+                        &repo,
+                        &dst,
+                        VcsType::Git,
+                        &tool("git"),
+                        CopyLimits::default(),
+                    )
+                    .unwrap();
+                    assert!(
+                        report.copied.is_empty(),
+                        "0640 under 0750 group {ga} must NOT copy into 0750 group {gb}: {report:?}"
+                    );
+                    assert!(!dst_grp.join("cred.env").exists());
+                    assert!(
+                        report
+                            .skipped
+                            .iter()
+                            .any(|s| s.path == "grp/cred.env" && s.reason.contains("broader")),
+                        "unexpected skipped: {:?}",
+                        report.skipped
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn staging_stays_invisible_to_enclosing_checkout_and_fails_closed_without_safe_dir() {
+        let (_guard, root) = scratch();
+        // Enclosing Git repo whose `.gitignore` ignores ONLY `.env` (NOT `nested/`
+        // or staging directories).
+        let enclosing = git_repo(&root, "enclosing");
+        fs::write(enclosing.join(".gitignore"), ".env\n").unwrap();
+        fs::write(enclosing.join(".worktreeinclude"), ".env\n").unwrap();
+        sh(&enclosing, "git add .gitignore .worktreeinclude && git commit -q -m setup");
+        fs::write(enclosing.join(".env"), "ENCLOSED_SECRET=1\n").unwrap();
+
+        let nested_parent = enclosing.join("nested");
+        fs::create_dir_all(&nested_parent).unwrap();
+        let nested_dst = nested_parent.join("wt");
+        make_worktree(&enclosing, &nested_dst);
+
+        let dst_pinned = open_pinned_dir(&nested_dst).unwrap();
+        let dst_parent_fd = dst_pinned.parent_fd.as_ref().unwrap().as_raw_fd();
+        assert!(
+            is_inside_any_vcs(dst_parent_fd),
+            "nested worktree parent must be detected as inside enclosing Git checkout"
+        );
+
+        // StagingDir::create_for_dest MUST NOT place its staging dir inside
+        // `enclosing/nested/`! It must choose a VCS-invisible same-FS dir (e.g.
+        // `$TMPDIR` outside `enclosing`).
+        let stage_dir = StagingDir::create_for_dest(
+            dst_pinned.fd.as_raw_fd(),
+            &dst_pinned.canon_path,
+            Some(dst_parent_fd),
+            dst_pinned.id.dev,
+            &[std::env::temp_dir()],
+        )
+        .unwrap();
+        let stage_canon = fd_real_path(stage_dir.fd.as_raw_fd()).unwrap();
+        let enclosing_canon = fd_real_path(open_dir_fd(&enclosing).unwrap().as_raw_fd()).unwrap();
+        assert!(
+            !stage_canon.starts_with(&enclosing_canon),
+            "staging dir {} must sit outside enclosing checkout {}",
+            stage_canon.display(),
+            enclosing_canon.display()
+        );
+
+        let mut seq = 0u64;
+        let (mut staged, staged_name) =
+            create_staging_file_at(stage_dir.fd.as_raw_fd(), &mut seq).unwrap();
+        staged.write_all(b"IN_FLIGHT_SECRET=1\n").unwrap();
+
+        // Neither `nested_dst` nor `enclosing` sees any staging dir/file!
+        let dst_status = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["status", "--porcelain"])
+                .current_dir(&nested_dst)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(dst_status.trim().is_empty(), "nested dst saw staging file: {dst_status:?}");
+        let enclosing_status = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["status", "--porcelain", "--untracked-files=all"])
+                .current_dir(&enclosing)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            !enclosing_status.contains(".tempest-inc-stage"),
+            "enclosing checkout must NEVER see staging dir/file: {enclosing_status:?}"
+        );
+        drop(staged);
+        unlink_at(stage_dir.fd.as_raw_fd(), &staged_name);
+        drop(stage_dir);
+
+        // End-to-end copy still works into the nested worktree!
+        let report = copy_worktree_includes(
+            &enclosing,
+            &nested_dst,
+            VcsType::Git,
+            &tool("git"),
+            CopyLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(report.copied, [".env"]);
+        assert_eq!(fs::read_to_string(nested_dst.join(".env")).unwrap(), "ENCLOSED_SECRET=1\n");
+
+        // Fail closed when NO VCS-invisible same-FS staging dir is available
+        // (simulate a nested directory without `.git` and with no external temp dirs).
+        let bare_nested = enclosing.join("nested/no-git-ws");
+        fs::create_dir_all(&bare_nested).unwrap();
+        let bare_pinned = open_pinned_dir(&bare_nested).unwrap();
+        let err = StagingDir::create_for_dest(
+            bare_pinned.fd.as_raw_fd(),
+            &bare_pinned.canon_path,
+            bare_pinned.parent_fd.as_ref().map(AsRawFd::as_raw_fd),
+            bare_pinned.id.dev,
+            &[],
+        )
+        .err()
+        .expect("must fail closed when no VCS-invisible same-FS staging dir exists");
+        assert!(err.contains("no VCS-invisible"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn jj_ignore_policy_stays_bound_to_pinned_fd_across_root_replacement_and_verifies_checkout_identity()
+     {
+        let (_guard, root) = scratch();
+
+        // 1. Ancestor symlink must be rejected by `open_pinned_dir`.
+        let real_parent = root.join("real-parent");
+        fs::create_dir_all(real_parent.join("child")).unwrap();
+        let link_parent = root.join("link-parent");
+        symlink(&real_parent, &link_parent).unwrap();
+        let err = open_pinned_dir(&link_parent.join("child"))
+            .err()
+            .expect("ancestor symlink must be rejected");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+
+        // 2. `PinnedDir::open_child` opens a real child directly from parent FD
+        //    and rejects a symlinked child.
+        let pinned_parent = open_pinned_dir(&real_parent).unwrap();
+        let child_pinned = pinned_parent.open_child(OsStr::new("child")).unwrap();
+        assert_eq!(child_pinned.canon_path, pinned_parent.canon_path.join("child"));
+        symlink(&real_parent, real_parent.join("bad-child")).unwrap();
+        let child_err = pinned_parent
+            .open_child(OsStr::new("bad-child"))
+            .err()
+            .expect("symlinked child must be rejected");
+        assert!(child_err.contains("symlink"), "unexpected error: {child_err}");
+
+        // 3. Unrelated Git checkout must fail checkout-identity verification.
+        let repo_one = git_repo(&root, "repo-one");
+        fs::write(repo_one.join(".gitignore"), ".env\n").unwrap();
+        fs::write(repo_one.join(".worktreeinclude"), ".env\n").unwrap();
+        sh(&repo_one, "git add .gitignore .worktreeinclude && git commit -q -m setup");
+        fs::write(repo_one.join(".env"), "ONE=1\n").unwrap();
+        let repo_two = git_repo(&root, "repo-two");
+        fs::write(repo_two.join(".gitignore"), ".env\n").unwrap();
+        sh(&repo_two, "git add .gitignore && git commit -q -m setup");
+        let mismatch = copy_worktree_includes(
+            &repo_one,
+            &repo_two,
+            VcsType::Git,
+            &tool("git"),
+            CopyLimits::default(),
+        )
+        .unwrap();
+        assert!(mismatch.copied.is_empty());
+        assert!(!repo_two.join(".env").exists());
+        assert!(
+            mismatch.skipped[0].reason.contains("does not belong to source repository"),
+            "{:?}",
+            mismatch.skipped
+        );
+
+        // 4. JJ ignore policy stays anchored to the pinned destination FD even
+        //    if the destination pathname is renamed and replaced with a
+        //    directory whose `.gitignore` ignores `.env`!
+        if !has("jj") {
+            return;
+        }
+        let jj_src = root.join("jj-src");
+        fs::create_dir_all(&jj_src).unwrap();
+        sh(
+            &jj_src,
+            "jj --quiet git init . && printf '.env\\n' > .gitignore && printf '.env\\n' > .worktreeinclude && jj --quiet describe -m first && jj --quiet bookmark create main -r @ && jj --quiet new",
+        );
+        // Create a second commit that removes `.env` from `.gitignore`.
+        sh(&jj_src, "printf '' > .gitignore && jj --quiet describe -m drop-ignore");
+        let jj_dst = root.join("jj-dst");
+        sh(&jj_src, &format!("jj --quiet workspace add '{}' --name dst -r @", jj_dst.display()));
+        // Move main workspace back to `main` where `.env` IS ignored.
+        sh(&jj_src, "jj --quiet new main");
+        fs::write(jj_src.join(".env"), "JJ_SECRET=1\n").unwrap();
+
+        let src_pinned = open_pinned_dir(&jj_src).unwrap();
+        let dst_pinned = open_pinned_dir(&jj_dst).unwrap();
+
+        // Replace `jj_dst`'s pathname on disk with an attacker directory whose
+        // `.gitignore` DOES ignore `.env`!
+        let moved_dst = root.join("jj-dst-moved");
+        fs::rename(&jj_dst, &moved_dst).unwrap();
+        fs::create_dir_all(&jj_dst).unwrap();
+        fs::write(jj_dst.join(".gitignore"), ".env\n").unwrap();
+
+        // FD-anchored ignore check MUST consult the original pinned `dst_pinned.fd`
+        // (empty `.gitignore` -> false), NOT the replacement directory at `jj_dst`!
+        let base_dst = base_gitignores_fd(dst_pinned.fd.as_raw_fd(), &dst_pinned.canon_path);
+        assert!(
+            !is_gitignored_in_tree_fd(
+                dst_pinned.fd.as_raw_fd(),
+                &dst_pinned.canon_path,
+                &base_dst,
+                Path::new(".env"),
+            ),
+            "JJ ignore check must read .gitignore from the pinned FD, not the replaced pathname"
+        );
+
+        // Full pinned copy must refuse `.env` and leave the moved original dir clean!
+        let report = copy_worktree_includes_pinned(
+            src_pinned,
+            dst_pinned,
+            VcsType::Jj,
+            &tool("jj"),
+            CopyLimits::default(),
+        )
+        .unwrap();
+        assert!(report.copied.is_empty(), "must not copy unignored secret: {report:?}");
+        assert!(!moved_dst.join(".env").exists());
+        assert!(!jj_dst.join(".env").exists());
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.path == ".env" && s.reason.contains("not ignored in destination")),
+            "unexpected skipped: {:?}",
+            report.skipped
+        );
     }
 }

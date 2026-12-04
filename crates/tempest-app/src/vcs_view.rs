@@ -793,7 +793,7 @@ impl GitView {
         cx.notify();
     }
 
-    fn set_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
+    pub(crate) fn set_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
         if self.scope == scope {
             return;
         }

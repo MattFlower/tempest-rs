@@ -1,7 +1,7 @@
 //! The `tempest` command line: turning arguments into a [`Command`].
 //! Flags, defaults and messages match Tempest 2.
 
-use crate::types::{AgentKind, WaitTarget};
+use crate::types::{AgentKind, BaseSpec, ContestantSpec, WaitTarget};
 
 /// What the user asked for.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +66,22 @@ pub enum Command {
         id: Option<String>,
         all: bool,
     },
+    RunFanOut {
+        prompt: Option<String>,
+        prompt_file: Option<String>,
+        agents: Vec<ContestantSpec>,
+        base: BaseSpec,
+        name: Option<String>,
+        repo: Option<String>,
+        from: Option<String>,
+        no_header: bool,
+    },
+    RunList {
+        repo: Option<String>,
+    },
+    RunShow {
+        id: String,
+    },
 }
 
 /// The options shared by `agent launch` and `worktree create --agent`.
@@ -122,6 +138,19 @@ impl Flags {
         let value = self.values.remove(index).1;
         self.values.retain(|(flag, _)| *flag != name);
         Some(value)
+    }
+
+    fn take_all(&mut self, name: &str) -> Vec<String> {
+        let mut taken = Vec::new();
+        self.values.retain(|(flag, value)| {
+            if *flag == name {
+                taken.push(value.clone());
+                false
+            } else {
+                true
+            }
+        });
+        taken
     }
 
     fn has(&mut self, name: &str) -> bool {
@@ -567,6 +596,91 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             verb.unwrap_or_default()
         )),
 
+        ("run", Some("fan-out")) => {
+            let spec = [
+                Flag("prompt", Some('p'), true),
+                Flag("prompt-file", None, true),
+                Flag("agent", Some('a'), true),
+                Flag("base", Some('b'), true),
+                Flag("name", Some('n'), true),
+                Flag("repo", Some('r'), true),
+                Flag("from", None, true),
+                Flag("no-header", None, false),
+                JSON,
+            ];
+            let mut flags = parse_flags(rest, &spec)?;
+            let json = flags.has("json");
+            let mut prompt = flags.take("prompt");
+            let mut prompt_file = flags.take("prompt-file");
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err(ArgError { message: ONE_PROMPT.to_owned(), json });
+            }
+            if !flags.positionals.is_empty() {
+                if prompt.is_some() || prompt_file.is_some() {
+                    return Err(ArgError { message: ONE_PROMPT.to_owned(), json });
+                }
+                if flags.positionals.len() == 1 && flags.positionals[0] == "-" {
+                    prompt_file = Some("-".to_owned());
+                } else {
+                    prompt = Some(flags.positionals.join(" "));
+                }
+            }
+            if prompt.is_none() && prompt_file.is_none() {
+                return Err(ArgError {
+                    message: "Usage: tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--base <trunk|head|ref>] [--name <name>] [--repo <id|name>] [--json]".into(),
+                    json,
+                });
+            }
+            let raw_agents = flags.take_all("agent");
+            let mut agents = Vec::with_capacity(raw_agents.len());
+            for raw in raw_agents {
+                let parsed =
+                    ContestantSpec::parse(&raw).map_err(|message| ArgError { message, json })?;
+                agents.push(parsed);
+            }
+            let base = match flags.take("base") {
+                None => BaseSpec::Trunk,
+                Some(raw) => {
+                    BaseSpec::parse_cli(&raw).map_err(|message| ArgError { message, json })?
+                }
+            };
+            done(
+                Command::RunFanOut {
+                    prompt,
+                    prompt_file,
+                    agents,
+                    base,
+                    name: flags.take("name"),
+                    repo: flags.take("repo"),
+                    from: flags.take("from"),
+                    no_header: flags.has("no-header"),
+                },
+                json,
+            )
+        }
+        ("run", Some("list")) => {
+            let mut flags = parse_flags(rest, &[Flag("repo", Some('r'), true), JSON])?;
+            let json = flags.has("json");
+            no_extra(&flags.positionals, json)?;
+            done(Command::RunList { repo: flags.take("repo") }, json)
+        }
+        ("run", Some("show")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let Some(id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest run show <run-id> [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(Command::RunShow { id }, json)
+        }
+        ("run", verb) => fail(format!(
+            "Unknown run command '{}'. Expected: fan-out, list, show",
+            verb.unwrap_or_default()
+        )),
+
         ("sessions", verb) => {
             let words: Vec<&String> = args[1..].iter().filter(|arg| *arg != "--json").collect();
             match (verb.filter(|verb| *verb != "--json"), words.as_slice()) {
@@ -829,5 +943,42 @@ mod tests {
         assert!(run("agent read --json").unwrap_err().json);
         assert!(!run("agent read").unwrap_err().json);
         assert!(run("agent launch --json gemini").unwrap_err().json);
+    }
+
+    #[test]
+    fn run_fan_out_and_inspection_commands() {
+        let parsed = run(
+            "run fan-out --prompt Fix --agent claude:opus:high --agent codex:gpt-5 --base head --name try1 --json",
+        )
+        .unwrap();
+        assert!(parsed.json);
+        assert_eq!(
+            parsed.command,
+            Command::RunFanOut {
+                prompt: Some("Fix".into()),
+                prompt_file: None,
+                agents: vec![
+                    ContestantSpec::new(
+                        AgentKind::Claude,
+                        Some("opus".into()),
+                        Some("high".into())
+                    ),
+                    ContestantSpec::new(AgentKind::Codex, Some("gpt-5".into()), None),
+                ],
+                base: BaseSpec::CurrentHead,
+                name: Some("try1".into()),
+                repo: None,
+                from: None,
+                no_header: false,
+            }
+        );
+        assert_eq!(command("run list --repo demo"), Command::RunList { repo: Some("demo".into()) });
+        assert_eq!(command("run show run-1"), Command::RunShow { id: "run-1".into() });
+        assert!(
+            error("run fan-out --agent claude --agent codex")
+                .starts_with("Usage: tempest run fan-out")
+        );
+        assert!(error("run fan-out --prompt hi --agent nope").contains("Unsupported agent"));
+        assert!(error("run dance").contains("Unknown run command"));
     }
 }

@@ -16,7 +16,8 @@ use tempest_core::config::McpToolConfig;
 use crate::old_names;
 use crate::service::Control;
 use crate::types::{
-    AgentKind, ControlError, CreateWorktreeParams, LaunchAgentParams, SendMessageParams, WaitTarget,
+    AgentKind, BaseSpec, ContestantSpec, ControlError, CreateWorktreeParams, FanOutParams,
+    LaunchAgentParams, SendMessageParams, WaitTarget,
 };
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
@@ -239,6 +240,40 @@ pub fn tools(config: Option<&McpToolConfig>) -> Vec<Value> {
             true,
             json!({}),
             &[],
+        ),
+        tool(
+            "fan_out_agents",
+            "Run one prompt across 2 to 5 coding agents side by side in sibling worktrees created from the exact same base commit. Respects the 2-5 contestant limit and the global concurrent-agent cap. Not supported on SSH hosts.",
+            false,
+            json!({
+                "prompt": text("The identical prompt sent to every contestant."),
+                "contestants": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 5,
+                    "description": "Two to five agent specs (each either 'agent[:model[:effort]]' or an object {agent, model?, effort?}).",
+                    "items": {
+                        "oneOf": [
+                            { "type": "string" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "agent": agent_choice("Coding agent kind."),
+                                    "model": text("Optional model name."),
+                                    "effort": text("Optional effort level."),
+                                },
+                                "required": ["agent"],
+                                "additionalProperties": false,
+                            }
+                        ]
+                    }
+                },
+                "base": text("Optional base revision: 'trunk' (default), 'head', or a branch/ref."),
+                "name": text("Optional run name used as a prefix for contestant worktrees and branches."),
+                "repo": text("Optional repository ID, name, or path. Defaults to your current worktree's repository."),
+                "no_header": flag("Suppress the automatic [Tempest message from ...] sender header on the initial prompt."),
+            }),
+            &["prompt", "contestants"],
         ),
     ]);
     // The two worktree tools again under the names they had before worktrees
@@ -550,6 +585,48 @@ fn call_tool(
             done(serde_json::to_value(inbox).unwrap_or_default())
         }
         "agent_whoami" => done(serde_json::to_value(connect()?.whoami()?).unwrap_or_default()),
+        "fan_out_agents" => {
+            let prompt = required(&args, "prompt")?;
+            let raw_contestants = args
+                .0
+                .get("contestants")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid("Argument 'contestants' must be an array".into()))?;
+            let mut contestants = Vec::with_capacity(raw_contestants.len());
+            for item in raw_contestants {
+                if let Some(spec_str) = item.as_str() {
+                    let parsed = ContestantSpec::parse(spec_str).map_err(invalid)?;
+                    contestants.push(parsed);
+                } else if let Some(obj) = item.as_object() {
+                    let sub = Args(obj);
+                    let agent = sub.agent("agent")?.ok_or_else(|| {
+                        invalid("Each contestant object must specify 'agent'".into())
+                    })?;
+                    let spec = ContestantSpec::new(agent, sub.text("model")?, sub.text("effort")?);
+                    spec.validate().map_err(invalid)?;
+                    contestants.push(spec);
+                } else {
+                    return Err(invalid(
+                        "Each contestant must be a string 'agent[:model[:effort]]' or an object"
+                            .into(),
+                    ));
+                }
+            }
+            let base = match args.text("base")? {
+                None => BaseSpec::Trunk,
+                Some(raw) => BaseSpec::parse_cli(&raw).map_err(invalid)?,
+            };
+            let run = connect()?.fan_out(FanOutParams {
+                prompt,
+                contestants,
+                base,
+                name: args.text("name")?,
+                repo: args.text("repo")?,
+                from_agent_id: None,
+                no_header: args.flag("no_header")?,
+            })?;
+            done(json!({ "ok": true, "run": run }))
+        }
         other => Err(ControlError::not_found("unknown_tool", format!("Unknown tool: {other}"))),
     }
 }
@@ -716,6 +793,7 @@ mod tests {
                 "wait_for_agent",
                 "get_agent_messages",
                 "agent_whoami",
+                "fan_out_agents",
                 "list_workspaces",
                 "create_workspace"
             ]
@@ -738,14 +816,14 @@ mod tests {
             ["show_webpage", "show_mermaid_diagram", "show_markdown"]
         );
         let no_pages = McpToolConfig { show_webpage: Some(false), ..Default::default() };
-        assert_eq!(tools(Some(&no_pages)).len(), 15);
+        assert_eq!(tools(Some(&no_pages)).len(), 16);
         let only_control = McpToolConfig {
             show_webpage: Some(false),
             show_mermaid_diagram: Some(false),
             show_markdown: Some(false),
             ..Default::default()
         };
-        assert_eq!(tools(Some(&only_control)).len(), 13);
+        assert_eq!(tools(Some(&only_control)).len(), 14);
         assert!(!names(&tools(Some(&no_pages))).contains(&"show_webpage"));
 
         // A tool that is switched off cannot be called either.
@@ -898,5 +976,35 @@ mod tests {
         assert_eq!(parent_mode, 0o755, "parent directory mode must not be altered");
         assert_eq!(pages_mode, 0o700, "pages directory must be 0700");
         assert_eq!(file_mode, 0o600, "rendered page file must be 0600");
+    }
+
+    #[test]
+    fn fan_out_mcp_tool_honours_mcp_tools_setting() {
+        let enabled = tools(None);
+        assert!(enabled.iter().any(|t| t["name"] == "fan_out_agents"));
+
+        let disabled_cfg = McpToolConfig { agent_control: Some(false), ..Default::default() };
+        let disabled = tools(Some(&disabled_cfg));
+        assert!(!disabled.iter().any(|t| t["name"] == "fan_out_agents"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut connect = || Err(ControlError::not_running());
+        let mut server = Server {
+            config: Some(disabled_cfg),
+            pages: dir.path(),
+            host_machine: None,
+            connect: &mut connect,
+        };
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "fan_out_agents",
+                "arguments": { "prompt": "hi", "contestants": ["claude", "codex"] }
+            }
+        });
+        let reply = server.handle(&call).unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
     }
 }

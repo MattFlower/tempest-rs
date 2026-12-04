@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    BranchHealth, DiffStats, Tool, VcsError, VcsProvider, WorktreeEntry, parse_diff_stat_summary,
+    BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, WorktreeEntry,
+    is_commit_id, parse_diff_stat_summary,
 };
 use crate::types::VcsType;
 
@@ -109,6 +110,120 @@ impl VcsProvider for JjProvider {
             self.jj.run(&["new", branch], at_path)?;
         }
         Ok(())
+    }
+
+    fn resolve_base(
+        &self,
+        base: &BaseSpec,
+        current_worktree: Option<&Path>,
+    ) -> Result<ResolvedBase, VcsError> {
+        let query_commit = |revset: &str, cwd: &Path| -> Result<String, VcsError> {
+            let out = self
+                .jj
+                .run(&["log", "-r", revset, "--no-graph", "-T", r#"commit_id ++ "\n""#], cwd)?;
+            let commit = out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+            if !is_commit_id(commit) {
+                return Err(VcsError::new(format!("Could not resolve '{revset}' to a commit")));
+            }
+            Ok(commit.to_owned())
+        };
+        match base {
+            BaseSpec::Trunk => {
+                let commit = query_commit("trunk()", &self.repo_path)?;
+                Ok(ResolvedBase { label: "trunk".to_owned(), commit })
+            }
+            BaseSpec::CurrentHead => {
+                let cwd = current_worktree.unwrap_or(self.repo_path.as_path());
+                let commit = query_commit("@", cwd)?;
+                let label =
+                    self.bookmark_name(cwd).ok().flatten().unwrap_or_else(|| "@".to_owned());
+                Ok(ResolvedBase { label, commit })
+            }
+            BaseSpec::Ref(reference) => {
+                let reference = reference.trim();
+                if reference.is_empty()
+                    || reference.starts_with('-')
+                    || reference
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace() || "\"'\\()|&~:".contains(c))
+                {
+                    return Err(VcsError::new(format!("Invalid base reference: {reference}")));
+                }
+                let exact_bookmark = format!(r#"bookmarks(exact:"{reference}")"#);
+                let commit = query_commit(&exact_bookmark, &self.repo_path).or_else(|_| {
+                    if reference.chars().all(|c| c.is_ascii_alphanumeric()) {
+                        query_commit(reference, &self.repo_path)
+                    } else {
+                        Err(VcsError::new(format!("Base reference not found: {reference}")))
+                    }
+                })?;
+                Ok(ResolvedBase { label: reference.to_owned(), commit })
+            }
+        }
+    }
+
+    fn create_worktree_at(
+        &self,
+        name: &str,
+        at_path: &Path,
+        branch: &str,
+        start_point: &str,
+    ) -> Result<(), VcsError> {
+        if !is_commit_id(start_point) {
+            return Err(VcsError::new(format!("Invalid base commit: {start_point}")));
+        }
+        if branch.is_empty() || branch.starts_with('-') || branch.chars().any(char::is_control) {
+            return Err(VcsError::new("That is not a bookmark's name"));
+        }
+        self.jj.run(
+            &["workspace", "add", path_str(at_path), "--name", name, "-r", start_point],
+            &self.repo_path,
+        )?;
+        // Best-effort local bookmark on the new working copy so Open PR has a bookmark ready.
+        let _ = self.jj.run(&["bookmark", "create", branch, "-r", "@"], at_path);
+        Ok(())
+    }
+
+    fn diff_stats_from(
+        &self,
+        workspace_path: &Path,
+        base_commit: &str,
+    ) -> Result<DiffStats, VcsError> {
+        if !is_commit_id(base_commit) {
+            return Err(VcsError::new(format!("Invalid base commit: {base_commit}")));
+        }
+        self.jj
+            .run(&["diff", "--stat", "--from", base_commit, "--to", "@"], workspace_path)
+            .map(|output| parse_diff_stat_summary(&output))
+    }
+
+    fn changed_files_from(
+        &self,
+        workspace_path: &Path,
+        base_commit: &str,
+    ) -> Result<Vec<String>, VcsError> {
+        if !is_commit_id(base_commit) {
+            return Err(VcsError::new(format!("Invalid base commit: {base_commit}")));
+        }
+        let out = self
+            .jj
+            .run(&["diff", "--summary", "--from", base_commit, "--to", "@"], workspace_path)?;
+        let mut files = std::collections::BTreeSet::new();
+        for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            // Lines look like `M path/to/file`, `A new.rs`, `D old.rs`, `R {old => new}`.
+            if let Some((_, path)) = line.split_once(' ') {
+                let path = path.trim();
+                if !path.is_empty() {
+                    files.insert(path.to_owned());
+                }
+            }
+        }
+        Ok(files.into_iter().collect())
+    }
+
+    fn has_uncommitted_changes(&self, workspace_path: &Path) -> Result<bool, VcsError> {
+        let out = self.jj.run(&["diff", "-r", "@", "--summary"], workspace_path)?;
+        Ok(!out.trim().is_empty())
     }
 
     fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {

@@ -188,6 +188,19 @@ impl AppView {
         );
         left = left
             .child(status_badge(self.worktree_activity(&worktree.path).unwrap_or(Activity::Idle)));
+        if let Some((run_id, run_name)) = self.fan_out_run_for_worktree(&worktree.path) {
+            left = left.child(
+                Button::new("toolbar-compare-run")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Columns2)
+                    .label(format!("Compare: {run_name}"))
+                    .tooltip("Open Compare Agent Runs view for this run")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_fan_out_view(Some(run_id.clone()), window, cx)
+                    })),
+            );
+        }
 
         // New and Split offer the same things, in a tab or in a pane.
         let menu_of = |split: bool| {
@@ -211,6 +224,21 @@ impl AppView {
                                 });
                             },
                         ),
+                    );
+                }
+                if !split {
+                    let view = view.clone();
+                    menu = menu.separator().item(
+                        PopupMenuItem::new("Run with Several Agents…")
+                            .icon(Icon::new(IconName::Columns2))
+                            .on_click(move |_, window, cx| {
+                                let view = view.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.open_fan_out_dialog(None, window, cx)
+                                    });
+                                });
+                            }),
                     );
                 }
                 menu
@@ -353,7 +381,8 @@ impl AppView {
         // view and the Run pane: while either shows, theirs are not lit.
         let review = self.code_review_open;
         let managing = self.worktree_manager.is_some();
-        let covered = review || managing;
+        let comparing = self.fan_out_view.is_some();
+        let covered = review || managing || comparing;
         let showing =
             |mode: SidebarMode| !covered && self.sidebar_visible && self.sidebar_mode == mode;
         let has_worktree = self.selected.is_some();
@@ -462,6 +491,15 @@ impl AppView {
                 managing,
                 // Lit with nothing left to manage, it still closes.
                 managing || !self.repos.is_empty(),
+                theme::blue(),
+                cx,
+            ))
+            .child(activity_button(
+                IconName::Columns2,
+                "Agent Runs",
+                "fan-out.compare",
+                comparing,
+                comparing || !self.repos.is_empty(),
                 theme::blue(),
                 cx,
             ))

@@ -1603,6 +1603,7 @@ impl AppView {
         let paths = self.paths.clone();
         let hook = self.hook_binary.clone();
         let tab_kind = tab.kind;
+        let launch_override = self.launch_overrides.remove(&launch_key);
         let params = LaunchParams {
             worktree_path: worktree_path.to_owned(),
             terminal_id: Some(terminal_id.to_owned()),
@@ -1610,7 +1611,12 @@ impl AppView {
             resume: tab.resume || tab.session_id.is_some(),
             session_id: tab.session_id.clone(),
             // What the agent was started to do, if anything.
-            prompt: self.first_prompts.remove(&launch_key),
+            prompt: self
+                .first_prompts
+                .remove(&launch_key)
+                .or_else(|| launch_override.as_ref().and_then(|o| o.prompt.clone())),
+            model: launch_override.as_ref().and_then(|o| o.model.clone()),
+            effort: launch_override.as_ref().and_then(|o| o.effort.clone()),
             ..Default::default()
         };
         let tab_id = tab.id.clone();

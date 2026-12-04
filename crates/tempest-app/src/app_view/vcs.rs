@@ -183,6 +183,22 @@ impl AppView {
         cx.notify();
     }
 
+    /// Show the VCS view for `path` and, for Git worktrees, switch it to the
+    /// Since Trunk diff scope (used by the Compare Agent Runs view).
+    pub(super) fn show_vcs_since_trunk(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_vcs_view(path, window, cx);
+        if let Some(view) = self.git_views.get(path).cloned() {
+            view.update(cx, |view, cx| {
+                view.set_scope(tempest_core::pane::DiffScope::SinceTrunk, cx);
+            });
+        }
+    }
+
     pub(super) fn refresh_vcs_view(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.selected.clone() else {
             return;

@@ -91,6 +91,8 @@ paths! {
     review_cache_dir => "review-cache";
     /// Local-only beta telemetry for Code Review comprehension work.
     review_telemetry_file => "review-telemetry.jsonl";
+    /// Multi-agent fan-out runs.
+    fan_out_runs_file => "fan-out-runs.json";
 }
 
 /// The user's home directory.

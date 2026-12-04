@@ -2,51 +2,9 @@
 //! wire are camelCase, as in Tempest 2, so `--json` output is unchanged.
 
 use serde::{Deserialize, Serialize};
-
-/// The coding agents Tempest can run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentKind {
-    Claude,
-    Codex,
-    Pi,
-    Antigravity,
-}
-
-impl AgentKind {
-    pub const ALL: [AgentKind; 4] =
-        [AgentKind::Claude, AgentKind::Codex, AgentKind::Pi, AgentKind::Antigravity];
-
-    pub fn parse(text: &str) -> Option<AgentKind> {
-        Self::ALL.into_iter().find(|kind| kind.as_str() == text)
-    }
-
-    /// The name used on the command line, in labels and on the wire.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AgentKind::Claude => "claude",
-            AgentKind::Codex => "codex",
-            AgentKind::Pi => "pi",
-            AgentKind::Antigravity => "antigravity",
-        }
-    }
-
-    /// What a new tab for this agent is called.
-    pub fn default_label(self) -> &'static str {
-        match self {
-            AgentKind::Claude => "Claude",
-            AgentKind::Codex => "Codex",
-            AgentKind::Pi => "Pi",
-            AgentKind::Antigravity => "Antigravity",
-        }
-    }
-}
-
-impl std::fmt::Display for AgentKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub use tempest_core::fan_out::{ContestantSpec, FanOutContestant, FanOutRun};
+pub use tempest_core::types::AgentKind;
+pub use tempest_core::vcs::BaseSpec;
 
 /// What an agent is doing, as far as Tempest can tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,6 +485,17 @@ pub struct DiscoveryInfo {
     pub pid: u32,
     #[serde(default)]
     pub started_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FanOutParams {
+    pub prompt: String,
+    pub contestants: Vec<ContestantSpec>,
+    pub base: BaseSpec,
+    pub name: Option<String>,
+    pub repo: Option<String>,
+    pub from_agent_id: Option<String>,
+    pub no_header: bool,
 }
 
 #[cfg(test)]

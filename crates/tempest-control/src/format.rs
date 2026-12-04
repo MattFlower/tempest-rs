@@ -1,8 +1,8 @@
 //! What the `tempest` command line prints when `--json` is not given.
 
 use crate::types::{
-    AgentInfo, AgentMessagesResult, CreateWorktreeResult, Delivery, LaunchAgentResult, RepoInfo,
-    SendMessageResult, WaitResult, WaitStatus, WhoamiResult, WorktreeInfo,
+    AgentInfo, AgentMessagesResult, CreateWorktreeResult, Delivery, FanOutRun, LaunchAgentResult,
+    RepoInfo, SendMessageResult, WaitResult, WaitStatus, WhoamiResult, WorktreeInfo,
 };
 
 /// Columns padded to their widest cell, with no trailing spaces.
@@ -236,6 +236,58 @@ pub fn messages(result: &AgentMessagesResult) -> String {
         })
         .collect();
     blocks.join("\n\n---\n\n")
+}
+
+pub fn fan_out_run(run: &FanOutRun) -> String {
+    let mut lines = vec![format!(
+        "Fan-out run {} ({}) in {} from {} ({})",
+        run.name,
+        run.id,
+        run.repo_name,
+        run.base_label,
+        run.short_base_commit()
+    )];
+    let rows: Vec<Vec<String>> = run
+        .contestants
+        .iter()
+        .map(|c| {
+            let status = if let Some(err) = &c.launch_error {
+                format!("launch error: {err}")
+            } else if let Some(err) = &c.prepare_error {
+                format!("running (prepare warning: {err})")
+            } else {
+                "launched".to_owned()
+            };
+            vec![
+                c.display_label(),
+                c.worktree_name.clone(),
+                c.branch_name.clone(),
+                c.agent_id.clone().unwrap_or_else(|| "-".to_owned()),
+                status,
+            ]
+        })
+        .collect();
+    lines.push(table(&["CONTESTANT", "WORKTREE", "BRANCH", "AGENT ID", "STATUS"], &rows));
+    lines.join("\n")
+}
+
+pub fn fan_out_runs(runs: &[FanOutRun]) -> String {
+    if runs.is_empty() {
+        return "No fan-out runs recorded.".to_owned();
+    }
+    let rows: Vec<Vec<String>> = runs
+        .iter()
+        .map(|run| {
+            vec![
+                run.id.clone(),
+                run.name.clone(),
+                run.repo_name.clone(),
+                format!("{} ({})", run.base_label, run.short_base_commit()),
+                run.contestants.len().to_string(),
+            ]
+        })
+        .collect();
+    table(&["ID", "NAME", "REPO", "BASE", "CONTESTANTS"], &rows)
 }
 
 #[cfg(test)]

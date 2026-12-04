@@ -21,7 +21,8 @@ use crate::config::{
 };
 use crate::types::VcsType;
 use crate::vcs::{
-    BranchHealth, DiffStats, Tool, VcsError, VcsProvider, detect_vcs, detect_vcs_type,
+    BaseSpec, BranchHealth, DiffStats, ResolvedBase, Tool, VcsError, VcsProvider, detect_vcs,
+    detect_vcs_type,
 };
 
 /// A repository in the sidebar.
@@ -87,6 +88,21 @@ impl SidebarTarget {
             diff_stats: Some(self.provider.diff_stats(path).ok()?),
             branch_health: self.provider.branch_health(path),
         })
+    }
+
+    /// Diff stats against a specific base commit, without holding the manager's lock.
+    pub fn diff_stats_from(&self, base_commit: &str) -> Result<DiffStats, VcsError> {
+        self.provider.diff_stats_from(Path::new(&self.worktree_path), base_commit)
+    }
+
+    /// Changed files against a specific base commit, without holding the manager's lock.
+    pub fn changed_files_from(&self, base_commit: &str) -> Result<Vec<String>, VcsError> {
+        self.provider.changed_files_from(Path::new(&self.worktree_path), base_commit)
+    }
+
+    /// Whether the worktree currently has uncommitted changes, without holding the manager's lock.
+    pub fn has_uncommitted_changes(&self) -> Result<bool, VcsError> {
+        self.provider.has_uncommitted_changes(Path::new(&self.worktree_path))
     }
 }
 
@@ -461,6 +477,60 @@ impl WorktreeManager {
         self.entry(repo_id)
             .and_then(|entry| entry.provider.list_branches().ok())
             .unwrap_or_default()
+    }
+
+    /// Resolve a base specification for `repo_id` to an exact immutable commit.
+    pub fn resolve_base(
+        &self,
+        repo_id: &str,
+        base: &BaseSpec,
+        current_worktree: Option<&Path>,
+    ) -> Result<ResolvedBase, VcsError> {
+        let entry = self.entry(repo_id).ok_or_else(|| VcsError::new("Repository not found"))?;
+        entry.provider.resolve_base(base, current_worktree)
+    }
+
+    /// Create a worktree at an exact resolved base commit on a new branch of
+    /// its own, then run the repository's prepare script in it.
+    pub fn create_worktree_at(
+        &mut self,
+        repo_id: &str,
+        name: &str,
+        branch: &str,
+        start_point: &str,
+    ) -> Result<CreatedWorktree, VcsError> {
+        if !is_valid_worktree_name(name) {
+            return Err(VcsError::new("Name contains invalid characters"));
+        }
+        if branch.is_empty() || branch.starts_with('-') || branch.chars().any(char::is_control) {
+            return Err(VcsError::new("That is not a branch's name"));
+        }
+        let entry = self.entry(repo_id).ok_or_else(|| VcsError::new("Repository not found"))?;
+        let repo_path = entry.repo.path.clone();
+        let provider = entry.provider.clone();
+        let root = self.worktree_root(&repo_path).join(name);
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| VcsError::new(error.to_string()))?;
+        }
+        provider.create_worktree_at(name, &root, branch, start_point)?;
+
+        let path = root.to_string_lossy().into_owned();
+        let worktree = Worktree {
+            id: stable_id(&path),
+            name: name.to_owned(),
+            path,
+            repo_path: repo_path.clone(),
+        };
+        if let Some(entry) = self.entry_mut(repo_id) {
+            entry.worktrees.push(worktree.clone());
+        }
+
+        let prepare = self.repo_settings.get(&repo_path).prepare_script;
+        let prepare_error = (!prepare.trim().is_empty())
+            .then(|| run_script(&prepare, &root))
+            .filter(|result| result.exit_code != 0)
+            .map(|result| script_failure("Prepare", &result));
+        Ok(CreatedWorktree { worktree, prepare_error })
     }
 
     /// Create a worktree, then run the repository's prepare script in it.

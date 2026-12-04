@@ -13,14 +13,16 @@ use gpui_kit::{
     Pixels, Point, SharedString, Window, actions, anchored, deferred, div, img, prelude::*, px,
 };
 use tempest_core::config::RepoSettings;
+use tempest_core::fan_out::{MAX_CONTESTANTS, MIN_CONTESTANTS, effective_agent_cap};
 use tempest_core::scripts::{
     CustomScriptDraft, draft_has_script, draft_is_empty, kept_script_path, upsert_custom_script,
 };
-use tempest_core::types::VcsType;
+use tempest_core::types::{AgentKind, VcsType};
 use tempest_core::vcs::VcsError;
 use tempest_core::worktree::{SourceRepo, Worktree, holds};
 
 use super::AppView;
+use super::fan_out::KeepDeleteCandidate;
 use crate::palette::ScriptChoice;
 use crate::theme;
 
@@ -112,6 +114,21 @@ pub(super) struct ScriptEditorState {
     pub test_run: Option<TestRunState>,
 }
 
+/// Base commit option in the "Run with Several Agents" dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FanOutBaseChoice {
+    Trunk,
+    CurrentHead,
+    Branch,
+}
+
+/// One contestant row in the "Run with Several Agents" dialog.
+pub(super) struct FanOutContestantRow {
+    pub agent: AgentKind,
+    pub model: Entity<InputState>,
+    pub effort: Entity<InputState>,
+}
+
 pub(super) enum Dialog {
     New {
         repo: SourceRepo,
@@ -132,8 +149,15 @@ pub(super) enum Dialog {
         branch: ArchiveBranchState,
         /// Checked by default; only takes effect when `branch` is `Ready(Some(_))`.
         delete_branch: bool,
-        /// Asked from the Worktree Manager, which calls it deleting.
+        /// Asked from the Worktree Manager or Compare Agent Runs, which calls it deleting.
         deleting: bool,
+        /// Shown when "Keep this one" offers to delete a worktree with uncommitted
+        /// changes (or whose clean state could not be checked). Requires explicit confirmation.
+        dirty_warning: Option<String>,
+        /// Must be checked before deleting when `dirty_warning` is `Some`.
+        dirty_confirmed: bool,
+        /// Remaining sibling worktrees queued by "Keep this one" after this dialog.
+        keep_queue: Vec<KeepDeleteCandidate>,
     },
     /// A repository's settings, edited in a copy until saved.
     RepoSettings {
@@ -212,6 +236,18 @@ pub(super) enum Dialog {
         /// Changes that are not committed, and so will not be in it.
         uncommitted: usize,
     },
+    /// Run one prompt across two to five coding agents in sibling worktrees.
+    FanOut {
+        repo: SourceRepo,
+        prompt: Entity<TextareaState>,
+        name: Entity<InputState>,
+        base_choice: FanOutBaseChoice,
+        branch: Entity<InputState>,
+        branches: Vec<String>,
+        current_worktree: Option<Worktree>,
+        contestants: Vec<FanOutContestantRow>,
+        scroll: gpui_kit::ScrollHandle,
+    },
 }
 
 pub(super) struct DialogState {
@@ -270,6 +306,10 @@ impl AppView {
             Dialog::OpenPr { bookmark, title, .. } => {
                 self.submit_on_enter(bookmark, window, cx);
                 Some(title.clone())
+            }
+            Dialog::FanOut { prompt, .. } => {
+                prompt.update(cx, |textarea, cx| textarea.focus(window, cx));
+                None
             }
         };
         let focus = cx.focus_handle();
@@ -428,6 +468,7 @@ impl AppView {
                     })
             }
             Dialog::OpenPr { body, .. } => body.read(cx).focus_handle(cx).is_focused(window),
+            Dialog::FanOut { prompt, .. } => prompt.read(cx).focus_handle(cx).is_focused(window),
             _ => false,
         }
     }
@@ -533,7 +574,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ask_to_archive(worktree, false, window, cx);
+        self.ask_to_archive(worktree, false, None, Vec::new(), window, cx);
     }
 
     /// Archive under the name the Worktree Manager gives it: the same
@@ -544,13 +585,28 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ask_to_archive(worktree, true, window, cx);
+        self.ask_to_archive(worktree, true, None, Vec::new(), window, cx);
+    }
+
+    /// Offer to delete a sibling contestant worktree from "Keep this one",
+    /// carrying any uncommitted-changes warning and the remaining confirmation queue.
+    pub(super) fn open_delete_worktree_for_keep(
+        &mut self,
+        worktree: Worktree,
+        dirty_warning: Option<String>,
+        keep_queue: Vec<KeepDeleteCandidate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask_to_archive(worktree, true, dirty_warning, keep_queue, window, cx);
     }
 
     fn ask_to_archive(
         &mut self,
         worktree: Worktree,
         deleting: bool,
+        dirty_warning: Option<String>,
+        keep_queue: Vec<KeepDeleteCandidate>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -573,12 +629,7 @@ impl AppView {
             cx.notify();
             return;
         }
-        let vcs = self
-            .repos
-            .iter()
-            .find(|repo| repo.path == worktree.repo_path)
-            .map(|repo| repo.vcs_type)
-            .unwrap_or(VcsType::Git);
+        let vcs = self.vcs_type_for_repo_path(&worktree.repo_path);
         let worktree_path = worktree.path.clone();
         let Some(manager) = self.manager.clone() else {
             self.open_dialog(
@@ -588,6 +639,9 @@ impl AppView {
                     branch: ArchiveBranchState::Ready(None),
                     delete_branch: true,
                     deleting,
+                    dirty_warning,
+                    dirty_confirmed: false,
+                    keep_queue,
                 },
                 window,
                 cx,
@@ -601,6 +655,9 @@ impl AppView {
                 branch: ArchiveBranchState::Pending,
                 delete_branch: true,
                 deleting,
+                dirty_warning,
+                dirty_confirmed: false,
+                keep_queue,
             },
             window,
             cx,
@@ -1005,18 +1062,44 @@ impl AppView {
                 state.error = None;
                 self.create_pr(worktree, vcs, new, window, cx);
             }
-            Dialog::Archive { worktree, branch, delete_branch, .. } => {
+            Dialog::Archive {
+                worktree,
+                branch,
+                delete_branch,
+                dirty_warning,
+                dirty_confirmed,
+                keep_queue,
+                ..
+            } => {
                 let ArchiveBranchState::Ready(branch) = branch else {
                     // Do not archive before the branch lookup completes, or
                     // branch deletion would be silently skipped.
                     return;
                 };
+                if dirty_warning.is_some() && !*dirty_confirmed {
+                    return self.fail_dialog(
+                        "Confirm discarding uncommitted changes before deleting this worktree.",
+                        cx,
+                    );
+                }
+                let from_keep = dirty_warning.is_some() || !keep_queue.is_empty();
                 let worktree = worktree.clone();
                 let expected_branch = (*delete_branch).then(|| branch.clone()).flatten();
                 let dialog_id = state.id;
-                state.busy = true;
-                state.error = None;
+                if from_keep && self.is_worktree_agent_busy(&worktree.path) {
+                    return self.fail_dialog(
+                        "Cannot delete this worktree while its agent is still busy.",
+                        cx,
+                    );
+                }
+                if let Some(state) = &mut self.dialog {
+                    state.busy = true;
+                    state.error = None;
+                }
                 self.archive_worktree_now(worktree, expected_branch, Some(dialog_id), window, cx);
+            }
+            Dialog::FanOut { .. } => {
+                return self.submit_fan_out_dialog(window, cx);
             }
         }
         cx.notify();
@@ -1114,24 +1197,36 @@ impl AppView {
                     this.worktrees.insert(repo_id, worktrees);
                     let same_dialog =
                         this.dialog.as_ref().is_some_and(|state| Some(state.id) == dialog_id);
-                    if same_dialog {
-                        this.dialog = None;
-                    }
+                    let next_keep_queue = if same_dialog {
+                        match this.dialog.take() {
+                            Some(DialogState {
+                                dialog: Dialog::Archive { keep_queue, .. },
+                                ..
+                            }) => keep_queue,
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
                     if this.selected.as_deref() == Some(worktree.path.as_str()) {
                         this.selected = None;
                         let next =
                             this.worktrees.values().flatten().next().map(|ws| ws.path.clone());
                         if let Some(next) = next {
-                            // Deleted from the Worktree Manager: it stays open.
+                            // Deleted from Worktree Manager or Compare Agent Runs: keep it open.
                             let managing = this.worktree_manager.take();
+                            let comparing = this.fan_out_view.take();
                             this.select_worktree(&next, window, cx);
                             this.worktree_manager = managing;
+                            this.fan_out_view = comparing;
                         }
                     }
                     if let Some(error) = archived.branch_delete_error {
                         this.notice = Some(error);
                     }
-                    if same_dialog {
+                    if !next_keep_queue.is_empty() {
+                        this.advance_keep_queue(next_keep_queue, window, cx);
+                    } else if same_dialog {
                         this.focus_current_tab(window, cx);
                     }
                     cx.notify();
@@ -1329,6 +1424,7 @@ impl AppView {
                     VcsType::Git => "Branch",
                     VcsType::Jj => "Start from bookmark",
                 };
+                let repo_id_fan_out = repo.id.clone();
                 let body = div()
                     .flex()
                     .flex_col()
@@ -1342,6 +1438,18 @@ impl AppView {
                     ))
                     .child(field(branch))
                     .children(branch_suggestions(branches, typed, branch, cx))
+                    .child(
+                        div().pt_1().flex().items_center().child(
+                            Button::new("new-worktree-fan-out")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Columns2)
+                                .label("Run with several agents instead…")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_fan_out_dialog(Some(&repo_id_fan_out), window, cx);
+                                })),
+                        ),
+                    )
                     .into_any_element();
                 (format!("New Worktree in {}", repo.name).into(), body, "Create")
             }
@@ -1355,7 +1463,16 @@ impl AppView {
                     .into_any_element();
                 (format!("Rename {}", worktree.name).into(), body, "Rename")
             }
-            Dialog::Archive { worktree, vcs, branch, delete_branch, deleting } => {
+            Dialog::Archive {
+                worktree,
+                vcs,
+                branch,
+                delete_branch,
+                deleting,
+                dirty_warning,
+                dirty_confirmed,
+                ..
+            } => {
                 let branch_row = match branch {
                     ArchiveBranchState::Pending => Some(
                         div()
@@ -1391,6 +1508,46 @@ impl AppView {
                     }
                     ArchiveBranchState::Ready(None) => None,
                 };
+                let dirty_block = dirty_warning.as_ref().map(|warning| {
+                    div()
+                        .p_2p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::yellow().opacity(0.6))
+                        .bg(theme::yellow().opacity(0.12))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::yellow())
+                                .child(warning.clone()),
+                        )
+                        .child(
+                            Checkbox::new("archive-confirm-dirty")
+                                .debug_selector(|| "archive-confirm-dirty".to_owned())
+                                .small()
+                                .checked(*dirty_confirmed)
+                                .disabled(state.busy)
+                                .label("Discard uncommitted changes and delete this worktree")
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(DialogState {
+                                        dialog: Dialog::Archive { dirty_confirmed, .. },
+                                        error,
+                                        ..
+                                    }) = &mut this.dialog
+                                    {
+                                        *dirty_confirmed = *checked;
+                                        if *dirty_confirmed {
+                                            *error = None;
+                                        }
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .into_any_element()
+                });
                 let body = div()
                     .flex()
                     .flex_col()
@@ -1399,6 +1556,7 @@ impl AppView {
                         "This removes the worktree and its directory, including uncommitted changes:\n{}",
                         worktree.path
                     )))
+                    .children(dirty_block)
                     .children(branch_row)
                     .into_any_element();
                 let (verb, confirm) =
@@ -2227,13 +2385,285 @@ impl AppView {
                     .into_any_element();
                 (format!("Open PR for {}", worktree.name).into(), body, "Open PR")
             }
+            Dialog::FanOut {
+                repo,
+                prompt,
+                name,
+                base_choice,
+                branch,
+                branches,
+                current_worktree,
+                contestants,
+                scroll,
+            } => {
+                let busy = state.busy;
+                let count = contestants.len();
+                let running = self.live_agent_count();
+                let cap = effective_agent_cap(self.config.max_concurrent_agents);
+                let over_cap = running.saturating_add(count) > cap;
+
+                let cost_banner = div()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if over_cap {
+                        theme::red().opacity(0.6)
+                    } else {
+                        theme::yellow().opacity(0.45)
+                    })
+                    .bg(if over_cap {
+                        theme::red().opacity(0.12)
+                    } else {
+                        theme::yellow().opacity(0.10)
+                    })
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .with_size(px(14.))
+                            .text_color(if over_cap { theme::red() } else { theme::yellow() }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.))
+                            .text_color(if over_cap { theme::red() } else { theme::subtext1() })
+                            .child(format!(
+                                "Starting {count} agents spends model quota {count}× over. Limit: {MIN_CONTESTANTS}–{MAX_CONTESTANTS} contestants (global concurrent cap: {cap}, {running} running now)."
+                            )),
+                    );
+
+                let base_pill = |id: &'static str,
+                                 text: String,
+                                 choice: FanOutBaseChoice,
+                                 enabled: bool,
+                                 cx: &mut Context<Self>| {
+                    let active = *base_choice == choice;
+                    div()
+                        .id(id)
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .text_size(px(11.))
+                        .border_1()
+                        .border_color(if active { theme::blue() } else { theme::surface1() })
+                        .bg(if active { theme::blue().opacity(0.16) } else { theme::mantle() })
+                        .text_color(if !enabled {
+                            theme::overlay()
+                        } else if active {
+                            theme::text()
+                        } else {
+                            theme::subtext()
+                        })
+                        .when(enabled && !busy, |el| {
+                            el.cursor_pointer().hover(|s| s.bg(theme::surface0())).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(DialogState {
+                                        dialog: Dialog::FanOut { base_choice, .. },
+                                        ..
+                                    }) = &mut this.dialog
+                                    {
+                                        *base_choice = choice;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                        })
+                        .child(text)
+                };
+
+                let head_label = current_worktree
+                    .as_ref()
+                    .map(|wt| format!("Current head ({})", wt.name))
+                    .unwrap_or_else(|| "Current head".to_owned());
+
+                let base_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(base_pill(
+                        "fan-out-base-trunk",
+                        "Trunk".into(),
+                        FanOutBaseChoice::Trunk,
+                        true,
+                        cx,
+                    ))
+                    .child(base_pill(
+                        "fan-out-base-head",
+                        head_label,
+                        FanOutBaseChoice::CurrentHead,
+                        current_worktree.is_some(),
+                        cx,
+                    ))
+                    .child(base_pill(
+                        "fan-out-base-branch",
+                        "Branch / ref".into(),
+                        FanOutBaseChoice::Branch,
+                        true,
+                        cx,
+                    ));
+
+                let typed_branch = branch.read(cx).value();
+                let typed_branch = typed_branch.trim();
+                let branch_picker = (*base_choice == FanOutBaseChoice::Branch).then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(field(branch))
+                        .children(branch_suggestions(branches, typed_branch, branch, cx))
+                });
+
+                let mut rows_col = div().flex().flex_col().gap_2();
+                for (row_idx, row) in contestants.iter().enumerate() {
+                    let mut kind_pills = div().flex().items_center().gap_1();
+                    for kind in AgentKind::ALL {
+                        let selected = row.agent == kind;
+                        kind_pills = kind_pills.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "fan-out-kind-{row_idx}-{}",
+                                    kind.as_str()
+                                )))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .text_size(px(11.))
+                                .border_1()
+                                .border_color(if selected {
+                                    theme::blue()
+                                } else {
+                                    theme::surface1()
+                                })
+                                .bg(if selected {
+                                    theme::blue().opacity(0.18)
+                                } else {
+                                    theme::mantle()
+                                })
+                                .text_color(if selected { theme::text() } else { theme::subtext() })
+                                .when(!busy, |el| {
+                                    el.cursor_pointer().on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            if let Some(DialogState {
+                                                dialog: Dialog::FanOut { contestants, .. },
+                                                ..
+                                            }) = &mut this.dialog
+                                                && let Some(target) = contestants.get_mut(row_idx)
+                                            {
+                                                target.agent = kind;
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                })
+                                .child(kind.default_label()),
+                        );
+                    }
+                    rows_col =
+                        rows_col.child(
+                            div()
+                                .p_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme::surface1())
+                                .bg(theme::mantle())
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(kind_pills)
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "fan-out-remove-{row_idx}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::X)
+                                            .tooltip("Remove contestant")
+                                            .disabled(busy || count <= MIN_CONTESTANTS)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.fan_out_remove_contestant(row_idx, cx);
+                                            })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().flex_1().child(field(&row.model)))
+                                        .child(div().w(px(120.)).child(field(&row.effort))),
+                                ),
+                        );
+                }
+
+                let body = div()
+                    .id("fan-out-dialog-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .pr_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(cost_banner)
+                    .child(label("Prompt"))
+                    .child(
+                        div()
+                            .h(px(88.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::surface1())
+                            .overflow_hidden()
+                            .child(Textarea::new(prompt).appearance(false).h(px(88.))),
+                    )
+                    .child(label("Run name (optional)"))
+                    .child(field(name))
+                    .child(label("Base commit"))
+                    .child(base_row)
+                    .children(branch_picker)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::subtext())
+                                    .child(format!("Contestants ({count}/{MAX_CONTESTANTS})")),
+                            )
+                            .child(
+                                Button::new("fan-out-add-contestant")
+                                    .debug_selector(|| "fan-out-add-contestant".to_owned())
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("Add contestant")
+                                    .disabled(busy || count >= MAX_CONTESTANTS)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.fan_out_add_contestant(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(rows_col)
+                    .into_any_element();
+                (format!("Run with Several Agents in {}", repo.name).into(), body, "Start Run")
+            }
         };
 
-        let is_repo_settings = matches!(state.dialog, Dialog::RepoSettings { .. });
+        let is_tall = matches!(state.dialog, Dialog::RepoSettings { .. } | Dialog::FanOut { .. });
         let card = div()
             .track_focus(&state.focus)
-            .w(if is_repo_settings { px(560.) } else { px(440.) })
-            .when(is_repo_settings, |card| card.max_h_full())
+            .w(if is_tall { px(580.) } else { px(440.) })
+            .when(is_tall, |card| card.max_h_full())
             .p_4()
             .flex()
             .flex_col()
@@ -2260,6 +2690,14 @@ impl AppView {
                     state.dialog,
                     Dialog::Archive { branch: ArchiveBranchState::Pending, .. }
                 );
+                let dirty_unconfirmed = matches!(
+                    state.dialog,
+                    Dialog::Archive { dirty_warning: Some(_), dirty_confirmed: false, .. }
+                );
+                let has_keep_queue = matches!(
+                    &state.dialog,
+                    Dialog::Archive { keep_queue, .. } if !keep_queue.is_empty()
+                );
                 let confirm_label = if state.busy {
                     "Working…"
                 } else if pending {
@@ -2272,18 +2710,37 @@ impl AppView {
                     .flex()
                     .justify_end()
                     .gap_2()
+                    .when(has_keep_queue, |row| {
+                        row.child(self.button(
+                            "dialog-skip",
+                            "Skip",
+                            false,
+                            cx,
+                            |this, window, cx| {
+                                if let Some(DialogState {
+                                    dialog: Dialog::Archive { keep_queue, .. },
+                                    ..
+                                }) = this.dialog.take()
+                                {
+                                    this.advance_keep_queue(keep_queue, window, cx);
+                                }
+                            },
+                        ))
+                    })
                     .child(self.button("dialog-cancel", "Cancel", false, cx, |this, window, cx| {
                         this.close_dialog(window, cx)
                     }))
-                    .child(div().when(state.busy || pending, |el| el.opacity(0.5)).child(
-                        self.button(
-                            "dialog-confirm",
-                            confirm_label,
-                            true,
-                            cx,
-                            |this, window, cx| this.submit_dialog(window, cx),
-                        ),
-                    ))
+                    .child(
+                        div()
+                            .when(state.busy || pending || dirty_unconfirmed, |el| el.opacity(0.5))
+                            .child(self.button(
+                                "dialog-confirm",
+                                confirm_label,
+                                true,
+                                cx,
+                                |this, window, cx| this.submit_dialog(window, cx),
+                            )),
+                    )
             });
 
         Some(
@@ -2294,8 +2751,8 @@ impl AppView {
                 .flex()
                 .items_start()
                 .justify_center()
-                .when(is_repo_settings, |backdrop| backdrop.py_6())
-                .when(!is_repo_settings, |backdrop| backdrop.pt(px(120.)))
+                .when(is_tall, |backdrop| backdrop.py_6())
+                .when(!is_tall, |backdrop| backdrop.pt(px(120.)))
                 .bg(gpui_kit::black().opacity(0.4))
                 .occlude()
                 .on_mouse_down(

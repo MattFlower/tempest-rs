@@ -1065,3 +1065,174 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
     let _ = scratch.client.remove_machine(far_machine);
     let _ = far_client.stop_server();
 }
+
+#[test]
+fn cli_fan_out_creates_worktrees_runs_prepare_launches_agents_and_enforces_caps() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+
+    // Configure a prepare script and a dedicated worktree root inside the scratch dir.
+    let worktrees_root = scratch.dir.path().join("worktrees");
+    let data = scratch.dir.path().join("data");
+    let agent = scratch.dir.path().join("fake-agent");
+    // Record argv into a file in each worktree so we can verify model, effort, and prompt.
+    let probe_agent = r#"#!/bin/sh
+printf '%s\n' "$@" > .launched-args
+printf '\033]7501;state=idle:app=claude\033\\'
+sleep 30
+"#;
+    std::fs::write(&agent, probe_agent).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = serde_json::json!({
+        "worktreeRoot": worktrees_root,
+        "claudePath": agent,
+        "codexPath": agent,
+        "claudeArgs": [],
+        "codexArgs": [],
+        "maxConcurrentAgents": 4,
+    });
+    std::fs::write(data.join("config.json"), config.to_string()).unwrap();
+
+    let mut setup_ctrl = scratch.control(None);
+    let repo_path = setup_ctrl.manager().repos()[0].path.clone();
+    let mut settings = setup_ctrl.manager().repo_settings(&repo_path);
+    settings.prepare_script = "echo prepared > .prepared-marker".to_owned();
+    setup_ctrl.manager().save_repo_settings(&repo_path, &settings).unwrap();
+
+    // Helper to run the `tempest` CLI entry point against this scratch core.
+    let run_cli = |args: &[&str]| -> (i32, String, String) {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut stdin = &[][..];
+        let mut io = tempest_control::cli::Io { out: &mut out, err: &mut err, stdin: &mut stdin };
+        let mut connect = || Ok(scratch.control(None));
+        let code = tempest_control::cli::run(&owned, &mut io, &mut connect);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    };
+
+    // Fewer than 2 contestants is refused.
+    let (exit, out, _) =
+        run_cli(&["run", "fan-out", "--prompt", "Fix bug", "--agent", "claude", "--json"]);
+    assert_eq!(exit, 1);
+    let err_json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(err_json["code"], "too_few_contestants");
+
+    // More than 5 contestants is refused.
+    let (exit, out, _) = run_cli(&[
+        "run", "fan-out", "--prompt", "Fix bug", "--agent", "claude", "--agent", "codex",
+        "--agent", "claude", "--agent", "codex", "--agent", "claude", "--agent", "codex", "--json",
+    ]);
+    assert_eq!(exit, 1);
+    let err_json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(err_json["code"], "too_many_contestants");
+
+    // Start a real 3-contestant fan-out (including same kind twice with different models).
+    let (exit, out, err) = run_cli(&[
+        "run",
+        "fan-out",
+        "--prompt",
+        "Implement dark mode",
+        "--name",
+        "dark-mode",
+        "--base",
+        "trunk",
+        "--agent",
+        "claude:opus:high",
+        "--agent",
+        "claude:sonnet",
+        "--agent",
+        "codex:gpt-5.3-codex:medium",
+        "--json",
+    ]);
+    assert_eq!(exit, 0, "stderr: {err}\nstdout: {out}");
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["ok"], true);
+    let run_id = parsed["run"]["id"].as_str().unwrap().to_owned();
+    let base_commit = parsed["run"]["baseCommit"].as_str().unwrap().to_owned();
+    let contestants = parsed["run"]["contestants"].as_array().unwrap();
+    assert_eq!(contestants.len(), 3);
+
+    // Every contestant got its own worktree at the exact same base commit, ran prepare, and launched.
+    for c in contestants {
+        let wt_path = Path::new(c["worktreePath"].as_str().unwrap());
+        assert!(wt_path.is_dir(), "worktree should exist: {}", wt_path.display());
+        assert!(wt_path.join(".prepared-marker").is_file(), "prepare script must run");
+        assert!(c["agentId"].as_str().is_some(), "agent id must be recorded");
+        assert!(c["launchError"].is_null());
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(wt_path)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(head.stdout).unwrap().trim(), base_commit);
+    }
+
+    // Verify the stand-in agents actually received the prompt, model, and effort flags.
+    let wt0 = Path::new(contestants[0]["worktreePath"].as_str().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !wt0.join(".launched-args").is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let args0 = std::fs::read_to_string(wt0.join(".launched-args")).unwrap();
+    assert!(args0.contains("--model\nopus"), "{args0}");
+    assert!(args0.contains("--effort\nhigh"), "{args0}");
+    assert!(args0.contains("Implement dark mode"), "{args0}");
+
+    // Global cap (4): 3 agents already running, requesting 2 more -> refused!
+    let (exit, out, _) = run_cli(&[
+        "run",
+        "fan-out",
+        "--prompt",
+        "Another task",
+        "--agent",
+        "claude",
+        "--agent",
+        "codex",
+        "--json",
+    ]);
+    assert_eq!(exit, 1);
+    let cap_err: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(cap_err["code"], "agent_cap_exceeded");
+
+    // `tempest run list` and `tempest run show` find the recorded run.
+    let (exit, list_out, _) = run_cli(&["run", "list", "--json"]);
+    assert_eq!(exit, 0);
+    let list_json: serde_json::Value = serde_json::from_str(&list_out).unwrap();
+    assert_eq!(list_json["runs"].as_array().unwrap().len(), 1);
+
+    let (exit, show_out, _) = run_cli(&["run", "show", &run_id, "--json"]);
+    assert_eq!(exit, 0);
+    let show_json: serde_json::Value = serde_json::from_str(&show_out).unwrap();
+    assert_eq!(show_json["run"]["name"], "dark-mode");
+
+    // SSH host context refuses fan-out clearly.
+    let host_caller = Caller {
+        agent_id: None,
+        worktree_path: Some("ssh://buildbox/srv/app".into()),
+        cwd: "/srv/app".into(),
+        hc_terminal: None,
+        host: Some(tempest_control::service::HostContext {
+            machine: "buildbox".into(),
+            folder: "/srv/app".into(),
+        }),
+    };
+    let mut host_ctrl = Control::new(
+        HcClient::connect_socket(&scratch.socket).unwrap(),
+        Paths::new(data),
+        host_caller,
+    );
+    let host_err = host_ctrl
+        .fan_out(tempest_control::types::FanOutParams {
+            prompt: "hi".into(),
+            contestants: tempest_core::fan_out::ContestantSpec::defaults(),
+            base: tempest_core::vcs::BaseSpec::Trunk,
+            name: None,
+            repo: None,
+            from_agent_id: None,
+            no_header: false,
+        })
+        .unwrap_err();
+    assert_eq!(code(host_err), "unsupported_on_host");
+}

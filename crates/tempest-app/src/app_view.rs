@@ -15,6 +15,7 @@ mod core_install;
 mod cutover;
 mod dialogs;
 pub(crate) use dialogs::about_key_bindings;
+mod fan_out;
 mod files;
 mod find;
 mod history;
@@ -81,6 +82,7 @@ const SCROLLBACK_LINES: usize = 200;
 const COVERED_COMMANDS: &[&str] = &[
     "vcs-view",
     "worktree-manager",
+    "fan-out.compare",
     "help.keymap",
     "history",
     "new-browser",
@@ -130,6 +132,8 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "vcs-view",
     "vcs.refresh",
     "worktree-manager",
+    "fan-out.start",
+    "fan-out.compare",
     "open-with-neovim",
     "open-with-monaco",
     "attention.next",
@@ -237,6 +241,8 @@ struct Loaded {
     previous: Vec<tempest_core::previous_sessions::PreviousDaemon>,
     /// herdr-core is not on this machine.
     core_missing: bool,
+    /// Recorded multi-agent fan-out runs.
+    fan_out_runs: Vec<tempest_core::fan_out::FanOutRun>,
 }
 
 /// On first run of a development build, start from a copy of the installed
@@ -292,6 +298,7 @@ fn load(paths: Paths, live: bool) -> Loaded {
     }
     let layout = layout::Layout::load(&load_paths);
     let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
+    let fan_out_runs = tempest_core::fan_out::FanOutStore::load(&load_paths).runs;
     let previous = if live {
         tempest_core::previous_sessions::find(&load_paths, std::time::Duration::from_secs(2))
     } else {
@@ -308,6 +315,7 @@ fn load(paths: Paths, live: bool) -> Loaded {
         host_folders,
         previous,
         core_missing,
+        fan_out_runs,
     }
 }
 
@@ -359,6 +367,10 @@ pub struct AppView {
     manager: Option<Arc<Mutex<WorktreeManager>>>,
     /// The Worktree Manager, shown in place of the worktree's panes while open.
     worktree_manager: Option<Entity<crate::worktree_manager_view::WorktreeManagerView>>,
+    /// Compare Agent Runs overlay view, shown in place of the worktree's panes while open.
+    fan_out_view: Option<Entity<crate::fan_out_view::FanOutView>>,
+    /// Recorded multi-agent fan-out runs, newest first.
+    fan_out_runs: Vec<tempest_core::fan_out::FanOutRun>,
     session: Option<SessionStateStore>,
     scrollback_store: Option<ScrollbackStore>,
     /// Contents saved by the last run, waiting for their tabs to be opened.
@@ -562,6 +574,8 @@ pub struct AppView {
     layout_unwritten: Option<(u64, layout::Layout, Arc<Vec<u8>>)>,
     /// What agents about to be started are to be told first, scoped to `(worktree_path, terminal_id)`.
     first_prompts: HashMap<(String, String), String>,
+    /// Per-tab launch overrides (prompt, model, effort) for fan-out tabs started locally.
+    launch_overrides: HashMap<(String, String), fan_out::AgentLaunchOverride>,
     /// Each repository's settings, as last read or saved.
     repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
     /// The settings are being written; and they changed again meanwhile.
@@ -709,6 +723,8 @@ impl AppView {
             focus,
             manager: None,
             worktree_manager: None,
+            fan_out_view: None,
+            fan_out_runs: Vec::new(),
             session: None,
             scrollback_store: None,
             saved_scrollback: HashMap::new(),
@@ -847,6 +863,7 @@ impl AppView {
             subscription_service: Arc::default(),
             usage: None,
             first_prompts: HashMap::new(),
+            launch_overrides: HashMap::new(),
             session_panel_tabs: HashMap::new(),
             pr_details: HashMap::new(),
             pr_watch: Default::default(),
@@ -876,8 +893,10 @@ impl AppView {
             host_folders,
             previous,
             core_missing,
+            fan_out_runs,
         } = loaded;
         self.host_folders = host_folders;
+        self.fan_out_runs = fan_out_runs;
         self.apply_layout(layout);
         self.host = host;
         // Known before anything is drawn, so a tab whose terminal is still
@@ -1024,6 +1043,9 @@ impl AppView {
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
+                    if !changes.is_empty() {
+                        this.reload_fan_out_runs(cx);
+                    }
                     this.apply_worktree_changes(changes, cx);
                     this.sidebar_info.extend(infos);
                     cx.notify();
@@ -1414,8 +1436,9 @@ impl AppView {
     }
 
     fn select_worktree(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // Going to a worktree is going to see it, not the Worktree Manager.
+        // Going to a worktree is going to see it, not an overlay view.
         self.worktree_manager = None;
+        self.fan_out_view = None;
         self.file_menu = None;
         self.ensure_worktree_tree(path, cx);
         self.selected = Some(path.to_owned());
@@ -1710,9 +1733,14 @@ impl AppView {
         let (selected_path, visible_ids): (Option<String>, HashSet<String>) = match self
             .current_tree()
         {
-            // Code Review and the Worktree Manager cover every pane, the
-            // Git view the worktree's.
-            _ if self.code_review_open || self.worktree_manager.is_some() => (None, HashSet::new()),
+            // Code Review, Worktree Manager and Compare Agent Runs cover every
+            // pane, the Git view the worktree's.
+            _ if self.code_review_open
+                || self.worktree_manager.is_some()
+                || self.fan_out_view.is_some() =>
+            {
+                (None, HashSet::new())
+            }
             Some((path, _)) if self.vcs_mode.contains(path) => (None, HashSet::new()),
             Some((path, tree)) => {
                 let maximized = self.maximized_panes.get(path).and_then(|id| tree.find_pane(id));
@@ -2021,8 +2049,8 @@ impl AppView {
         if self.palette.is_some() || self.code_review_open {
             return;
         }
-        // Nothing behind the Worktree Manager may take the keys.
-        if self.worktree_manager.is_some() {
+        // Nothing behind the Worktree Manager or Compare Agent Runs may take the keys.
+        if self.worktree_manager.is_some() || self.fan_out_view.is_some() {
             self.focus.focus(window, cx);
             return;
         }
@@ -2062,8 +2090,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A tab is selected to be seen, not left behind the Worktree Manager.
+        // A tab is selected to be seen, not left behind an overlay view.
         self.worktree_manager = None;
+        self.fan_out_view = None;
         let Some((path, tree)) = self.current_tree() else {
             return;
         };
@@ -2231,6 +2260,20 @@ impl AppView {
             cx.stop_propagation();
             return;
         }
+        if event.keystroke.key == "escape"
+            && !event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.shift
+            && let Some(view) = self.fan_out_view.clone()
+        {
+            let closed_diff = view.update(cx, |view, cx| view.close_shared_diff(cx));
+            if !closed_diff {
+                self.close_fan_out_view(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         let Some(chord) = chord_from_event(event) else {
             return;
         };
@@ -2270,6 +2313,7 @@ impl AppView {
             || self.find.is_some()
             || self.code_review_open
             || self.worktree_manager.is_some()
+            || self.fan_out_view.is_some()
         {
             return None;
         }
@@ -2299,6 +2343,7 @@ impl AppView {
             || self.find.is_some()
             || self.code_review_open
             || self.worktree_manager.is_some()
+            || self.fan_out_view.is_some()
         {
             return None;
         }
@@ -2351,10 +2396,23 @@ impl AppView {
                 _ => {}
             }
         }
+        if self.fan_out_view.is_some() {
+            match command_id {
+                "close-tab" => return self.close_fan_out_view(window, cx),
+                "vcs.refresh" => {
+                    if let Some(view) = self.fan_out_view.clone() {
+                        view.update(cx, |view, cx| view.refresh(cx));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         // What a command shows in the worktree's place would be hidden
-        // behind the Worktree Manager.
-        let was_managing = !worktree_manager::keeps_worktree_manager(command_id)
-            && self.worktree_manager.take().is_some();
+        // behind the Worktree Manager or Compare Agent Runs view.
+        let was_managing = (!worktree_manager::keeps_worktree_manager(command_id)
+            && self.worktree_manager.take().is_some())
+            || (!fan_out::keeps_fan_out_view(command_id) && self.fan_out_view.take().is_some());
         if was_managing {
             self.focus_current_tab(window, cx);
             cx.notify();
@@ -2440,6 +2498,8 @@ impl AppView {
             "vcs-view" => self.toggle_vcs_view(window, cx),
             "vcs.refresh" => self.refresh_vcs_view(cx),
             "worktree-manager" => self.toggle_worktree_manager(window, cx),
+            "fan-out.start" => self.open_fan_out_dialog(None, window, cx),
+            "fan-out.compare" => self.toggle_fan_out_view(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
             "open-with-monaco" => self.open_file_palette(Some(EditorType::BuiltIn), window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),
@@ -2954,6 +3014,7 @@ impl AppView {
         // A file is opened to be seen.
         self.set_code_review_open(false, window, cx);
         self.worktree_manager = None;
+        self.fan_out_view = None;
         // Remembered for "Open Recent File".
         if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
             session.record_recent_file(&worktree, path);
@@ -3044,6 +3105,7 @@ impl AppView {
 
         self.set_code_review_open(false, window, cx);
         self.worktree_manager = None;
+        self.fan_out_view = None;
         if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
             session.record_recent_file(&worktree, path);
             self.schedule_save(cx);
@@ -4242,7 +4304,8 @@ impl AppView {
                             .text_color(theme::overlay())
                             .child(Icon::new(IconName::GitBranch).with_size(px(10.)))
                             .child(div().truncate().child(branch))
-                    })),
+                    }))
+                    .children(self.render_sidebar_run_badge(&worktree.path, cx)),
             )
     }
 
@@ -4760,6 +4823,7 @@ impl Render for AppView {
         self.ensure_scripts(cx);
         self.sync_code_review(window, cx);
         self.sync_worktree_manager(cx);
+        self.sync_fan_out_view(cx);
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }
@@ -4814,7 +4878,8 @@ impl Render for AppView {
         let review = self.code_review.clone().filter(|_| self.code_review_open);
         let covering = review
             .map(IntoElement::into_any_element)
-            .or_else(|| self.worktree_manager.clone().map(IntoElement::into_any_element));
+            .or_else(|| self.worktree_manager.clone().map(IntoElement::into_any_element))
+            .or_else(|| self.fan_out_view.clone().map(IntoElement::into_any_element));
         let body = div().flex_1().min_h_0().w_full().flex().child(self.render_activity_bar(cx));
         let body = match covering {
             // Code Review and the Worktree Manager cover all but the

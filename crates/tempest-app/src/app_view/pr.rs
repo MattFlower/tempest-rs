@@ -371,6 +371,7 @@ impl AppView {
         }
         self.code_review_open = open;
         if open {
+            self.fan_out_view = None;
             // The two cover the same place: one at a time.
             self.worktree_manager = None;
             // Out of the tab behind, which would go on taking the keys.

@@ -25,7 +25,7 @@ use crate::vcs::{
     BranchHealth, DiffStats, Tool, VcsError, VcsProvider, detect_vcs, detect_vcs_type,
 };
 use crate::worktree_include::{
-    CopyLimits, PinnedDir, WORKTREE_INCLUDE_FILE, WorktreeIncludeReport,
+    CopyLimits, ExpectedWorktreeIdentity, PinnedDir, WORKTREE_INCLUDE_FILE, WorktreeIncludeReport,
     copy_worktree_includes_pinned, open_pinned_dir,
 };
 use crate::worktree_titles::{self, TitleOutcome, TitleSource};
@@ -605,7 +605,7 @@ impl WorktreeManager {
                 .map_err(|e| format!("destination worktree not found inside pinned root: {e}"))
         });
         Ok(self.finish_created_worktree(
-            repo_id, &repo_path, provider, name, &root, src_pinned, dst_pinned, options,
+            repo_id, &repo_path, provider, name, &root, src_pinned, dst_pinned, None, options,
         ))
     }
 
@@ -651,7 +651,15 @@ impl WorktreeManager {
                 .map_err(|e| format!("destination worktree not found inside pinned root: {e}"))
         });
         Ok(self.finish_created_worktree(
-            repo_id, &repo_path, provider, name, &root, src_pinned, dst_pinned, options,
+            repo_id,
+            &repo_path,
+            provider,
+            name,
+            &root,
+            src_pinned,
+            dst_pinned,
+            Some(review.head_oid.as_str()),
+            options,
         ))
     }
 
@@ -665,6 +673,7 @@ impl WorktreeManager {
         root: &Path,
         src_pinned: Result<PinnedDir, String>,
         dst_pinned: Result<PinnedDir, String>,
+        expected_head_oid: Option<&str>,
         options: CreateWorktreeOptions,
     ) -> CreatedWorktree {
         let path = root.to_string_lossy().into_owned();
@@ -701,6 +710,10 @@ impl WorktreeManager {
                     vcs_type,
                     &vcs_tool,
                     CopyLimits::default(),
+                    ExpectedWorktreeIdentity {
+                        workspace_name: Some(name),
+                        head_oid: expected_head_oid,
+                    },
                 ),
                 (Err(reason), _) => {
                     if !reason.contains("symlink")

@@ -594,6 +594,23 @@ pub(crate) struct PinnedDir {
     canon_path: PathBuf,
     id: DirIdentity,
     perm: DirPerm,
+    /// `(mode, gid)` of every ancestor directory strictly above `canon_path`
+    /// (from `/` down to `canon_path.parent()`). `None` marks an ancestor whose
+    /// metadata could not be read, treated conservatively (`0700` for source,
+    /// `0777` for destination) during traversal comparisons.
+    ancestor_perms: Vec<Option<DirPerm>>,
+}
+
+/// Expected identity of a destination worktree/workspace created immediately
+/// prior to copying `.worktreeinclude` files, preventing a substituted sibling
+/// checkout sharing the same repository store from receiving credentials.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExpectedWorktreeIdentity<'a> {
+    /// Expected worktree/workspace name (checked against the directory leaf
+    /// and, for Jujutsu, against the workspace name recorded in `.jj`).
+    pub(crate) workspace_name: Option<&'a str>,
+    /// Expected `HEAD^{commit}` OID (for Git pull-request checkouts).
+    pub(crate) head_oid: Option<&'a str>,
 }
 
 impl PinnedDir {
@@ -624,7 +641,9 @@ impl PinnedDir {
         let id = DirIdentity { dev: st.st_dev, ino: st.st_ino };
         let perm = DirPerm { mode: (st.st_mode as u32) & 0o777, gid: st.st_gid };
         let parent_fd = dup_fd_cloexec(self.fd.as_raw_fd()).ok();
-        Ok(Self { fd: child_fd, parent_fd, canon_path, id, perm })
+        let mut ancestor_perms = self.ancestor_perms.clone();
+        ancestor_perms.push(Some(self.perm));
+        Ok(Self { fd: child_fd, parent_fd, canon_path, id, perm, ancestor_perms })
     }
 }
 
@@ -713,17 +732,36 @@ fn resolve_relative_clean(base: &Path, target: &Path) -> Option<PathBuf> {
 /// ancestor swap above a sandbox or execute-only boundary cannot redirect it.
 pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
     let (expected_path, comps) = normalize_pin_path(path)?;
+    // Collect `(mode, gid)` for every ancestor directory strictly above the
+    // target leaf (`/` plus `comps[0..comps.len() - 1]`).
+    let mut ancestor_perms: Vec<Option<DirPerm>> = Vec::with_capacity(comps.len());
+    let lstat_dir_perm = |p: &Path| -> Option<DirPerm> {
+        fs::symlink_metadata(p)
+            .ok()
+            .map(|m| DirPerm { mode: m.permissions().mode() & 0o777, gid: m.gid() })
+    };
 
     let mut cur_fd: Option<OwnedFd> = {
         let raw_fd = unsafe {
             libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
         };
         if raw_fd >= 0 {
-            Some(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            if !comps.is_empty() {
+                ancestor_perms.push(
+                    fstat_fd(fd.as_raw_fd())
+                        .ok()
+                        .map(|st| DirPerm { mode: (st.st_mode as u32) & 0o777, gid: st.st_gid }),
+                );
+            }
+            Some(fd)
         } else {
             let err = io::Error::last_os_error();
             if !matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) || comps.is_empty() {
                 return Err(err.to_string());
+            }
+            if !comps.is_empty() {
+                ancestor_perms.push(lstat_dir_perm(Path::new("/")));
             }
             None
         }
@@ -735,6 +773,12 @@ pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
         if let Some(parent_fd) = cur_fd.take() {
             match openat_dir_nofollow(parent_fd.as_raw_fd(), comp) {
                 Ok(next_fd) => {
+                    if !is_last {
+                        ancestor_perms.push(fstat_fd(next_fd.as_raw_fd()).ok().map(|st| DirPerm {
+                            mode: (st.st_mode as u32) & 0o777,
+                            gid: st.st_gid,
+                        }));
+                    }
                     prev_fd = Some(parent_fd);
                     cur_fd = Some(next_fd);
                 }
@@ -757,6 +801,11 @@ pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
                     // boundary): drop handle and step to the next deeper prefix;
                     // `fd_real_path == expected_path` below still rejects any
                     // symlink above the re-anchored prefix.
+                    let mut prefix = PathBuf::from("/");
+                    for c in &comps[..=idx] {
+                        prefix.push(c);
+                    }
+                    ancestor_perms.push(lstat_dir_perm(&prefix));
                     prev_fd = None;
                     cur_fd = None;
                 }
@@ -776,8 +825,17 @@ pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
                 )
             };
             if raw_fd >= 0 {
+                let next_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                if !is_last {
+                    ancestor_perms.push(
+                        fstat_fd(next_fd.as_raw_fd()).ok().map(|st| DirPerm {
+                            mode: (st.st_mode as u32) & 0o777,
+                            gid: st.st_gid,
+                        }),
+                    );
+                }
                 prev_fd = None;
-                cur_fd = Some(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+                cur_fd = Some(next_fd);
             } else {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::ELOOP)
@@ -791,6 +849,7 @@ pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
                     });
                 }
                 if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) && !is_last {
+                    ancestor_perms.push(lstat_dir_perm(&prefix));
                     continue;
                 }
                 return Err(err.to_string());
@@ -813,7 +872,7 @@ pub(crate) fn open_pinned_dir(path: &Path) -> Result<PinnedDir, String> {
     } else {
         openat_dir_nofollow(cur_fd.as_raw_fd(), OsStr::new("..")).ok()
     };
-    Ok(PinnedDir { fd: cur_fd, parent_fd, canon_path, id, perm })
+    Ok(PinnedDir { fd: cur_fd, parent_fd, canon_path, id, perm, ancestor_perms })
 }
 
 /// Resolve the Git common directory identity (`st_dev`, `st_ino`) anchored to
@@ -879,33 +938,213 @@ fn jj_repo_store_id(root_fd: RawFd, root_canon: &Path) -> Option<DirIdentity> {
     Some(open_pinned_dir(&store_path).ok()?.id)
 }
 
+/// Resolve a linked Git worktree's common-dir identity AND verify that the
+/// worktree's trusted `<gitdir>/gitdir` back-pointer inside the repository's
+/// `.git/worktrees/<admin>` directory points back to `dst.canon_path/.git`
+/// (refusing any substituted sibling worktree of the same repository).
+fn verify_git_worktree_identity(
+    src: &PinnedDir,
+    dst: &PinnedDir,
+    git: &Tool,
+    expected: &ExpectedWorktreeIdentity<'_>,
+) -> Result<(), String> {
+    if let Some(expected_name) = expected.workspace_name
+        && dst.canon_path.file_name() != Some(OsStr::new(expected_name))
+    {
+        return Err("destination worktree name does not match created worktree".to_owned());
+    }
+    let src_common = git_common_dir_id(src.fd.as_raw_fd(), &src.canon_path)
+        .ok_or_else(|| "could not resolve source git common directory".to_owned())?;
+
+    // Destination MUST be a linked worktree (`.git` regular file), not a
+    // standalone repository.
+    let git_file_fd = openat_file_nofollow(dst.fd.as_raw_fd(), OsStr::new(".git"))
+        .map_err(|_| "destination worktree does not belong to source repository".to_owned())?;
+    let git_file = File::from(git_file_fd);
+    if !git_file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("destination worktree does not belong to source repository".to_owned());
+    }
+    let mut text = String::new();
+    git_file
+        .take(4096)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("could not read destination .git pointer: {e}"))?;
+    let raw_gitdir = text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "invalid destination .git pointer".to_owned())?;
+    let gitdir_path = resolve_relative_clean(&dst.canon_path, Path::new(raw_gitdir))
+        .ok_or_else(|| "invalid destination gitdir path".to_owned())?;
+    let gitdir_pinned = open_pinned_dir(&gitdir_path)
+        .map_err(|_| "destination worktree does not belong to source repository".to_owned())?;
+
+    // 1. Common repository identity must match `src`.
+    let dst_common = {
+        let common_fd = openat_file_nofollow(gitdir_pinned.fd.as_raw_fd(), OsStr::new("commondir"))
+            .map_err(|_| "destination worktree does not belong to source repository".to_owned())?;
+        let common_file = File::from(common_fd);
+        if !common_file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err("destination worktree does not belong to source repository".to_owned());
+        }
+        let mut common_text = String::new();
+        common_file
+            .take(4096)
+            .read_to_string(&mut common_text)
+            .map_err(|_| "destination worktree does not belong to source repository".to_owned())?;
+        let rel = common_text.trim();
+        let common_path = resolve_relative_clean(&gitdir_pinned.canon_path, Path::new(rel))
+            .ok_or_else(|| {
+                "destination worktree does not belong to source repository".to_owned()
+            })?;
+        open_pinned_dir(&common_path)
+            .map_err(|_| "destination worktree does not belong to source repository".to_owned())?
+            .id
+    };
+    if dst_common != src_common {
+        return Err("destination worktree does not belong to source repository".to_owned());
+    }
+
+    // 2. Per-worktree back-pointer inside the trusted repository admin dir
+    //    (`<common>/worktrees/<admin>/gitdir`) must point back to this exact
+    //    `dst.canon_path/.git` (rejects a substituted sibling worktree of the
+    //    same repository).
+    let back_fd = openat_file_nofollow(gitdir_pinned.fd.as_raw_fd(), OsStr::new("gitdir"))
+        .map_err(|_| "destination worktree identity back-pointer is missing".to_owned())?;
+    let back_file = File::from(back_fd);
+    if !back_file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("destination worktree identity back-pointer is not a regular file".to_owned());
+    }
+    let mut back_text = String::new();
+    back_file
+        .take(4096)
+        .read_to_string(&mut back_text)
+        .map_err(|_| "could not read destination worktree back-pointer".to_owned())?;
+    let back_raw = back_text.trim();
+    let (back_norm, _) = normalize_pin_path(Path::new(back_raw))
+        .map_err(|_| "invalid destination worktree back-pointer".to_owned())?;
+    if back_norm != dst.canon_path.join(".git") {
+        return Err(
+            "destination worktree identity does not match expected checkout (possible sibling substitution)"
+                .to_owned(),
+        );
+    }
+
+    // 3. When checking out a verified PR OID, confirm the pinned destination FD
+    //    actually sits on that exact commit.
+    if let Some(expected_oid) = expected.head_oid {
+        let (code, stdout, stderr) = git
+            .output_raw_in_dir_fd(
+                &["rev-parse", "--verify", "HEAD^{commit}"],
+                dst.fd.as_raw_fd(),
+                &[],
+                None,
+            )
+            .map_err(|e| format!("could not verify destination HEAD: {e}"))?;
+        if code != 0 {
+            return Err(format!("could not verify destination HEAD: {}", stderr.trim()));
+        }
+        let actual_oid = String::from_utf8_lossy(&stdout).trim().to_owned();
+        if actual_oid != expected_oid {
+            return Err(format!(
+                "destination worktree HEAD ({actual_oid}) does not match expected commit ({expected_oid})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Ask Jujutsu for the workspace name recorded in the pinned workspace `dir_fd`
+/// without snapshotting (`--ignore-working-copy`).
+fn jj_workspace_name_fd(jj: &Tool, dir_fd: RawFd) -> Result<String, String> {
+    let args = [
+        "--no-pager",
+        "--color=never",
+        "workspace",
+        "list",
+        "--ignore-working-copy",
+        "-T",
+        "if(target.current_working_copy(), name)",
+    ];
+    let (code, stdout, stderr) =
+        jj.output_raw_in_dir_fd(&args, dir_fd, &[], None).map_err(|e| e.0)?;
+    if code != 0 {
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("jj workspace list failed (exit {code})")
+        } else {
+            detail.to_owned()
+        });
+    }
+    let name = String::from_utf8(stdout)
+        .map_err(|_| "jj workspace name was not valid UTF-8".to_owned())?
+        .trim()
+        .to_owned();
+    if name.is_empty() {
+        return Err("could not determine jj workspace name".to_owned());
+    }
+    Ok(name)
+}
+
+/// Verify that a pinned Jujutsu destination workspace belongs to `src`'s exact
+/// repository store AND carries the specific expected workspace identity
+/// (refusing any substituted sibling workspace of the same repository).
+fn verify_jj_workspace_identity(
+    src: &PinnedDir,
+    dst: &PinnedDir,
+    jj: &Tool,
+    expected: &ExpectedWorktreeIdentity<'_>,
+) -> Result<(), String> {
+    let jj_fd = openat_dir_nofollow(dst.fd.as_raw_fd(), OsStr::new(".jj"))
+        .map_err(|_| "destination workspace does not belong to source repository".to_owned())?;
+    let repo_ptr_fd = openat_file_nofollow(jj_fd.as_raw_fd(), OsStr::new("repo"))
+        .map_err(|_| "destination workspace does not belong to source repository".to_owned())?;
+    if !File::from(repo_ptr_fd).metadata().is_ok_and(|m| m.is_file()) {
+        return Err("destination workspace does not belong to source repository".to_owned());
+    }
+
+    let src_store = jj_repo_store_id(src.fd.as_raw_fd(), &src.canon_path);
+    let dst_store = jj_repo_store_id(dst.fd.as_raw_fd(), &dst.canon_path);
+    if src_store.is_none() || src_store != dst_store {
+        return Err("destination workspace does not belong to source repository".to_owned());
+    }
+
+    let dst_ws_name = jj_workspace_name_fd(jj, dst.fd.as_raw_fd())
+        .map_err(|e| format!("could not verify destination jj workspace identity: {e}"))?;
+    if let Some(expected_name) = expected.workspace_name {
+        if dst_ws_name != expected_name {
+            return Err(format!(
+                "destination workspace identity '{dst_ws_name}' does not match expected workspace '{expected_name}'"
+            ));
+        }
+    } else {
+        let src_ws_name = jj_workspace_name_fd(jj, src.fd.as_raw_fd())
+            .map_err(|e| format!("could not verify source jj workspace identity: {e}"))?;
+        if dst_ws_name == src_ws_name {
+            return Err(
+                "destination workspace has the same identity as source workspace".to_owned()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Confirm that the pinned destination checkout belongs to the same Git or
-/// Jujutsu repository as the pinned source checkout (refuses unrelated or
-/// substituted directories).
+/// Jujutsu repository as the pinned source checkout AND matches the specific
+/// worktree/workspace identity (refusing unrelated directories and substituted
+/// sibling worktrees sharing the same repository store).
 fn verify_worktree_belongs_to_source(
     src: &PinnedDir,
     dst: &PinnedDir,
     vcs_type: VcsType,
+    vcs_tool: &Tool,
+    expected: &ExpectedWorktreeIdentity<'_>,
 ) -> Result<(), String> {
     match vcs_type {
-        VcsType::Git => {
-            let src_common = git_common_dir_id(src.fd.as_raw_fd(), &src.canon_path);
-            let dst_common = git_common_dir_id(dst.fd.as_raw_fd(), &dst.canon_path);
-            if src_common.is_some() && src_common == dst_common {
-                Ok(())
-            } else {
-                Err("destination worktree does not belong to source repository".to_owned())
-            }
-        }
-        VcsType::Jj => {
-            let src_store = jj_repo_store_id(src.fd.as_raw_fd(), &src.canon_path);
-            let dst_store = jj_repo_store_id(dst.fd.as_raw_fd(), &dst.canon_path);
-            if src_store.is_some() && src_store == dst_store {
-                Ok(())
-            } else {
-                Err("destination workspace does not belong to source repository".to_owned())
-            }
-        }
+        VcsType::Git => verify_git_worktree_identity(src, dst, vcs_tool, expected),
+        VcsType::Jj => verify_jj_workspace_identity(src, dst, vcs_tool, expected),
     }
 }
 
@@ -1167,8 +1406,10 @@ fn expand_symlink(
 #[allow(clippy::too_many_arguments)]
 fn open_or_create_dest_parent(
     dst_root_fd: RawFd,
+    dst_ancestors: &[Option<DirPerm>],
     dst_root_perm: DirPerm,
     src_root_fd: RawFd,
+    src_ancestors: &[Option<DirPerm>],
     src_root_perm: DirPerm,
     rel_parent: &Path,
     src_parents: &[DirPerm],
@@ -1178,7 +1419,12 @@ fn open_or_create_dest_parent(
     let mut src_current: Option<OwnedFd> = None;
     let mut src_walk_alive = true;
     let src_parents_mask = src_parents.iter().fold(0o777u32, |acc, p| acc & p.mode);
-    let mut dst_dirs = Vec::with_capacity(src_parents.len() + 1);
+    let mut dst_dirs = Vec::with_capacity(dst_ancestors.len() + src_parents.len() + 1);
+    for anc in dst_ancestors {
+        // Conservatively treat unreadable destination ancestors as fully
+        // traversable so we never assume restriction we cannot verify.
+        dst_dirs.push(anc.unwrap_or(DirPerm { mode: 0o777, gid: 0 }));
+    }
     dst_dirs.push(dst_root_perm);
 
     for component in rel_parent.components() {
@@ -1284,10 +1530,30 @@ fn open_or_create_dest_parent(
         dst_current = Some(next_fd);
     }
 
-    let mut src_dirs = Vec::with_capacity(src_parents.len() + 1);
-    src_dirs.push(src_root_perm);
-    src_dirs.extend_from_slice(src_parents);
-    check_dest_traversal_policy(&src_dirs, src_file_mode, &dst_dirs).map_err(str::to_owned)?;
+    let mut src_full = Vec::with_capacity(src_ancestors.len() + src_parents.len() + 1);
+    for anc in src_ancestors {
+        // Conservatively treat unreadable source ancestors as owner-only so we
+        // never broaden access beyond an unverified source restriction.
+        src_full.push(anc.unwrap_or(DirPerm { mode: 0o700, gid: 0 }));
+    }
+    let src_root_idx = src_full.len();
+    src_full.push(src_root_perm);
+    src_full.extend_from_slice(src_parents);
+
+    let dst_root_idx = dst_ancestors.len();
+    // Enforce BOTH:
+    // 1. Full chain from `/` down (catches copying out of a private `0700`
+    //    ancestor above `src_root` into a shared traversable destination), AND
+    // 2. Within-checkout chain from checkout root down (catches broadening a
+    //    `0700` or group-restricted subdirectory inside the worktree even when
+    //    both roots share a `0700` parent such as `$TMPDIR` or a home dir).
+    check_dest_traversal_policy(&src_full, src_file_mode, &dst_dirs).map_err(str::to_owned)?;
+    check_dest_traversal_policy(
+        &src_full[src_root_idx..],
+        src_file_mode,
+        &dst_dirs[dst_root_idx..],
+    )
+    .map_err(str::to_owned)?;
 
     match dst_current {
         Some(fd) => Ok(fd),
@@ -1677,18 +1943,27 @@ pub fn copy_worktree_includes(
         }
     };
 
-    copy_worktree_includes_pinned(src_pinned, dst_pinned, vcs_type, vcs_tool, limits)
+    copy_worktree_includes_pinned(
+        src_pinned,
+        dst_pinned,
+        vcs_type,
+        vcs_tool,
+        limits,
+        ExpectedWorktreeIdentity::default(),
+    )
 }
 
 /// Like [`copy_worktree_includes`], using pre-pinned directory handles acquired
 /// directly from worktree creation (preventing ancestor replacement between
-/// worktree creation and include copying).
+/// worktree creation and include copying) and verifying the specific created
+/// worktree/workspace identity.
 pub(crate) fn copy_worktree_includes_pinned(
     src_pinned: PinnedDir,
     dst_pinned: PinnedDir,
     vcs_type: VcsType,
     vcs_tool: &Tool,
     limits: CopyLimits,
+    expected: ExpectedWorktreeIdentity<'_>,
 ) -> Option<WorktreeIncludeReport> {
     if src_pinned.id == dst_pinned.id || src_pinned.canon_path == dst_pinned.canon_path {
         return None;
@@ -1706,7 +1981,9 @@ pub(crate) fn copy_worktree_includes_pinned(
         }
     };
 
-    if let Err(reason) = verify_worktree_belongs_to_source(&src_pinned, &dst_pinned, vcs_type) {
+    if let Err(reason) =
+        verify_worktree_belongs_to_source(&src_pinned, &dst_pinned, vcs_type, vcs_tool, &expected)
+    {
         report.record_skip(WORKTREE_INCLUDE_FILE, reason);
         return Some(report);
     }
@@ -1729,6 +2006,8 @@ pub(crate) fn copy_worktree_includes_pinned(
         dst_root_fd: dst_pinned.fd.as_raw_fd(),
         dst_parent_fd: dst_pinned.parent_fd.as_ref().map(AsRawFd::as_raw_fd),
         dst_dev: dst_pinned.id.dev,
+        src_ancestors: &src_pinned.ancestor_perms,
+        dst_ancestors: &dst_pinned.ancestor_perms,
         src_root_perm: src_pinned.perm,
         dst_root_perm: dst_pinned.perm,
         dst_rel_in_src: dst_rel_in_src.as_deref(),
@@ -1811,7 +2090,7 @@ impl IgnoreAuthority<'_> {
                     return Ok(false);
                 }
                 let base = if is_dest { dst_base } else { src_base };
-                Ok(is_gitignored_in_tree_fd(root_fd, root_canon, base, rel))
+                is_gitignored_in_tree_fd(root_fd, root_canon, base, rel, MAX_INCLUDE_FILE_BYTES)
             }
         }
     }
@@ -1824,6 +2103,8 @@ struct Copier<'a> {
     dst_root_fd: RawFd,
     dst_parent_fd: Option<RawFd>,
     dst_dev: libc::dev_t,
+    src_ancestors: &'a [Option<DirPerm>],
+    dst_ancestors: &'a [Option<DirPerm>],
     src_root_perm: DirPerm,
     dst_root_perm: DirPerm,
     dst_rel_in_src: Option<&'a Path>,
@@ -2071,8 +2352,28 @@ impl Copier<'_> {
             .filter(|dir| !dir.as_os_str().is_empty())
             .collect();
 
-        let src_base = base_gitignores_fd(self.src_root_fd, self.src_canon);
-        let dst_base = base_gitignores_fd(self.dst_root_fd, self.dst_canon);
+        let src_base =
+            match base_gitignores_fd(self.src_root_fd, self.src_canon, MAX_INCLUDE_FILE_BYTES) {
+                Ok(base) => base,
+                Err(error) => {
+                    self.report.record_skip(
+                        WORKTREE_INCLUDE_FILE,
+                        format!("could not read source ignore policy: {error}"),
+                    );
+                    return;
+                }
+            };
+        let dst_base =
+            match base_gitignores_fd(self.dst_root_fd, self.dst_canon, MAX_INCLUDE_FILE_BYTES) {
+                Ok(base) => base,
+                Err(error) => {
+                    self.report.record_skip(
+                        WORKTREE_INCLUDE_FILE,
+                        format!("could not read destination ignore policy: {error}"),
+                    );
+                    return;
+                }
+            };
         let mut ignore_stack = src_base.clone();
         let authority = IgnoreAuthority::Jj { src_tracked, dst_tracked, src_base, dst_base };
 
@@ -2105,10 +2406,24 @@ impl Copier<'_> {
         };
 
         // Load `.gitignore` directly from `dir_fd` (`O_NOFOLLOW`, no pathname I/O).
+        // Fail closed for this subtree if `.gitignore` exceeds the size bound or
+        // cannot be safely evaluated.
         let mut pushed_ignore = false;
-        if let Some(gi) = load_gitignore_at_fd(dir_fd, &virtual_dir) {
-            ignore_stack.push(gi);
-            pushed_ignore = true;
+        match load_gitignore_at_fd(dir_fd, &virtual_dir, MAX_INCLUDE_FILE_BYTES) {
+            Ok(Some(gi)) => {
+                ignore_stack.push(gi);
+                pushed_ignore = true;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let gi_rel = if rel_dir.as_os_str().is_empty() {
+                    ".gitignore".to_owned()
+                } else {
+                    rel_dir.join(".gitignore").to_string_lossy().into_owned()
+                };
+                self.report.record_skip(gi_rel, error);
+                return;
+            }
         }
 
         let entries = match sorted_dir_entries_fd(dir_fd) {
@@ -2299,8 +2614,10 @@ impl Copier<'_> {
         let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
         let dst_parent_fd = match open_or_create_dest_parent(
             self.dst_root_fd,
+            self.dst_ancestors,
             self.dst_root_perm,
             self.src_root_fd,
+            self.src_ancestors,
             self.src_root_perm,
             rel_parent,
             &src_parents,
@@ -2540,31 +2857,67 @@ fn git_is_path_ignored_fd(git: &Tool, dir_fd: RawFd, rel: &Path) -> Result<bool,
 }
 
 /// Parse a `.gitignore` or `.git/info/exclude` file from an already-opened FD
-/// (strictly regular file, bounded read, zero pathname I/O).
-fn load_gitignore_from_file_fd(file_fd: OwnedFd, virtual_dir: &Path) -> Option<Gitignore> {
+/// (strictly regular file, zero pathname I/O). Reads up to `max_bytes + 1`
+/// bytes and returns `Err` on overflow so a truncated `.gitignore` can never
+/// miss a later negation rule (e.g. `!.env`).
+fn load_gitignore_from_file_fd(
+    file_fd: OwnedFd,
+    virtual_dir: &Path,
+    max_bytes: u64,
+) -> Result<Option<Gitignore>, String> {
     let file = File::from(file_fd);
-    if !file.metadata().ok()?.is_file() {
-        return None;
+    let meta = file.metadata().map_err(|e| format!("could not inspect ignore file: {e}"))?;
+    if !meta.is_file() {
+        return Err("ignore file is not a regular file".to_owned());
     }
     let mut buf = Vec::new();
-    file.take(MAX_INCLUDE_FILE_BYTES).read_to_end(&mut buf).ok()?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("could not read ignore file: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "ignore file exceeds {} size limit; ignore policy is indeterminate",
+            format_bytes(max_bytes)
+        ));
+    }
     let text = String::from_utf8_lossy(&buf);
     let mut builder = GitignoreBuilder::new(virtual_dir);
     for line in text.lines() {
         let _ = builder.add_line(None, line);
     }
-    let gi = builder.build().ok()?;
-    (!gi.is_empty()).then_some(gi)
+    let gi = builder.build().map_err(|e| format!("could not compile ignore file: {e}"))?;
+    Ok((!gi.is_empty()).then_some(gi))
 }
 
 /// Load `.gitignore` directly inside `dir_fd` (`O_NOFOLLOW`, regular file only).
-fn load_gitignore_at_fd(dir_fd: RawFd, virtual_dir: &Path) -> Option<Gitignore> {
-    let file_fd = openat_file_nofollow(dir_fd, OsStr::new(".gitignore")).ok()?;
-    load_gitignore_from_file_fd(file_fd, virtual_dir)
+/// Returns `Ok(None)` only when `.gitignore` does not exist; propagates an
+/// error on symlinks, read failures, or size-limit overflow so callers fail
+/// closed rather than evaluating an incomplete ignore policy.
+fn load_gitignore_at_fd(
+    dir_fd: RawFd,
+    virtual_dir: &Path,
+    max_bytes: u64,
+) -> Result<Option<Gitignore>, String> {
+    match openat_file_nofollow(dir_fd, OsStr::new(".gitignore")) {
+        Ok(file_fd) => load_gitignore_from_file_fd(file_fd, virtual_dir, max_bytes),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err)
+            if err.raw_os_error() == Some(libc::ELOOP)
+                || (err.raw_os_error() == Some(libc::ENOTDIR)
+                    && is_symlink_at(dir_fd, OsStr::new(".gitignore"))) =>
+        {
+            Err(".gitignore is a symlink; ignore policy is indeterminate".to_owned())
+        }
+        Err(err) => Err(format!("could not open .gitignore: {err}")),
+    }
 }
 
 /// Load global gitignore plus `.git/info/exclude` anchored strictly to `root_fd`.
-fn base_gitignores_fd(root_fd: RawFd, virtual_root: &Path) -> Vec<Gitignore> {
+fn base_gitignores_fd(
+    root_fd: RawFd,
+    virtual_root: &Path,
+    max_bytes: u64,
+) -> Result<Vec<Gitignore>, String> {
     let mut base = Vec::new();
     let (global_ignore, _) = Gitignore::global();
     if !global_ignore.is_empty() {
@@ -2572,24 +2925,32 @@ fn base_gitignores_fd(root_fd: RawFd, virtual_root: &Path) -> Vec<Gitignore> {
     }
     if let Ok(git_fd) = openat_dir_nofollow(root_fd, OsStr::new(".git"))
         && let Ok(info_fd) = openat_dir_nofollow(git_fd.as_raw_fd(), OsStr::new("info"))
-        && let Ok(excl_fd) = openat_file_nofollow(info_fd.as_raw_fd(), OsStr::new("exclude"))
-        && let Some(gi) = load_gitignore_from_file_fd(excl_fd, virtual_root)
     {
-        base.push(gi);
+        match openat_file_nofollow(info_fd.as_raw_fd(), OsStr::new("exclude")) {
+            Ok(excl_fd) => {
+                if let Some(gi) = load_gitignore_from_file_fd(excl_fd, virtual_root, max_bytes)? {
+                    base.push(gi);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("could not open .git/info/exclude: {err}")),
+        }
     }
-    base
+    Ok(base)
 }
 
 /// Evaluate whether `rel` is ignored in the pinned checkout `root_fd` by
 /// walking ancestor directories and reading `.gitignore` files strictly through
 /// `openat(..., O_NOFOLLOW)` anchored to `root_fd` (zero pathname I/O, immune
-/// to root replacement after pinning).
+/// to root replacement after pinning). Propagates `Err` if any `.gitignore`
+/// along the path overflows `max_bytes` or cannot be evaluated completely.
 fn is_gitignored_in_tree_fd(
     root_fd: RawFd,
     virtual_root: &Path,
     base: &[Gitignore],
     rel: &Path,
-) -> bool {
+    max_bytes: u64,
+) -> Result<bool, String> {
     let mut stack = base.to_vec();
     let mut virtual_current = virtual_root.to_path_buf();
     let parents: Vec<&OsStr> = rel
@@ -2604,7 +2965,7 @@ fn is_gitignored_in_tree_fd(
         })
         .unwrap_or_default();
 
-    if let Some(gi) = load_gitignore_at_fd(root_fd, &virtual_current) {
+    if let Some(gi) = load_gitignore_at_fd(root_fd, &virtual_current, max_bytes)? {
         stack.push(gi);
     }
     let mut cur_dir_fd: Option<OwnedFd> = None;
@@ -2612,25 +2973,30 @@ fn is_gitignored_in_tree_fd(
     for comp in &parents {
         virtual_current.push(comp);
         if is_gitignored(&stack, &virtual_current, true) {
-            return true;
+            return Ok(true);
         }
         if dir_walk_alive {
             let parent_fd = cur_dir_fd.as_ref().map_or(root_fd, AsRawFd::as_raw_fd);
             match openat_dir_nofollow(parent_fd, comp) {
                 Ok(child_fd) => {
-                    if let Some(gi) = load_gitignore_at_fd(child_fd.as_raw_fd(), &virtual_current) {
+                    if let Some(gi) =
+                        load_gitignore_at_fd(child_fd.as_raw_fd(), &virtual_current, max_bytes)?
+                    {
                         stack.push(gi);
                     }
                     cur_dir_fd = Some(child_fd);
                 }
-                Err(_) => {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     dir_walk_alive = false;
+                }
+                Err(err) => {
+                    return Err(format!("could not inspect directory for .gitignore: {err}"));
                 }
             }
         }
     }
     let virtual_file = virtual_root.join(rel);
-    is_gitignored(&stack, &virtual_file, false)
+    Ok(is_gitignored(&stack, &virtual_file, false))
 }
 
 /// Evaluate a stack of `.gitignore` matchers from deepest directory to root.
@@ -2938,8 +3304,10 @@ mod tests {
         let src_fd = open_dir_fd(&repo).unwrap();
         let err = open_or_create_dest_parent(
             dst_fd.as_raw_fd(),
+            &[],
             DirPerm { mode: 0o755, gid: 0 },
             src_fd.as_raw_fd(),
+            &[],
             DirPerm { mode: 0o755, gid: 0 },
             Path::new("dst-escape"),
             &[DirPerm { mode: 0o755, gid: 0 }],
@@ -3150,7 +3518,7 @@ mod tests {
         assert!(!dst.join("local/skip.txt").exists());
         assert_eq!(fs::read_to_string(dst.join(" spaced.txt")).unwrap(), "tracked\n");
 
-        // Failing `jj file list` must fail closed and copy nothing.
+        // Failing `jj` must fail closed and copy nothing.
         let dst2 = root.join("jj-ws-fail");
         sh(&repo, &format!("jj --quiet workspace add '{}' --name fail-ws", dst2.display()));
         let bad_jj = Tool::new("jj", Some("/usr/bin/false".into()), resolver());
@@ -3159,7 +3527,17 @@ mod tests {
                 .unwrap();
         assert!(fail_report.copied.is_empty());
         assert!(!dst2.join(".env").exists());
-        assert!(fail_report.skipped.iter().any(|s| s.reason.contains("tracked jj files")));
+        assert!(
+            fail_report
+                .skipped
+                .iter()
+                .any(|s| s.reason.contains("jj workspace") || s.reason.contains("tracked jj files")),
+            "unexpected fail_report: {:?}",
+            fail_report.skipped
+        );
+        // Also verify `jj_tracked_files_fd` itself fails closed on command error.
+        let dst2_pinned = open_pinned_dir(&dst2).unwrap();
+        assert!(jj_tracked_files_fd(&bad_jj, dst2_pinned.fd.as_raw_fd()).is_err());
     }
 
     #[test]
@@ -3789,14 +4167,21 @@ mod tests {
 
         // FD-anchored ignore check MUST consult the original pinned `dst_pinned.fd`
         // (empty `.gitignore` -> false), NOT the replacement directory at `jj_dst`!
-        let base_dst = base_gitignores_fd(dst_pinned.fd.as_raw_fd(), &dst_pinned.canon_path);
+        let base_dst = base_gitignores_fd(
+            dst_pinned.fd.as_raw_fd(),
+            &dst_pinned.canon_path,
+            MAX_INCLUDE_FILE_BYTES,
+        )
+        .unwrap();
         assert!(
             !is_gitignored_in_tree_fd(
                 dst_pinned.fd.as_raw_fd(),
                 &dst_pinned.canon_path,
                 &base_dst,
                 Path::new(".env"),
-            ),
+                MAX_INCLUDE_FILE_BYTES,
+            )
+            .unwrap(),
             "JJ ignore check must read .gitignore from the pinned FD, not the replaced pathname"
         );
 
@@ -3807,6 +4192,7 @@ mod tests {
             VcsType::Jj,
             &tool("jj"),
             CopyLimits::default(),
+            ExpectedWorktreeIdentity { workspace_name: Some("dst"), head_oid: None },
         )
         .unwrap();
         assert!(report.copied.is_empty(), "must not copy unignored secret: {report:?}");
@@ -3817,6 +4203,215 @@ mod tests {
                 .skipped
                 .iter()
                 .any(|s| s.path == ".env" && s.reason.contains("not ignored in destination")),
+            "unexpected skipped: {:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn refuses_copy_from_private_source_parent_to_shared_destination_parent() {
+        // Place the test root under `/private/tmp` (world-traversable ancestors)
+        // so `private_home (0700)` vs `shared_root (0755)` is the actual
+        // controlling ancestor restriction above the two 0755 checkouts.
+        let pid = std::process::id();
+        let ts = crate::time::now_ms();
+        let base = PathBuf::from(format!("/private/tmp/tempest-anc-{pid}-{ts}"));
+        fs::create_dir_all(&base).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(
+                    self.0.join("private-home"),
+                    fs::Permissions::from_mode(0o700),
+                );
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let private_home = base.join("private-home");
+        let shared_root = base.join("shared-root");
+        fs::create_dir_all(&private_home).unwrap();
+        fs::create_dir_all(&shared_root).unwrap();
+        fs::set_permissions(&private_home, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&shared_root, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let repo = git_repo(&private_home, "app");
+        fs::set_permissions(&repo, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(repo.join(".gitignore"), ".env\nstrict.env\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), ".env\nstrict.env\n").unwrap();
+        sh(&repo, "git add .gitignore .worktreeinclude && git commit -q -m setup");
+        fs::write(repo.join(".env"), "WORLD_READABLE_IF_MOVED=1\n").unwrap();
+        fs::set_permissions(repo.join(".env"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(repo.join("strict.env"), "OWNER_ONLY=1\n").unwrap();
+        fs::set_permissions(repo.join("strict.env"), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let dst = shared_root.join("wt");
+        make_worktree(&repo, &dst);
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let report =
+            copy_worktree_includes(&repo, &dst, VcsType::Git, &tool("git"), CopyLimits::default())
+                .unwrap();
+
+        // 0644 root-level `.env` protected only by `private-home (0700)` MUST be
+        // refused when copied into `shared-root (0755) / wt (0755)`!
+        assert_eq!(report.copied, ["strict.env"]);
+        assert!(!dst.join(".env").exists(), "0644 file under 0700 parent must not leak to 0755");
+        assert!(
+            report.skipped.iter().any(|s| s.path == ".env" && s.reason.contains("broader")),
+            "unexpected skipped: {:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn refuses_substituted_sibling_git_worktree_and_jj_workspace() {
+        let (_guard, root) = scratch();
+        // 1. Git: create two sibling worktrees of the SAME repository, swap
+        //    `wt-sibling` into `wt-expected`'s path, and verify the per-worktree
+        //    back-pointer rejects the substitution!
+        let repo = git_repo(&root, "app");
+        fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), ".env\n").unwrap();
+        sh(&repo, "git add .gitignore .worktreeinclude && git commit -q -m setup");
+        fs::write(repo.join(".env"), "GIT_SECRET=1\n").unwrap();
+
+        let wt_expected = root.join("wt-expected");
+        let wt_sibling = root.join("wt-sibling");
+        sh(&repo, &format!("git worktree add -q '{}' -b b-expected", wt_expected.display()));
+        sh(&repo, &format!("git worktree add -q '{}' -b b-sibling", wt_sibling.display()));
+
+        fs::rename(&wt_expected, root.join("wt-expected-aside")).unwrap();
+        fs::rename(&wt_sibling, &wt_expected).unwrap();
+
+        let src_pinned = open_pinned_dir(&repo).unwrap();
+        let dst_pinned = open_pinned_dir(&wt_expected).unwrap();
+        let report = copy_worktree_includes_pinned(
+            src_pinned,
+            dst_pinned,
+            VcsType::Git,
+            &tool("git"),
+            CopyLimits::default(),
+            ExpectedWorktreeIdentity { workspace_name: Some("wt-expected"), head_oid: None },
+        )
+        .unwrap();
+        assert!(report.copied.is_empty(), "must refuse substituted Git sibling: {report:?}");
+        assert!(!wt_expected.join(".env").exists());
+        assert!(
+            report.skipped[0].reason.contains("sibling substitution"),
+            "unexpected reason: {:?}",
+            report.skipped
+        );
+
+        // 2. Jujutsu: create two sibling workspaces of the SAME JJ repository,
+        //    swap `ws-sibling` into `ws-expected`'s path, and verify the
+        //    per-workspace identity check rejects the substitution!
+        if !has("jj") {
+            return;
+        }
+        let jj_repo = root.join("jj-app");
+        fs::create_dir_all(&jj_repo).unwrap();
+        sh(
+            &jj_repo,
+            "jj --quiet git init . && printf '.env\\n' > .gitignore && printf '.env\\n' > .worktreeinclude && jj --quiet describe -m first && jj --quiet bookmark create main -r @ && jj --quiet new",
+        );
+        fs::write(jj_repo.join(".env"), "JJ_SECRET=1\n").unwrap();
+
+        let ws_expected = root.join("ws-expected");
+        let ws_sibling = root.join("ws-sibling");
+        sh(
+            &jj_repo,
+            &format!("jj --quiet workspace add '{}' --name ws-expected", ws_expected.display()),
+        );
+        sh(
+            &jj_repo,
+            &format!("jj --quiet workspace add '{}' --name ws-sibling", ws_sibling.display()),
+        );
+
+        fs::rename(&ws_expected, root.join("ws-expected-aside")).unwrap();
+        fs::rename(&ws_sibling, &ws_expected).unwrap();
+
+        let jj_src_pinned = open_pinned_dir(&jj_repo).unwrap();
+        let jj_dst_pinned = open_pinned_dir(&ws_expected).unwrap();
+        let jj_report = copy_worktree_includes_pinned(
+            jj_src_pinned,
+            jj_dst_pinned,
+            VcsType::Jj,
+            &tool("jj"),
+            CopyLimits::default(),
+            ExpectedWorktreeIdentity { workspace_name: Some("ws-expected"), head_oid: None },
+        )
+        .unwrap();
+        assert!(jj_report.copied.is_empty(), "must refuse substituted JJ sibling: {jj_report:?}");
+        assert!(!ws_expected.join(".env").exists());
+        assert!(
+            jj_report.skipped[0].reason.contains("does not match expected workspace 'ws-expected'"),
+            "unexpected JJ reason: {:?}",
+            jj_report.skipped
+        );
+    }
+
+    #[test]
+    fn jj_oversized_gitignore_with_negation_past_limit_fails_closed() {
+        if !has("jj") {
+            return;
+        }
+        let (_guard, root) = scratch();
+        let repo = root.join("jj-big-gi");
+        fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "jj --quiet git init . && printf '.env\\n' > .gitignore && printf '.env\\n' > .worktreeinclude && jj --quiet describe -m first && jj --quiet bookmark create main -r @ && jj --quiet new",
+        );
+
+        // Build a destination `.gitignore` > 1 MiB whose early rule ignores
+        // `.env`, followed by > 1 MiB of comments, followed by `!.env` past
+        // the `MAX_INCLUDE_FILE_BYTES` boundary!
+        let mut oversized = String::with_capacity((MAX_INCLUDE_FILE_BYTES as usize) + 4096);
+        oversized.push_str(".env\n");
+        let comment_line = "# padding comment line to exceed the 1 MiB ignore loader bound\n";
+        while (oversized.len() as u64) <= MAX_INCLUDE_FILE_BYTES + 128 {
+            oversized.push_str(comment_line);
+        }
+        oversized.push_str("!.env\n");
+        fs::write(repo.join(".gitignore"), &oversized).unwrap();
+        sh(&repo, "jj --quiet describe -m big-gi");
+
+        let dst = root.join("jj-big-gi-ws");
+        sh(&repo, &format!("jj --quiet workspace add '{}' --name big-ws -r @", dst.display()));
+
+        // Move source workspace back to `main` where `.gitignore` is tiny and ignores `.env`.
+        sh(&repo, "jj --quiet new main");
+        fs::write(repo.join(".env"), "MUST_NOT_COPY=1\n").unwrap();
+
+        // Direct FD loader must return `Err` (indeterminate policy), NOT `Ok(true)`.
+        let dst_pinned = open_pinned_dir(&dst).unwrap();
+        let base = base_gitignores_fd(
+            dst_pinned.fd.as_raw_fd(),
+            &dst_pinned.canon_path,
+            MAX_INCLUDE_FILE_BYTES,
+        )
+        .unwrap();
+        let err = is_gitignored_in_tree_fd(
+            dst_pinned.fd.as_raw_fd(),
+            &dst_pinned.canon_path,
+            &base,
+            Path::new(".env"),
+            MAX_INCLUDE_FILE_BYTES,
+        )
+        .expect_err("oversized destination .gitignore must fail closed");
+        assert!(err.contains("indeterminate"), "unexpected error: {err}");
+
+        // End-to-end copy must refuse `.env` and leave destination clean!
+        let report =
+            copy_worktree_includes(&repo, &dst, VcsType::Jj, &tool("jj"), CopyLimits::default())
+                .unwrap();
+        assert!(report.copied.is_empty(), "must not copy when destination .gitignore overflows");
+        assert!(!dst.join(".env").exists());
+        assert!(
+            report.skipped.iter().any(|s| s.path == ".env" && s.reason.contains("indeterminate")),
             "unexpected skipped: {:?}",
             report.skipped
         );

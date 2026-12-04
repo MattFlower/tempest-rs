@@ -607,14 +607,24 @@ impl WorktreeManager {
             .parent()
             .ok_or_else(|| "missing worktree parent".to_owned())
             .and_then(open_pinned_dir);
-        let reserved_dst = parent_pinned
-            .as_ref()
-            .ok()
-            .and_then(|parent| parent.reserve_empty_child(OsStr::new(name)).ok().flatten());
-        let expected_dir_id = reserved_dst.as_ref().map(PinnedDir::id);
+        let reserved_dst: Result<PinnedDir, String> = match &parent_pinned {
+            Ok(parent) => match parent.reserve_empty_child(OsStr::new(name)) {
+                Ok(Some(reserved)) => Ok(reserved),
+                Ok(None) => Err(
+                    "destination directory already existed before creation; skipped .worktreeinclude for safety"
+                        .to_owned(),
+                ),
+                Err(err) => {
+                    Err(format!("could not reserve destination directory before creation: {err}"))
+                }
+            },
+            Err(err) => Err(err.clone()),
+        };
+        let expected_dir_id: Result<DirIdentity, String> =
+            reserved_dst.as_ref().map(PinnedDir::id).map_err(Clone::clone);
         if let Err(err) = provider.create_worktree(name, &root, branch, use_existing_branch) {
             drop(reserved_dst);
-            if expected_dir_id.is_some()
+            if expected_dir_id.is_ok()
                 && let Ok(parent) = &parent_pinned
             {
                 parent.remove_empty_child(OsStr::new(name));
@@ -679,11 +689,21 @@ impl WorktreeManager {
             .parent()
             .ok_or_else(|| "missing worktree parent".to_owned())
             .and_then(open_pinned_dir);
-        let reserved_dst = parent_pinned
-            .as_ref()
-            .ok()
-            .and_then(|parent| parent.reserve_empty_child(OsStr::new(name)).ok().flatten());
-        let expected_dir_id = reserved_dst.as_ref().map(PinnedDir::id);
+        let reserved_dst: Result<PinnedDir, String> = match &parent_pinned {
+            Ok(parent) => match parent.reserve_empty_child(OsStr::new(name)) {
+                Ok(Some(reserved)) => Ok(reserved),
+                Ok(None) => Err(
+                    "destination directory already existed before creation; skipped .worktreeinclude for safety"
+                        .to_owned(),
+                ),
+                Err(err) => {
+                    Err(format!("could not reserve destination directory before creation: {err}"))
+                }
+            },
+            Err(err) => Err(err.clone()),
+        };
+        let expected_dir_id: Result<DirIdentity, String> =
+            reserved_dst.as_ref().map(PinnedDir::id).map_err(Clone::clone);
         if let Err(err) = provider.create_worktree_at_ref(
             name,
             &root,
@@ -692,7 +712,7 @@ impl WorktreeManager {
             &review.head_oid,
         ) {
             drop(reserved_dst);
-            if expected_dir_id.is_some()
+            if expected_dir_id.is_ok()
                 && let Ok(parent) = &parent_pinned
             {
                 parent.remove_empty_child(OsStr::new(name));
@@ -732,7 +752,7 @@ impl WorktreeManager {
         src_pinned: Result<PinnedDir, String>,
         dst_pinned: Result<PinnedDir, String>,
         expected_head_oid: Option<&str>,
-        expected_dir_id: Option<DirIdentity>,
+        expected_dir_id: Result<DirIdentity, String>,
         pre_existing_gitdirs: Option<HashSet<DirIdentity>>,
         options: CreateWorktreeOptions,
     ) -> CreatedWorktree {
@@ -763,8 +783,8 @@ impl WorktreeManager {
                 }
                 VcsType::Jj => Tool::new("jj", self.config.jj_path.clone(), self.resolver.clone()),
             };
-            match (src_pinned, dst_pinned) {
-                (Ok(src), Ok(dst)) => copy_worktree_includes_pinned(
+            match (src_pinned, dst_pinned, expected_dir_id) {
+                (Ok(src), Ok(dst), Ok(dir_id)) => copy_worktree_includes_pinned(
                     src,
                     dst,
                     vcs_type,
@@ -773,11 +793,11 @@ impl WorktreeManager {
                     ExpectedWorktreeIdentity {
                         workspace_name: Some(name),
                         head_oid: expected_head_oid,
-                        expected_dir_id,
+                        expected_dir_id: Some(dir_id),
                         pre_existing_gitdirs: pre_existing_gitdirs.as_ref(),
                     },
                 ),
-                (Err(reason), _) => {
+                (Err(reason), _, _) => {
                     if !reason.contains("symlink")
                         && !Path::new(repo_path).join(WORKTREE_INCLUDE_FILE).exists()
                     {
@@ -791,7 +811,7 @@ impl WorktreeManager {
                         Some(report)
                     }
                 }
-                (Ok(_), Err(reason)) => {
+                (Ok(_), Err(reason), _) => {
                     if !Path::new(repo_path).join(WORKTREE_INCLUDE_FILE).exists() {
                         None
                     } else {
@@ -799,6 +819,18 @@ impl WorktreeManager {
                         report.skipped.push(crate::worktree_include::SkippedEntry {
                             path: WORKTREE_INCLUDE_FILE.to_owned(),
                             reason: format!("could not open destination worktree: {reason}"),
+                        });
+                        Some(report)
+                    }
+                }
+                (Ok(_), Ok(_), Err(reason)) => {
+                    if !Path::new(repo_path).join(WORKTREE_INCLUDE_FILE).exists() {
+                        None
+                    } else {
+                        let mut report = WorktreeIncludeReport::default();
+                        report.skipped.push(crate::worktree_include::SkippedEntry {
+                            path: WORKTREE_INCLUDE_FILE.to_owned(),
+                            reason,
                         });
                         Some(report)
                     }
@@ -2240,6 +2272,75 @@ mod tests {
         assert!(
             !all_bookmarks.contains("__tempest_pr__"),
             "synthetic __tempest_pr__ ref should be cleaned up: {all_bookmarks}"
+        );
+    }
+
+    #[test]
+    fn preexisting_empty_destination_skips_worktreeinclude() {
+        let fixture = Fixture::new();
+        let repo_dir = git_repo(&fixture.root, "app");
+        std::fs::write(repo_dir.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(repo_dir.join(".worktreeinclude"), ".env\n").unwrap();
+        sh(&repo_dir, "git add .gitignore .worktreeinclude && git commit -q -m setup");
+        std::fs::write(repo_dir.join(".env"), "SECRET=1\n").unwrap();
+        let head_oid = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_dir.to_str().unwrap()).unwrap();
+        let wt_parent = Path::new(&manager.config().worktree_root).join(repo_slug(&repo.path));
+
+        // 1. Ordinary creation into a pre-existing empty directory succeeds,
+        //    but skips `.worktreeinclude` and explains why because the
+        //    destination inode could not be reserved exclusively beforehand.
+        let preexisting = wt_parent.join("preexisting-wt");
+        std::fs::create_dir_all(&preexisting).unwrap();
+        let created = manager.create_worktree(&repo.id, "preexisting-wt", None, false).unwrap();
+        assert!(!Path::new(&created.worktree.path).join(".env").exists());
+        let report = created.include_report.as_ref().expect("should report skipped includes");
+        assert!(report.copied.is_empty());
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.path == WORKTREE_INCLUDE_FILE && s.reason.contains("already existed")),
+            "unexpected skipped: {:?}",
+            report.skipped
+        );
+
+        // 2. PR checkout into a pre-existing empty directory likewise skips
+        //    `.worktreeinclude` and reports why.
+        let pr_preexisting = wt_parent.join("pr-preexisting");
+        std::fs::create_dir_all(&pr_preexisting).unwrap();
+        let review = crate::pr::review::ReviewBranch {
+            worktree_name: "pr-preexisting".to_owned(),
+            branch: "tempest/pr-99".to_owned(),
+            start_point: head_oid.clone(),
+            head_oid,
+            url: "https://github.com/owner/app/pull/99".to_owned(),
+        };
+        let pr_created = manager
+            .create_worktree_from_pr(&repo.id, None, &review, CreateWorktreeOptions::default())
+            .unwrap();
+        assert!(!Path::new(&pr_created.worktree.path).join(".env").exists());
+        let pr_report = pr_created.include_report.as_ref().expect("should report skipped includes");
+        assert!(pr_report.copied.is_empty());
+        assert!(
+            pr_report
+                .skipped
+                .iter()
+                .any(|s| s.path == WORKTREE_INCLUDE_FILE && s.reason.contains("already existed")),
+            "unexpected PR skipped: {:?}",
+            pr_report.skipped
         );
     }
 }

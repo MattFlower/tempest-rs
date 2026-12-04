@@ -299,18 +299,6 @@ impl CodeReviewView {
         .detach();
     }
 
-    pub(super) fn cycle_guide_agent(&mut self, cx: &mut Context<Self>) {
-        let choices = self.workbench.agent_choices();
-        let current = self.workbench.agent();
-        let next = choices
-            .iter()
-            .position(|agent| *agent == current)
-            .map(|at| choices[(at + 1) % choices.len()])
-            .unwrap_or(choices[0]);
-        self.workbench.guide_agent = Some(next);
-        cx.notify();
-    }
-
     /// Where an agent is run: the pull request's worktree, else its
     /// repository, else the data folder.
     fn agent_cwd(&self) -> PathBuf {
@@ -1455,8 +1443,17 @@ impl CodeReviewView {
     // --- Rendering ---
 
     /// The agent pill, Build Guide and Finish Pass, for the PR header.
+    /// The guide's controls at the right of the page tabs: build it (the
+    /// split button's menu picks which agent writes it), and once there is
+    /// one, the pass that checks what was understood.
     pub(super) fn render_guide_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
+        use gpui_kit::component::menu::PopupMenuItem;
+        use gpui_kit::component::{Selectable as _, Sizable as _};
+
         let wb = &self.workbench;
+        let agent = wb.agent();
         let build_label = if wb.building_guide {
             "Building Guide…"
         } else if wb.loaded_guide().is_some() {
@@ -1464,27 +1461,56 @@ impl CodeReviewView {
         } else {
             "Build Guide"
         };
+        let choices = wb.agent_choices();
+        let view = cx.weak_entity();
+        let build = DropdownButton::new("review-guide-actions")
+            .small()
+            .ghost()
+            .button(
+                Button::new("review-build-guide")
+                    .icon(IconName::Sparkles)
+                    .label(format!("{build_label} · {}", agent.display_name()))
+                    .loading(wb.building_guide)
+                    .tooltip(format!(
+                        "Have {} read the pull request and write a reading guide",
+                        agent.display_name()
+                    ))
+                    .debug_selector(|| "review-build-guide".to_owned())
+                    .on_click(cx.listener(|this, _, _, cx| this.build_guide(cx))),
+            )
+            .menu_accessibility_label("Choose the agent that builds the guide")
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.label("Build the guide with");
+                for choice in &choices {
+                    let (choice, view) = (*choice, view.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(choice.display_name())
+                            .checked(choice == agent)
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.workbench.guide_agent = Some(choice);
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
         div()
             .flex()
             .items_center()
             .gap_1()
-            .child(
-                button("review-guide-agent", wb.agent().display_name())
-                    .text_color(theme::blue())
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_guide_agent(cx))),
-            )
-            .child(
-                button("review-build-guide", build_label)
-                    .when(wb.building_guide, |b| b.opacity(0.6))
-                    .on_click(cx.listener(|this, _, _, cx| this.build_guide(cx))),
-            )
+            .child(build)
             .when(wb.loaded_guide().is_some(), |row| {
                 row.child(
-                    button("review-finish-pass", "Finish Pass: Verify & Critique")
-                        .when(wb.post_pass_open, |b| {
-                            b.bg(theme::surface1()).text_color(theme::text())
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_post_pass(cx))),
+                    super::chrome::tool_button(
+                        "review-finish-pass",
+                        IconName::CircleCheck,
+                        Some("Finish Pass"),
+                        "Verify and critique: check what you understood before you submit",
+                    )
+                    .selected(wb.post_pass_open)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_post_pass(cx))),
                 )
             })
             .into_any_element()
@@ -1619,26 +1645,12 @@ impl CodeReviewView {
             return None;
         }
         let guided = self.workbench.sidebar_mode == SidebarMode::Guided;
-        let pill = |id: &'static str, label: &'static str, on: bool| {
-            let selector = id.to_owned();
-            div()
-                .id(id)
-                .debug_selector(move || selector)
-                .px_2()
-                .py_0p5()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_size(px(10.))
-                .when(on, |el| el.bg(theme::surface1()).text_color(theme::text()))
-                .when(!on, |el| el.text_color(theme::overlay()))
-                .hover(|el| el.bg(theme::surface0()))
-                .child(label)
-        };
+        let pill = super::chrome::seg_pill;
         Some(
             div()
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap_0p5()
                 .child(pill("review-sidebar-guided", "Guided", guided).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.workbench.sidebar_mode = SidebarMode::Guided;
@@ -1655,7 +1667,13 @@ impl CodeReviewView {
                 )))
                 .when(guided, |row| {
                     row.child(div().flex_1()).child(
-                        pill("review-critical-path", "5m", self.workbench.critical_path_only)
+                        pill("review-critical-path", "5 min", self.workbench.critical_path_only)
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(
+                                    "Only the chapters on the critical path: a five-minute read",
+                                )
+                                .build(window, cx)
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.workbench.critical_path_only =
                                     !this.workbench.critical_path_only;

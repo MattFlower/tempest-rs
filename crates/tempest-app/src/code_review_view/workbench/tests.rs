@@ -2,7 +2,9 @@
 //! stand-in `gh` (see `code_review_view::tests::FakeGh`), a scratch data
 //! folder and a stand-in agent.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -593,4 +595,107 @@ fn stale_guide_updates_incrementally_via_interdiff_and_prebuild_caches_ready_prs
                 && !view.workbench.prebuild_running
         })
     });
+}
+
+#[gpui_kit::test]
+fn a_critique_finding_is_added_to_the_review_or_handed_to_a_new_session(cx: &mut TestAppContext) {
+    use super::super::CodeReviewEvent;
+    use tempest_core::types::PaneTabKind;
+
+    let gh = FakeGh::new(false);
+    let data = tempfile::tempdir().unwrap();
+    let paths = Paths::new(data.path());
+    let (view, cx) = open_view(cx, &gh, &paths, None);
+    view.update(cx, |view, cx| view.open_changes(("o".into(), "r".into(), 7), cx));
+    eventually(cx, "detail, diff and the cached guide load", |cx| {
+        view.read_with(cx, |view, _| {
+            matches!(view.detail, Some(Ok(_)))
+                && matches!(view.diff, Some(Ok(_)))
+                && view.workbench.loaded_guide().is_some()
+        })
+    });
+    view.update(cx, |view, cx| view.toggle_post_pass(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("guide-post-pass").is_some());
+
+    // Asked for: a session started in the worktree with the finding.
+    type Asked = (PaneTabKind, String, String, bool);
+    let asked: Rc<RefCell<Vec<Asked>>> = Rc::default();
+    let sink = asked.clone();
+    let _subscription = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &CodeReviewEvent, _| {
+            if let CodeReviewEvent::AskAgent { kind, label, prompt, fresh, .. } = event {
+                sink.borrow_mut().push((*kind, label.clone(), prompt.clone(), *fresh));
+            }
+        })
+    });
+
+    // Without a checkout there is nowhere for an agent to work.
+    click(cx, "guide-critique-address-0");
+    assert!(asked.borrow().is_empty());
+    let worktree = tempfile::tempdir().unwrap();
+    view.update(cx, |view, cx| {
+        if let Some(Ok(detail)) = &mut view.detail {
+            detail.local = Some(Local {
+                repo_id: "r1".into(),
+                repo_name: "r".into(),
+                worktree_path: Some(worktree.path().to_string_lossy().into_owned()),
+                up_to_date: Some(true),
+            });
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "guide-critique-address-0");
+    {
+        let asked = asked.borrow();
+        assert_eq!(asked.len(), 1);
+        let (kind, label, prompt, fresh) = &asked[0];
+        assert_eq!(*kind, PaneTabKind::Claude);
+        assert_eq!(label, "PR #7 fix");
+        assert!(*fresh, "always a new session");
+        assert!(prompt.contains("at `src/a.rs:2`: Case change breaks callers"), "{prompt}");
+        assert!(prompt.contains("Anything matching on `two` stops matching."), "{prompt}");
+    }
+
+    // On a line in the diff: a comment there, to edit and add to the review.
+    click(cx, "guide-critique-review-0");
+    view.read_with(cx, |view, cx| {
+        assert_eq!(
+            view.composer,
+            Some(InlineComposer::NewLine {
+                path: "src/a.rs".into(),
+                side: DiffSide::Right,
+                line: 2,
+                commit_id: HEAD.into(),
+            })
+        );
+        assert_eq!(
+            view.inline_comment.read(cx).value(),
+            "**Case change breaks callers**\n\nAnything matching on `two` stops matching."
+        );
+    });
+    click(cx, "review-composer-3-RIGHT-queue");
+    view.read_with(cx, |view, _| {
+        let pending = &view.review_state.as_ref().unwrap().pending_comments;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].line, 2);
+    });
+
+    // Off the diff: into the review's summary instead.
+    view.update(cx, |view, cx| {
+        if let Some(Ok(guide)) = &mut view.workbench.guide {
+            Rc::make_mut(guide).post_pass.critique[0].line = 40;
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "guide-critique-review-0");
+    view.read_with(cx, |view, cx| {
+        assert!(view.review_bar_open);
+        let summary = view.comment.read(cx).value().to_string();
+        assert!(summary.starts_with("**Case change breaks callers**"), "{summary}");
+        assert!(summary.ends_with("(`src/a.rs:40`)"), "{summary}");
+    });
+    assert!(gh.post_log().is_empty(), "nothing is posted until the reviewer submits");
 }

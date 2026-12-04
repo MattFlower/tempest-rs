@@ -514,6 +514,29 @@ pub struct CritiqueFinding {
     pub grounded: bool,
 }
 
+impl CritiqueFinding {
+    /// The finding as a review comment: its title in bold, then the
+    /// explanation, for the reviewer to edit before it is queued.
+    pub fn comment_body(&self) -> String {
+        let title = self.title.trim();
+        let explanation = self.explanation.trim();
+        match (title.is_empty(), explanation.is_empty()) {
+            (false, false) => format!("**{title}**\n\n{explanation}"),
+            (false, true) => format!("**{title}**"),
+            (true, _) => explanation.to_owned(),
+        }
+    }
+
+    /// Where the finding points, as `path:line` (or the path alone).
+    pub fn place(&self) -> Option<String> {
+        match (self.path.trim(), self.line) {
+            ("", _) => None,
+            (path, 0) => Some(path.to_owned()),
+            (path, line) => Some(format!("{path}:{line}")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QuizQuestion {
@@ -2077,6 +2100,37 @@ Binary files a/assets/logo.png and b/assets/logo.png differ
             viewer_login: None,
             local: None,
         }
+    }
+
+    #[test]
+    fn a_critique_fix_prompt_names_the_finding_and_holds_back_pushing() {
+        let finding = CritiqueFinding {
+            severity: CritiqueSeverity::High,
+            title: "Cache is never invalidated".into(),
+            path: "src/cache.rs".into(),
+            line: 42,
+            explanation: "Entries outlive the config they came from.".into(),
+            grounded: true,
+        };
+        let prompt = crate::pr::review::critique_fix_prompt(&detail(), &finding);
+        assert!(prompt.starts_with("You are looking at pull request Acme/app#12"));
+        assert!(
+            prompt.contains("high-severity issue at `src/cache.rs:42`: Cache is never invalidated")
+        );
+        assert!(prompt.contains("Entries outlive the config they came from."));
+        assert!(prompt.contains("Check whether the issue is real"));
+        assert!(prompt.contains("Do not commit, push or post anything to GitHub."));
+        assert!(!prompt.contains("Review this pull request."));
+        assert_eq!(
+            finding.comment_body(),
+            "**Cache is never invalidated**\n\nEntries outlive the config they came from."
+        );
+        let unplaced = CritiqueFinding { path: String::new(), ..finding };
+        assert_eq!(unplaced.place(), None);
+        assert!(
+            crate::pr::review::critique_fix_prompt(&detail(), &unplaced)
+                .contains("high-severity issue: Cache")
+        );
     }
 
     fn verify(guide: ReviewGuideV1) -> ReviewGuideV1 {

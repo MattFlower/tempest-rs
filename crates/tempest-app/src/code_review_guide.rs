@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Icon, Sizable};
+use gpui_kit::component::{Disableable as _, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, FontWeight, Hsla, Image, ObjectFit, SharedString, Window, div, img, px,
@@ -79,6 +79,8 @@ pub type OpenDiagram = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
 pub type SelectTab = Rc<dyn Fn(PostPassTab, &mut Window, &mut App)>;
 /// A quiz option was chosen: `question_id`, `option_idx`.
 pub type AnswerQuiz = Rc<dyn Fn(String, usize, &mut Window, &mut App)>;
+/// Something was asked of one critique finding.
+pub type CritiqueAction = Rc<dyn Fn(CritiqueFinding, &mut Window, &mut App)>;
 
 /// Inline rasterization state for the orientation brief's Mermaid diagram.
 #[derive(Clone, Default)]
@@ -121,6 +123,15 @@ pub struct PostPassCallbacks {
     pub on_answer_quiz: AnswerQuiz,
     pub on_toggle_interdiff_quiz: Action,
     pub on_close: Action,
+    /// Leave a finding on the pull request as a review comment; `None`
+    /// while comments cannot be left (the diff is not the pull request's
+    /// head, or it is closed).
+    pub on_add_to_review: Option<CritiqueAction>,
+    /// Start an agent in the pull request's worktree to address a finding;
+    /// `None` until the pull request is checked out.
+    pub on_address: Option<CritiqueAction>,
+    /// The agent `on_address` starts, as it is named.
+    pub address_agent: SharedString,
 }
 
 // --- Rules the components follow (kept pure, so they are tested) ---
@@ -1339,7 +1350,7 @@ pub fn render_post_pass_drawer(
         );
 
     let content = match active_tab {
-        PostPassTab::Critique => critique_tab(guide, &callbacks.on_jump_file),
+        PostPassTab::Critique => critique_tab(guide, callbacks),
         PostPassTab::Quiz => quiz_tab(&questions, score, quiz, changed_hunk_hashes, callbacks),
     };
 
@@ -1368,7 +1379,7 @@ pub fn render_post_pass_drawer(
         .into_any_element()
 }
 
-fn critique_tab(guide: &ReviewGuideV1, on_jump: &JumpFile) -> gpui_kit::Div {
+fn critique_tab(guide: &ReviewGuideV1, callbacks: &PostPassCallbacks) -> gpui_kit::Div {
     let findings = ranked_critique(&guide.post_pass.critique);
     if findings.is_empty() {
         return div().text_size(px(12.)).text_color(theme::overlay()).child("No issues flagged");
@@ -1401,13 +1412,76 @@ fn critique_tab(guide: &ReviewGuideV1, on_jump: &JumpFile) -> gpui_kit::Div {
                                 &finding.path,
                                 finding.line,
                                 finding.grounded,
-                                on_jump,
+                                &callbacks.on_jump_file,
                             ))
                         }),
                 )
                 .child(body_text(finding.explanation.clone()))
+                .child(critique_actions(i, finding, callbacks))
         },
     ))
+}
+
+/// What can be done with one finding: leave it on the pull request, or
+/// have an agent address it.
+fn critique_actions(
+    i: usize,
+    finding: &CritiqueFinding,
+    callbacks: &PostPassCallbacks,
+) -> gpui_kit::Div {
+    let review_tip = if callbacks.on_add_to_review.is_some() {
+        "Opens a review comment with this finding, to edit and add to your review"
+    } else {
+        "Comments can be left only on the pull request's latest commit while it is open"
+    };
+    let address_tip: SharedString = if callbacks.on_address.is_some() {
+        format!(
+            "Starts a new {} session in the pull request's worktree to check and fix this",
+            callbacks.address_agent
+        )
+        .into()
+    } else {
+        "Check out the pull request to have an agent address this".into()
+    };
+    let add = callbacks.on_add_to_review.clone();
+    let address = callbacks.on_address.clone();
+    let (for_add, for_address) = (finding.clone(), finding.clone());
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .pt_1()
+        .child(
+            Button::new(SharedString::from(format!("guide-critique-review-{i}")))
+                .xsmall()
+                .outline()
+                .icon(IconName::MessageSquare)
+                .label("Add to Review")
+                .tooltip(review_tip)
+                .disabled(add.is_none())
+                .debug_selector(move || format!("guide-critique-review-{i}"))
+                .on_click(move |_, window, cx| {
+                    if let Some(add) = &add {
+                        add(for_add.clone(), window, cx);
+                    }
+                }),
+        )
+        .child(
+            Button::new(SharedString::from(format!("guide-critique-address-{i}")))
+                .xsmall()
+                .outline()
+                .icon(IconName::Bot)
+                .label("Address in New Session")
+                .tooltip(address_tip)
+                .disabled(address.is_none())
+                .debug_selector(move || format!("guide-critique-address-{i}"))
+                .on_click(move |_, window, cx| {
+                    if let Some(address) = &address {
+                        address(for_address.clone(), window, cx);
+                    }
+                }),
+        )
 }
 
 fn quiz_tab(

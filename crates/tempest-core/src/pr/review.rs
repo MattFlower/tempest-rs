@@ -11,6 +11,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::understanding::CritiqueFinding;
 use super::unified_diff::DiffFile;
 use super::{Tools, parse_github_remote};
 use crate::config::home_dir;
@@ -2275,6 +2276,39 @@ pub fn agent_prompt(detail: &Detail, question: &str) -> String {
     )
 }
 
+/// The first prompt of a session started to address one finding of the
+/// guide's critique: the pull request's context, then the finding, which
+/// an agent wrote and may be wrong, to check before fixing.
+pub fn critique_fix_prompt(detail: &Detail, finding: &CritiqueFinding) -> String {
+    let context = agent_prompt(detail, "");
+    let context = context.split("\n\n").next().unwrap_or_default();
+    let place = finding.place().map(|place| format!(" at `{place}`")).unwrap_or_default();
+    let title = finding.title.trim();
+    let explanation = finding.explanation.trim();
+    format!(
+        "{context}\n\nAn AI critique of this pull request flagged a {severity}-severity issue{place}: \
+         {title}\n\n{explanation}\n\nCheck whether the issue is real. If it is, fix it in this worktree \
+         with the smallest change that addresses it, and add or update a test where one fits. If it \
+         is not, explain why. Summarise what you found and changed. Do not commit, push or post \
+         anything to GitHub.",
+        severity = finding.severity.as_str(),
+    )
+}
+
+/// The new-side line a critique finding can be left on as an inline review
+/// comment: `line`, when the diff of `file` shows it (GitHub takes inline
+/// comments only on lines in the diff).
+pub fn critique_comment_line(file: &DiffFile, line: usize) -> Option<u64> {
+    (line > 0)
+        .then(|| {
+            file.rows.iter().find_map(|row| match unified_comment_target(row) {
+                Some((DiffSide::Right, at)) if at == line as u64 => Some(at),
+                _ => None,
+            })
+        })
+        .flatten()
+}
+
 /// What the agent already asked about a pull request is told when asked
 /// again: it has the pull request in front of it, so only the question,
 /// or for no question a short request for a review. Always one line, as
@@ -2292,6 +2326,18 @@ pub fn agent_follow_up(question: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_critique_finding_is_commented_only_on_lines_in_the_diff() {
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -10,3 +10,3 @@\n keep\n-old\n+new\n keep\n";
+        let files = super::super::unified_diff::parse_unified_diff_raw(diff);
+        let file = &files[0];
+        assert_eq!(critique_comment_line(file, 10), Some(10));
+        assert_eq!(critique_comment_line(file, 11), Some(11));
+        assert_eq!(critique_comment_line(file, 12), Some(12));
+        assert_eq!(critique_comment_line(file, 40), None);
+        assert_eq!(critique_comment_line(file, 0), None);
+    }
 
     #[test]
     fn a_follow_up_is_one_line() {

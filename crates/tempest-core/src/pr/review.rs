@@ -1118,6 +1118,45 @@ pub fn fetch_head_oid(
     Ok(oid.to_owned())
 }
 
+/// A file's text at a commit of a repository on GitHub, for when no local
+/// clone has it.
+pub fn fetch_file_at(
+    tools: &Tools,
+    owner: &str,
+    repo: &str,
+    oid: &str,
+    path: &str,
+) -> Result<String, String> {
+    if let Some(invalid) = invalid_ref(owner, repo, 1) {
+        return Err(invalid.to_owned());
+    }
+    if !is_commit_oid(oid) {
+        return Err("Missing the pull request's head commit.".to_owned());
+    }
+    if let Some(invalid) = invalid_comment_path(path) {
+        return Err(invalid.to_owned());
+    }
+    let endpoint = format!("repos/{owner}/{repo}/contents/{}?ref={oid}", encode_path(path));
+    let output = gh(tools, &["api", "-H", "Accept: application/vnd.github.raw", &endpoint])?;
+    if output.code != 0 {
+        return Err(gh_error(&output, &format!("Could not read {path} from GitHub.")));
+    }
+    Ok(output.stdout)
+}
+
+/// A repository path for a GitHub address: each segment percent-encoded.
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// Read `gh pr view --json commits`: each commit's message, its headline
 /// alone or the headline, a blank line and the body. Commits with no
 /// message at all are left out.
@@ -2291,6 +2330,12 @@ pub fn agent_follow_up(question: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_paths_are_encoded_for_the_contents_address() {
+        assert_eq!(super::encode_path("docs/Read Me#1.md"), "docs/Read%20Me%231.md");
+        assert_eq!(super::encode_path("a/caf\u{e9}.md"), "a/caf%C3%A9.md");
+    }
+
     use super::*;
 
     #[test]

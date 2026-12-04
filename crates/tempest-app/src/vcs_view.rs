@@ -23,6 +23,7 @@ use tempest_core::config::Paths;
 use tempest_core::diff::{self, Row, RowKind};
 use tempest_core::diff_comments::DiffComment;
 use tempest_core::hosts;
+use tempest_core::markdown_diff::{self, DiffBlock};
 use tempest_core::pane::DiffScope;
 use tempest_core::pr::review::DiffSide;
 use tempest_core::types::PaneTabKind;
@@ -159,6 +160,8 @@ pub(crate) struct ShownDiff {
     pub(crate) patch: Option<ShownPatch>,
     /// Horizontal scroll state, shared with the diff viewer across paints.
     pub(crate) scroll: DiffScroll,
+    /// For a Markdown file, its changes block by block, to read rendered.
+    pub(crate) markdown: Option<Arc<Vec<DiffBlock>>>,
 }
 
 #[cfg(test)]
@@ -178,6 +181,8 @@ pub(crate) struct DiffParts {
     pair_lines: Vec<(Option<usize>, Option<usize>)>,
     prepared: PreparedParts,
     patch: Option<ShownPatch>,
+    /// A Markdown file's changes block by block, to read rendered.
+    markdown: Option<Vec<DiffBlock>>,
 }
 
 /// The syntax colours of one line: stretches of its shown text.
@@ -558,6 +563,8 @@ pub(crate) fn lay_out(sides: FileDiff) -> DiffParts {
             )
         })
         .collect();
+    let markdown = (!empty && markdown_diff::is_markdown_path(&sides.file_path))
+        .then(|| markdown_diff::diff_blocks(&sides.original_content, &sides.modified_content));
     DiffParts {
         path: sides.file_path,
         added,
@@ -567,6 +574,7 @@ pub(crate) fn lay_out(sides: FileDiff) -> DiffParts {
         pair_lines,
         prepared,
         patch: None,
+        markdown,
     }
 }
 
@@ -623,6 +631,7 @@ pub(crate) fn lay_out_patch(patch: ParsedFilePatch, staged: bool, untracked: boo
         pair_lines,
         prepared,
         patch: Some(shown_patch),
+        markdown: None,
     }
 }
 
@@ -661,6 +670,7 @@ impl ShownDiff {
             prepared: parts.prepared.into(),
             patch: parts.patch,
             scroll: DiffScroll::default(),
+            markdown: parts.markdown.map(Arc::new),
         }
     }
 }
@@ -691,6 +701,8 @@ pub struct GitView {
     diff_error: Option<String>,
     baseline_note: Option<String>,
     side_by_side: bool,
+    /// Markdown files are shown rendered, their changes marked.
+    rendered_markdown: RenderedMarkdown,
     message: Entity<TextareaState>,
     amend: bool,
     /// What is running, for the toolbar to say so.
@@ -833,6 +845,9 @@ impl GitView {
             diff_error: None,
             baseline_note: None,
             side_by_side: false,
+            rendered_markdown: RenderedMarkdown::starting(
+                std::env::var_os("TEMPEST_VCS_MARKDOWN").is_some(),
+            ),
             message,
             amend: false,
             busy: None,
@@ -1646,6 +1661,22 @@ impl GitView {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
+                    let load_whole = |scope_key: &str| -> Result<FileDiff, String> {
+                        if let Some(remote) = &remote_git {
+                            crate::app_view::diff_comments::load_checked_git_file_diff_remote(
+                                remote, scope_key, &path,
+                            )
+                        } else if let Some(tool) = &local_tool {
+                            crate::app_view::diff_comments::load_checked_git_file_diff_local(
+                                tool,
+                                Path::new(&worktree),
+                                scope_key,
+                                &path,
+                            )
+                        } else {
+                            Err("Git backend is unavailable.".to_owned())
+                        }
+                    };
                     let parts = if scope == DiffScope::CurrentChange {
                         let git = GitChanges::on_host(git_host.as_ref());
                         let (old_path, untracked) = match status_entry {
@@ -1664,23 +1695,21 @@ impl GitView {
                         let patch = git
                             .file_patch(&path, old_path.as_deref(), staged, untracked)
                             .map_err(|e| e.0)?;
-                        lay_out_patch(patch, staged, untracked)
+                        let mut parts = lay_out_patch(patch, staged, untracked);
+                        // The patch holds only the changed lines; reading a
+                        // Markdown file rendered needs both whole versions.
+                        // Without them the file stays text only.
+                        if !parts.empty && markdown_diff::is_markdown_path(&parts.path) {
+                            parts.markdown = load_whole(&scope_key).ok().map(|whole| {
+                                markdown_diff::diff_blocks(
+                                    &whole.original_content,
+                                    &whole.modified_content,
+                                )
+                            });
+                        }
+                        parts
                     } else {
-                        let file_diff = if let Some(remote) = remote_git {
-                            crate::app_view::diff_comments::load_checked_git_file_diff_remote(
-                                &remote, &scope_key, &path,
-                            )?
-                        } else if let Some(tool) = local_tool {
-                            crate::app_view::diff_comments::load_checked_git_file_diff_local(
-                                &tool,
-                                Path::new(&worktree),
-                                &scope_key,
-                                &path,
-                            )?
-                        } else {
-                            return Err("Git backend is unavailable.".to_owned());
-                        };
-                        lay_out(file_diff)
+                        lay_out(load_whole(&scope_key)?)
                     };
                     let pre = parts.precompute_comments(
                         &comments_snap,
@@ -2558,6 +2587,12 @@ impl GitView {
             .child(self.comments.render_tray_button("git-comments-tray", cx, |this, cx| {
                 this.toggle_comments_tray(cx);
             }))
+            .children(self.rendered_markdown.toggle(
+                "git-diff-markdown",
+                self.diff.as_ref(),
+                cx,
+                |view| &mut view.rendered_markdown,
+            ))
             .child(
                 button("diff-layout", if self.side_by_side { "Unified" } else { "Split" })
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3000,6 +3035,76 @@ pub(crate) fn file_row_marked(
                 .text_color(theme::overlay())
                 .child(dir.to_owned()),
         )
+}
+
+/// Whether a diff view shows Markdown files rendered, and where the
+/// rendered file shown is scrolled to.
+#[derive(Default)]
+pub(crate) struct RenderedMarkdown {
+    pub(crate) on: bool,
+    /// The file the scroll position belongs to.
+    path: String,
+    scroll: gpui_kit::ScrollHandle,
+}
+
+impl RenderedMarkdown {
+    pub(crate) fn starting(on: bool) -> Self {
+        Self { on, ..Self::default() }
+    }
+
+    /// The toolbar's Rendered / Text switch, when the file shown is Markdown.
+    pub(crate) fn toggle<V: 'static>(
+        &self,
+        id: &'static str,
+        shown: Option<&ShownDiff>,
+        cx: &mut Context<V>,
+        access: fn(&mut V) -> &mut RenderedMarkdown,
+    ) -> Option<gpui_kit::Stateful<gpui_kit::Div>> {
+        shown.and_then(|shown| shown.markdown.as_ref())?;
+        let label = if self.on { "Text" } else { "Rendered" };
+        Some(button(id, label).on_click(cx.listener(move |view, _, _, cx| {
+            let state = access(view);
+            state.on = !state.on;
+            cx.notify();
+        })))
+    }
+
+    /// The rendered file, when it is to be shown rendered.
+    pub(crate) fn render(&mut self, id: &str, shown: Option<&ShownDiff>) -> Option<AnyElement> {
+        let shown = shown.filter(|_| self.on)?;
+        let blocks = shown.markdown.as_ref()?;
+        if self.path != shown.path {
+            self.path = shown.path.clone();
+            self.scroll = gpui_kit::ScrollHandle::new();
+        }
+        let header = div()
+            .h(px(28.))
+            .flex_none()
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme::surface0())
+            .text_size(px(12.))
+            .child(div().truncate().child(shown.path.clone()))
+            .child(div().text_color(theme::green()).child(format!("+{}", shown.added)))
+            .child(div().text_color(theme::red()).child(format!("−{}", shown.removed)));
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(div().flex_1().min_h_0().child(crate::markdown_diff_view::render(
+                    &format!("{id}-{}", shown.path),
+                    blocks,
+                    &self.scroll,
+                    crate::code_review_view::open_safe_markdown_link,
+                )))
+                .into_any_element(),
+        )
+    }
 }
 
 /// The diff viewer: a header, then the rows in one column or two.
@@ -3530,19 +3635,23 @@ impl Render for GitView {
                 })
             })
             .flatten();
-        let diff_el = self.comments.render_commented_diff_with_hunks(
-            shown.as_ref(),
-            diff_error.as_deref(),
-            baseline_note.as_deref(),
-            scope_key,
-            self.side_by_side,
-            hunk_bridge,
-            cx,
-            |view| &mut view.comments,
-            |view| view.diff.as_ref(),
-            |view| view.side_by_side,
-            |_, action, cx| cx.emit(GitViewEvent::Comment(action)),
-        );
+        let rendered = self.rendered_markdown.render("git-markdown", shown.as_ref());
+        let diff_el = match rendered {
+            Some(rendered) => rendered,
+            None => self.comments.render_commented_diff_with_hunks(
+                shown.as_ref(),
+                diff_error.as_deref(),
+                baseline_note.as_deref(),
+                scope_key,
+                self.side_by_side,
+                hunk_bridge,
+                cx,
+                |view| &mut view.comments,
+                |view| view.diff.as_ref(),
+                |view| view.side_by_side,
+                |_, action, cx| cx.emit(GitViewEvent::Comment(action)),
+            ),
+        };
         let tray = self.comments.render_tray(
             cx,
             |view| &mut view.comments,
@@ -3925,6 +4034,71 @@ mod tests {
         // Plaintext patches produce no syntax colours.
         let plain = colour_patch_for_theme("LICENSE", None, &file.rows, false);
         assert!(plain.of(added_1).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn a_markdown_diff_switches_between_text_and_rendered(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Modifiers;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        git(&root, &["init", "-q", "-b", "main"]);
+        for (key, value) in
+            [("user.name", "Tester"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")]
+        {
+            git(&root, &["config", key, value]);
+        }
+        std::fs::write(
+            root.join("README.md"),
+            "# Title\n\nThe quick brown fox.\n\nGoing away soon, all of it.\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.rs"), "fn a() {}\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "first"]);
+        std::fs::write(root.join("README.md"), "# Title\n\nThe quick red fox.\n\n- new item\n")
+            .unwrap();
+        std::fs::write(root.join("main.rs"), "fn b() {}\n").unwrap();
+
+        let tool = Tool::new("git", None, tempest_core::config::PathResolver::default());
+        let (view, cx) =
+            cx.add_window_view(|window, cx| GitView::new(root.clone(), tool, None, window, cx));
+        cx.run_until_parked();
+
+        // A source file offers no rendered view.
+        view.update(cx, |view, cx| {
+            view.selected = Some(("main.rs".into(), false));
+            view.load_diff(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("git-diff-markdown").is_none(), "no switch for main.rs");
+
+        view.update(cx, |view, cx| {
+            view.selected = Some(("README.md".into(), false));
+            view.load_diff(cx);
+        });
+        cx.run_until_parked();
+        let switch = cx.debug_bounds("git-diff-markdown").expect("switch for a Markdown file");
+        assert!(cx.debug_bounds("markdown-diff-changed").is_none(), "starts as text");
+
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        for selector in [
+            "markdown-diff-unchanged",
+            "markdown-diff-changed",
+            "markdown-diff-removed",
+            "markdown-diff-added",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
+        }
+        assert!(cx.debug_bounds("diff-body").is_none(), "the text rows give way");
+
+        let switch = cx.debug_bounds("git-diff-markdown").expect("switch stays");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("markdown-diff-changed").is_none(), "back to text");
+        assert!(cx.debug_bounds("diff-body").is_some(), "the text rows are back");
     }
 
     #[gpui_kit::test]

@@ -139,6 +139,8 @@ impl AppView {
         };
         let tools = self.pr_tools();
         let path = PathBuf::from(&worktree.path);
+        let repo_path = PathBuf::from(&worktree.repo_path);
+        let linked_issue = self.issue_links.get(&worktree.path).cloned();
         let bookmark = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. my-feature"));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("PR title"));
         let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("PR description"));
@@ -157,8 +159,16 @@ impl AppView {
             let (defaults, uncommitted) = cx
                 .background_executor()
                 .spawn(async move {
-                    let defaults =
+                    let mut defaults =
                         pr::default_title_and_body(&tools, &path, vcs).unwrap_or_default();
+                    if let Some(issue) = linked_issue {
+                        let origin_slug = pr::origin_slug(&tools, &repo_path);
+                        defaults.body = tempest_core::issue::prefill_pr_body(
+                            &defaults.body,
+                            &issue,
+                            origin_slug.as_deref(),
+                        );
+                    }
                     // jj commits as it goes; only git can leave work behind.
                     let uncommitted = match vcs {
                         VcsType::Git => {
@@ -588,6 +598,7 @@ impl AppView {
             }
             let made = {
                 let repo_id = repo_id.clone();
+                let approved_prepare = prepare;
                 cx.background_executor()
                     .spawn(async move {
                         let review = pr::review::fetch_review_branch(
@@ -598,11 +609,15 @@ impl AppView {
                         )?;
                         let mut manager = manager.lock();
                         let created = manager
-                            .create_worktree(
+                            .create_worktree_from_pr(
                                 &repo_id,
-                                &review.worktree_name,
-                                Some(&review.branch),
-                                true,
+                                None,
+                                &review,
+                                tempest_core::worktree::CreateWorktreeOptions {
+                                    prepare: tempest_core::worktree::PreparePolicy::RunIfExact(
+                                        approved_prepare,
+                                    ),
+                                },
                             )
                             .map_err(|error| error.0)?;
                         Ok::<_, String>((created, manager.worktrees(&repo_id)))
@@ -632,8 +647,11 @@ impl AppView {
                     this.worktrees.insert(repo_id, worktrees);
                     this.set_code_review_open(false, window, cx);
                     this.select_worktree(&created.worktree.path, window, cx);
-                    // The worktree exists even if its prepare script failed.
-                    this.notice = created.prepare_error;
+                    // Do NOT store the reviewed PR as a pushable OpenPrState:
+                    // review checkouts sit on synthetic `tempest/pr-N` branches
+                    // (and may be fork PRs), so offering Push PR would push to
+                    // the wrong remote/branch.
+                    this.notice = created.notice();
                     cx.notify();
                 }
                 Err(error) => {
@@ -647,23 +665,16 @@ impl AppView {
 
 /// What to ask before a pull request is checked out in a repository
 /// with this prepare script; `None` when there is nothing to run and so
-/// nothing to ask.
+/// nothing to ask. Shows the complete script so nothing is hidden behind a
+/// truncation before approval.
 fn prepare_question(prepare: &str) -> Option<String> {
     let prepare = prepare.trim();
     if prepare.is_empty() {
         return None;
     }
-    // Enough of the script to know it by.
-    let mut lines = prepare.lines();
-    let mut shown: String = lines.by_ref().take(6).collect::<Vec<_>>().join("\n");
-    if shown.chars().count() > 400 {
-        shown = shown.chars().take(400).collect::<String>() + "…";
-    } else if lines.next().is_some() {
-        shown.push_str("\n…");
-    }
     Some(format!(
         "This repository’s prepare script will be run in the pull request’s files, which \
-         may not be yours to trust:\n\n{shown}"
+         may not be yours to trust:\n\n{prepare}"
     ))
 }
 
@@ -838,11 +849,10 @@ mod tests {
         let question = prepare_question("npm install\n").unwrap();
         assert!(question.contains("prepare script will be run in the pull request’s files"));
         assert!(question.ends_with("\n\nnpm install"), "{question}");
-        // A long one is known by how it begins.
+        // Long scripts are shown in full so nothing is hidden before approval.
         let long: String = (1..=20).map(|line| format!("step {line}\n")).collect();
         let question = prepare_question(&long).unwrap();
-        assert!(question.contains("step 6\n…") && !question.contains("step 7"));
-        assert!(prepare_question(&"x".repeat(5000)).unwrap().chars().count() < 600);
+        assert!(question.contains("step 1") && question.contains("step 20"), "{question}");
     }
 
     #[gpui_kit::test]
@@ -930,6 +940,145 @@ mod tests {
         eventually(cx, "stand-in claude received the review prompt", |_| {
             std::fs::read_to_string(&captured)
                 .is_ok_and(|text| text.contains("Review pull request #1 carefully."))
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pr_checkout_skips_prepare_script_added_during_fetch(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let root = scratch.config.parent().unwrap().to_path_buf();
+        let wt_root = root.join("worktrees");
+        let bare = root.join("origin.git");
+
+        crate::app_view::test_support::git(
+            &root,
+            &["init", "-q", "--bare", "-b", "main", &bare.to_string_lossy()],
+        );
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        );
+        crate::app_view::test_support::git(&scratch.repo, &["push", "-q", "-u", "origin", "main"]);
+        crate::app_view::test_support::git(&scratch.repo, &["checkout", "-q", "-b", "pr-12"]);
+        std::fs::write(scratch.repo.join("pr12.txt"), "pr12\n").unwrap();
+        crate::app_view::test_support::git(&scratch.repo, &["add", "pr12.txt"]);
+        crate::app_view::test_support::git(&scratch.repo, &["commit", "-q", "-m", "pr 12"]);
+        let pr_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&scratch.repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["push", "-q", "origin", "HEAD:refs/pull/12/head"],
+        );
+        crate::app_view::test_support::git(&scratch.repo, &["checkout", "-q", "main"]);
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["remote", "set-url", "origin", "https://github.com/owner/repo.git"],
+        );
+
+        let real_git = tempest_core::config::PathResolver::default().resolve("git", None).unwrap();
+        let git_shim = root.join("git-shim");
+        std::fs::write(
+            &git_shim,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"fetch\" ]; then\n  exec '{}' -c 'url.{}.insteadOf=https://github.com/owner/repo.git' \"$@\"\nelse\n  exec '{}' \"$@\"\nfi\n",
+                real_git.display(),
+                bare.display(),
+                real_git.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // `gh` notifies us via `started` when fetch begins, then waits on `gate`
+        // so the test can mutate `prepare_script` while the fetch is in flight.
+        let started = root.join("gh-started");
+        let gate = root.join("gh-gate");
+        let gh = root.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+touch '{started}'
+i=0
+while [ ! -f '{gate}' ] && [ "$i" -lt 250 ]; do sleep 0.02; i=$((i + 1)); done
+echo '{{"title":"PR Twelve","headRefName":"pr-12","headRefOid":"{pr_oid}","url":"https://github.com/owner/repo/pull/12","isCrossRepository":false}}'
+"#,
+                started = started.display(),
+                gate = gate.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |c| {
+                    c.worktree_root = wt_root.to_string_lossy().into_owned();
+                    c.git_path = Some(git_shim.to_string_lossy().into_owned());
+                    c.gh_path = Some(gh.to_string_lossy().into_owned());
+                },
+                cx,
+            );
+        });
+        eventually(cx, "config saved", |cx| view.read_with(cx, |app, _| !app.saving_config));
+
+        let (repo, manager) =
+            view.read_with(cx, |app, _| (app.repos[0].clone(), app.manager.clone().unwrap()));
+        // Background helper waits until `gh` is actually in flight (after
+        // `check_out_pr` captured its empty prepare-script snapshot), adds a
+        // prepare script, and releases `gh` so checkout sees the mutation.
+        let sentinel = root.join("sneaky-prepare-ran");
+        let mutator = {
+            let manager = manager.clone();
+            let repo_path = repo.path.clone();
+            let started = started.clone();
+            let gate = gate.clone();
+            let sentinel = sentinel.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !started.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(started.exists(), "gh did not start");
+                let mut settings = manager.lock().repo_settings(&repo_path);
+                settings.prepare_script = format!("touch '{}'", sentinel.display());
+                manager.lock().save_repo_settings(&repo_path, &settings).unwrap();
+                std::fs::write(&gate, "go").unwrap();
+            })
+        };
+
+        // Repo starts with NO prepare script, so check_out_pr does not prompt.
+        view.update_in(cx, |app, window, cx| {
+            app.check_out_pr(repo.id.clone(), None, 12, window, cx);
+        });
+        eventually(cx, "PR #12 worktree checked out", |cx| {
+            view.read_with(cx, |app, _| {
+                app.checking_out.is_empty()
+                    && app.selected.as_deref().is_some_and(|p| p.ends_with("pr-12-pr-twelve"))
+            })
+        });
+        mutator.join().unwrap();
+        assert!(
+            !sentinel.exists(),
+            "prepare script added during PR fetch must NOT execute without approval"
+        );
+        view.read_with(cx, |app, _| {
+            assert!(
+                app.notice.as_deref().is_some_and(|n| n.contains("changed")),
+                "expected changed prepare script notice, got {:?}",
+                app.notice
+            );
         });
     }
 }

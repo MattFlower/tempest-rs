@@ -193,6 +193,17 @@ pub trait VcsProvider: Send + Sync {
     /// Whether `worktree_path` currently has uncommitted working-tree changes.
     fn has_uncommitted_changes(&self, worktree_path: &Path) -> Result<bool, VcsError>;
 
+    /// Create a worktree at `at_path` checked out on `branch` at `start_point`
+    /// (verified commit `head_oid`), without overwriting any existing
+    /// divergent local branch.
+    fn create_worktree_at_ref(
+        &self,
+        name: &str,
+        at_path: &Path,
+        branch: &str,
+        start_point: &str,
+        head_oid: &str,
+    ) -> Result<(), VcsError>;
     /// Every worktree the VCS knows. `worktree_root` is where Tempest
     /// keeps this repository's worktrees; Jujutsu needs it because it does
     /// not record worktree paths.
@@ -394,6 +405,90 @@ impl Tool {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
+    }
+
+    /// Run with the child's working directory bound directly to a pinned open
+    /// directory file descriptor (`fchdir` in `pre_exec`) and return exact raw
+    /// stdout bytes without lossy UTF-8 conversion.
+    #[cfg(unix)]
+    pub fn output_raw_in_dir_fd(
+        &self,
+        args: &[&str],
+        dir_fd: std::os::unix::io::RawFd,
+        env: &[(&str, &str)],
+        input: Option<&[u8]>,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        use std::io::Write;
+        use std::os::unix::process::CommandExt;
+
+        let program = self
+            .resolver
+            .resolve(&self.binary, self.configured.as_deref())
+            .map_err(|error| VcsError::new(error.to_string()))?;
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .env("PATH", self.resolver.search_path())
+            .envs(env.iter().copied())
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Bind the child's cwd directly to `dir_fd` before `exec` (at which
+        // point `O_CLOEXEC` closes `dir_fd`), immune to concurrent pathname
+        // swap/restore races on the worktree path.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fchdir(dir_fd) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let (output, write_result) = match input {
+            None => (
+                command.output().map_err(|error| {
+                    VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+                })?,
+                Ok(()),
+            ),
+            Some(bytes) => {
+                let mut child = command.spawn().map_err(|error| {
+                    VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+                })?;
+                let mut stdin = child.stdin.take();
+                let (output, write_result) = std::thread::scope(|scope| {
+                    let writer = stdin.take().map(|mut pipe| {
+                        scope.spawn(move || {
+                            pipe.write_all(bytes)?;
+                            pipe.flush()
+                        })
+                    });
+                    let output = child.wait_with_output();
+                    let write_result = match writer {
+                        Some(handle) => handle.join().unwrap_or_else(|_| {
+                            Err(std::io::Error::other("stdin writer thread panicked"))
+                        }),
+                        None => Ok(()),
+                    };
+                    (output, write_result)
+                });
+                let output = output.map_err(|error| {
+                    VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+                })?;
+                (output, write_result)
+            }
+        };
+        let code = output.status.code().unwrap_or(-1);
+        if code == 0
+            && let Err(error) = write_result
+        {
+            return Err(VcsError::new(format!(
+                "{} {}: failed writing stdin: {error}",
+                self.binary,
+                args.join(" ")
+            )));
+        }
+        Ok((code, output.stdout, String::from_utf8_lossy(&output.stderr).into_owned()))
     }
 
     /// Run and capture stdout up to `max_bytes` (plus stderr up to 64 KiB).

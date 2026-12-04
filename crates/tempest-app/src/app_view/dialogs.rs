@@ -132,6 +132,28 @@ pub(super) struct FanOutContestantRow {
     pub effort: Entity<InputState>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NewWorktreeMode {
+    Blank,
+    Issue,
+    Pr,
+}
+
+pub(super) enum IssuePickerState {
+    Idle,
+    Loading,
+    Ready(Vec<tempest_core::issue::IssueSummary>),
+    Error(String),
+}
+
+pub(super) struct NewWorktreeFrom {
+    pub mode: NewWorktreeMode,
+    pub source_ref: Entity<InputState>,
+    pub issues: IssuePickerState,
+    pub start_agent: bool,
+    pub agent_kind: tempest_core::types::PaneTabKind,
+}
+
 pub(super) enum Dialog {
     New {
         repo: SourceRepo,
@@ -139,6 +161,7 @@ pub(super) enum Dialog {
         branch: Entity<InputState>,
         /// Branches that already exist, to tell "existing" from "new".
         branches: Vec<String>,
+        from: NewWorktreeFrom,
     },
     /// What the worktree is called in the sidebar.
     Title { worktree: Worktree, title: Entity<InputState> },
@@ -281,8 +304,9 @@ impl AppView {
     ) {
         let mut focused_child = false;
         let input = match &dialog {
-            Dialog::New { name, branch, .. } => {
+            Dialog::New { name, branch, from, .. } => {
                 self.submit_on_enter(branch, window, cx);
+                self.submit_on_enter(&from.source_ref, window, cx);
                 Some(name.clone())
             }
             Dialog::Title { title, .. } => Some(title.clone()),
@@ -562,7 +586,22 @@ impl AppView {
         let branch = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Existing branch, or blank for a new one")
         });
-        let dialog = Dialog::New { repo, name, branch, branches: Vec::new() };
+        let source_ref = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Issue #42, owner/repo#42, or GitHub URL")
+        });
+        let default_kind = self.config.default_pane_kind;
+        let start_agent = default_kind.is_some_and(|kind| kind.is_agent());
+        let agent_kind = default_kind
+            .filter(|kind| kind.is_agent())
+            .unwrap_or(tempest_core::types::PaneTabKind::Claude);
+        let from = NewWorktreeFrom {
+            mode: NewWorktreeMode::Blank,
+            source_ref,
+            issues: IssuePickerState::Idle,
+            start_agent,
+            agent_kind,
+        };
+        let dialog = Dialog::New { repo, name, branch, branches: Vec::new(), from };
         self.open_dialog(dialog, window, cx);
 
         // Fill in the branch list when the VCS answers.
@@ -753,6 +792,77 @@ impl AppView {
         .detach();
     }
 
+    pub(super) fn set_new_worktree_mode(
+        &mut self,
+        mode: NewWorktreeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = &mut self.dialog else {
+            return;
+        };
+        if state.busy {
+            return;
+        }
+        let dialog_id = state.id;
+        let Dialog::New { repo, name, from, .. } = &mut state.dialog else {
+            return;
+        };
+        from.mode = mode;
+        state.error = None;
+        let repo_path = repo.path.clone();
+        let focus_target = match mode {
+            NewWorktreeMode::Blank => name.clone(),
+            NewWorktreeMode::Issue | NewWorktreeMode::Pr => from.source_ref.clone(),
+        };
+        let placeholder = match mode {
+            NewWorktreeMode::Issue => "Issue #42, owner/repo#42, or GitHub URL",
+            NewWorktreeMode::Pr => "PR #142, owner/repo#142, or GitHub URL",
+            NewWorktreeMode::Blank => "",
+        };
+        if mode != NewWorktreeMode::Blank {
+            from.source_ref.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+            });
+        }
+        let should_fetch_issues =
+            mode == NewWorktreeMode::Issue && matches!(from.issues, IssuePickerState::Idle);
+        if should_fetch_issues {
+            from.issues = IssuePickerState::Loading;
+        }
+        focus_target.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+
+        if should_fetch_issues {
+            let tools = self.pr_tools();
+            cx.spawn(async move |this, cx| {
+                let fetched = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let provider = tempest_core::issue::GithubIssueProvider::new(tools);
+                        tempest_core::issue::IssueProvider::list_open_issues(
+                            &provider,
+                            std::path::Path::new(&repo_path),
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(DialogState { id, dialog: Dialog::New { from, .. }, .. }) =
+                        &mut this.dialog
+                        && *id == dialog_id
+                    {
+                        from.issues = match fetched {
+                            Ok(list) => IssuePickerState::Ready(list),
+                            Err(error) => IssuePickerState::Error(error),
+                        };
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     pub(super) fn fail_dialog(&mut self, error: impl Into<String>, cx: &mut Context<Self>) {
         if let Some(state) = &mut self.dialog {
             state.error = Some(error.into());
@@ -769,46 +879,173 @@ impl AppView {
             return;
         }
         match &state.dialog {
-            Dialog::New { repo, name, branch, branches } => {
-                let name = name.read(cx).value().trim().to_owned();
-                let branch = branch.read(cx).value().trim().to_owned();
-                if invalid_name(&name) {
-                    return self.fail_dialog("Name contains invalid characters", cx);
+            Dialog::New { repo, name, branch, branches, from } => match from.mode {
+                NewWorktreeMode::Blank => {
+                    let name = name.read(cx).value().trim().to_owned();
+                    let branch = branch.read(cx).value().trim().to_owned();
+                    if invalid_name(&name) {
+                        return self.fail_dialog("Name contains invalid characters", cx);
+                    }
+                    let use_existing = branches.contains(&branch);
+                    let repo_id = repo.id.clone();
+                    state.busy = true;
+                    state.error = None;
+                    cx.spawn_in(window, async move |this, cx| {
+                        let created = {
+                            let repo_id = repo_id.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let mut manager = manager.lock();
+                                    let branch = (!branch.is_empty()).then_some(branch.as_str());
+                                    let created = manager.create_worktree(
+                                        &repo_id,
+                                        &name,
+                                        branch,
+                                        use_existing,
+                                    )?;
+                                    Ok::<_, VcsError>((created, manager.worktrees(&repo_id)))
+                                })
+                                .await
+                        };
+                        let _ = this.update_in(cx, |this, window, cx| match created {
+                            Ok((created, worktrees)) => {
+                                this.worktrees.insert(repo_id, worktrees);
+                                this.dialog = None;
+                                this.select_worktree(&created.worktree.path, window, cx);
+                                // The worktree exists even if its prepare script failed.
+                                this.notice = created.notice();
+                            }
+                            Err(error) => this.fail_dialog(error.0, cx),
+                        });
+                    })
+                    .detach();
                 }
-                let use_existing = branches.contains(&branch);
-                let repo_id = repo.id.clone();
-                state.busy = true;
-                state.error = None;
-                cx.spawn_in(window, async move |this, cx| {
-                    let created = {
-                        let repo_id = repo_id.clone();
-                        cx.background_executor()
-                            .spawn(async move {
-                                let mut manager = manager.lock();
-                                let branch = (!branch.is_empty()).then_some(branch.as_str());
-                                let created = manager.create_worktree(
-                                    &repo_id,
-                                    &name,
-                                    branch,
-                                    use_existing,
-                                )?;
-                                Ok::<_, VcsError>((created, manager.worktrees(&repo_id)))
-                            })
-                            .await
+                NewWorktreeMode::Pr => {
+                    let typed = from.source_ref.read(cx).value().trim().to_owned();
+                    if tempest_core::issue::detect_github_url_kind(&typed)
+                        == Some(tempest_core::issue::DetectedUrlKind::Issue)
+                    {
+                        return self.fail_dialog(
+                            "That looks like an issue URL — switch to From Issue.",
+                            cx,
+                        );
+                    }
+                    let Some((slug, number)) =
+                        tempest_core::pr::review::parse_review_target(&typed)
+                    else {
+                        return self
+                            .fail_dialog("Enter a PR number, owner/repo#n, or GitHub PR URL", cx);
                     };
-                    let _ = this.update_in(cx, |this, window, cx| match created {
-                        Ok((created, worktrees)) => {
-                            this.worktrees.insert(repo_id, worktrees);
-                            this.dialog = None;
-                            this.select_worktree(&created.worktree.path, window, cx);
-                            // The worktree exists even if its prepare script failed.
-                            this.notice = created.prepare_error;
-                        }
-                        Err(error) => this.fail_dialog(error.0, cx),
-                    });
-                })
-                .detach();
-            }
+                    let repo_id = repo.id.clone();
+                    self.close_dialog(window, cx);
+                    self.check_out_pr(repo_id, slug, number, window, cx);
+                }
+                NewWorktreeMode::Issue => {
+                    let typed = from.source_ref.read(cx).value().trim().to_owned();
+                    if tempest_core::issue::detect_github_url_kind(&typed)
+                        == Some(tempest_core::issue::DetectedUrlKind::PullRequest)
+                    {
+                        return self.fail_dialog(
+                            "That looks like a pull request URL — switch to From PR.",
+                            cx,
+                        );
+                    }
+                    let Some(issue_ref) = tempest_core::issue::parse_issue_target(&typed) else {
+                        return self.fail_dialog(
+                            "Enter an issue number, owner/repo#n, or GitHub issue URL",
+                            cx,
+                        );
+                    };
+                    let repo_id = repo.id.clone();
+                    let repo_path = repo.path.clone();
+                    let start_agent = from.start_agent;
+                    let agent_kind = from.agent_kind;
+                    let dialog_id = state.id;
+                    state.busy = true;
+                    state.error = None;
+                    let tools = self.pr_tools();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let made = {
+                            let repo_id = repo_id.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let provider =
+                                        tempest_core::issue::GithubIssueProvider::new(tools);
+                                    let detail = tempest_core::issue::IssueProvider::fetch_issue(
+                                        &provider,
+                                        std::path::Path::new(&repo_path),
+                                        &issue_ref,
+                                    )?;
+                                    let mut manager = manager.lock();
+                                    let created = manager
+                                        .create_worktree_from_issue(&repo_id, None, None, &detail)
+                                        .map_err(|error| error.0)?;
+                                    Ok::<_, String>((created, manager.worktrees(&repo_id), detail))
+                                })
+                                .await
+                        };
+                        let _ = this.update_in(cx, |this, window, cx| match made {
+                            Ok((created, worktrees, detail)) => {
+                                this.worktrees.insert(repo_id, worktrees);
+                                this.issue_links
+                                    .insert(created.worktree.path.clone(), detail.to_linked());
+                                if start_agent {
+                                    let tab =
+                                        tempest_core::pane::default_worktree_tab(Some(agent_kind));
+                                    if let Some(terminal_id) = &tab.terminal_id {
+                                        this.first_prompts.insert(
+                                            (created.worktree.path.clone(), terminal_id.clone()),
+                                            tempest_core::issue::issue_agent_prompt(&detail),
+                                        );
+                                    }
+                                    this.trees.insert(
+                                        created.worktree.path.clone(),
+                                        tempest_core::pane::PaneNode::Leaf(
+                                            tempest_core::pane::Pane::new(Some(tab)),
+                                        ),
+                                    );
+                                    this.save_tree(&created.worktree.path, cx);
+                                } else if this
+                                    .config
+                                    .default_pane_kind
+                                    .is_some_and(tempest_core::types::PaneTabKind::is_agent)
+                                {
+                                    // The user unchecked "Start agent" — seed a shell
+                                    // tab so selecting the new worktree does not
+                                    // auto-launch the default agent anyway.
+                                    let tab = tempest_core::pane::default_worktree_tab(Some(
+                                        tempest_core::types::PaneTabKind::Shell,
+                                    ));
+                                    this.trees.insert(
+                                        created.worktree.path.clone(),
+                                        tempest_core::pane::PaneNode::Leaf(
+                                            tempest_core::pane::Pane::new(Some(tab)),
+                                        ),
+                                    );
+                                    this.save_tree(&created.worktree.path, cx);
+                                }
+                                let same_dialog =
+                                    this.dialog.as_ref().is_some_and(|s| s.id == dialog_id);
+                                if same_dialog {
+                                    this.dialog = None;
+                                    this.select_worktree(&created.worktree.path, window, cx);
+                                }
+                                this.notice = created.notice();
+                                cx.notify();
+                            }
+                            Err(error) => {
+                                if this.dialog.as_ref().is_some_and(|s| s.id == dialog_id) {
+                                    this.fail_dialog(error, cx);
+                                } else {
+                                    this.notice = Some(error);
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            },
             Dialog::Title { worktree, title } => {
                 let title = title.read(cx).value().trim().to_owned();
                 // Left as it was: nothing to save, and saving would make an
@@ -869,8 +1106,15 @@ impl AppView {
                         Ok((renamed, worktrees)) => {
                             this.worktrees.insert(renamed.repo_id.clone(), worktrees);
                             this.worktree_moved(&renamed.old_path, &renamed.new_path, cx);
-                            if renamed.title_error.is_some() {
-                                this.notice = renamed.title_error;
+                            let mut notices = Vec::new();
+                            if let Some(warning) = renamed.title_error {
+                                notices.push(warning);
+                            }
+                            if let Some(warning) = renamed.issue_link_error {
+                                notices.push(warning);
+                            }
+                            if !notices.is_empty() {
+                                this.notice = Some(notices.join("\n"));
                             }
                             this.close_dialog(window, cx);
                         }
@@ -1290,6 +1534,9 @@ impl AppView {
         }
         if let Some(info) = self.sidebar_info.remove(old_path) {
             self.sidebar_info.insert(new_path.to_owned(), info);
+        }
+        if let Some(issue) = self.issue_links.remove(old_path) {
+            self.issue_links.insert(new_path.to_owned(), issue);
         }
         if self.selected.as_deref() == Some(old_path) {
             self.selected = Some(new_path.to_owned());
@@ -1739,8 +1986,13 @@ impl AppView {
                             this.fan_out_view = comparing;
                         }
                     }
-                    if let Some(error) = archived.branch_delete_error {
-                        this.notice = Some(error);
+                    let warnings: Vec<String> =
+                        [archived.branch_delete_error, archived.issue_link_error]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    if !warnings.is_empty() {
+                        this.notice = Some(warnings.join("\n"));
                     }
                     if same_dialog {
                         this.focus_current_tab(window, cx);
@@ -1768,6 +2020,7 @@ impl AppView {
         self.focused_panes.remove(path);
         self.maximized_panes.remove(path);
         self.sidebar_info.remove(path);
+        self.issue_links.remove(path);
         self.drop_closed_terminals(cx);
     }
 
@@ -1926,34 +2179,264 @@ impl AppView {
         };
 
         let (title, body, confirm): (SharedString, AnyElement, &'static str) = match &state.dialog {
-            Dialog::New { repo, name, branch, branches } => {
-                let typed = branch.read(cx).value();
-                let typed = typed.trim();
-                let badge = if typed.is_empty() {
-                    None
-                } else if branches.iter().any(|existing| existing == typed) {
-                    Some(("existing", theme::green()))
-                } else {
-                    Some(("new", theme::blue()))
+            Dialog::New { repo, name, branch, branches, from } => {
+                let busy = state.busy;
+                let mode_tab = |id: &'static str,
+                                text: &'static str,
+                                target: NewWorktreeMode,
+                                cx: &mut Context<Self>| {
+                    let btn = Button::new(id)
+                        .debug_selector(move || id.to_owned())
+                        .xsmall()
+                        .disabled(busy)
+                        .label(text)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_new_worktree_mode(target, window, cx);
+                        }));
+                    if from.mode == target { btn.primary() } else { btn.outline() }
                 };
-                let branch_label = match repo.vcs_type {
-                    VcsType::Git => "Branch",
-                    VcsType::Jj => "Start from bookmark",
+                let mode_bar = div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(mode_tab("new-worktree-mode-blank", "Blank", NewWorktreeMode::Blank, cx))
+                    .child(mode_tab(
+                        "new-worktree-mode-issue",
+                        "From Issue",
+                        NewWorktreeMode::Issue,
+                        cx,
+                    ))
+                    .child(mode_tab("new-worktree-mode-pr", "From PR", NewWorktreeMode::Pr, cx));
+
+                let (content, confirm_label): (AnyElement, &'static str) = match from.mode {
+                    NewWorktreeMode::Blank => {
+                        let typed = branch.read(cx).value();
+                        let typed = typed.trim();
+                        let badge = if typed.is_empty() {
+                            None
+                        } else if branches.iter().any(|existing| existing == typed) {
+                            Some(("existing", theme::green()))
+                        } else {
+                            Some(("new", theme::blue()))
+                        };
+                        let branch_label = match repo.vcs_type {
+                            VcsType::Git => "Branch",
+                            VcsType::Jj => "Start from bookmark",
+                        };
+                        (
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(label("Name"))
+                                .child(field(name))
+                                .child(
+                                    div().flex().items_center().gap_2().child(label(branch_label))
+                                        .children(badge.map(|(text, color)| {
+                                            div().text_size(px(10.)).text_color(color).child(text)
+                                        })),
+                                )
+                                .child(field(branch))
+                                .children(branch_suggestions(branches, typed, branch, cx))
+                                .into_any_element(),
+                            "Create",
+                        )
+                    }
+                    NewWorktreeMode::Issue => {
+                        let query = from.source_ref.read(cx).value().to_string();
+                        let picker: AnyElement = match &from.issues {
+                            IssuePickerState::Idle | IssuePickerState::Loading => div()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .child("Loading open issues…")
+                                .into_any_element(),
+                            IssuePickerState::Error(error) => div()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .child(error.clone())
+                                .into_any_element(),
+                            IssuePickerState::Ready(issues) => {
+                                let matches = tempest_core::issue::filter_issues(issues, &query);
+                                if issues.is_empty() {
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme::overlay())
+                                        .child("No open issues assigned to or created by you.")
+                                        .into_any_element()
+                                } else if matches.is_empty() {
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme::overlay())
+                                        .child("No matching open issues (you can still enter any number or URL).")
+                                        .into_any_element()
+                                } else {
+                                    let selected_num = tempest_core::issue::parse_issue_target(&query)
+                                        .map(|r| r.number);
+                                    let mut list = div()
+                                        .id("new-worktree-issue-picker")
+                                        .debug_selector(|| "new-worktree-issue-picker".to_owned())
+                                        .max_h(px(140.))
+                                        .overflow_y_scroll()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(theme::surface1())
+                                        .bg(theme::mantle())
+                                        .p_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5();
+                                    for issue in matches.into_iter().take(20) {
+                                        let number = issue.number;
+                                        let is_selected = selected_num == Some(number);
+                                        let source_ref = from.source_ref.clone();
+                                        list = list.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "issue-picker-row-{number}"
+                                                )))
+                                                .debug_selector(move || {
+                                                    format!("issue-picker-row-{number}")
+                                                })
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .text_size(px(12.))
+                                                .when(is_selected, |row| row.bg(theme::surface1()))
+                                                .hover(|style| style.bg(theme::surface0()))
+                                                .on_click(move |_, window, cx| {
+                                                    source_ref.update(cx, |input, cx| {
+                                                        input.set_value(
+                                                            format!("#{number}"),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_color(theme::blue())
+                                                        .child(format!("#{number}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(issue.title.clone()),
+                                                ),
+                                        );
+                                    }
+                                    list.into_any_element()
+                                }
+                            }
+                        };
+
+                        let agents = [
+                            (tempest_core::types::PaneTabKind::Claude, "Claude"),
+                            (tempest_core::types::PaneTabKind::Codex, "Codex"),
+                            (tempest_core::types::PaneTabKind::Pi, "Pi"),
+                            (tempest_core::types::PaneTabKind::Antigravity, "Antigravity"),
+                        ];
+                        let agent_row = from.start_agent.then(|| {
+                            let mut row = div().flex().items_center().gap_1p5();
+                            for (kind, text) in agents {
+                                let id = format!("new-worktree-agent-{text}").to_lowercase();
+                                let sel_id = id.clone();
+                                let btn = Button::new(SharedString::from(id))
+                                    .debug_selector(move || sel_id.clone())
+                                    .xsmall()
+                                    .disabled(busy)
+                                    .label(text)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(DialogState {
+                                            busy: false,
+                                            dialog: Dialog::New { from, .. },
+                                            ..
+                                        }) = &mut this.dialog
+                                        {
+                                            from.agent_kind = kind;
+                                            cx.notify();
+                                        }
+                                    }));
+                                row = row.child(if from.agent_kind == kind {
+                                    btn.primary()
+                                } else {
+                                    btn.outline()
+                                });
+                            }
+                            row
+                        });
+
+                        (
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(label("GitHub issue (number, owner/repo#n, or URL)"))
+                                .child(
+                                    div()
+                                        .debug_selector(|| "new-worktree-source-ref".to_owned())
+                                        .child(field(&from.source_ref)),
+                                )
+                                .child(label("Your open issues"))
+                                .child(picker)
+                                .child(
+                                    Checkbox::new("new-worktree-start-agent")
+                                        .debug_selector(|| "new-worktree-start-agent".to_owned())
+                                        .small()
+                                        .checked(from.start_agent)
+                                        .disabled(busy)
+                                        .label("Start agent with issue prompt")
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            if let Some(DialogState {
+                                                busy: false,
+                                                dialog: Dialog::New { from, .. },
+                                                ..
+                                            }) = &mut this.dialog
+                                            {
+                                                from.start_agent = *checked;
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .children(agent_row)
+                                .into_any_element(),
+                            "Create",
+                        )
+                    }
+                    NewWorktreeMode::Pr => (
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(label("GitHub pull request (number, owner/repo#n, or URL)"))
+                            .child(
+                                div()
+                                    .debug_selector(|| "new-worktree-source-ref".to_owned())
+                                    .child(field(&from.source_ref)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::overlay())
+                                    .child("Fetches the PR head into tempest/pr-<n> and checks it out into a new worktree."),
+                            )
+                            .into_any_element(),
+                        "Check Out",
+                    ),
                 };
                 let repo_id_fan_out = repo.id.clone();
                 let body = div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(label("Name"))
-                    .child(field(name))
-                    .child(div().flex().items_center().gap_2().child(label(branch_label)).children(
-                        badge.map(|(text, color)| {
-                            div().text_size(px(10.)).text_color(color).child(text)
-                        }),
-                    ))
-                    .child(field(branch))
-                    .children(branch_suggestions(branches, typed, branch, cx))
+                    .gap_2p5()
+                    .child(mode_bar)
+                    .child(content)
                     .child(
                         div().pt_1().flex().items_center().child(
                             Button::new("new-worktree-fan-out")
@@ -1967,7 +2450,7 @@ impl AppView {
                         ),
                     )
                     .into_any_element();
-                (format!("New Worktree in {}", repo.name).into(), body, "Create")
+                (format!("New Worktree in {}", repo.name).into(), body, confirm_label)
             }
             Dialog::Title { worktree, title } => {
                 let body = div()
@@ -2617,7 +3100,36 @@ impl AppView {
                     );
                 }
 
+                let global_include_off = self.config.worktree_include_disabled == Some(true);
                 let body = body
+                    .child(label("Worktree setup"))
+                    .child(
+                        Checkbox::new("repo-worktree-include")
+                            .debug_selector(|| "repo-worktree-include".to_owned())
+                            .small()
+                            .checked(draft.disable_worktree_include != Some(true))
+                            .disabled(busy)
+                            .label("Copy .worktreeinclude files into new worktrees")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(DialogState {
+                                    busy: false,
+                                    dialog: Dialog::RepoSettings { draft, .. },
+                                    ..
+                                }) = &mut this.dialog
+                                {
+                                    draft.disable_worktree_include = Some(!*checked);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .when(global_include_off, |body| {
+                        body.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .child("Currently turned off globally in Settings → General."),
+                        )
+                    })
                     .child(label("Language servers"))
                     .child(toggle(
                         "repo-lsp",
@@ -6107,6 +6619,493 @@ mod tests {
             assert!(app.about.is_none(), "About closed");
             assert!(app.find.is_some(), "Find stayed open underneath");
             assert!(find_focus.is_focused(window), "Find input regained focus");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn new_worktree_dialog_copies_worktreeinclude_and_respects_repo_setting(
+        cx: &mut TestAppContext,
+    ) {
+        let (scratch, view, cx) = app_on_repo(cx);
+        let wt_root = scratch.config.parent().unwrap().join("worktrees");
+        view.update(cx, |app, cx| {
+            app.change_config(|c| c.worktree_root = wt_root.to_string_lossy().into_owned(), cx);
+        });
+        // Wait for config save to finish updating the manager.
+        eventually(cx, "config saved", |cx| view.read_with(cx, |app, _| !app.saving_config));
+
+        std::fs::write(scratch.repo.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(scratch.repo.join(".worktreeinclude"), ".env\n").unwrap();
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["add", ".gitignore", ".worktreeinclude"],
+        );
+        crate::app_view::test_support::git(&scratch.repo, &["commit", "-q", "-m", "include"]);
+        std::fs::write(scratch.repo.join(".env"), "HELLO=1\n").unwrap();
+
+        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+        view.update_in(cx, |app, window, cx| app.open_new_worktree(&repo.id, window, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::New { name, .. }, .. }) = &app.dialog else {
+                panic!("new worktree dialog expected");
+            };
+            name.update(cx, |input, cx| input.set_value("wt-with-env", window, cx));
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "worktree created with .worktreeinclude", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.is_none()
+                    && app.selected.as_deref().is_some_and(|p| p.ends_with("wt-with-env"))
+            })
+        });
+        let created_path = view.read_with(cx, |app, _| {
+            assert_eq!(app.notice.as_deref(), Some("Copied 1 file from .worktreeinclude"));
+            app.selected.clone().unwrap()
+        });
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&created_path).join(".env")).unwrap(),
+            "HELLO=1\n"
+        );
+
+        // Turn off `.worktreeinclude` in Repository Settings and verify next worktree skips it.
+        view.update_in(cx, |app, window, cx| app.open_repo_settings(repo.clone(), window, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| {
+            if let Some(DialogState { dialog: Dialog::RepoSettings { draft, .. }, .. }) =
+                &mut app.dialog
+            {
+                draft.disable_worktree_include = Some(true);
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "repo settings saved", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.is_none()
+                    && app
+                        .repo_settings
+                        .get(&repo.path)
+                        .is_some_and(|s| s.disable_worktree_include == Some(true))
+            })
+        });
+
+        view.update_in(cx, |app, window, cx| app.open_new_worktree(&repo.id, window, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::New { name, .. }, .. }) = &app.dialog else {
+                panic!("new worktree dialog expected");
+            };
+            name.update(cx, |input, cx| input.set_value("wt-no-env", window, cx));
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "second worktree created without .worktreeinclude", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.is_none()
+                    && app.selected.as_deref().is_some_and(|p| p.ends_with("wt-no-env"))
+            })
+        });
+        let second_path = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+        assert!(!std::path::Path::new(&second_path).join(".env").exists());
+    }
+
+    #[gpui_kit::test]
+    fn new_worktree_dialog_creates_from_issue_and_pr_with_picker_and_prefill(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let root = scratch.config.parent().unwrap().to_path_buf();
+        let wt_root = root.join("worktrees");
+        let bare = root.join("origin.git");
+
+        // Set up `.worktreeinclude` and bare origin with a PR head ref (`refs/pull/7/head`).
+        std::fs::write(scratch.repo.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(scratch.repo.join(".worktreeinclude"), ".env\n").unwrap();
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["add", ".gitignore", ".worktreeinclude"],
+        );
+        crate::app_view::test_support::git(&scratch.repo, &["commit", "-q", "-m", "include"]);
+        std::fs::write(scratch.repo.join(".env"), "API=ok\n").unwrap();
+
+        crate::app_view::test_support::git(
+            &root,
+            &["init", "-q", "--bare", "-b", "main", &bare.to_string_lossy()],
+        );
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        );
+        crate::app_view::test_support::git(&scratch.repo, &["push", "-q", "-u", "origin", "main"]);
+        crate::app_view::test_support::git(&scratch.repo, &["checkout", "-q", "-b", "pr-7-head"]);
+        std::fs::write(scratch.repo.join("pr-only.txt"), "pr\n").unwrap();
+        crate::app_view::test_support::git(&scratch.repo, &["add", "pr-only.txt"]);
+        crate::app_view::test_support::git(&scratch.repo, &["commit", "-q", "-m", "pr commit"]);
+        let pr_oid = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&scratch.repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["push", "-q", "origin", "HEAD:refs/pull/7/head"],
+        );
+        crate::app_view::test_support::git(&scratch.repo, &["checkout", "-q", "main"]);
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["remote", "set-url", "origin", "https://github.com/owner/repo.git"],
+        );
+
+        // Stand-in `git` wrapper that redirects only `fetch` to our local bare
+        // origin so `git remote get-url origin` keeps the GitHub URL.
+        let real_git = tempest_core::config::PathResolver::default().resolve("git", None).unwrap();
+        let git_shim = root.join("git-shim");
+        std::fs::write(
+            &git_shim,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"fetch\" ]; then\n  exec '{}' -c 'url.{}.insteadOf=https://github.com/owner/repo.git' \"$@\"\nelse\n  exec '{}' \"$@\"\nfi\n",
+                real_git.display(),
+                bare.display(),
+                real_git.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Stand-in `gh` returning open issues, issue #42 details, and PR #7 metadata.
+        let gh = root.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  echo '[{{"number":42,"title":"Fix login timeout","url":"https://github.com/owner/repo/issues/42","author":{{"login":"alice"}},"labels":[{{"name":"bug"}}],"updatedAt":"2026-12-03T10:00:00Z"}}]'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  echo '{{"number":42,"title":"Fix login timeout","body":"Times out after 5s","url":"https://github.com/owner/repo/issues/42","state":"OPEN","author":{{"login":"alice"}},"labels":[{{"name":"bug"}}]}}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  echo '{{"title":"Add health check","headRefName":"pr-7-head","headRefOid":"{pr_oid}","url":"https://github.com/owner/repo/pull/7","isCrossRepository":false}}'
+  exit 0
+fi
+exit 1
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |c| {
+                    c.worktree_root = wt_root.to_string_lossy().into_owned();
+                    c.git_path = Some(git_shim.to_string_lossy().into_owned());
+                    c.gh_path = Some(gh.to_string_lossy().into_owned());
+                },
+                cx,
+            );
+        });
+        eventually(cx, "config saved", |cx| view.read_with(cx, |app, _| !app.saving_config));
+
+        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+
+        // 1. From Issue: open dialog, switch to Issue mode, wait for picker, pick #42, create.
+        view.update_in(cx, |app, window, cx| {
+            app.open_new_worktree(&repo.id, window, cx);
+            app.set_new_worktree_mode(NewWorktreeMode::Issue, window, cx);
+        });
+        eventually(cx, "open issues loaded in picker", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        dialog: Dialog::New {
+                            from: NewWorktreeFrom { issues: IssuePickerState::Ready(list), .. },
+                            ..
+                        },
+                        ..
+                    }) if list.len() == 1 && list[0].number == 42
+                )
+            })
+        });
+        if cfg!(debug_assertions) {
+            let row = cx
+                .debug_bounds("issue-picker-row-42")
+                .expect("issue picker row #42 is drawn")
+                .center();
+            cx.simulate_click(row, gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+        } else {
+            view.update_in(cx, |app, window, cx| {
+                let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                    panic!();
+                };
+                from.source_ref.update(cx, |input, cx| input.set_value("#42", window, cx));
+            });
+        }
+        view.update_in(cx, |app, window, cx| {
+            let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                panic!();
+            };
+            assert_eq!(from.source_ref.read(cx).value().as_ref(), "#42");
+            assert!(!from.start_agent, "defaults off when defaultPaneKind is shell");
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "issue worktree created and selected", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.is_none()
+                    && app
+                        .selected
+                        .as_deref()
+                        .is_some_and(|p| p.ends_with("issue-42-fix-login-timeout"))
+            })
+        });
+        let issue_wt = view.read_with(cx, |app, _| {
+            let path = app.selected.clone().unwrap();
+            let linked = app.issue_links.get(&path).expect("issue link remembered");
+            assert_eq!(linked.number, 42);
+            assert_eq!(linked.title, "Fix login timeout");
+            assert_eq!(app.notice.as_deref(), Some("Copied 1 file from .worktreeinclude"));
+            path
+        });
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&issue_wt).join(".env")).unwrap(),
+            "API=ok\n"
+        );
+
+        // Open PR dialog prefills "Closes #42".
+        view.update_in(cx, |app, window, cx| app.open_pr_dialog(false, window, cx));
+        eventually(cx, "Open PR body prefilled with Closes #42", |cx| {
+            view.read_with(cx, |app, cx| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState { dialog: Dialog::OpenPr { body, .. }, .. })
+                    if body.read(cx).value().contains("Closes #42")
+                )
+            })
+        });
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+
+        // 2. From PR: open dialog, switch to PR mode, enter "7", submit -> reuses checkout path.
+        view.update_in(cx, |app, window, cx| {
+            app.open_new_worktree(&repo.id, window, cx);
+            app.set_new_worktree_mode(NewWorktreeMode::Pr, window, cx);
+            let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &app.dialog else {
+                panic!();
+            };
+            from.source_ref.update(cx, |input, cx| input.set_value("7", window, cx));
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "PR worktree checked out and selected", |cx| {
+            view.read_with(cx, |app, _| {
+                app.selected.as_deref().is_some_and(|p| p.ends_with("pr-7-add-health-check"))
+            })
+        });
+        let pr_wt = view.read_with(cx, |app, _| {
+            let path = app.selected.clone().unwrap();
+            assert_eq!(app.notice.as_deref(), Some("Copied 1 file from .worktreeinclude"));
+            assert_eq!(
+                app.session.as_ref().and_then(|s| s.pr_state(&path)),
+                None,
+                "review PR checkout must not be stored as a pushable OpenPrState"
+            );
+            path
+        });
+        assert!(std::path::Path::new(&pr_wt).join("pr-only.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&pr_wt).join(".env")).unwrap(),
+            "API=ok\n"
+        );
+
+        // 3. From Issue with "Start agent with issue prompt" launches the chosen stand-in agent.
+        let captured = root.join("standin-claude-args.txt");
+        let standin = root.join("standin-claude.sh");
+        std::fs::write(
+            &standin,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", captured.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Second issue #43 so its worktree name doesn't collide with #42.
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  echo '[]'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  echo '{"number":43,"title":"Add retry logic","body":"Retry transient errors","url":"https://github.com/owner/repo/issues/43","state":"OPEN","author":{"login":"bob"},"labels":[]}'
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        view.update(cx, |app, cx| {
+            app.config.claude_path = Some(standin.to_string_lossy().into_owned());
+            cx.notify();
+        });
+        view.update_in(cx, |app, window, cx| {
+            app.open_new_worktree(&repo.id, window, cx);
+            app.set_new_worktree_mode(NewWorktreeMode::Issue, window, cx);
+            if let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog {
+                from.start_agent = true;
+                from.agent_kind = tempest_core::types::PaneTabKind::Claude;
+                from.source_ref.update(cx, |input, cx| input.set_value("#43", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "issue #43 worktree created and stand-in agent received prompt", |cx| {
+            captured.exists()
+                && view.read_with(cx, |app, _| {
+                    app.selected.as_deref().is_some_and(|p| p.ends_with("issue-43-add-retry-logic"))
+                })
+        });
+        let args_text = std::fs::read_to_string(&captured).unwrap();
+        assert!(args_text.contains("GitHub issue owner/repo#43"), "{args_text}");
+        assert!(args_text.contains("quoted issue content"), "{args_text}");
+        assert!(args_text.contains("> Retry transient errors"), "{args_text}");
+    }
+
+    #[gpui_kit::test]
+    fn from_issue_unchecked_start_agent_does_not_launch_default_agent_and_dismissed_dialog_does_not_steal_selection(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let root = scratch.config.parent().unwrap().to_path_buf();
+        let wt_root = root.join("worktrees");
+
+        crate::app_view::test_support::git(
+            &scratch.repo,
+            &["remote", "add", "origin", "https://github.com/owner/repo.git"],
+        );
+
+        let agent_ran = root.join("claude-ran");
+        let standin = root.join("standin-claude.sh");
+        std::fs::write(&standin, format!("#!/bin/sh\ntouch '{}'\n", agent_ran.display())).unwrap();
+        std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let gate = root.join("gh-gate");
+        let gh = root.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  echo '[]'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  if [ "$3" = "50" ]; then
+    echo '{{"number":50,"title":"No agent please","body":"Just shell","url":"https://github.com/owner/repo/issues/50","state":"OPEN","author":{{"login":"alice"}},"labels":[]}}'
+    exit 0
+  fi
+  if [ "$3" = "51" ]; then
+    i=0
+    while [ ! -f '{gate}' ] && [ "$i" -lt 250 ]; do sleep 0.02; i=$((i + 1)); done
+    echo '{{"number":51,"title":"Slow issue","body":"Delayed","url":"https://github.com/owner/repo/issues/51","state":"OPEN","author":{{"login":"alice"}},"labels":[]}}'
+    exit 0
+  fi
+fi
+exit 1
+"#,
+                gate = gate.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        view.update(cx, |app, cx| {
+            app.change_config(
+                |c| {
+                    c.worktree_root = wt_root.to_string_lossy().into_owned();
+                    c.gh_path = Some(gh.to_string_lossy().into_owned());
+                    c.claude_path = Some(standin.to_string_lossy().into_owned());
+                    c.default_pane_kind = Some(tempest_core::types::PaneTabKind::Claude);
+                },
+                cx,
+            );
+        });
+        eventually(cx, "config saved", |cx| view.read_with(cx, |app, _| !app.saving_config));
+
+        let repo = view.read_with(cx, |app, _| app.repos[0].clone());
+
+        // 1. Default pane kind is Claude, but user explicitly unchecks "Start agent".
+        view.update_in(cx, |app, window, cx| {
+            app.open_new_worktree(&repo.id, window, cx);
+            app.set_new_worktree_mode(NewWorktreeMode::Issue, window, cx);
+            if let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog {
+                assert!(from.start_agent, "defaults on when defaultPaneKind is Claude");
+                from.start_agent = false;
+                from.source_ref.update(cx, |input, cx| input.set_value("#50", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "issue #50 created and selected", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.is_none()
+                    && app
+                        .selected
+                        .as_deref()
+                        .is_some_and(|p| p.ends_with("issue-50-no-agent-please"))
+            })
+        });
+        view.read_with(cx, |app, _| {
+            let pane = app.current_pane().expect("current pane");
+            assert_eq!(pane.tabs.len(), 1);
+            assert_eq!(
+                pane.tabs[0].kind,
+                tempest_core::types::PaneTabKind::Shell,
+                "unchecking start_agent must open a shell instead of default Claude"
+            );
+        });
+        assert!(!agent_ran.exists(), "stand-in claude must not have launched");
+
+        // 2. Submit slow issue #51, then dismiss the dialog via Escape before
+        //    `gh` finishes. Selection must stay on issue #50 even after #51 finishes.
+        let stayed_on = view.read_with(cx, |app, _| app.selected.clone().unwrap());
+        view.update_in(cx, |app, window, cx| {
+            app.open_new_worktree(&repo.id, window, cx);
+            app.set_new_worktree_mode(NewWorktreeMode::Issue, window, cx);
+            if let Some(DialogState { dialog: Dialog::New { from, .. }, .. }) = &mut app.dialog {
+                from.start_agent = false;
+                from.source_ref.update(cx, |input, cx| input.set_value("#51", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        // Dismiss dialog while `gh` is blocked on `gate` (use close_dialog
+        // directly because simulate_keystrokes calls run_until_parked, which
+        // would wait for the gated background `gh` process).
+        view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
+        view.read_with(cx, |app, _| assert!(app.dialog.is_none(), "dialog dismissed"));
+
+        // Unblock `gh` and wait for worktree #51 to appear in the sidebar list.
+        std::fs::write(&gate, "go").unwrap();
+        eventually(cx, "issue #51 added in background without stealing selection", |cx| {
+            view.read_with(cx, |app, _| {
+                app.worktrees
+                    .get(&repo.id)
+                    .is_some_and(|list| list.iter().any(|w| w.name == "issue-51-slow-issue"))
+            })
+        });
+        view.read_with(cx, |app, _| {
+            assert_eq!(
+                app.selected.as_deref(),
+                Some(stayed_on.as_str()),
+                "dismissed dialog must not steal selection when background creation finishes"
+            );
         });
     }
 }

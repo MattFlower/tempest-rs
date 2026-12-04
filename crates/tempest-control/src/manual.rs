@@ -5,8 +5,9 @@ pub const HELP_TEXT: &str = r#"Tempest CLI — control coding agents and worktre
 Usage:
   tempest repo list [--json]
   tempest worktree list [--repo <id|name>] [--json]
-  tempest worktree create <name> [--repo <id|name>] [--branch <branch>] [--use-existing-branch]
-      [--title <text>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--prompt-file <path|->]
+  tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch]
+      [--title <text>] [--from-pr <n|owner/repo#n|url>] [--from-issue <n|owner/repo#n|url>]
+      [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--prompt-file <path|->]
       [--model <model>] [--effort <level>] [--plan-mode] [--label <name>]
       [--from <id>] [--no-header] [--focus] [--json]
   tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]
@@ -71,9 +72,11 @@ targets your current worktree and attaches your agent ID automatically.
 ### Repositories & Worktrees
 - `tempest repo list [--json]`
 - `tempest worktree list [--repo <id|name>] [--json]`
-- `tempest worktree create <name> [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--json]`
+- `tempest worktree create [name] [--repo <id|name>] [--branch <branch>] [--use-existing-branch] [--title <text>] [--from-pr <n|url>] [--from-issue <n|url>] [--agent <claude|codex|pi|antigravity>] [--prompt <text>] [--model <model>] [--effort <level>] [--plan-mode] [--focus] [--json]`
   - `--repo` defaults to your current worktree's repository (or the sole repo).
   - `--title` is what the sidebar calls it, in place of the name: a few words saying what it is for.
+  - `--from-pr` checks out a GitHub pull request into `tempest/pr-<n>` (name optional; skips the repository prepare script for safety).
+  - `--from-issue` creates a branch named from a GitHub issue, links the issue to the worktree, and builds a quoted issue prompt if `--agent` is passed without `--prompt` (name optional).
   - `--plan-mode` is Claude-only.
 - `tempest worktree title <title> | --clear [--worktree <id|name|path>] [--json]`
   - Gives a worktree (yours by default) a short descriptive title, shown in the sidebar in place of its name. Nothing else about it changes.

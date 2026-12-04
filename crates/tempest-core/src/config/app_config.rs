@@ -370,6 +370,10 @@ pub struct AppConfig {
     /// fan-out run. Defaults to [`crate::fan_out::DEFAULT_MAX_CONCURRENT_AGENTS`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_agents: Option<usize>,
+    /// Turn off copying gitignored files matched by `.worktreeinclude` into
+    /// newly created worktrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_include_disabled: Option<bool>,
     /// Top-level keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -410,6 +414,7 @@ impl Default for AppConfig {
             install_updates_on_quit: None,
             pr_guide_prebuild: None,
             max_concurrent_agents: None,
+            worktree_include_disabled: None,
             unknown: Map::new(),
         }
     }
@@ -460,6 +465,7 @@ const KNOWN_KEYS: &[&str] = &[
     "installUpdatesOnQuit",
     "prGuidePrebuild",
     "maxConcurrentAgents",
+    "worktreeIncludeDisabled",
 ];
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -663,6 +669,7 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .filter(|&n| n >= 1);
+    config.worktree_include_disabled = boolean(raw, "worktreeIncludeDisabled");
 
     config.unknown = raw
         .iter()

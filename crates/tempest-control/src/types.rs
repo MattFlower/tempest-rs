@@ -254,6 +254,10 @@ pub struct CreateWorktreeParams {
     pub cwd_fallback: Option<String>,
     pub branch: Option<String>,
     pub use_existing_branch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_pr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_issue: Option<String>,
     pub agent: Option<AgentKind>,
     pub prompt: Option<String>,
     pub model: Option<String>,
@@ -270,7 +274,17 @@ pub struct CreateWorktreeParams {
 pub struct CreateWorktreeResult {
     pub worktree: WorktreeInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_include: Option<tempest_core::worktree_include::WorktreeIncludeReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare_script_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prepare_script_skipped: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<tempest_core::issue::LinkedIssue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
     /// The title asked for was not given: why, and what it is called instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_note: Option<String>,

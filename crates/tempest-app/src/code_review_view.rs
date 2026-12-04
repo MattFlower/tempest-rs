@@ -14,7 +14,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -29,7 +29,7 @@ use tempest_core::markdown_diff::{self, DiffBlock};
 use tempest_core::pr::Tools;
 use tempest_core::pr::review::{
     self, AgingTier, AssignedThreads, CheckState, ChecksRollup, Detail, DetailState, DiffSide,
-    FileThreadCounts, FileThreads, ListedPr, Lists, LocalRepo, MergeMethod, Mergeable,
+    FileThreadCounts, FileThreads, ListScope, ListedPr, Lists, LocalRepo, MergeMethod, Mergeable,
     NewLineComment, PendingReviewComment, PrTriage, ReviewEvent, ReviewThread, ReviewerState,
 };
 use tempest_core::pr::review_sessions::{self, ReviewSessions};
@@ -99,6 +99,9 @@ pub enum CodeReviewEvent {
     OpenMermaid { title: String, diagram: String },
     /// Persist the opt-in background guide pre-build setting in `config.json`.
     SetGuidePrebuild(bool),
+    /// Which repositories are ignored and whether only recent pull
+    /// requests are listed changed in the sidebar; to be saved.
+    SetListScope { ignored_repos: Vec<String>, recent_only: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -189,6 +192,9 @@ pub struct CodeReviewView {
     lists: Option<Lists>,
     lists_at: Option<Instant>,
     loading_lists: bool,
+    /// Counts changes of scope, so lists fetched for an earlier one are
+    /// fetched again.
+    scope_gen: u64,
     /// Cached triage signals (CI rollup, mergeability, approvals) per PR for the sidebar.
     triage: HashMap<PrRef, PrTriage>,
     triage_request: u64,
@@ -440,6 +446,7 @@ impl CodeReviewView {
             lists: None,
             lists_at: None,
             loading_lists: false,
+            scope_gen: 0,
             triage: HashMap::new(),
             triage_request: 0,
             queue_ready_only: false,
@@ -571,8 +578,80 @@ impl CodeReviewView {
         if &self.config == config {
             return;
         }
+        let scope_changed = self.config.pr_review_ignored_repos != config.pr_review_ignored_repos
+            || self.config.pr_review_recent_only != config.pr_review_recent_only;
+        let before = self.list_scope();
         self.config = config.clone();
+        if scope_changed {
+            self.apply_list_scope(&before, cx);
+        }
         self.resolve_guide_agents(cx);
+    }
+
+    /// Which pull requests the lists leave out, as the settings say now.
+    fn list_scope(&self) -> ListScope {
+        ListScope::new(
+            self.config.pr_review_ignored_repos.as_deref().unwrap_or_default(),
+            self.config.pr_review_recent_only == Some(true),
+            now_ms(),
+        )
+    }
+
+    /// The ignored repositories or the recent-only choice changed: drop what
+    /// is now left out at once, and fetch again for what may now be let in.
+    fn apply_list_scope(&mut self, before: &ListScope, cx: &mut Context<Self>) {
+        let scope = self.list_scope();
+        self.scope_gen += 1;
+        if let Some(lists) = &mut self.lists {
+            lists.retain_in(&scope);
+        }
+        // Signals on their way may be for a repository now ignored.
+        self.triage_request += 1;
+        self.triage.retain(|(owner, repo, _), _| !scope.is_ignored(owner, repo));
+        // A pull request from a repository just ignored is not kept open;
+        // one opened on purpose from an ignored repository stays.
+        if self.selected.as_ref().is_some_and(|(owner, repo, _)| {
+            scope.is_ignored(owner, repo) && !before.is_ignored(owner, repo)
+        }) {
+            self.deselect(cx);
+        }
+        self.load_lists(cx);
+        cx.notify();
+    }
+
+    /// Change the scope from the sidebar, and have it saved.
+    fn set_list_scope(
+        &mut self,
+        ignored_repos: Vec<String>,
+        recent_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.list_scope();
+        self.config.pr_review_ignored_repos =
+            (!ignored_repos.is_empty()).then(|| ignored_repos.clone());
+        self.config.pr_review_recent_only = recent_only.then_some(true);
+        cx.emit(CodeReviewEvent::SetListScope { ignored_repos, recent_only });
+        self.apply_list_scope(&before, cx);
+    }
+
+    fn ignore_repo(&mut self, owner: &str, repo: &str, cx: &mut Context<Self>) {
+        let mut ignored = self.config.pr_review_ignored_repos.clone().unwrap_or_default();
+        let slug = format!("{owner}/{repo}");
+        if ignored.iter().any(|seen| seen.eq_ignore_ascii_case(&slug)) {
+            return;
+        }
+        ignored.push(slug.clone());
+        ignored.sort_by_key(|slug| slug.to_ascii_lowercase());
+        let recent_only = self.config.pr_review_recent_only == Some(true);
+        self.set_list_scope(ignored, recent_only, cx);
+        self.show_toast(format!("Ignoring {slug}"), false, cx);
+    }
+
+    fn unignore_repo(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let mut ignored = self.config.pr_review_ignored_repos.clone().unwrap_or_default();
+        ignored.retain(|seen| !seen.eq_ignore_ascii_case(slug));
+        let recent_only = self.config.pr_review_recent_only == Some(true);
+        self.set_list_scope(ignored, recent_only, cx);
     }
 
     /// The language servers came up (or went away).
@@ -612,10 +691,30 @@ impl CodeReviewView {
         self.loading_lists = true;
         let tools = self.tools.clone();
         cx.spawn(async move |this, cx| {
-            let lists =
-                cx.background_executor().spawn(async move { review::fetch_lists(&tools) }).await;
+            // Read when the fetch starts, not when it is asked for: the
+            // settings are attached after the first one is.
+            let Ok((scope, scope_gen)) =
+                this.read_with(cx, |this, _| (this.list_scope(), this.scope_gen))
+            else {
+                return;
+            };
+            let mut lists = cx
+                .background_executor()
+                .spawn(async move { review::fetch_lists(&tools, &scope) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.loading_lists = false;
+                if this.scope_gen != scope_gen {
+                    // The scope changed on the way: this answer is for the
+                    // old one. Fetch again; meanwhile show what it admits.
+                    lists.retain_in(&this.list_scope());
+                    if lists.error.is_none() {
+                        this.lists = Some(lists);
+                    }
+                    this.load_lists(cx);
+                    cx.notify();
+                    return;
+                }
                 // A failed fetch does not replace lists that were read before.
                 if lists.error.is_none() || this.lists.is_none() {
                     this.lists_at = lists.error.is_none().then(Instant::now);
@@ -724,6 +823,31 @@ impl CodeReviewView {
         self.load_cached_guide(cx);
         self.load_detail(cx);
         self.load_diff(cx);
+    }
+
+    /// Show no pull request, dropping any answer still on its way about the
+    /// one that was shown. [`Self::select`] sets the rest up afresh.
+    fn deselect(&mut self, cx: &mut Context<Self>) {
+        self.flush_dwell(cx);
+        self.selected = None;
+        self.detail = None;
+        self.diff = None;
+        self.threads = None;
+        self.composer = None;
+        self.composer_gen += 1;
+        self.composer_item = None;
+        self.review_bar_open = false;
+        self.checks_bar_open = false;
+        self.thread_cache = None;
+        self.diff_list.reset(0);
+        self.page = Page::Summary;
+        self.request += 1;
+        self.diff_request += 1;
+        self.threads_request += 1;
+        self.familiarity_request += 1;
+        self.review_state = None;
+        self.ai.stale();
+        self.workbench.reset();
     }
 
     fn toggle_diff_scope(&mut self, cx: &mut Context<Self>) {
@@ -2863,6 +2987,8 @@ impl CodeReviewView {
             }
         }
         let queue_pill = chrome::seg_pill;
+        let recent_only = self.config.pr_review_recent_only == Some(true);
+        let ignored = self.config.pr_review_ignored_repos.clone().unwrap_or_default();
         let prebuild_on = self.config.pr_guide_prebuild == Some(true);
         let prebuild_label = match self.workbench.prebuild_progress {
             Some((done, total)) if self.workbench.prebuild_running => {
@@ -2894,6 +3020,51 @@ impl CodeReviewView {
                         cx.notify();
                     })),
             )
+            .child(
+                chrome::seg_pill(
+                    "review-queue-recent",
+                    format!("Last {} days", review::RECENT_DAYS),
+                    recent_only,
+                )
+                .tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(
+                        "List only pull requests updated in the last week",
+                    )
+                    .build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let ignored = this.config.pr_review_ignored_repos.clone().unwrap_or_default();
+                    let recent_only = this.config.pr_review_recent_only != Some(true);
+                    this.set_list_scope(ignored, recent_only, cx);
+                })),
+            )
+            .when(!ignored.is_empty(), |row| {
+                let view = self.weak_self.clone();
+                let count = ignored.len();
+                row.child(
+                    Button::new("review-ignored-repos")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::EyeOff)
+                        .label(format!("{count} ignored"))
+                        .tooltip("Repositories left out of these lists")
+                        .debug_selector(|| "review-ignored-repos".to_owned())
+                        .dropdown_menu(move |mut menu, _, _| {
+                            menu = menu.label("Click a repository to list it again");
+                            for slug in &ignored {
+                                let (view, slug) = (view.clone(), slug.clone());
+                                menu = menu.item(PopupMenuItem::new(slug.clone()).on_click(
+                                    move |_, _, cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.unignore_repo(&slug, cx)
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        }),
+                )
+            })
             .child(
                 chrome::seg_pill("review-prebuild-toggle", prebuild_label, prebuild_on)
                     .tooltip(|window, cx| {
@@ -3051,6 +3222,18 @@ impl CodeReviewView {
             .when(selected, |row| row.bg(theme::surface1()))
             .hover(|style| style.bg(theme::surface0()))
             .on_click(cx.listener(move |this, _, _, cx| this.select(named.clone(), cx)))
+            .context_menu({
+                let view = self.weak_self.clone();
+                let (owner, repo) = (pr.owner.clone(), pr.repo.clone());
+                move |menu, _, _| {
+                    let (view, owner, repo) = (view.clone(), owner.clone(), repo.clone());
+                    menu.item(PopupMenuItem::new(format!("Ignore {owner}/{repo}")).on_click(
+                        move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| this.ignore_repo(&owner, &repo, cx));
+                        },
+                    ))
+                }
+            })
             .child(
                 div()
                     .flex()
@@ -6527,6 +6710,107 @@ mod tests {
         pub(super) fn post_log(&self) -> String {
             std::fs::read_to_string(self.dir.path().join("post.log")).unwrap_or_default()
         }
+    }
+
+    #[gpui_kit::test]
+    fn ignored_repositories_and_old_pull_requests_are_left_out(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Modifiers;
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("search.log");
+        let found = serde_json::json!([
+            {"number": 1, "title": "Fresh", "repository": {"nameWithOwner": "acme/web"},
+             "createdAt": tempest_core::time::iso8601(now_ms()),
+             "updatedAt": tempest_core::time::iso8601(now_ms())},
+            {"number": 2, "title": "Stale", "repository": {"nameWithOwner": "acme/old"},
+             "createdAt": "2020-01-01T00:00:00Z", "updatedAt": "2020-01-01T00:00:00Z"},
+            {"number": 3, "title": "Noisy", "repository": {"nameWithOwner": "bots/noise"},
+             "createdAt": tempest_core::time::iso8601(now_ms()),
+             "updatedAt": tempest_core::time::iso8601(now_ms())},
+        ]);
+        let results = dir.path().join("results.json");
+        std::fs::write(&results, found.to_string()).unwrap();
+        let gh = dir.path().join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1 $2\" in\n\
+                   'search prs') printf '%s\\n' \"$*\" >> '{}'; cat '{}' ;;\n\
+                   'api graphql') echo '{{}}' ;;\n\
+                   *) exit 1 ;;\n\
+                 esac\n",
+                log.display(),
+                results.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = AppConfig {
+            gh_path: Some(gh.to_string_lossy().into_owned()),
+            pr_review_ignored_repos: Some(vec!["Bots/Noise".into()]),
+            ..Default::default()
+        };
+        let tools = Tools::new(&config, &tempest_core::config::PathResolver::default());
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CodeReviewView::new(tools, Vec::new(), window, cx).with_config(config)
+        });
+        let numbers = |cx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.lists
+                    .as_ref()
+                    .map(|lists| lists.authored.iter().map(|pr| pr.number).collect::<Vec<_>>())
+            })
+        };
+        let searches = || std::fs::read_to_string(&log).unwrap_or_default();
+
+        // The ignored repository is asked to be left out from the first search on.
+        eventually(cx, "the lists load", |cx| numbers(cx).is_some());
+        assert_eq!(numbers(cx), Some(vec![1, 2]));
+        assert!(searches().lines().all(|line| line.contains("-repo:bots/noise")), "{}", searches());
+        assert!(cx.debug_bounds("review-ignored-repos").is_some());
+
+        // Ignoring another drops it at once, saves it, and searches again without it.
+        view.update(cx, |view, cx| view.ignore_repo("acme", "old", cx));
+        assert_eq!(numbers(cx), Some(vec![1]));
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.config.pr_review_ignored_repos,
+                Some(vec!["acme/old".to_owned(), "Bots/Noise".to_owned()])
+            );
+        });
+        eventually(cx, "searched without acme/old", |cx| {
+            view.read_with(cx, |view, _| !view.loading_lists)
+                && searches().lines().last().is_some_and(|line| line.contains("-repo:acme/old"))
+        });
+        assert_eq!(numbers(cx), Some(vec![1]));
+
+        // Listing it again, then keeping to the last week, leaves the old one out by date.
+        view.update(cx, |view, cx| view.unignore_repo("acme/old", cx));
+        eventually(cx, "acme/old is listed again", |cx| {
+            view.read_with(cx, |view, _| !view.loading_lists) && numbers(cx) == Some(vec![1, 2])
+        });
+        let recent = cx.debug_bounds("review-queue-recent").expect("Last 7 days pill drawn");
+        cx.simulate_click(recent.center(), Modifiers::default());
+        assert_eq!(numbers(cx), Some(vec![1]));
+        eventually(cx, "searched for recent ones", |cx| {
+            view.read_with(cx, |view, _| !view.loading_lists)
+                && searches().lines().last().is_some_and(|line| line.contains("updated:>="))
+        });
+        assert_eq!(numbers(cx), Some(vec![1]));
+        view.read_with(cx, |view, _| assert_eq!(view.config.pr_review_recent_only, Some(true)));
+
+        // A pull request opened on purpose from an ignored repository stays
+        // open when the scope changes for another reason...
+        let noise: PrRef = ("bots".into(), "noise".into(), 3);
+        view.update(cx, |view, cx| view.select(noise.clone(), cx));
+        cx.simulate_click(recent.center(), Modifiers::default());
+        view.read_with(cx, |view, _| assert_eq!(view.selected, Some(noise.clone())));
+        // ...but the one shown is closed when its own repository is ignored.
+        let web: PrRef = ("acme".into(), "web".into(), 1);
+        view.update(cx, |view, cx| view.select(web.clone(), cx));
+        view.update(cx, |view, cx| view.ignore_repo("acme", "web", cx));
+        view.read_with(cx, |view, _| assert_eq!(view.selected, None));
     }
 
     #[gpui_kit::test]

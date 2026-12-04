@@ -40,6 +40,9 @@ gpui_kit::assets::icon_assets!(
         // The Worktree Manager.
         HardDrive,
         Trash,
+        // Scheduled Work.
+        Clock,
+        Pencil,
     ]
 );
 

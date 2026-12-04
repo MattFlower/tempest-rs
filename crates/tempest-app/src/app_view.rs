@@ -27,6 +27,8 @@ mod phone;
 mod pr;
 mod pr_watch;
 mod run;
+mod scheduled_work;
+mod session_manager;
 mod settings;
 mod status;
 #[cfg(test)]
@@ -93,6 +95,8 @@ const COVERED_COMMANDS: &[&str] = &[
     "vcs.next-hunk",
     "vcs.prev-hunk",
     "worktree-manager",
+    "session-manager",
+    "scheduled-work",
     "help.keymap",
     "history",
     "new-browser",
@@ -153,6 +157,8 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "vcs.next-hunk",
     "vcs.prev-hunk",
     "worktree-manager",
+    "session-manager",
+    "scheduled-work",
     "open-with-neovim",
     "open-with-monaco",
     "attention.next",
@@ -256,8 +262,10 @@ struct Loaded {
     running: Option<BTreeMap<String, HcTerminal>>,
     layout: layout::Layout,
     host_folders: tempest_core::hosts::HostFolders,
+    issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
     diff_comments: tempest_core::diff_comments::DiffCommentStore,
     diff_comments_warning: Option<String>,
+    review_sessions: tempest_core::pr::review_sessions::ReviewSessions,
     /// Sessions an earlier Tempest's daemon still keeps.
     previous: Vec<tempest_core::previous_sessions::PreviousDaemon>,
     /// herdr-core is not on this machine.
@@ -317,10 +325,14 @@ fn load(paths: Paths, live: bool) -> Loaded {
     }
     let layout = layout::Layout::load(&load_paths);
     let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
+    let issue_links = tempest_core::issue::IssueLinkStore::load(&load_paths).all().clone();
     let (diff_comments, diff_comments_warning) =
         tempest_core::diff_comments::DiffCommentStore::load_checked(
             tempest_core::diff_comments::DiffCommentStore::file(&load_paths),
         );
+    let review_sessions = tempest_core::pr::review_sessions::ReviewSessions::load(
+        &tempest_core::pr::review_sessions::ReviewSessions::file(&load_paths),
+    );
     let previous = if live {
         tempest_core::previous_sessions::find(&load_paths, std::time::Duration::from_secs(2))
     } else {
@@ -335,8 +347,10 @@ fn load(paths: Paths, live: bool) -> Loaded {
         running,
         layout,
         host_folders,
+        issue_links,
         diff_comments,
         diff_comments_warning,
+        review_sessions,
         previous,
         core_missing,
     }
@@ -388,8 +402,11 @@ fn running_matches_worktree(terminal: &HcTerminal, worktree_path: &str) -> bool 
 pub struct AppView {
     focus: FocusHandle,
     manager: Option<Arc<Mutex<WorktreeManager>>>,
-    /// The Worktree Manager, shown in place of the worktree's panes while open.
-    worktree_manager: Option<Entity<crate::worktree_manager_view::WorktreeManagerView>>,
+    /// The Worktree or Session Manager, shown in place of the worktree's
+    /// panes while open.
+    managing: Option<worktree_manager::Managing>,
+    /// Scheduled Work, shown in place of the worktree's panes while open.
+    scheduled_work: Option<Entity<crate::scheduled_work_view::ScheduledWorkView>>,
     session: Option<SessionStateStore>,
     scrollback_store: Option<ScrollbackStore>,
     /// Contents saved by the last run, waiting for their tabs to be opened.
@@ -552,6 +569,21 @@ pub struct AppView {
     browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
     /// The session's browser downloads, shared by every browser tab.
     browser_downloads: Entity<tempest_core::browser::DownloadHistory>,
+    /// Narrow local-only `browser.sock` server (`PLAN.md` Phase 4 exception), active when `live`.
+    browser_server: Option<crate::browser_server::BrowserServer>,
+    /// In-memory per-terminal capability tokens (`TEMPEST_BROWSER_TOKEN`) minted
+    /// when `AppView` launches local terminals/agents. Never written to disk.
+    browser_tokens: HashMap<String, browser::BrowserTokenGrant>,
+    /// Immutable worktree pin per live local terminal ID. Populated once at launch
+    /// or initial adoption so subsequent mutable `herdr-core` `WORKTREE` label
+    /// changes can NEVER redirect a terminal's browser authority to another worktree.
+    trusted_terminal_worktrees: HashMap<String, String>,
+    /// Optional explicit external CLI capability token (`TEMPEST_BROWSER_CLI_TOKEN`)
+    /// for controlled non-terminal CLI automation / smoke runs.
+    browser_cli_token: Option<String>,
+    /// Cached canonicalized local worktree paths so `browser.sock` matching never
+    /// performs blocking `std::fs::canonicalize` on the GUI thread.
+    worktree_canon_cache: HashMap<String, PathBuf>,
     /// Chat History views, by tab id, so split panes keep their own layout state.
     history_views: HashMap<String, Entity<crate::history_view::HistoryView>>,
     /// The Code Review view, made the first time it is shown.
@@ -598,6 +630,9 @@ pub struct AppView {
     first_prompts: HashMap<(String, String), String>,
     /// Each repository's settings, as last read or saved.
     repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
+    /// Linked issue per worktree path (`issue-links.json`), kept fresh off the
+    /// main thread alongside worktree refreshes.
+    issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
     /// The settings are being written; and they changed again meanwhile.
     saving_config: bool,
     config_changed_while_saving: bool,
@@ -674,6 +709,16 @@ pub struct AppView {
     /// Comment IDs currently in flight per worktree; edits/deletes are blocked
     /// until delivery succeeds or fails.
     diff_comments_in_flight: HashMap<String, HashSet<String>>,
+    /// The agent sessions Code Review started, by pull request
+    /// (`review-sessions.json`).
+    review_sessions: tempest_core::pr::review_sessions::ReviewSessions,
+    review_sessions_loaded: bool,
+    review_sessions_dirty: bool,
+    review_sessions_saves: u64,
+    review_sessions_written: Arc<parking_lot::Mutex<u64>>,
+    /// Review sessions a question is on its way to, by terminal id: herdr-core
+    /// holds it while the user has something typed in the agent's prompt.
+    review_asks_waiting: HashSet<String>,
     /// Comment batches waiting for a newly launched agent tab to start.
     pending_launch_comments: HashMap<String, diff_comments::PendingLaunchComments>,
     /// What GitHub last said about each worktree's pull request, and when it was asked.
@@ -754,10 +799,53 @@ impl AppView {
 
         let diff_comments_path = tempest_core::diff_comments::DiffCommentStore::file(&paths);
         let perf_log_file = paths.perf_log_file();
+        let mut extra_tasks = vec![load_task];
+        if live {
+            let socket_path = paths.browser_socket();
+            let server_task = cx.spawn_in(window, async move |this, cx| {
+                let started = cx
+                    .background_executor()
+                    .spawn(async move { crate::browser_server::BrowserServer::start(socket_path) })
+                    .await;
+                let (server, mut rx) = match started {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("tempest: browser.sock unavailable: {err}");
+                        return;
+                    }
+                };
+                if this
+                    .update(cx, |app, _| {
+                        app.browser_server = Some(server);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                use futures::StreamExt as _;
+                while let Some(rpc) = rx.next().await {
+                    if this
+                        .update_in(cx, |app, window, cx| {
+                            app.handle_browser_rpc(rpc, window, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            extra_tasks.push(server_task);
+        }
+        let browser_cli_token = std::env::var("TEMPEST_BROWSER_CLI_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
         Self {
             focus,
             manager: None,
-            worktree_manager: None,
+            managing: None,
+            scheduled_work: None,
             session: None,
             scrollback_store: None,
             saved_scrollback: HashMap::new(),
@@ -840,6 +928,11 @@ impl AppView {
             host_reattach_ready: HashSet::new(),
             browsers: HashMap::new(),
             browser_downloads: cx.new(|_| tempest_core::browser::DownloadHistory::default()),
+            browser_server: None,
+            browser_tokens: HashMap::new(),
+            trusted_terminal_worktrees: HashMap::new(),
+            browser_cli_token,
+            worktree_canon_cache: HashMap::new(),
             history_views: HashMap::new(),
             code_review: None,
             code_review_open: false,
@@ -864,6 +957,7 @@ impl AppView {
             layout_written: Arc::new(parking_lot::Mutex::new(0)),
             layout_unwritten: None,
             repo_settings: HashMap::new(),
+            issue_links: BTreeMap::new(),
             saving_config: false,
             config_changed_while_saving: false,
             git_list_width: None,
@@ -908,6 +1002,12 @@ impl AppView {
             diff_comments_sending: HashSet::new(),
             diff_comments_in_flight: HashMap::new(),
             pending_launch_comments: HashMap::new(),
+            review_sessions: Default::default(),
+            review_sessions_loaded: false,
+            review_sessions_dirty: false,
+            review_sessions_saves: 0,
+            review_sessions_written: Arc::new(parking_lot::Mutex::new(0)),
+            review_asks_waiting: HashSet::new(),
             pr_details: HashMap::new(),
             pr_watch: Default::default(),
             pr_work: Default::default(),
@@ -920,7 +1020,7 @@ impl AppView {
             file_menu: None,
             focus_request: None,
             split_widths: Rc::default(),
-            _tasks: vec![load_task],
+            _tasks: extra_tasks,
         }
     }
 
@@ -934,12 +1034,20 @@ impl AppView {
             running,
             layout,
             host_folders,
+            issue_links,
             diff_comments,
             diff_comments_warning,
+            review_sessions,
             previous,
             core_missing,
         } = loaded;
+        self.review_sessions.merge_from_disk(review_sessions);
+        self.review_sessions_loaded = true;
+        if std::mem::take(&mut self.review_sessions_dirty) {
+            self.save_review_sessions(cx);
+        }
         self.host_folders = host_folders;
+        self.issue_links = issue_links;
         self.diff_comments.merge_from_disk(diff_comments);
         self.diff_comments_loaded = true;
         if let Some(warning) = diff_comments_warning {
@@ -954,6 +1062,10 @@ impl AppView {
             self.sync_vcs_comments(&worktree, cx);
         }
         self.apply_layout(layout);
+        // Seed trusted terminal->worktree bindings strictly from Tempest's own
+        // persisted `session-state.json` pane trees BEFORE adopting any herdr-core
+        // snapshot so mutable herdr-core labels can never establish trust.
+        self.seed_trusted_terminal_worktrees_from_session(&session);
         self.host = host;
         // Known before anything is drawn, so a tab whose terminal is still
         // running attaches to it rather than preparing to start it. When the
@@ -988,6 +1100,7 @@ impl AppView {
             theme::set_light(light, cx);
         }
         self.start_lsp(cx);
+        self.refresh_worktree_canon_cache(cx);
         if self.live {
             self.watch_usage(cx);
             self.watch_subscriptions(cx);
@@ -1076,11 +1189,13 @@ impl AppView {
         // Keep the sidebar's branch names and diff counts fresh, and notice
         // worktrees added or removed outside Tempest.
         let perf_trace = self.perf_trace.clone();
+        let refresh_paths = self.paths.clone();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
                 let manager = manager.clone();
                 let trace = perf_trace.clone();
-                let (changes, infos) = cx
+                let paths = refresh_paths.clone();
+                let (changes, infos, issue_links) = cx
                     .background_executor()
                     .spawn(async move {
                         trace.measure_sync("sidebar.refresh", None, || {
@@ -1094,13 +1209,18 @@ impl AppView {
                                     Some((target.worktree_path.clone(), target.info()?))
                                 })
                                 .collect();
-                            (changes, infos)
+                            let issue_links =
+                                tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
+                            (changes, infos, issue_links)
                         })
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
                     this.apply_worktree_changes(changes, cx);
                     this.sidebar_info.extend(infos);
+                    if this.issue_links != issue_links {
+                        this.issue_links = issue_links;
+                    }
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -1474,27 +1594,37 @@ impl AppView {
         let Some(manager) = self.manager.clone() else {
             return;
         };
+        let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
-            let changes = cx
+            let (changes, issue_links) = cx
                 .background_executor()
-                .spawn(async move { manager.lock().check_for_worktree_changes() })
+                .spawn(async move {
+                    let changes = manager.lock().check_for_worktree_changes();
+                    let links = tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
+                    (changes, links)
+                })
                 .await;
-            if changes.is_empty() {
-                return;
-            }
             let _ = this.update(cx, |this, cx| {
+                let mut changed = !changes.is_empty();
                 for (repo_id, worktrees) in changes {
                     this.worktrees.insert(repo_id, worktrees);
                 }
-                cx.notify();
+                if this.issue_links != issue_links {
+                    this.issue_links = issue_links;
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
             });
         })
         .detach();
     }
 
     fn select_worktree(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // Going to a worktree is going to see it, not the Worktree Manager.
-        self.worktree_manager = None;
+        // Going to a worktree is going to see it, not a manager or Scheduled Work.
+        self.managing = None;
+        self.scheduled_work = None;
         self.file_menu = None;
         self.ensure_worktree_tree(path, cx);
         self.selected = Some(path.to_owned());
@@ -1581,6 +1711,9 @@ impl AppView {
             .cloned()
             .collect();
         if !closed_unique_ids.is_empty() {
+            for id in &closed_unique_ids {
+                self.revoke_terminal_browser_grant(id);
+            }
             self.forget_terminals(&closed_unique_ids, cx);
         }
         // A hosted terminal outlives its view, so closing its tab has to
@@ -1799,9 +1932,14 @@ impl AppView {
         let (selected_path, visible_ids): (Option<String>, HashSet<String>) = match self
             .current_tree()
         {
-            // Code Review and the Worktree Manager cover every pane, the
+            // Code Review, the Worktree Manager and Scheduled Work cover every pane, the
             // Git view the worktree's.
-            _ if self.code_review_open || self.worktree_manager.is_some() => (None, HashSet::new()),
+            _ if self.code_review_open
+                || self.managing.is_some()
+                || self.scheduled_work.is_some() =>
+            {
+                (None, HashSet::new())
+            }
             Some((path, _)) if self.vcs_mode.contains(path) => (None, HashSet::new()),
             Some((path, tree)) => {
                 let maximized = self.maximized_panes.get(path).and_then(|id| tree.find_pane(id));
@@ -1927,6 +2065,21 @@ impl AppView {
             repo.map(|repo| repo.id.as_str()),
             kind,
         ));
+        // Mint a worktree-scoped capability token, pin `trusted_terminal_worktrees`,
+        // and persist positive `gui_launched_terminal` provenance ONLY when Tempest GUI
+        // is launching a brand-new terminal process. Attaching a view to an already-running,
+        // adopted, or legacy `herdr-core` terminal never upgrades it into trusted authority.
+        let attaching_existing = self.hosted.contains_key(&id) || tab.reattach;
+        if !attaching_existing {
+            let browser_token = self.mint_browser_token(
+                worktree_path.to_owned(),
+                id.clone(),
+                kind,
+                tab.label.clone(),
+            );
+            launch.env.insert("TEMPEST_BROWSER_TOKEN".to_owned(), browser_token);
+            self.mark_tab_gui_launched(worktree_path, &id, cx);
+        }
         // So the `tempest` command line inside finds the same data.
         launch.env.insert(
             "TEMPEST_CONFIG_DIR".to_owned(),
@@ -2128,12 +2281,12 @@ impl AppView {
     }
 
     fn focus_current_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Nor behind Code Review, which has inputs of its own.
-        if self.palette.is_some() || self.code_review_open {
+        // Nor behind Code Review or Scheduled Work, which have inputs of their own.
+        if self.palette.is_some() || self.code_review_open || self.scheduled_work.is_some() {
             return;
         }
         // Nothing behind the Worktree Manager may take the keys.
-        if self.worktree_manager.is_some() {
+        if self.managing.is_some() {
             self.focus.focus(window, cx);
             return;
         }
@@ -2173,8 +2326,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A tab is selected to be seen, not left behind the Worktree Manager.
-        self.worktree_manager = None;
+        // A tab is selected to be seen, not left behind an overlay.
+        self.managing = None;
+        self.scheduled_work = None;
         let Some((path, tree)) = self.current_tree() else {
             return;
         };
@@ -2380,7 +2534,8 @@ impl AppView {
             || self.palette.is_some()
             || self.find.is_some()
             || self.code_review_open
-            || self.worktree_manager.is_some()
+            || self.managing.is_some()
+            || self.scheduled_work.is_some()
         {
             return None;
         }
@@ -2409,7 +2564,8 @@ impl AppView {
             || self.palette.is_some()
             || self.find.is_some()
             || self.code_review_open
-            || self.worktree_manager.is_some()
+            || self.managing.is_some()
+            || self.scheduled_work.is_some()
         {
             return None;
         }
@@ -2448,13 +2604,23 @@ impl AppView {
                 return;
             }
         }
-        if self.worktree_manager.is_some() {
+        if self.managing.is_some() {
             match command_id {
-                // ⌘W closes what is in front: the manager, not a tab behind it.
-                "close-tab" => return self.close_worktree_manager(window, cx),
+                // ⌘W closes what is in front: a manager, not a tab behind it.
+                "close-tab" => return self.close_managing(window, cx),
                 // ⌘R measures again.
                 "vcs.refresh" => {
-                    if let Some(view) = self.worktree_manager.clone() {
+                    self.refresh_managing(cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.scheduled_work.is_some() {
+            match command_id {
+                "close-tab" => return self.close_scheduled_work(window, cx),
+                "vcs.refresh" => {
+                    if let Some(view) = self.scheduled_work.clone() {
                         view.update(cx, |view, cx| view.refresh(cx));
                     }
                     return;
@@ -2463,10 +2629,12 @@ impl AppView {
             }
         }
         // What a command shows in the worktree's place would be hidden
-        // behind the Worktree Manager.
-        let was_managing = !worktree_manager::keeps_worktree_manager(command_id)
-            && self.worktree_manager.take().is_some();
-        if was_managing {
+        // behind the Worktree or Session Manager, or Scheduled Work.
+        let was_managing =
+            !worktree_manager::keeps_worktree_manager(command_id) && self.managing.take().is_some();
+        let was_scheduled = !scheduled_work::keeps_scheduled_work(command_id)
+            && self.scheduled_work.take().is_some();
+        if was_managing || was_scheduled {
             self.focus_current_tab(window, cx);
             cx.notify();
         }
@@ -2558,6 +2726,8 @@ impl AppView {
                 self.command_vcs_hunk(command_id, window, cx)
             }
             "worktree-manager" => self.toggle_worktree_manager(window, cx),
+            "session-manager" => self.toggle_session_manager(window, cx),
+            "scheduled-work" => self.toggle_scheduled_work(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
             "open-with-monaco" => self.open_file_palette(Some(EditorType::BuiltIn), window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),
@@ -3071,7 +3241,8 @@ impl AppView {
     ) {
         // A file is opened to be seen.
         self.set_code_review_open(false, window, cx);
-        self.worktree_manager = None;
+        self.managing = None;
+        self.scheduled_work = None;
         // Remembered for "Open Recent File".
         if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
             session.record_recent_file(&worktree, path);
@@ -3161,7 +3332,8 @@ impl AppView {
         };
 
         self.set_code_review_open(false, window, cx);
-        self.worktree_manager = None;
+        self.managing = None;
+        self.scheduled_work = None;
         if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
             session.record_recent_file(&worktree, path);
             self.schedule_save(cx);
@@ -4275,6 +4447,7 @@ impl AppView {
             .or_else(|| {
                 worktree.title.is_some().then(|| (IconName::Folder, worktree.name.clone()))
             });
+        let linked_issue = self.issue_links.get(&worktree.path).cloned();
 
         div()
             .id(SharedString::from(format!("worktree-{}", worktree.id)))
@@ -4358,17 +4531,41 @@ impl AppView {
                                     )
                             })),
                     )
-                    .children(branch.map(|(icon, branch)| {
-                        div()
-                            .h(px(16.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_size(px(11.))
-                            .text_color(theme::overlay())
-                            .child(Icon::new(icon).with_size(px(10.)))
-                            .child(div().truncate().child(branch))
-                    })),
+                    .when(branch.is_some() || linked_issue.is_some(), |col| {
+                        let worktree_id = worktree.id.clone();
+                        col.child(
+                            div()
+                                .h(px(16.))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .children(branch.map(|(icon, branch)| {
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(Icon::new(icon).with_size(px(10.)))
+                                        .child(div().truncate().child(branch))
+                                }))
+                                .children(linked_issue.map(|issue| {
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("worktree-issue-{worktree_id}")
+                                        })
+                                        .flex_none()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(theme::surface0())
+                                        .text_size(px(10.))
+                                        .text_color(theme::blue())
+                                        .child(format!("#{}", issue.number))
+                                })),
+                        )
+                    }),
             )
     }
 
@@ -4580,6 +4777,45 @@ impl AppView {
                             div().text_size(px(10.)).text_color(color).child(text)
                         },
                     ))
+                    .children(self.browsers.get(&tab.id).and_then(|view| {
+                        let view = view.read(cx);
+                        match view.control_state() {
+                            tempest_core::browser::control::ControlState::AgentDriving(_) => Some(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(theme::mauve().opacity(0.22))
+                                    .text_size(px(10.))
+                                    .text_color(theme::mauve())
+                                    .child("Agent"),
+                            ),
+                            tempest_core::browser::control::ControlState::UserDriving {
+                                pending_handoff: true,
+                                ..
+                            } => Some(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(theme::yellow().opacity(0.22))
+                                    .text_size(px(10.))
+                                    .text_color(theme::yellow())
+                                    .child("Needs you"),
+                            ),
+                            tempest_core::browser::control::ControlState::UserDriving {
+                                pending_handoff: false,
+                                ..
+                            } => Some(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(theme::surface1())
+                                    .text_size(px(10.))
+                                    .text_color(theme::subtext())
+                                    .child("You"),
+                            ),
+                            _ => None,
+                        }
+                    }))
                     .child(
                         div()
                             .id(SharedString::from(format!("close-{}", tab.id)))
@@ -4657,30 +4893,45 @@ impl AppView {
         };
 
         let shows_terminal = pane.selected_tab().is_none_or(PaneTab::needs_terminal);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme::pane_background(shows_terminal))
-            .child(tab_bar)
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .relative()
-                    .pl_2()
-                    .pt_1()
-                    .child(content)
-                    // A tab dropped on a side of the pane makes a pane of
-                    // its own there. The zones are only there during a
-                    // drag: GPUI counts any hitbox over a native view as
-                    // covering it, so at other times they would keep
-                    // clicks from a browser page's left and right quarters.
-                    .when(cx.has_active_drag(), |area| {
-                        area.child(self.split_drop_zone(&pane.id, true, cx))
-                            .child(self.split_drop_zone(&pane.id, false, cx))
-                    }),
-            )
+        // Active background `AgentDriving` tabs stay painted behind GPUI's
+        // content in their pane for a short idle window so screenshots of
+        // unselected tabs remain live without stealing focus (`docs/phase0-spikes.md`).
+        let selected_id = pane.selected_tab().map(|t| t.id.as_str());
+        let hidden_live_browsers: Vec<Entity<crate::browser_view::BrowserView>> = pane
+            .tabs
+            .iter()
+            .filter(|tab| tab.kind == PaneTabKind::Browser && Some(tab.id.as_str()) != selected_id)
+            .filter_map(|tab| self.browsers.get(&tab.id))
+            .filter(|view| view.read(cx).should_paint_behind())
+            .cloned()
+            .collect();
+        let pane_bg = theme::pane_background(shows_terminal);
+        let mut area = div().flex_1().overflow_hidden().relative();
+        if hidden_live_browsers.is_empty() {
+            area = area.pl_2().pt_1().child(content);
+        } else {
+            area = area
+                .children(
+                    hidden_live_browsers
+                        .into_iter()
+                        .map(|view| div().absolute().inset_0().child(view)),
+                )
+                .child(
+                    div().absolute().inset_0().occlude().bg(pane_bg).pl_2().pt_1().child(content),
+                );
+        }
+        div().size_full().flex().flex_col().bg(pane_bg).child(tab_bar).child(
+            area
+                // A tab dropped on a side of the pane makes a pane of
+                // its own there. The zones are only there during a
+                // drag: GPUI counts any hitbox over a native view as
+                // covering it, so at other times they would keep
+                // clicks from a browser page's left and right quarters.
+                .when(cx.has_active_drag(), |area| {
+                    area.child(self.split_drop_zone(&pane.id, true, cx))
+                        .child(self.split_drop_zone(&pane.id, false, cx))
+                }),
+        )
     }
 
     /// The window right of the activity bar when neither Code Review nor
@@ -4886,6 +5137,7 @@ impl Render for AppView {
         self.ensure_scripts(cx);
         self.sync_code_review(window, cx);
         self.sync_worktree_manager(cx);
+        self.sync_scheduled_work(cx);
         if std::mem::take(&mut self.refocus) {
             self.focus_current_tab(window, cx);
         }
@@ -4940,7 +5192,8 @@ impl Render for AppView {
         let review = self.code_review.clone().filter(|_| self.code_review_open);
         let covering = review
             .map(IntoElement::into_any_element)
-            .or_else(|| self.worktree_manager.clone().map(IntoElement::into_any_element));
+            .or_else(|| self.managing.as_ref().map(worktree_manager::Managing::element))
+            .or_else(|| self.scheduled_work.clone().map(IntoElement::into_any_element));
         let body = div().flex_1().min_h_0().w_full().flex().child(self.render_activity_bar(cx));
         let body = match covering {
             // Code Review and the Worktree Manager cover all but the

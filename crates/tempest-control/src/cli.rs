@@ -6,17 +6,29 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use tempest_core::config::Paths;
+use tempest_core::schedule::default_scheduler;
 use tempest_hc::labels;
 
 use crate::args::{self, Command, Launch};
+use crate::browser::{
+    BrowserClient, console_to_safe_json, eval_to_safe_json, format_console_quoted,
+    format_eval_quoted, format_snapshot_quoted, quote_page_title, screenshot_metadata_json,
+    snapshot_to_safe_json,
+};
 use crate::format;
 use crate::manual::{HELP_TEXT, SKILL_MANUAL};
 use crate::old_names;
+use crate::schedule::{
+    self, AddScheduleParams, EditScheduleParams, RunScheduleOptions, ScheduleEnv,
+    SystemFailureNotifier, TargetSpec,
+};
 use crate::service::Control;
 use crate::time::iso8601;
 use crate::types::{
     ControlError, CreateWorktreeParams, ExitCode, LaunchAgentParams, SendMessageParams,
 };
+use tempest_core::browser::snapshot::UNTRUSTED_CONTENT_NOTICE;
 
 /// Where a command reads and writes.
 pub struct Io<'a> {
@@ -53,10 +65,12 @@ impl Io<'_> {
     }
 }
 
-/// The prompt for a launch: given outright, or read from a file or
-/// standard input.
-fn prompt_of(launch: &Launch, io: &mut Io) -> Result<Option<String>, ControlError> {
-    match (&launch.prompt, launch.prompt_file.as_deref()) {
+fn read_prompt_source(
+    prompt: &Option<String>,
+    prompt_file: Option<&str>,
+    io: &mut Io,
+) -> Result<Option<String>, ControlError> {
+    match (prompt, prompt_file) {
         (Some(prompt), _) => Ok(Some(prompt.clone())),
         (None, None) => Ok(None),
         (None, Some("-")) => Ok(Some(io.read_all())),
@@ -72,6 +86,12 @@ fn prompt_of(launch: &Launch, io: &mut Io) -> Result<Option<String>, ControlErro
     }
 }
 
+/// The prompt for a launch: given outright, or read from a file or
+/// standard input.
+fn prompt_of(launch: &Launch, io: &mut Io) -> Result<Option<String>, ControlError> {
+    read_prompt_source(&launch.prompt, launch.prompt_file.as_deref(), io)
+}
+
 fn launch_params(
     launch: &Launch,
     worktree: Option<String>,
@@ -85,10 +105,13 @@ fn launch_params(
         model: launch.model.clone(),
         effort: launch.effort.clone(),
         plan_mode: launch.plan_mode,
+        permission_mode: None,
         label: launch.label.clone(),
         focus: launch.focus,
         from_agent_id: launch.from.clone(),
         no_header: launch.no_header,
+        schedule_id: None,
+        schedule_run_id: None,
     })
 }
 
@@ -96,7 +119,9 @@ fn execute(
     command: Command,
     json: bool,
     io: &mut Io,
+    schedule_env: &ScheduleEnv<'_>,
     connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+    browser: &BrowserClient,
 ) -> Result<ExitCode, ControlError> {
     match command {
         Command::Help => io.line(HELP_TEXT),
@@ -115,7 +140,16 @@ fn execute(
             let set = connect()?.set_worktree_title(worktree.as_deref(), title.as_deref())?;
             io.show(json, &set, format::titled_worktree(&set));
         }
-        Command::WorktreeCreate { name, title, repo, branch, use_existing_branch, launch } => {
+        Command::WorktreeCreate {
+            name,
+            title,
+            repo,
+            branch,
+            use_existing_branch,
+            from_pr,
+            from_issue,
+            launch,
+        } => {
             let agent = match &launch {
                 Some(launch) => Some(launch_params(launch, None, io)?),
                 None => None,
@@ -129,6 +163,8 @@ fn execute(
                 cwd_fallback: None,
                 branch,
                 use_existing_branch,
+                from_pr,
+                from_issue,
                 agent: agent.agent,
                 prompt: agent.prompt,
                 model: agent.model,
@@ -275,20 +311,368 @@ fn execute(
             }
             return Ok(if stopped { ExitCode::Idle } else { ExitCode::Error });
         }
+        Command::ScheduleList { repo, enabled } => {
+            let items = schedule::list_schedules(schedule_env, repo.as_deref(), enabled)?;
+            io.show(json, &json!({ "ok": true, "schedules": items }), format::schedules(&items));
+        }
+        Command::ScheduleAdd {
+            name,
+            repo,
+            worktree,
+            new_worktree,
+            base_branch,
+            agent,
+            model,
+            effort,
+            permission_mode,
+            prompt,
+            prompt_file,
+            cadence,
+            enabled,
+        } => {
+            let prompt =
+                read_prompt_source(&prompt, prompt_file.as_deref(), io)?.unwrap_or_default();
+            let target = match new_worktree {
+                Some(name_pattern) => TargetSpec::NewWorktree { name_pattern, base_branch },
+                None => TargetSpec::ExistingWorktree { worktree },
+            };
+            let created = schedule::add_schedule(
+                schedule_env,
+                AddScheduleParams {
+                    name,
+                    repo,
+                    target,
+                    agent,
+                    model,
+                    effort,
+                    permission_mode,
+                    prompt,
+                    cadence,
+                    enabled,
+                },
+            )?;
+            io.show(json, &created, format::schedule_mutation("Created", &created));
+        }
+        Command::ScheduleEdit {
+            target,
+            name,
+            repo,
+            worktree,
+            new_worktree,
+            base_branch,
+            agent,
+            model,
+            effort,
+            permission_mode,
+            prompt,
+            prompt_file,
+            cadence,
+            enabled,
+        } => {
+            let prompt = read_prompt_source(&prompt, prompt_file.as_deref(), io)?;
+            let (target_spec, base_branch_patch) = if let Some(name_pattern) = new_worktree {
+                (Some(TargetSpec::NewWorktree { name_pattern, base_branch }), None)
+            } else if worktree.is_some() {
+                (Some(TargetSpec::ExistingWorktree { worktree }), base_branch.map(Some))
+            } else {
+                (None, base_branch.map(Some))
+            };
+            let updated = schedule::edit_schedule(
+                schedule_env,
+                &target,
+                EditScheduleParams {
+                    name,
+                    repo,
+                    target: target_spec,
+                    base_branch: base_branch_patch,
+                    agent,
+                    model,
+                    effort,
+                    permission_mode,
+                    prompt,
+                    cadence,
+                    enabled,
+                },
+            )?;
+            io.show(json, &updated, format::schedule_mutation("Updated", &updated));
+        }
+        Command::ScheduleRemove { target } => {
+            let removed = schedule::remove_schedule(schedule_env, &target)?;
+            io.show(json, &removed, format::schedule_removed(&removed));
+        }
+        Command::ScheduleEnable { target } => {
+            let updated = schedule::set_schedule_enabled(schedule_env, &target, true)?;
+            io.show(json, &updated, format::schedule_mutation("Enabled", &updated));
+        }
+        Command::ScheduleDisable { target } => {
+            let updated = schedule::set_schedule_enabled(schedule_env, &target, false)?;
+            io.show(json, &updated, format::schedule_mutation("Paused", &updated));
+        }
+        Command::ScheduleRun { target, scheduled, force } => {
+            let result = schedule::run_schedule(
+                schedule_env,
+                &target,
+                RunScheduleOptions { scheduled, force, now_ms: None },
+                connect,
+            )?;
+            io.show(json, &result, format::schedule_run(&result));
+        }
+        Command::ScheduleHistory { target, limit } => {
+            let records = schedule::schedule_history(schedule_env, target.as_deref(), limit)?;
+            io.show(
+                json,
+                &json!({ "ok": true, "runs": records }),
+                format::schedule_history(&records),
+            );
+        }
+        Command::BrowserList => {
+            let resp = browser.tabs()?;
+            if json {
+                let tabs: Vec<Value> = resp
+                    .tabs
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "tabId": t.tab_id,
+                            "worktreePath": t.worktree_path,
+                            "url": t.url,
+                            "title": quote_page_title(&t.title),
+                            "loading": t.loading,
+                            "controlState": t.control_state,
+                            "visible": t.visible,
+                            "agentLabel": t.agent_label,
+                        })
+                    })
+                    .collect();
+                io.json(&json!({
+                    "worktreePath": resp.worktree_path,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                    "tabs": tabs,
+                }));
+            } else {
+                io.line(&format::browser_tabs(&resp));
+            }
+        }
+        Command::BrowserOpen { url, focus, ephemeral } => {
+            let resp = browser.open(url, focus, ephemeral)?;
+            if json {
+                io.json(&json!({
+                    "tabId": resp.tab_id,
+                    "worktreePath": resp.worktree_path,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "controlState": resp.control_state,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!("Opened browser tab {} ({})", resp.tab_id, resp.url));
+            }
+        }
+        Command::BrowserNavigate { tab_id, target } => {
+            let resp = browser.navigate(tab_id, target)?;
+            if json {
+                io.json(&json!({
+                    "tabId": resp.tab_id,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!("Navigated {} -> {}", resp.tab_id, resp.url));
+            }
+        }
+        Command::BrowserSnapshot { tab_id, selector, max_depth, interactive_only } => {
+            let resp = browser.snapshot(tab_id, selector, max_depth, interactive_only)?;
+            if json {
+                io.json(&snapshot_to_safe_json(&resp));
+            } else {
+                io.line(&format_snapshot_quoted(&resp));
+            }
+        }
+        Command::BrowserScreenshot { tab_id, element_ref, selector, rect, save_path } => {
+            let mut resp = browser.screenshot(tab_id, element_ref, selector, rect)?;
+            if let Some(dest) = save_path {
+                resp.path = crate::browser::export_screenshot_to_path(&resp.path, &dest)?;
+            }
+            if json {
+                io.json(&screenshot_metadata_json(&resp, false));
+            } else {
+                let paused = if resp.page_paused { " (page paused)" } else { "" };
+                io.line(&format!(
+                    "Saved screenshot {} ({}x{}){paused}",
+                    resp.path, resp.width, resp.height
+                ));
+            }
+        }
+        Command::BrowserConsole { tab_id, level, since, clear } => {
+            let resp = browser.console(tab_id, level, since, clear)?;
+            if json {
+                io.json(&console_to_safe_json(&resp));
+            } else {
+                io.line(&format_console_quoted(&resp));
+            }
+        }
+        Command::BrowserClick { tab_id, element_ref, selector, x, y } => {
+            let resp = browser.click(tab_id, element_ref, selector, x, y)?;
+            if json {
+                io.json(&json!({
+                    "tabId": resp.tab_id,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "detail": resp.detail,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!("{} ({})", resp.detail.as_deref().unwrap_or("Clicked"), resp.url));
+            }
+        }
+        Command::BrowserType { tab_id, element_ref, selector, text, clear, submit } => {
+            let resp = browser.type_text(tab_id, element_ref, selector, text, clear, submit)?;
+            if json {
+                io.json(&json!({
+                    "tabId": resp.tab_id,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "detail": resp.detail,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!("{} ({})", resp.detail.as_deref().unwrap_or("Typed"), resp.url));
+            }
+        }
+        Command::BrowserPress { tab_id, key, element_ref } => {
+            let resp = browser.press(tab_id, key, element_ref)?;
+            if json {
+                io.json(&json!({
+                    "tabId": resp.tab_id,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "detail": resp.detail,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!(
+                    "{} ({})",
+                    resp.detail.as_deref().unwrap_or("Pressed key"),
+                    resp.url
+                ));
+            }
+        }
+        Command::BrowserWait { tab_id, selector, text, load, network_idle, timeout_ms } => {
+            let resp = browser.wait(tab_id, selector, text, load, network_idle, timeout_ms)?;
+            if json {
+                io.json(&json!({
+                    "tabId": resp.tab_id,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "matched": resp.matched,
+                    "elapsedMs": resp.elapsed_ms,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!(
+                    "Matched {} after {} ms ({})",
+                    resp.matched, resp.elapsed_ms, resp.url
+                ));
+            }
+        }
+        Command::BrowserAskUser { tab_id, reason, url, timeout_secs } => {
+            let resp = browser.request_user(tab_id, reason, url, timeout_secs)?;
+            if json {
+                io.json(&json!({
+                    "outcome": resp.outcome,
+                    "tabId": resp.tab_id,
+                    "url": resp.url,
+                    "title": quote_page_title(&resp.title),
+                    "allowedOriginsAdded": resp.allowed_origins_added,
+                    "untrustedPageContent": true,
+                    "untrustedContentNotice": UNTRUSTED_CONTENT_NOTICE,
+                }));
+            } else {
+                io.line(&format!("Handoff {:?} on {} ({})", resp.outcome, resp.tab_id, resp.url));
+            }
+        }
+        Command::BrowserEval { tab_id, expression } => {
+            let resp = browser.eval(tab_id, expression)?;
+            if json {
+                io.json(&eval_to_safe_json(&resp));
+            } else {
+                io.line(&format_eval_quoted(&resp));
+            }
+        }
+        Command::BrowserClose { tab_id } => {
+            let resp = browser.close(tab_id)?;
+            if json {
+                io.json(&resp);
+            } else {
+                io.line(&format!("Closed browser tab {}.", resp.tab_id));
+            }
+        }
     }
     Ok(ExitCode::Idle)
 }
 
-/// Run one command and return the process's exit code. `connect` reaches
-/// herdr-core; it is called only by commands that need it, so `--help`
-/// works with nothing running.
-pub fn run(
+/// Run one command with an explicit [`ScheduleEnv`] and return the process's
+/// exit code.
+pub fn run_with_schedule(
+    args: &[String],
+    io: &mut Io,
+    schedule_env: &ScheduleEnv<'_>,
+    connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+) -> i32 {
+    run_with_schedule_and_browser(args, io, schedule_env, connect, None)
+}
+
+/// Like [`run`], passing an explicit [`BrowserClient`] for `tempest browser` commands.
+pub fn run_with_browser(
     args: &[String],
     io: &mut Io,
     connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+    browser: Option<BrowserClient>,
 ) -> i32 {
+    let paths = Paths::from_env();
+    let backend = default_scheduler();
+    let notifier = SystemFailureNotifier;
+    let cwd =
+        std::env::current_dir().map(|cwd| cwd.to_string_lossy().into_owned()).unwrap_or_default();
+    let schedule_env = ScheduleEnv {
+        paths: &paths,
+        backend: backend.as_ref(),
+        tempest_binary: None,
+        hc_session_override: None,
+        connect_session: None,
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+    run_with_schedule_and_browser(args, io, &schedule_env, connect, browser)
+}
+
+/// Run one command with explicit [`ScheduleEnv`] and optional [`BrowserClient`].
+pub fn run_with_schedule_and_browser(
+    args: &[String],
+    io: &mut Io,
+    schedule_env: &ScheduleEnv<'_>,
+    connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+    browser: Option<BrowserClient>,
+) -> i32 {
+    let browser = browser.unwrap_or_else(|| {
+        let on_host = std::env::var(tempest_core::agents::HOST_MACHINE_ENV)
+            .ok()
+            .is_some_and(|m| !m.trim().is_empty());
+        BrowserClient::from_env(&Paths::from_env(), on_host, false)
+    });
     let (json, outcome) = match args::parse(args) {
-        Ok(parsed) => (parsed.json, execute(parsed.command, parsed.json, io, connect)),
+        Ok(parsed) => {
+            (parsed.json, execute(parsed.command, parsed.json, io, schedule_env, connect, &browser))
+        }
         Err(error) => (error.json, Err(ControlError::new(400, "invalid_args", error.message))),
     };
     match outcome {
@@ -302,11 +686,23 @@ pub fn run(
                     "exitCode": error.exit_code,
                 }));
             } else {
-                let _ = writeln!(io.err, "Error: {}", error.message);
+                let safe = tempest_core::browser::snapshot::strip_terminal_escapes(&error.message);
+                let _ = writeln!(io.err, "Error: {safe}");
             }
             error.exit_code as i32
         }
     }
+}
+
+/// Run one command and return the process's exit code. `connect` reaches
+/// herdr-core; it is called only by commands that need it, so `--help`
+/// works with nothing running.
+pub fn run(
+    args: &[String],
+    io: &mut Io,
+    connect: &mut dyn FnMut() -> Result<Control, ControlError>,
+) -> i32 {
+    run_with_browser(args, io, connect, None)
 }
 
 #[cfg(test)]

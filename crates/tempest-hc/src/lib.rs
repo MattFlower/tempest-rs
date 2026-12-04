@@ -444,6 +444,17 @@ pub fn session_name() -> String {
     session_for(var("TEMPEST_HC_SESSION"), config_dir, usual)
 }
 
+/// The default herdr-core session for a specific Tempest data directory,
+/// computed strictly from `config_dir` and this build's channel — ignoring any
+/// caller `TEMPEST_HC_SESSION` environment override.
+pub fn session_name_for_config_dir(config_dir: &Path) -> String {
+    let dir = real_path(&config_dir.to_string_lossy());
+    let usual = std::env::var("HOME").ok().filter(|value| !value.is_empty()).map(|home| {
+        real_path(&format!("{}/.config/{}", home.trim_end_matches('/'), default_session()))
+    });
+    session_for(None, Some(dir), usual)
+}
+
 /// A directory's path as it really is, whether or not the directory has
 /// been made yet: the same before and after, so that the name taken from
 /// it does not change when the app first writes its settings there.
@@ -510,6 +521,60 @@ pub fn socket_path(session: &str) -> PathBuf {
     state_dir(session).join(name)
 }
 
+/// The sessions whose socket is on disk, by name, with that socket, by the
+/// same rules as [`socket_path`]. A socket left by a core that has since
+/// died is listed too: only connecting tells. With `HC_SOCKET` set there is
+/// one socket and so one session, `current`.
+pub fn sessions_on_disk(current: &str) -> Vec<(String, PathBuf)> {
+    if std::env::var_os("HC_SOCKET").is_some_and(|path| !path.is_empty()) {
+        return vec![(current.to_owned(), socket_path(current))];
+    }
+    // Where all sockets share a directory, each is `<session>.sock`.
+    let shared = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("herdr-core"))
+        .or_else(|| {
+            // SAFETY: getuid has no preconditions and cannot fail.
+            let run_user = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+            run_user.is_dir().then(|| run_user.join("herdr-core"))
+        });
+    sessions_in(shared.as_deref(), &state_dir(""))
+}
+
+/// The sessions with a socket in `shared` (each `<session>.sock`), or,
+/// without one, in a state directory of their own under `state_base`
+/// (`<session>/<session>.sock`).
+fn sessions_in(shared: Option<&Path>, state_base: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    match shared {
+        Some(dir) => {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+                // A core's holder has a socket beside it, not a session's.
+                if let Some(session) =
+                    name.strip_suffix(".sock").filter(|session| !session.contains(".holder."))
+                {
+                    found.push((session.to_owned(), path.clone()));
+                }
+            }
+        }
+        None => {
+            for entry in std::fs::read_dir(state_base).into_iter().flatten().flatten() {
+                let Some(session) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let socket = entry.path().join(format!("{session}.sock"));
+                if std::fs::symlink_metadata(&socket).is_ok() {
+                    found.push((session, socket));
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 /// A connection to a core. Cheap to clone.
 #[derive(Clone)]
 pub struct HcClient {
@@ -539,6 +604,7 @@ impl HcClient {
         let started = Command::new(hc_path)
             .args(["server", "start"])
             .env("HC_SESSION", session)
+            .env_remove("TEMPEST_BROWSER_CLI_TOKEN")
             .stdin(Stdio::null())
             .output()
             .map_err(|error| {
@@ -1148,5 +1214,33 @@ mod tests {
         assert_eq!(terminal.reported_state(), Some("blocked"));
         terminal.status_ms = Some(3000);
         assert_eq!(terminal.reported_state(), Some("working"));
+    }
+
+    #[test]
+    fn sessions_are_found_by_their_sockets() {
+        let state = tempfile::tempdir().unwrap();
+        for (session, socket) in [("live", true), ("stopped", false), ("other", true)] {
+            let dir = state.path().join(session);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("core.json"), "{}").unwrap();
+            if socket {
+                std::fs::write(dir.join(format!("{session}.sock")), "").unwrap();
+            }
+        }
+        // A holder's socket is not a session's.
+        std::fs::write(state.path().join("live/live.holder.1.sock"), "").unwrap();
+        let names = |found: Vec<(String, PathBuf)>| -> Vec<String> {
+            found.into_iter().map(|(name, _)| name).collect()
+        };
+        assert_eq!(names(sessions_in(None, state.path())), ["live", "other"]);
+
+        let shared = tempfile::tempdir().unwrap();
+        std::fs::write(shared.path().join("b.sock"), "").unwrap();
+        std::fs::write(shared.path().join("a.sock"), "").unwrap();
+        std::fs::write(shared.path().join("notes.txt"), "").unwrap();
+        std::fs::write(shared.path().join("a.holder.f07a.sock"), "").unwrap();
+        let found = sessions_in(Some(shared.path()), state.path());
+        assert_eq!(found[0].1, shared.path().join("a.sock"));
+        assert_eq!(names(found), ["a", "b"]);
     }
 }

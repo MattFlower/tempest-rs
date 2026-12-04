@@ -156,6 +156,10 @@ pub const COMMANDS: &[Command] = &[
     command("terminal-view", "Terminal View", View, None, false),
     // Not in tempest2: every worktree of a repository, its size and pull request.
     command("worktree-manager", "Worktree Manager", View, None, false),
+    // Not in tempest2: every terminal herdr-core keeps, and where each shows.
+    command("session-manager", "Session Manager", View, None, false),
+    // Rebuilt over macOS launchd so schedules run with Tempest closed.
+    command("scheduled-work", "Scheduled Work", View, None, false),
     // tempest2 runs scripts from its workspace toolbar and shows the Run
     // pane from its activity bar; here both are commands.
     command("run-script", "Run Script…", View, None, false),

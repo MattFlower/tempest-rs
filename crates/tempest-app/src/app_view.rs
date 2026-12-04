@@ -27,6 +27,7 @@ mod phone;
 mod pr;
 mod pr_watch;
 mod run;
+mod session_manager;
 mod settings;
 mod status;
 #[cfg(test)]
@@ -85,6 +86,7 @@ const COVERED_COMMANDS: &[&str] = &[
     "vcs.comments-tray",
     "vcs.send-comments",
     "worktree-manager",
+    "session-manager",
     "help.keymap",
     "history",
     "new-browser",
@@ -137,6 +139,7 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "vcs.comments-tray",
     "vcs.send-comments",
     "worktree-manager",
+    "session-manager",
     "open-with-neovim",
     "open-with-monaco",
     "attention.next",
@@ -372,8 +375,9 @@ fn running_matches_worktree(terminal: &HcTerminal, worktree_path: &str) -> bool 
 pub struct AppView {
     focus: FocusHandle,
     manager: Option<Arc<Mutex<WorktreeManager>>>,
-    /// The Worktree Manager, shown in place of the worktree's panes while open.
-    worktree_manager: Option<Entity<crate::worktree_manager_view::WorktreeManagerView>>,
+    /// The Worktree or Session Manager, shown in place of the worktree's
+    /// panes while open.
+    managing: Option<worktree_manager::Managing>,
     session: Option<SessionStateStore>,
     scrollback_store: Option<ScrollbackStore>,
     /// Contents saved by the last run, waiting for their tabs to be opened.
@@ -738,7 +742,7 @@ impl AppView {
         Self {
             focus,
             manager: None,
-            worktree_manager: None,
+            managing: None,
             session: None,
             scrollback_store: None,
             saved_scrollback: HashMap::new(),
@@ -1474,7 +1478,7 @@ impl AppView {
 
     fn select_worktree(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         // Going to a worktree is going to see it, not the Worktree Manager.
-        self.worktree_manager = None;
+        self.managing = None;
         self.file_menu = None;
         self.ensure_worktree_tree(path, cx);
         self.selected = Some(path.to_owned());
@@ -1781,7 +1785,7 @@ impl AppView {
         {
             // Code Review and the Worktree Manager cover every pane, the
             // Git view the worktree's.
-            _ if self.code_review_open || self.worktree_manager.is_some() => (None, HashSet::new()),
+            _ if self.code_review_open || self.managing.is_some() => (None, HashSet::new()),
             Some((path, _)) if self.vcs_mode.contains(path) => (None, HashSet::new()),
             Some((path, tree)) => {
                 let maximized = self.maximized_panes.get(path).and_then(|id| tree.find_pane(id));
@@ -2113,7 +2117,7 @@ impl AppView {
             return;
         }
         // Nothing behind the Worktree Manager may take the keys.
-        if self.worktree_manager.is_some() {
+        if self.managing.is_some() {
             self.focus.focus(window, cx);
             return;
         }
@@ -2154,7 +2158,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         // A tab is selected to be seen, not left behind the Worktree Manager.
-        self.worktree_manager = None;
+        self.managing = None;
         let Some((path, tree)) = self.current_tree() else {
             return;
         };
@@ -2360,7 +2364,7 @@ impl AppView {
             || self.palette.is_some()
             || self.find.is_some()
             || self.code_review_open
-            || self.worktree_manager.is_some()
+            || self.managing.is_some()
         {
             return None;
         }
@@ -2389,7 +2393,7 @@ impl AppView {
             || self.palette.is_some()
             || self.find.is_some()
             || self.code_review_open
-            || self.worktree_manager.is_some()
+            || self.managing.is_some()
         {
             return None;
         }
@@ -2428,15 +2432,13 @@ impl AppView {
                 return;
             }
         }
-        if self.worktree_manager.is_some() {
+        if self.managing.is_some() {
             match command_id {
-                // ⌘W closes what is in front: the manager, not a tab behind it.
-                "close-tab" => return self.close_worktree_manager(window, cx),
+                // ⌘W closes what is in front: a manager, not a tab behind it.
+                "close-tab" => return self.close_managing(window, cx),
                 // ⌘R measures again.
                 "vcs.refresh" => {
-                    if let Some(view) = self.worktree_manager.clone() {
-                        view.update(cx, |view, cx| view.refresh(cx));
-                    }
+                    self.refresh_managing(cx);
                     return;
                 }
                 _ => {}
@@ -2444,8 +2446,8 @@ impl AppView {
         }
         // What a command shows in the worktree's place would be hidden
         // behind the Worktree Manager.
-        let was_managing = !worktree_manager::keeps_worktree_manager(command_id)
-            && self.worktree_manager.take().is_some();
+        let was_managing =
+            !worktree_manager::keeps_worktree_manager(command_id) && self.managing.take().is_some();
         if was_managing {
             self.focus_current_tab(window, cx);
             cx.notify();
@@ -2534,6 +2536,7 @@ impl AppView {
             "vcs.comments-tray" => self.command_toggle_comments_tray(window, cx),
             "vcs.send-comments" => self.command_send_diff_comments(window, cx),
             "worktree-manager" => self.toggle_worktree_manager(window, cx),
+            "session-manager" => self.toggle_session_manager(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),
             "open-with-monaco" => self.open_file_palette(Some(EditorType::BuiltIn), window, cx),
             "attention.next" => self.go_to_next_waiting(window, cx),
@@ -3047,7 +3050,7 @@ impl AppView {
     ) {
         // A file is opened to be seen.
         self.set_code_review_open(false, window, cx);
-        self.worktree_manager = None;
+        self.managing = None;
         // Remembered for "Open Recent File".
         if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
             session.record_recent_file(&worktree, path);
@@ -3137,7 +3140,7 @@ impl AppView {
         };
 
         self.set_code_review_open(false, window, cx);
-        self.worktree_manager = None;
+        self.managing = None;
         if let (Some(worktree), Some(session)) = (self.selected.clone(), &mut self.session) {
             session.record_recent_file(&worktree, path);
             self.schedule_save(cx);
@@ -4908,7 +4911,7 @@ impl Render for AppView {
         let review = self.code_review.clone().filter(|_| self.code_review_open);
         let covering = review
             .map(IntoElement::into_any_element)
-            .or_else(|| self.worktree_manager.clone().map(IntoElement::into_any_element));
+            .or_else(|| self.managing.as_ref().map(worktree_manager::Managing::element));
         let body = div().flex_1().min_h_0().w_full().flex().child(self.render_activity_bar(cx));
         let body = match covering {
             // Code Review and the Worktree Manager cover all but the

@@ -236,6 +236,15 @@ impl AppView {
             .map(|tab| tab.terminal_id.as_str())
     }
 
+    /// Every Run pane terminal: `(worktree_path, terminal_id, label)`.
+    pub(super) fn run_terminals(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.run_panes.iter().flat_map(|(path, pane)| {
+            pane.tabs
+                .iter()
+                .map(move |tab| (path.as_str(), tab.terminal_id.as_str(), tab.label.as_str()))
+        })
+    }
+
     /// Where a Run pane terminal lives: `(worktree_path, run_tab_id)`.
     pub(super) fn locate_run_terminal(&self, terminal_id: &str) -> Option<(String, String)> {
         self.run_panes.iter().find_map(|(path, pane)| {

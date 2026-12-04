@@ -1101,7 +1101,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.set_code_review_open(false, window, cx);
-        self.worktree_manager = None;
+        self.managing = None;
         self.vcs_mode.remove(path);
         if self.maximized_panes.get(path).is_some_and(|maximized| maximized != pane_id) {
             self.maximized_panes.remove(path);
@@ -1158,7 +1158,7 @@ impl AppView {
             // The worktree is there, but no tab shows this terminal.
             (None, Some(path)) if self.trees.contains_key(&path) => {
                 self.set_code_review_open(false, window, cx);
-                self.worktree_manager = None;
+                self.managing = None;
                 self.vcs_mode.remove(&path);
                 self.select_worktree(&path, window, cx);
             }

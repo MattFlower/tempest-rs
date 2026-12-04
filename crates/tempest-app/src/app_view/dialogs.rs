@@ -1123,9 +1123,9 @@ impl AppView {
                             this.worktrees.values().flatten().next().map(|ws| ws.path.clone());
                         if let Some(next) = next {
                             // Deleted from the Worktree Manager: it stays open.
-                            let managing = this.worktree_manager.take();
+                            let managing = this.managing.take();
                             this.select_worktree(&next, window, cx);
-                            this.worktree_manager = managing;
+                            this.managing = managing;
                         }
                     }
                     if let Some(error) = archived.branch_delete_error {
@@ -2353,7 +2353,7 @@ impl AppView {
                 move |this, _, window, cx| {
                     this.repo_menu = None;
                     this.open_worktree_manager(window, cx);
-                    if let Some(view) = this.worktree_manager.clone() {
+                    if let Some(view) = this.worktree_manager_view() {
                         view.update(cx, |view, cx| view.show_repo(&managed.id, cx));
                     }
                 },

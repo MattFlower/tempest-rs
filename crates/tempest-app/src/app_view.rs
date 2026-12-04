@@ -389,6 +389,10 @@ pub struct AppView {
     /// Monotonic counter incremented on every Keep start, run switch, or Compare
     /// close so stale queued Keep completions never fire across run switches.
     keep_generation: u64,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(super) keep_post_lock_busy_probe:
+        Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     session: Option<SessionStateStore>,
     scrollback_store: Option<ScrollbackStore>,
     /// Contents saved by the last run, waiting for their tabs to be opened.
@@ -762,6 +766,8 @@ impl AppView {
             fan_out_view: None,
             fan_out_runs: Vec::new(),
             keep_generation: 0,
+            #[cfg(test)]
+            keep_post_lock_busy_probe: None,
             session: None,
             scrollback_store: None,
             saved_scrollback: HashMap::new(),

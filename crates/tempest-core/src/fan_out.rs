@@ -372,25 +372,84 @@ pub fn plan_run(
 #[cfg(unix)]
 fn open_verified_private_dir(dir: &Path, create: bool) -> std::io::Result<File> {
     use std::ffi::CString;
-    use std::os::fd::FromRawFd;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
 
-    if create && !dir.exists() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let c_dir = CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Config directory contains NUL")
-    })?;
-    let raw = unsafe {
-        libc::open(
-            c_dir.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
+    let raw = if create {
+        // Pin the parent directory and create the leaf with `mkdirat(..., 0o700)`
+        // + `openat(..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` so pathname
+        // substitution can never redirect chmod to another directory.
+        if let (Some(parent), Some(leaf)) = (dir.parent(), dir.file_name())
+            && !parent.as_os_str().is_empty()
+        {
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let c_parent = CString::new(parent.as_os_str().as_encoded_bytes()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "Parent path contains NUL")
+            })?;
+            let raw_parent = unsafe {
+                libc::open(c_parent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            };
+            if raw_parent < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let parent_file = unsafe { File::from_raw_fd(raw_parent) };
+            let c_leaf = CString::new(leaf.as_encoded_bytes()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "Dir name contains NUL")
+            })?;
+            let mk = unsafe { libc::mkdirat(parent_file.as_raw_fd(), c_leaf.as_ptr(), 0o700) };
+            if mk < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EEXIST) {
+                    return Err(err);
+                }
+            }
+            let raw_child = unsafe {
+                libc::openat(
+                    parent_file.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw_child < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            raw_child
+        } else {
+            let c_dir = CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Config directory contains NUL",
+                )
+            })?;
+            let raw_dir = unsafe {
+                libc::open(
+                    c_dir.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw_dir < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            raw_dir
+        }
+    } else {
+        let c_dir = CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Config directory contains NUL")
+        })?;
+        let raw_dir = unsafe {
+            libc::open(
+                c_dir.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_dir < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        raw_dir
     };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+
     let dir_file = unsafe { File::from_raw_fd(raw) };
     let meta = dir_file.metadata()?;
     if !meta.file_type().is_dir() {
@@ -1020,9 +1079,35 @@ impl FanOutStore {
         })
     }
 
-    /// Save atomically with `0600` permissions to `fan-out-runs.json`.
+    /// Save atomically with `0600` permissions to `fan-out-runs.json`,
+    /// enforcing the same `MAX_STORE_BYTES` budget that [`Self::load_strict`]
+    /// requires so a write can never publish an unreadable file. Older runs are
+    /// trimmed under retention if needed; if even a single run exceeds the
+    /// budget, the write fails before replacing existing history.
     pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        self.save_with_budget(paths, MAX_STORE_BYTES)
+    }
+
+    fn save_with_budget(&self, paths: &Paths, max_bytes: usize) -> std::io::Result<()> {
+        let mut candidate = self.clone();
+        let bytes = loop {
+            let encoded = serde_json::to_vec_pretty(&candidate).map_err(std::io::Error::other)?;
+            if encoded.len() <= max_bytes {
+                break encoded;
+            }
+            if candidate.runs.len() > 1 {
+                // Trim oldest run (at the back; runs are stored newest first).
+                candidate.runs.pop();
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "Fan-out run record exceeds maximum store size ({} > {max_bytes} bytes); existing history preserved",
+                        encoded.len()
+                    ),
+                ));
+            }
+        };
         write_private_atomic(paths.root(), "fan-out-runs.json", &bytes)
     }
 
@@ -1845,8 +1930,40 @@ mod tests {
                     .unwrap();
             assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
             assert!(FanOutStore::load_strict(&fifo_paths).is_err());
-            assert!(FanOutStore::append_run(&fifo_paths, run).is_err());
+            assert!(FanOutStore::append_run(&fifo_paths, run.clone()).is_err());
+
+            // Missing config root is created via mkdirat with mode 0700 (no pathname chmod).
+            let fresh_parent = tempfile::tempdir().unwrap();
+            let fresh_root = fresh_parent.path().join("new-config-root");
+            let fresh_paths = Paths::new(&fresh_root);
+            FanOutStore::append_run(&fresh_paths, run.clone()).unwrap();
+            let dir_mode = std::fs::metadata(&fresh_root).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "newly initialized config root must be mode 0700");
         }
+
+        // Write budget: trimming older runs keeps the store readable under load_strict,
+        // and a single oversized run fails without overwriting the existing valid store.
+        let budget_dir = tempfile::tempdir().unwrap();
+        let budget_paths = Paths::new(budget_dir.path());
+        let mut old_run = run.clone();
+        old_run.id = "old-run".into();
+        let mut new_run = run.clone();
+        new_run.id = "new-run".into();
+        let mut store_two = FanOutStore { runs: vec![new_run.clone(), old_run] };
+        let one_len =
+            serde_json::to_vec_pretty(&FanOutStore { runs: vec![new_run.clone()] }).unwrap().len();
+        store_two.save_with_budget(&budget_paths, one_len + 16).unwrap();
+        let reloaded = FanOutStore::load_strict(&budget_paths).unwrap();
+        assert_eq!(reloaded.runs.len(), 1);
+        assert_eq!(reloaded.runs[0].id, "new-run");
+        let mut huge = new_run;
+        huge.id = "huge-run".into();
+        huge.prompt = "x".repeat(one_len + 500);
+        store_two.runs = vec![huge];
+        assert!(store_two.save_with_budget(&budget_paths, one_len + 16).is_err());
+        let preserved = FanOutStore::load_strict(&budget_paths).unwrap();
+        assert_eq!(preserved.runs.len(), 1);
+        assert_eq!(preserved.runs[0].id, "new-run");
     }
 
     #[test]

@@ -670,6 +670,32 @@ impl Control {
         }))
     }
 
+    /// Re-verify that every live coding-agent terminal in `worktree_path` is
+    /// strictly `Idle`, then stop them so no concurrent `send` can wake them
+    /// during final directory removal. Refuses without stopping anything if any
+    /// agent transitioned to working, needs_input, or unknown.
+    pub fn stop_idle_agents_in_worktree(&self, worktree_path: &str) -> Result<(), ControlError> {
+        let matching: Vec<Agent> = self
+            .all_agents()?
+            .into_iter()
+            .filter(|agent| {
+                agent.terminal.is_live()
+                    && agent.label(labels::WORKTREE).as_deref() == Some(worktree_path)
+            })
+            .collect();
+        if matching.iter().any(|agent| agent.activity() != ActivityLabel::Idle) {
+            return Err(ControlError::new(
+                409,
+                "agent_busy",
+                "Cannot delete this worktree: its agent became busy before removal.",
+            ));
+        }
+        for agent in matching {
+            let _ = self.hc.kill(&agent.terminal.address);
+        }
+        Ok(())
+    }
+
     /// Every agent terminal, live local ones first where an id appears twice.
     fn all_agents(&self) -> Result<Vec<Agent>, ControlError> {
         let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);

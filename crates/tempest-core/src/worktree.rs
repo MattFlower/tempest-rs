@@ -531,6 +531,9 @@ impl WorktreeManager {
         provider.create_worktree_at(name, &root, branch, start_point)?;
 
         let path = root.to_string_lossy().into_owned();
+        // Clear any stale persisted worktree title left behind by an earlier
+        // externally-removed worktree at this same path.
+        let _ = worktree_titles::remove(&self.paths, &path);
         let worktree = Worktree {
             id: stable_id(&path),
             name: name.to_owned(),
@@ -704,6 +707,16 @@ impl WorktreeManager {
             None => ArchiveBranch::Keep,
         };
         self.archive_worktree_with_policy(worktree_id, policy, true, None)
+    }
+
+    /// Return whether `worktree_id` currently has uncommitted changes according
+    /// to its VCS provider.
+    pub fn worktree_has_uncommitted_changes(&self, worktree_id: &str) -> Result<bool, VcsError> {
+        let (repo_index, index) =
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+        let entry = &self.repos[repo_index];
+        let path = Path::new(&entry.worktrees[index].path);
+        entry.provider.has_uncommitted_changes(path)
     }
 
     /// Phase 1 of checked Keep deletion: verifies `expected_identity`, runs the

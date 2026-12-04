@@ -1183,6 +1183,7 @@ impl AppView {
                 delete_branch,
                 from_keep,
                 expected_identity,
+                keep_context,
                 dirty_warning,
                 dirty_confirmed,
                 ..
@@ -1201,14 +1202,32 @@ impl AppView {
                 let from_keep = *from_keep;
                 let allow_dirty = !from_keep || (dirty_warning.is_some() && *dirty_confirmed);
                 let expected_identity = expected_identity.clone();
+                let keep_context = keep_context.clone();
                 let worktree = worktree.clone();
                 let expected_branch = (*delete_branch).then(|| branch.clone()).flatten();
                 let dialog_id = state.id;
-                if from_keep && expected_identity.is_none() {
+                if from_keep && (expected_identity.is_none() || keep_context.is_none()) {
                     return self.fail_dialog(
                         "Cannot delete this worktree from Keep: its creation identity was not recorded.",
                         cx,
                     );
+                }
+                if let Some(ctx) = &keep_context {
+                    if self.keep_generation != ctx.generation {
+                        return self.fail_dialog(
+                            "Stopped cleanup: this Keep operation is no longer current.",
+                            cx,
+                        );
+                    }
+                    if !self.worktrees.values().flatten().any(|wt| wt.path == ctx.winner_path) {
+                        return self.fail_dialog(
+                            format!(
+                                "Stopped cleanup: kept worktree {} is missing or was replaced.",
+                                ctx.winner_name
+                            ),
+                            cx,
+                        );
+                    }
                 }
                 if from_keep && self.is_worktree_agent_busy(&worktree.path) {
                     return self.fail_dialog(
@@ -1233,6 +1252,7 @@ impl AppView {
                     from_keep,
                     allow_dirty,
                     expected_identity,
+                    keep_context,
                     window,
                     cx,
                 );
@@ -1292,6 +1312,7 @@ impl AppView {
             false,
             true,
             None,
+            None,
             window,
             cx,
         );
@@ -1306,6 +1327,7 @@ impl AppView {
         from_keep: bool,
         allow_dirty: bool,
         expected_identity: Option<WorktreeIdentity>,
+        keep_context: Option<KeepContext>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1342,7 +1364,8 @@ impl AppView {
         // re-check authoritative busy/unsaved-editor quiescence on the main
         // thread BEFORE Phase 2 commits removal and forgets the worktree.
         if from_keep {
-            let Some(expected_identity) = expected_identity else {
+            let (Some(expected_identity), Some(keep_context)) = (expected_identity, keep_context)
+            else {
                 let msg =
                     "Cannot delete this worktree from Keep: its creation identity was not recorded."
                         .to_owned();
@@ -1356,20 +1379,42 @@ impl AppView {
             };
             let host = self.host.clone();
             let paths = self.paths.clone();
+            #[cfg(test)]
+            let post_lock_busy_probe = self.keep_post_lock_busy_probe.clone();
             cx.spawn_in(window, async move |this, cx| {
-                // Phase 1 (off main thread): verify identity, run archive script,
-                // re-verify identity, and query authoritative herdr-core agent state.
+                // Phase 1 (off main thread): verify both winner & sibling
+                // identities, run archive script, re-verify both identities,
+                // and query authoritative herdr-core agent state.
                 let phase1 = {
                     let manager = manager.clone();
                     let worktree = worktree.clone();
                     let expected_identity = expected_identity.clone();
+                    let keep_context = keep_context.clone();
                     let host = host.clone();
                     let paths = paths.clone();
                     cx.background_executor()
                         .spawn(async move {
+                            if !keep_context
+                                .winner_identity
+                                .matches(std::path::Path::new(&keep_context.winner_path))
+                            {
+                                return Err(VcsError::new(format!(
+                                    "Stopped cleanup: kept worktree {} is missing or was replaced.",
+                                    keep_context.winner_name
+                                )));
+                            }
                             manager
                                 .lock()
                                 .prepare_archive_worktree_checked(&worktree.id, &expected_identity)?;
+                            if !keep_context
+                                .winner_identity
+                                .matches(std::path::Path::new(&keep_context.winner_path))
+                            {
+                                return Err(VcsError::new(format!(
+                                    "Stopped cleanup: kept worktree {} is missing or was replaced.",
+                                    keep_context.winner_name
+                                )));
+                            }
                             let hc_busy = if let Some(session_host) = &host {
                                 let caller = tempest_control::service::Caller {
                                     agent_id: None,
@@ -1415,6 +1460,28 @@ impl AppView {
                         if dialog_id.is_some() && !same_dialog {
                             return false;
                         }
+                        if this.keep_generation != keep_context.generation {
+                            this.fail_dialog(
+                                "Stopped cleanup: this Keep operation is no longer current.",
+                                cx,
+                            );
+                            return false;
+                        }
+                        if !this
+                            .worktrees
+                            .values()
+                            .flatten()
+                            .any(|wt| wt.path == keep_context.winner_path)
+                        {
+                            this.fail_dialog(
+                                format!(
+                                    "Stopped cleanup: kept worktree {} is missing or was replaced.",
+                                    keep_context.winner_name
+                                ),
+                                cx,
+                            );
+                            return false;
+                        }
                         if hc_busy || this.is_worktree_agent_busy(&worktree.path) {
                             this.fail_dialog(
                                 "Cannot delete this worktree: its agent became busy while preparing deletion.",
@@ -1448,12 +1515,44 @@ impl AppView {
                     return;
                 }
 
-                // Phase 2 (off main thread): re-check authoritative herdr-core state,
-                // re-verify identity & clean status, and commit removal.
+                // Phase 2 (off main thread): acquire `manager.lock()` FIRST,
+                // then re-verify winner identity, sibling identity, clean status,
+                // and authoritative herdr-core agent state (stopping idle agents
+                // right before committing removal so no CLI send can wake them).
                 let archived = {
                     let worktree = worktree.clone();
+                    let keep_context = keep_context.clone();
                     cx.background_executor()
                         .spawn(async move {
+                            let mut manager = manager.lock();
+                            if !keep_context
+                                .winner_identity
+                                .matches(std::path::Path::new(&keep_context.winner_path))
+                            {
+                                return Err(VcsError::new(format!(
+                                    "Stopped cleanup: kept worktree {} is missing or was replaced.",
+                                    keep_context.winner_name
+                                )));
+                            }
+                            if !expected_identity.matches(std::path::Path::new(&worktree.path)) {
+                                return Err(VcsError::new(format!(
+                                    "Refused to remove {}: directory identity changed before removal.",
+                                    worktree.name
+                                )));
+                            }
+                            #[cfg(test)]
+                            if let Some(probe) = post_lock_busy_probe
+                                && probe(&worktree.path)
+                            {
+                                return Err(VcsError::new(
+                                    "Cannot delete this worktree: its agent became busy before removal.",
+                                ));
+                            }
+                            if !allow_dirty
+                                && manager.worktree_has_uncommitted_changes(&worktree.id)?
+                            {
+                                return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
+                            }
                             if let Some(session_host) = &host {
                                 let caller = tempest_control::service::Caller {
                                     agent_id: None,
@@ -1467,16 +1566,12 @@ impl AppView {
                                     paths,
                                     caller,
                                 );
-                                if control
-                                    .has_busy_or_unknown_agent_in_worktree(&worktree.path)
-                                    .unwrap_or(true)
-                                {
-                                    return Err(VcsError::new(
-                                        "Cannot delete this worktree: its agent became busy before removal.",
-                                    ));
-                                }
+                                // Atomically verify no agent is busy/unknown AND stop
+                                // idle agent terminals before removing the directory.
+                                control
+                                    .stop_idle_agents_in_worktree(&worktree.path)
+                                    .map_err(|err| VcsError::new(err.message))?;
                             }
-                            let mut manager = manager.lock();
                             let archived = manager.commit_archive_worktree_checked(
                                 &worktree.id,
                                 expected_branch.as_deref(),

@@ -86,6 +86,65 @@ impl JjProvider {
         }
         Ok(self.bookmarks_at("@", true, &self.repo_path)?.iter().any(|name| name == bookmark))
     }
+
+    /// Safely roll back a just-created jj workspace after a subsequent
+    /// `bookmark create` failure: verifies ownership and creation identity
+    /// before forgetting, stops without deleting files if `workspace forget`
+    /// fails, and re-verifies identity immediately before `remove_dir_all`.
+    fn rollback_created_workspace(
+        &self,
+        name: &str,
+        at_path: &Path,
+        created_identity: Option<&crate::fan_out::WorktreeIdentity>,
+        bookmark: &str,
+        bookmark_err: &VcsError,
+    ) -> VcsError {
+        let still_ours = created_identity.is_some_and(|id| id.matches(at_path))
+            && self.is_own_workspace(at_path);
+        if !still_ours {
+            return VcsError::new(format!(
+                "Created workspace '{}' at {}, failed to create bookmark '{}': {}; skipped rollback because the directory changed or is no longer this repository's workspace",
+                name,
+                at_path.display(),
+                bookmark,
+                bookmark_err.0.trim()
+            ));
+        }
+        if let Err(forget_err) = self.jj.run(&["workspace", "forget", name], &self.repo_path) {
+            return VcsError::new(format!(
+                "Created workspace '{}' at {}, failed to create bookmark '{}': {}; rollback stopped because workspace forget failed ({}) — directory left intact",
+                name,
+                at_path.display(),
+                bookmark,
+                bookmark_err.0.trim(),
+                forget_err.0.trim()
+            ));
+        }
+        if !created_identity.is_some_and(|id| id.matches(at_path)) {
+            return VcsError::new(format!(
+                "Failed to create bookmark '{}' and forgot workspace '{}', but skipped removing {} because its directory identity changed: {}",
+                bookmark,
+                name,
+                at_path.display(),
+                bookmark_err.0.trim()
+            ));
+        }
+        if let Err(rm_err) = std::fs::remove_dir_all(at_path) {
+            return VcsError::new(format!(
+                "Failed to create bookmark '{}' and forgot workspace '{}', but could not remove {}: {rm_err} (original error: {})",
+                bookmark,
+                name,
+                at_path.display(),
+                bookmark_err.0.trim()
+            ));
+        }
+        VcsError::new(format!(
+            "Failed to create bookmark '{}' (rolled back workspace '{}'): {}",
+            bookmark,
+            name,
+            bookmark_err.0.trim()
+        ))
+    }
 }
 
 impl VcsProvider for JjProvider {
@@ -188,35 +247,15 @@ impl VcsProvider for JjProvider {
             &["workspace", "add", path_str(at_path), "--name", name, "-r", start_point],
             &self.repo_path,
         )?;
+        let created_identity = crate::fan_out::WorktreeIdentity::capture(at_path);
         if let Err(err) = self.jj.run(&["bookmark", "create", branch, "-r", "@"], at_path) {
-            // Roll back the just-created workspace so failed creation leaves
-            // neither a dangling jj workspace registration nor an orphan directory.
-            let mut rollback_errors = Vec::new();
-            if let Err(forget_err) = self.jj.run(&["workspace", "forget", name], &self.repo_path) {
-                rollback_errors.push(format!("workspace forget: {}", forget_err.0.trim()));
-            }
-            if at_path.exists()
-                && let Err(rm_err) = std::fs::remove_dir_all(at_path)
-            {
-                rollback_errors.push(format!("remove {}: {rm_err}", at_path.display()));
-            }
-            return if rollback_errors.is_empty() {
-                Err(VcsError::new(format!(
-                    "Failed to create bookmark '{}' (rolled back workspace '{}'): {}",
-                    branch,
-                    name,
-                    err.0.trim()
-                )))
-            } else {
-                Err(VcsError::new(format!(
-                    "Created workspace '{}' at {}, failed to create bookmark '{}': {}; rollback also failed ({})",
-                    name,
-                    at_path.display(),
-                    branch,
-                    err.0.trim(),
-                    rollback_errors.join("; ")
-                )))
-            };
+            return Err(self.rollback_created_workspace(
+                name,
+                at_path,
+                created_identity.as_ref(),
+                branch,
+                &err,
+            ));
         }
         Ok(())
     }
@@ -277,9 +316,13 @@ impl VcsProvider for JjProvider {
         let tracked: std::collections::HashSet<String> =
             tracked_out.lines().map(str::to_owned).collect();
 
+        // Disable search-only `.ignore` files so jj-applicable gitignore rules
+        // are the only exclusions applied (a `.ignore` entry must never hide
+        // uncommitted work from Keep's dirty check).
         let walker = ignore::WalkBuilder::new(workspace_path)
             .hidden(false)
             .follow_links(false)
+            .ignore(false)
             .git_ignore(true)
             .git_global(true)
             .git_exclude(true)
@@ -684,7 +727,58 @@ mod tests {
         assert_eq!(err.0, crate::vcs::DIRTY_WORKTREE_ERROR);
         assert!(ws1.join("untracked-wip.txt").is_file());
         std::fs::remove_file(ws1.join("untracked-wip.txt")).unwrap();
+        // Even with a tracked search-only `.ignore` excluding a draft file,
+        // `snapshot.auto-track=none()` + that draft on disk must still report dirty
+        // and survive clean-only archive!
+        std::fs::write(ws1.join(".ignore"), "draft.txt\n").unwrap();
+        sh(
+            &ws1,
+            "jj --quiet file track .ignore && jj --quiet describe -m 'add .ignore' && jj --quiet new",
+        );
+        assert!(!jj.has_uncommitted_changes(&ws1).unwrap());
+        std::fs::write(ws1.join("draft.txt"), "precious draft\n").unwrap();
+        assert!(
+            jj.has_uncommitted_changes(&ws1).unwrap(),
+            "search-only .ignore must NOT hide uncommitted jj draft"
+        );
+        let err = jj.archive_worktree_checked("fan-1", &ws1, false).unwrap_err();
+        assert_eq!(err.0, crate::vcs::DIRTY_WORKTREE_ERROR);
+        assert!(ws1.join("draft.txt").is_file(), "draft must survive clean-only archive");
+        std::fs::remove_file(ws1.join("draft.txt")).unwrap();
         sh(&ws1, r#"jj --quiet config set --repo 'snapshot.auto-track' 'all()'"#);
+
+        // Verify rollback safety:
+        // 1) If `at_path` was replaced by a different directory, rollback must NOT delete it.
+        let replaced_dir = workspaces.join("replaced-ws");
+        std::fs::create_dir_all(&replaced_dir).unwrap();
+        std::fs::write(replaced_dir.join("keep.txt"), "unrelated").unwrap();
+        let wrong_id = crate::fan_out::WorktreeIdentity::capture(&ws1).unwrap();
+        let rb_err = jj.rollback_created_workspace(
+            "nonexistent-ws",
+            &replaced_dir,
+            Some(&wrong_id),
+            "bad-bm",
+            &VcsError::new("boom"),
+        );
+        assert!(rb_err.0.contains("skipped rollback"), "got: {}", rb_err.0);
+        assert!(replaced_dir.join("keep.txt").is_file(), "replaced dir must remain untouched");
+
+        // 2) If `workspace forget` fails (non-zero exit), rollback must stop and
+        //    leave the directory intact.
+        let ws_forget_fail = workspaces.join("forget-fail");
+        jj.create_worktree_at("forget-fail", &ws_forget_fail, "fan-out/ff", &base.commit).unwrap();
+        let ff_id = crate::fan_out::WorktreeIdentity::capture(&ws_forget_fail).unwrap();
+        let failing_jj = JjProvider::new(&repo, tool("false"));
+        let ff_err = failing_jj.rollback_created_workspace(
+            "forget-fail",
+            &ws_forget_fail,
+            Some(&ff_id),
+            "bad-bm",
+            &VcsError::new("boom"),
+        );
+        assert!(ff_err.0.contains("workspace forget failed"), "got: {}", ff_err.0);
+        assert!(ws_forget_fail.exists(), "directory must remain intact when forget fails");
+        jj.archive_worktree_checked("forget-fail", &ws_forget_fail, true).unwrap();
 
         // Edit an existing file and add a file with spaces in its name.
         std::fs::write(ws1.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
@@ -695,7 +789,7 @@ mod tests {
         assert!(files.contains(&"new file.txt".to_owned()), "got: {files:?}");
 
         let stats = jj.diff_stats_from(&ws1, &base.commit).unwrap();
-        assert_eq!(stats.files_changed, 2);
+        assert_eq!(stats.files_changed, 3);
         assert!(stats.additions >= 3);
 
         // Clean-only archive refuses dirty jj workspace.

@@ -985,8 +985,17 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let Some(expected) = expected_identity else {
-            // Legacy record without recorded creation identity: allow viewing
-            // navigation if the worktree is still registered.
+            // Legacy record without recorded creation identity: allow read-only
+            // viewing navigation if registered, but refuse PR creation on an
+            // unverified path so a replacement worktree cannot be targeted.
+            if matches!(action, ContestantAction::OpenPr) {
+                self.notice = Some(
+                    "Cannot open a pull request from this legacy run record because its worktree identity was not recorded; open the worktree from the sidebar instead."
+                        .to_owned(),
+                );
+                cx.notify();
+                return;
+            }
             if !self.worktrees.values().flatten().any(|wt| wt.path == worktree_path) {
                 self.notice = Some("That contestant's worktree is no longer present.".to_owned());
                 cx.notify();
@@ -2810,5 +2819,114 @@ mod tests {
                 "unsaved editor text preserved"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn fan_out_keep_refuses_delete_if_winner_removed_or_post_lock_busy(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (scratch, view, cx) = app_on_repo(cx);
+        let worktrees_root = scratch.config.join("wt-root");
+        let manager = view.read_with(cx, |app, _| app.manager.clone().unwrap());
+        {
+            let mut mgr = manager.lock();
+            let mut cfg = mgr.config().clone();
+            cfg.worktree_root = worktrees_root.to_string_lossy().into_owned();
+            mgr.save_config(cfg).unwrap();
+        }
+        view.update(cx, |app, _| {
+            app.config.worktree_root = worktrees_root.to_string_lossy().into_owned();
+        });
+
+        // Start a clean 2-contestant run.
+        view.update_in(cx, |app, window, cx| {
+            app.run_command("fan-out.start", window, cx);
+            if let Some(DialogState { dialog: Dialog::FanOut { prompt, name, .. }, .. }) =
+                &app.dialog
+            {
+                prompt.update(cx, |p, cx| p.set_value("Winner + post-lock test", window, cx));
+                name.update(cx, |n, cx| n.set_value("winner-gate", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "2-contestant run created", |cx| {
+            view.read_with(cx, |app, _| {
+                app.fan_out_runs.first().is_some_and(|r| r.contestants.len() == 2)
+            })
+        });
+        let (run_id, winner, winner_id, sibling) = view.read_with(cx, |app, _| {
+            let run = &app.fan_out_runs[0];
+            (
+                run.id.clone(),
+                run.contestants[0].worktree_path.clone(),
+                run.contestants[0].worktree_id.clone(),
+                run.contestants[1].worktree_path.clone(),
+            )
+        });
+
+        // Open Keep delete dialog for clean sibling.
+        view.update_in(cx, |app, window, cx| {
+            app.open_fan_out_view(Some(run_id.clone()), window, cx);
+            app.keep_contestant(run_id.clone(), winner.clone(), window, cx);
+        });
+        eventually(cx, "archive dialog opened for sibling", |cx| {
+            view.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        dialog: Dialog::Archive {
+                            worktree,
+                            branch: ArchiveBranchState::Ready(_),
+                            from_keep: true,
+                            ..
+                        },
+                        ..
+                    }) if worktree.path == sibling
+                )
+            })
+        });
+
+        // 1) Simulate an idle-to-working transition occurring right after Phase 2
+        //    acquires `manager.lock()` -> Phase 2 MUST refuse deletion!
+        let became_busy = Arc::new(AtomicBool::new(true));
+        let busy_flag = became_busy.clone();
+        view.update_in(cx, |app, window, cx| {
+            app.keep_post_lock_busy_probe =
+                Some(Arc::new(move |_| busy_flag.load(Ordering::SeqCst)));
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "post-lock busy transition refused deletion", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.as_ref().is_some_and(|s| {
+                    !s.busy && s.error.as_deref().is_some_and(|e| e.contains("busy"))
+                })
+            })
+        });
+        assert!(Path::new(&sibling).exists(), "sibling must survive post-lock busy transition");
+
+        // 2) Clear post-lock busy probe, then remove the WINNER on disk while the
+        //    sibling's Delete dialog is still open -> Submit MUST refuse deleting
+        //    the only surviving contestant!
+        became_busy.store(false, Ordering::SeqCst);
+        {
+            let mut mgr = manager.lock();
+            mgr.archive_worktree_deleting_branch(&winner_id, None).unwrap();
+        }
+        assert!(!Path::new(&winner).exists());
+        view.update_in(cx, |app, window, cx| {
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "missing winner refused sibling deletion", |cx| {
+            view.read_with(cx, |app, _| {
+                app.dialog.as_ref().is_some_and(|s| {
+                    !s.busy && s.error.as_deref().is_some_and(|e| e.contains("kept worktree"))
+                })
+            })
+        });
+        assert!(
+            Path::new(&sibling).exists(),
+            "last surviving contestant must NOT be deleted when winner vanished"
+        );
     }
 }

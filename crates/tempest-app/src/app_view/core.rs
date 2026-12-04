@@ -343,6 +343,10 @@ pub(crate) struct AppCore {
     /// Worktree paths currently in Phase 2 Keep deletion; prevents another
     /// window from designating them as a winner or opening new editors in them.
     pub(super) keep_deleting_worktrees: HashSet<String>,
+    /// Per-worktree monotonic edit/save counter shared with every `EditorView`
+    /// opened under that worktree (including tabs materialized during Phase 2
+    /// or closed right after saving).
+    pub(super) worktree_editor_epochs: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(super) keep_post_lock_busy_probe: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
@@ -596,6 +600,7 @@ impl AppCore {
             fan_out_runs: Vec::new(),
             keep_run_generations: HashMap::new(),
             keep_deleting_worktrees: HashSet::new(),
+            worktree_editor_epochs: HashMap::new(),
             #[cfg(test)]
             keep_post_lock_busy_probe: None,
             #[cfg(test)]
@@ -1029,6 +1034,16 @@ impl AppCore {
     pub(super) fn is_path_in_deleting_worktree(&self, path: &str) -> bool {
         let p = std::path::Path::new(path);
         self.keep_deleting_worktrees.iter().any(|wt| wt == path || p.starts_with(wt))
+    }
+
+    pub(super) fn worktree_editor_epoch(
+        &mut self,
+        worktree_path: &str,
+    ) -> Arc<std::sync::atomic::AtomicU64> {
+        self.worktree_editor_epochs
+            .entry(worktree_path.to_owned())
+            .or_insert_with(|| Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .clone()
     }
 
     /// Snapshot cross-thread dirty + change-epoch watches (plus per-tab baseline

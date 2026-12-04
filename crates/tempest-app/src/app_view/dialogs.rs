@@ -4919,6 +4919,8 @@ impl AppCore {
                 #[allow(clippy::type_complexity)]
                 let gate_result: Result<
                     (
+                        std::sync::Arc<std::sync::atomic::AtomicU64>,
+                        u64,
                         Vec<(
                             std::sync::Arc<std::sync::atomic::AtomicBool>,
                             std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -4971,18 +4973,22 @@ impl AppCore {
                                 worktree.name
                             ));
                         }
-                        let watches = core.editor_change_watches_in_worktree(&worktree.path, cx);
+                        let wt_epoch = core.worktree_editor_epoch(&worktree.path);
+                        let baseline_wt_epoch = wt_epoch.load(Ordering::Acquire);
+                        let (watches, baseline_epochs) =
+                            core.editor_change_watches_in_worktree(&worktree.path, cx);
                         core.keep_deleting_worktrees.insert(worktree.path.clone());
-                        Ok(watches)
+                        Ok((wt_epoch, baseline_wt_epoch, watches, baseline_epochs))
                     })
                     .unwrap_or_else(|_| Err("Window closed.".to_owned()));
-                let (editor_watches, baseline_editor_epochs) = match gate_result {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        fail_gate(err, cx);
-                        return;
-                    }
-                };
+                let (wt_epoch, baseline_wt_epoch, editor_watches, baseline_editor_epochs) =
+                    match gate_result {
+                        Ok(tuple) => tuple,
+                        Err(err) => {
+                            fail_gate(err, cx);
+                            return;
+                        }
+                    };
 
                 // Phase 2 (off main thread): acquire `manager.lock()`, the
                 // exclusive per-worktree archive lock, and the `fan-out-runs.json`
@@ -5045,10 +5051,11 @@ impl AppCore {
                                 )));
                             }
                             let editors_changed = || {
-                                editor_watches.iter().any(|(dirty, epoch, baseline)| {
-                                    dirty.load(Ordering::Acquire)
-                                        || epoch.load(Ordering::Acquire) != *baseline
-                                })
+                                wt_epoch.load(Ordering::Acquire) != baseline_wt_epoch
+                                    || editor_watches.iter().any(|(dirty, epoch, baseline)| {
+                                        dirty.load(Ordering::Acquire)
+                                            || epoch.load(Ordering::Acquire) != *baseline
+                                    })
                             };
                             if editors_changed() {
                                 return Err(VcsError::new(
@@ -5447,9 +5454,10 @@ impl AppCore {
             editors.get(tab_id).is_some_and(|ed| {
                 let ed = ed.read(cx);
                 ed.is_dirty()
-                    || baseline_editor_epochs
-                        .get(tab_id)
-                        .is_some_and(|base| ed.change_epoch() != *base)
+                    || match baseline_editor_epochs.get(tab_id) {
+                        Some(base) => ed.change_epoch() != *base,
+                        None => ed.change_epoch() > 0,
+                    }
             })
         };
 

@@ -3038,7 +3038,12 @@ impl AppView {
                         service: insights_service,
                     })
                 });
-                cx.new(|cx| {
+                let worktree_guard = self.selected.clone().map(|wt| {
+                    self.core.update(cx, |core, _| {
+                        (core.worktree_editor_epoch(&wt), core.paths.clone(), wt)
+                    })
+                });
+                let ed = cx.new(|cx| {
                     EditorView::open(
                         PathBuf::from(path),
                         line,
@@ -3049,7 +3054,11 @@ impl AppView {
                         window,
                         cx,
                     )
-                })
+                });
+                if let Some((wt_epoch, paths, wt)) = worktree_guard {
+                    ed.update(cx, |ed, _| ed.set_worktree_guard(wt_epoch, Some((paths, wt))));
+                }
+                ed
             };
             // Subscribe on `AppCore` so moving an editor tab to another window
             // and closing the original window never breaks dirty/save/navigation events.

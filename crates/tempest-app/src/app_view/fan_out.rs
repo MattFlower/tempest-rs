@@ -1449,7 +1449,7 @@ impl AppView {
                 .await;
 
             let _ = this.update_in(cx, |this, window, cx| {
-                let (updated_runs, winner_identity, plan, wt_map, unrecorded_siblings) =
+                let (_updated_runs, winner_identity, plan, wt_map, unrecorded_siblings) =
                     match prepared {
                         Ok(ok) => ok,
                         Err(msg) => {
@@ -1458,17 +1458,26 @@ impl AppView {
                             return;
                         }
                     };
-                // Check generation freshness BEFORE publishing `updated_runs` so
-                // a superseded Keep scan never flashes an older winner in Compare.
+                // Check generation freshness BEFORE publishing, and merge ONLY
+                // this run's kept designation into `core.fan_out_runs` so an
+                // older snapshot from run A can never clobber run B's winner.
                 if this.keep_generation != generation
                     || this.core.read(cx).keep_run_generation(&run_id) != run_generation
                 {
                     cx.notify();
                     return;
                 }
+                let run_id_for_merge = run_id.clone();
+                let winner_for_merge = kept_worktree_path.clone();
                 this.core.update(cx, |core, cx| {
-                    core.fan_out_runs = updated_runs;
-                    cx.notify();
+                    if let Some(run) =
+                        core.fan_out_runs.iter_mut().find(|r| r.id == run_id_for_merge)
+                    {
+                        run.kept_worktree_path = Some(winner_for_merge);
+                        cx.notify();
+                    } else {
+                        core.reload_fan_out_runs(cx);
+                    }
                 });
                 if view_id.is_some() {
                     let same_view =
@@ -4107,5 +4116,184 @@ mod tests {
                 })
         });
         assert!(w3.read_with(cx, |app, _| app.fan_out_view.is_some()));
+    }
+
+    #[gpui_kit::test]
+    fn fan_out_keep_phase2_protects_unmaterialized_detached_editor_selected_saved_and_closed(
+        cx: &mut TestAppContext,
+    ) {
+        use tempest_core::pane::{EditorType, Pane, PaneNode, PaneTab};
+        use tempest_core::types::PaneTabKind;
+
+        let (scratch, win1, cx) = app_on_repo(cx);
+        let worktrees_root = scratch.config.join("wt-root");
+        let (core, manager) = win1.read_with(cx, |app, cx| {
+            (app.core.clone(), app.core.read(cx).manager.clone().unwrap())
+        });
+        {
+            let mut mgr = manager.lock();
+            let mut cfg = mgr.config().clone();
+            cfg.worktree_root = worktrees_root.to_string_lossy().into_owned();
+            mgr.save_config(cfg).unwrap();
+        }
+        win1.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.config.worktree_root = worktrees_root.to_string_lossy().into_owned();
+            });
+        });
+
+        // Start a 2-contestant run.
+        win1.update_in(cx, |app, window, cx| {
+            app.run_command("fan-out.start", window, cx);
+            if let Some(DialogState { dialog: Dialog::FanOut { prompt, name, .. }, .. }) =
+                &app.dialog
+            {
+                prompt.update(cx, |p, cx| p.set_value("Unmaterialized tab guard", window, cx));
+                name.update(cx, |n, cx| n.set_value("mw-unmat-tab", window, cx));
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "run created", |cx| {
+            win1.read_with(cx, |app, cx| {
+                app.core.read(cx).fan_out_runs.first().is_some_and(|r| r.contestants.len() == 2)
+            })
+        });
+        let (run_id, wt_a, wt_b) = win1.read_with(cx, |app, cx| {
+            let run = &app.core.read(cx).fan_out_runs[0];
+            (
+                run.id.clone(),
+                run.contestants[0].worktree_path.clone(),
+                run.contestants[1].worktree_path.clone(),
+            )
+        });
+
+        // Make `wt_a` already dirty on disk so Keep receives `dirty_confirmed = true`.
+        std::fs::write(Path::new(&wt_a).join("wip.txt"), "existing dirty file\n").unwrap();
+        let file_path = Path::new(&wt_a).join("notes.txt").to_string_lossy().into_owned();
+
+        // Open a detached window on `wt_a` with a selected shell tab AND an
+        // UNSELECTED, UNMATERIALIZED built-in editor tab for `notes.txt`!
+        let shell_tab = PaneTab::new(PaneTabKind::Shell, "Shell".to_owned());
+        let mut bg_editor_tab = PaneTab::new(PaneTabKind::Editor, "notes.txt".to_owned());
+        bg_editor_tab.editor_file_path = Some(file_path.clone());
+        bg_editor_tab.editor_type = Some(EditorType::BuiltIn);
+        bg_editor_tab.restored_from_session = true;
+        let bg_tab_id = bg_editor_tab.id.clone();
+        let mut det_pane = Pane::new(Some(shell_tab));
+        let det_pane_id = det_pane.id.clone();
+        det_pane.tabs.push(bg_editor_tab);
+        let det_tree = PaneNode::Leaf(det_pane);
+
+        core.update(cx, |c, cx| {
+            c.terminals.clear();
+            c.hosted.clear();
+            c.open_new_window(
+                super::super::core::WindowInit::detached_with(wt_a.clone(), det_tree),
+                None,
+                cx,
+            );
+        });
+        eventually(cx, "detached window with unmaterialized tab opened", |cx| {
+            core.read_with(cx, |c, _| c.windows.iter().any(|w| w.detached))
+        });
+        let (det_handle, det_view) = core.read_with(cx, |c, _| {
+            let w = c.windows.iter().find(|w| w.detached).unwrap();
+            (w.handle, w.view.upgrade().unwrap())
+        });
+        // Confirm the background editor tab is NOT yet materialized in `core.editors`.
+        assert!(core.read_with(cx, |c, _| !c.editors.contains_key(&bg_tab_id)));
+
+        // Trigger Keep on `wt_b` from win1 -> dirty confirmation dialog opens for `wt_a`.
+        win1.update_in(cx, |app, window, cx| {
+            app.keep_contestant(run_id.clone(), wt_b.clone(), window, cx);
+        });
+        eventually(cx, "Delete A dirty dialog ready", |cx| {
+            win1.read_with(cx, |app, _| {
+                matches!(
+                    &app.dialog,
+                    Some(DialogState {
+                        dialog: Dialog::Archive {
+                            worktree,
+                            branch: ArchiveBranchState::Ready(_),
+                            from_keep: true,
+                            dirty_warning: Some(_),
+                            ..
+                        },
+                        ..
+                    }) if worktree.path == wt_a
+                )
+            })
+        });
+
+        // Pause Phase 2 at the async gate, confirm dirty deletion (`allow_dirty = true`), submit.
+        let (entered_tx, mut entered_rx) = futures::channel::oneshot::channel::<()>();
+        let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+        core.update(cx, |c, _| {
+            c.keep_phase2_gate = Some((entered_tx, release_rx));
+        });
+        win1.update_in(cx, |app, window, cx| {
+            if let Some(DialogState { dialog: Dialog::Archive { dirty_confirmed, .. }, .. }) =
+                &mut app.dialog
+            {
+                *dirty_confirmed = true;
+            }
+            app.submit_dialog(window, cx);
+        });
+        eventually(cx, "Phase 2 paused at gate", |_| matches!(entered_rx.try_recv(), Ok(Some(()))));
+
+        // NOW select the previously unmaterialized tab in the detached window,
+        // wait for it to materialize & load, edit + save it on disk, AND close the tab!
+        cx.update(|_, cx| {
+            let _ = det_handle.update(cx, |_, window, cx| {
+                det_view.update(cx, |app, cx| {
+                    app.select_tab(&det_pane_id, &bg_tab_id, window, cx);
+                });
+            });
+        });
+        eventually(cx, "unmaterialized tab materialized and loaded during Phase 2", |cx| {
+            core.read_with(cx, |c, cx| {
+                c.editors.get(&bg_tab_id).is_some_and(|ed| !ed.read(cx).text(cx).is_empty())
+            })
+        });
+        let editor = core.read_with(cx, |c, _| c.editors.get(&bg_tab_id).unwrap().clone());
+        let saved_text = "newly materialized, edited, saved, and closed during phase 2!\n";
+        cx.update(|_, cx| {
+            let _ = det_handle.update(cx, |_, window, cx| {
+                editor.update(cx, |ed, cx| {
+                    ed.set_text_for_test(saved_text, window, cx);
+                    ed.save(window, cx).detach();
+                });
+            });
+        });
+        eventually(cx, "saved to disk and dirty cleared", |cx| {
+            !editor.read_with(cx, |ed, _| ed.is_dirty())
+                && std::fs::read_to_string(&file_path).ok().as_deref() == Some(saved_text)
+        });
+        // Even closing the tab after saving must NOT erase the worktree-level edit epoch!
+        cx.update(|_, cx| {
+            let _ = det_handle.update(cx, |_, window, cx| {
+                det_view.update(cx, |app, cx| {
+                    app.close_tab(&det_pane_id, &bg_tab_id, window, cx);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert!(core.read_with(cx, |c, _| !c.editors.contains_key(&bg_tab_id)));
+
+        // Release Phase 2 -> MUST abort via worktree-level `worktree_editor_epochs`!
+        let _ = release_tx.send(());
+        eventually(cx, "Phase 2 aborted via worktree-level edit epoch", |cx| {
+            win1.read_with(cx, |app, _| {
+                app.dialog.as_ref().is_some_and(|s| {
+                    !s.busy && s.error.as_deref().is_some_and(|e| e.contains("modified or saved"))
+                })
+            })
+        });
+        assert!(Path::new(&wt_a).exists(), "worktree A must NOT be deleted");
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            saved_text,
+            "saved content from newly materialized+closed tab must remain intact on disk"
+        );
     }
 }

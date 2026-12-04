@@ -15,7 +15,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::PopupMenuItem;
-use gpui_kit::component::{Icon, Selectable as _, Sizable};
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
@@ -4399,10 +4399,11 @@ impl CodeReviewView {
             .into_any_element()
     }
 
-    /// What can be done with a review: comment, approve or ask for changes;
-    /// for the author of a draft, mark it ready; and merge, the ways the
-    /// repository allows behind one split button. The Submit Review bar and
+    /// What can be done with a review: comment, approve or ask for changes,
+    /// and for the author of a draft, mark it ready. The Submit Review bar and
     /// the Summary page lay them out the same; `prefix` keeps their ids apart.
+    /// Merging is not part of a review: it sits beside Submit Review in the
+    /// header (`render_merge_button`).
     fn render_review_actions(
         &self,
         detail: &Detail,
@@ -4451,40 +4452,6 @@ impl CodeReviewView {
             );
         }
         actions = actions.child(div().flex_1());
-        if detail.state == DetailState::Open && detail.mergeable != Mergeable::Conflicting {
-            let view = cx.weak_entity();
-            let selector = format!("{prefix}-squash");
-            actions = actions.child(
-                DropdownButton::new(id("merge-methods"))
-                    .small()
-                    .button(
-                        Button::new(id("squash"))
-                            .icon(IconName::GitMerge)
-                            .label("Squash and Merge")
-                            .debug_selector(move || selector)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_merge(MergeMethod::Squash, window, cx)
-                            })),
-                    )
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for (label, method) in [
-                            ("Squash and Merge", MergeMethod::Squash),
-                            ("Create a Merge Commit", MergeMethod::Merge),
-                            ("Rebase and Merge", MergeMethod::Rebase),
-                        ] {
-                            let view = view.clone();
-                            menu = menu.item(PopupMenuItem::new(label).on_click(
-                                move |_, window, cx| {
-                                    let _ = view.update(cx, |this, cx| {
-                                        this.confirm_merge(method, window, cx)
-                                    });
-                                },
-                            ));
-                        }
-                        menu
-                    }),
-            );
-        }
         if cancel {
             actions =
                 actions.child(Button::new(id("close")).small().ghost().label("Cancel").on_click(
@@ -4496,6 +4463,55 @@ impl CodeReviewView {
                 ));
         }
         actions.into_any_element()
+    }
+
+    /// Merge, beside Submit Review in the header: squash by default, the other
+    /// ways in its menu. Shown for an open pull request; while it conflicts
+    /// with its base it is there but disabled, saying why.
+    fn render_merge_button(&self, detail: &Detail, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if detail.state != DetailState::Open {
+            return None;
+        }
+        let conflicting = detail.mergeable == Mergeable::Conflicting;
+        let view = cx.weak_entity();
+        let tooltip = if conflicting {
+            format!("Conflicts with {}: rebase it first", detail.base_ref_name)
+        } else {
+            format!("Squash into one commit on {}", detail.base_ref_name)
+        };
+        Some(
+            DropdownButton::new("review-merge-methods")
+                .small()
+                .outline()
+                .disabled(conflicting)
+                .menu_accessibility_label("Other ways to merge")
+                .button(
+                    Button::new("review-merge")
+                        .icon(IconName::GitMerge)
+                        .label("Squash and Merge")
+                        .tooltip(tooltip)
+                        .debug_selector(|| "review-merge".to_owned())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_merge(MergeMethod::Squash, window, cx)
+                        })),
+                )
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (label, method) in [
+                        ("Squash and Merge", MergeMethod::Squash),
+                        ("Create a Merge Commit", MergeMethod::Merge),
+                        ("Rebase and Merge", MergeMethod::Rebase),
+                    ] {
+                        let view = view.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                let _ = view
+                                    .update(cx, |this, cx| this.confirm_merge(method, window, cx));
+                            }));
+                    }
+                    menu
+                })
+                .into_any_element(),
+        )
     }
 
     fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -4959,6 +4975,7 @@ impl CodeReviewView {
                         cx.emit(CodeReviewEvent::OpenUrl(url.clone()))
                     })),
             )
+            .children(self.render_merge_button(detail, cx))
             .when(open, |row| {
                 let label = if pending_count > 0 {
                     format!("Submit Review ({pending_count})")

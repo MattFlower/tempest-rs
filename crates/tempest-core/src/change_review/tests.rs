@@ -151,6 +151,31 @@ fn a_review_asked_for_in_a_subdirectory_is_of_the_whole_change() {
 }
 
 #[test]
+fn antigravity_reviews_only_when_named() {
+    let agents = Agents::new();
+    let clean = review(json!([]));
+    agents.install("agy", &clean, &NO_PAIRS(), 0);
+    let repo = repository();
+    // Installed alone, it is not picked.
+    let error = agents.review(repo.path(), &ReviewRequest::default()).unwrap_err();
+    assert!(error.contains("Claude or Codex must be installed"), "{error}");
+    // Beside another agent, that agent reviews twice.
+    agents.install("codex", &clean, &NO_PAIRS(), 0);
+    let report = agents.review(repo.path(), &ReviewRequest::default()).unwrap();
+    let names: Vec<&str> = report.reviewers.iter().map(|run| run.agent.as_str()).collect();
+    assert_eq!(names, ["Codex 1", "Codex 2"]);
+    // A caller that has to name the review beforehand gets that name.
+    let named = ReviewRequest {
+        reviewers: vec![ReviewAgentKind::Antigravity, ReviewAgentKind::Codex],
+        id: Some("cr-chosen"),
+        ..Default::default()
+    };
+    let report = agents.review(repo.path(), &named).unwrap();
+    assert_eq!(report.id, "cr-chosen");
+    assert_eq!(report.reviewers[0].agent, "Antigravity");
+}
+
+#[test]
 fn a_clean_change_gets_an_empty_report() {
     let agents = Agents::new();
     agents.install("claude", &review(json!([])), &NO_PAIRS(), 0);

@@ -343,23 +343,33 @@ pub struct ReviewRequest<'a> {
     pub request: Option<&'a str>,
     /// Who reviews: one or two agents. Chosen from those installed when empty.
     pub reviewers: Vec<ReviewAgentKind>,
+    /// The id the report is saved under, from [`new_review_id`], for a
+    /// caller that has to name the review before it is done.
+    pub id: Option<&'a str>,
 }
 
-/// Two reviewers: the ones named, else two different installed agents,
-/// else the one there is, twice (two samples of one reviewer still find
-/// more than one does).
+/// Two reviewers: the ones named, else Claude and Codex if both are
+/// installed, else the one there is, twice (two samples of one reviewer
+/// still find more than one does).
+///
+/// Antigravity reviews only when named: run headless it is given no
+/// read-only mode, so on an installation set to accept edits it could
+/// change the files under review.
 fn choose_reviewers(
     context: &AgentContext<'_>,
     named: &[ReviewAgentKind],
 ) -> Result<[ReviewAgentKind; 2], String> {
     let pool = if named.is_empty() {
         ReviewAgentKind::available_agents(context.config, context.resolver)
+            .into_iter()
+            .filter(|agent| *agent != ReviewAgentKind::Antigravity)
+            .collect()
     } else {
         named.to_vec()
     };
     match pool.as_slice() {
         [] => {
-            Err("No agent to review with: Claude, Codex or Antigravity must be installed."
+            Err("No agent to review with: Claude or Codex must be installed. (Antigravity reviews only when named with --agent antigravity: it cannot be held to reading.)"
                 .to_owned())
         }
         [only] => Ok([*only, *only]),
@@ -397,8 +407,12 @@ pub fn load_report(paths: &Paths, id: &str) -> Result<ReviewReport, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("Review {id} could not be read: {e}"))
 }
 
-fn new_id() -> String {
-    format!("cr-{:x}-{:x}", crate::time::now_ms(), std::process::id())
+/// A new report's id. One process can start several in a millisecond.
+pub fn new_review_id() -> String {
+    static STARTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nth = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ordinal = if nth == 0 { String::new() } else { format!("-{nth:x}") };
+    format!("cr-{:x}-{:x}{ordinal}", crate::time::now_ms(), std::process::id())
 }
 
 /// Review the change in `worktree` and save the report.
@@ -527,7 +541,7 @@ pub fn run_review(
 
     let report = ReviewReport {
         schema_version: REPORT_SCHEMA_VERSION,
-        id: new_id(),
+        id: request.id.filter(|id| valid_id(id)).map_or_else(new_review_id, str::to_owned),
         worktree: worktree.to_string_lossy().into_owned(),
         base_name: scope.base_name.clone(),
         base: scope.base.clone(),

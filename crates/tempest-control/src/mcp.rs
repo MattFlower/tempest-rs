@@ -24,6 +24,7 @@ use crate::browser::{
     screenshot_metadata_json, snapshot_to_safe_json,
 };
 use crate::old_names;
+use crate::review::{self, Reviews};
 use crate::service::Control;
 use crate::types::{
     AgentKind, BaseSpec, ContestantSpec, ControlError, CreateWorktreeParams, FanOutParams,
@@ -1135,6 +1136,8 @@ pub struct Server<'a> {
     pub host_machine: Option<String>,
     /// Optional explicit browser client; defaults to `BrowserClient::from_env`.
     pub browser: Option<BrowserClient>,
+    /// Change Review, where there is one to offer: not on an SSH host.
+    pub reviews: Option<Reviews>,
     pub connect: &'a mut dyn FnMut() -> Result<Control, ControlError>,
 }
 
@@ -1144,6 +1147,21 @@ impl Server<'_> {
             let root = self.pages.parent().unwrap_or(self.pages);
             BrowserClient::from_env(&Paths::new(root), self.host_machine.is_some(), true)
         })
+    }
+
+    /// Change Review, unless the user has it off or this is an SSH host.
+    fn reviews(&mut self) -> Option<&mut Reviews> {
+        let local = self.host_machine.is_none();
+        self.reviews.as_mut().filter(|reviews| local && reviews.offers(review::START_TOOL))
+    }
+
+    /// Every tool on offer.
+    fn offered(&mut self) -> Vec<Value> {
+        let mut offered = tools(self.config.as_ref());
+        if let Some(reviews) = self.reviews() {
+            offered.extend(review::tools(reviews.mode));
+        }
+        offered
     }
 
     /// Answer one JSON-RPC message. Notifications get no answer.
@@ -1167,7 +1185,18 @@ impl Server<'_> {
                     // Only where the tool is: with agent control switched
                     // off there is nothing to call.
                     None if agent_control => format!("{INSTRUCTIONS}\n\n{TITLE_INSTRUCTIONS}"),
+                    // Served for Change Review alone: the other tools are
+                    // all off, so nothing is said about them.
+                    None if !McpToolConfig::any_enabled(self.config.as_ref()) => {
+                        "You are running inside Tempest, a developer tool with a pane-based UI."
+                            .to_owned()
+                    }
                     None => INSTRUCTIONS.to_owned(),
+                };
+                let told = self.reviews().and_then(|reviews| review::instructions(reviews.mode));
+                let instructions = match told {
+                    Some(told) => format!("{instructions}\n\n{told}"),
+                    None => instructions,
                 };
                 reply(json!({
                     "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
@@ -1177,7 +1206,7 @@ impl Server<'_> {
                 }))
             }
             "ping" => reply(json!({})),
-            "tools/list" => reply(json!({ "tools": tools(self.config.as_ref()) })),
+            "tools/list" => reply(json!({ "tools": self.offered() })),
             "tools/call" => {
                 let name = message["params"]["name"].as_str().unwrap_or_default();
                 // The names two tools had before worktrees were called that.
@@ -1186,7 +1215,7 @@ impl Server<'_> {
                     "create_workspace" => "create_worktree",
                     name => name,
                 };
-                let offered = tools(self.config.as_ref()).iter().any(|tool| tool["name"] == name);
+                let offered = self.offered().iter().any(|tool| tool["name"] == name);
                 if !offered {
                     return fail(-32602, format!("Unknown tool: {name}"));
                 }
@@ -1194,27 +1223,28 @@ impl Server<'_> {
                 let args = message["params"]["arguments"].as_object().unwrap_or(&none);
                 let on_host = self.host_machine.is_some();
                 let browser = self.browser_client();
-                let (content, failed) =
-                    match call_tool(name, args, self.connect, &browser, self.pages, on_host) {
-                        Ok(blocks) => {
-                            (blocks.into_iter().map(McpContent::into_json).collect(), false)
-                        }
-                        Err(error) => {
-                            let body = json!({
-                                "ok": false,
-                                "code": error.code,
-                                "error": error.message,
-                                "exitCode": error.exit_code,
-                            });
-                            (
-                                vec![json!({
-                                    "type": "text",
-                                    "text": serde_json::to_string_pretty(&body).unwrap_or_default(),
-                                })],
-                                true,
-                            )
-                        }
-                    };
+                let called = match self.reviews().filter(|reviews| reviews.offers(name)) {
+                    Some(reviews) => reviews.call(name, args).map(json_text),
+                    None => call_tool(name, args, self.connect, &browser, self.pages, on_host),
+                };
+                let (content, failed) = match called {
+                    Ok(blocks) => (blocks.into_iter().map(McpContent::into_json).collect(), false),
+                    Err(error) => {
+                        let body = json!({
+                            "ok": false,
+                            "code": error.code,
+                            "error": error.message,
+                            "exitCode": error.exit_code,
+                        });
+                        (
+                            vec![json!({
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&body).unwrap_or_default(),
+                            })],
+                            true,
+                        )
+                    }
+                };
                 let mut result = json!({ "content": content });
                 if failed {
                     result["isError"] = Value::Bool(true);
@@ -1251,14 +1281,22 @@ impl Server<'_> {
 
 #[cfg(test)]
 mod tests {
+    use tempest_core::config::ChangeReviewMode;
+
     use super::*;
 
     fn serve(config: Option<McpToolConfig>, pages: &Path, lines: &[Value]) -> Vec<Value> {
         let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
         let mut output = Vec::new();
         let mut connect = || Err(ControlError::not_running());
-        let mut server =
-            Server { config, pages, host_machine: None, browser: None, connect: &mut connect };
+        let mut server = Server {
+            config,
+            pages,
+            host_machine: None,
+            browser: None,
+            reviews: None,
+            connect: &mut connect,
+        };
         server.serve(input.as_bytes(), &mut output).unwrap();
         String::from_utf8(output)
             .unwrap()
@@ -1390,6 +1428,83 @@ mod tests {
         assert_eq!(answers[0]["error"]["message"], "Unknown tool: browser_open");
     }
 
+    /// What a server with Change Review set to `mode` answers to `lines`.
+    fn serve_reviews(mode: ChangeReviewMode, host: Option<&str>, lines: &[Value]) -> Vec<Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let mut output = Vec::new();
+        let mut connect = || Err(ControlError::not_running());
+        let runner = |_: &review::Ask| Err("There is nothing to review.".to_owned());
+        let mut server = Server {
+            config: Some(McpToolConfig::all_disabled()),
+            pages: dir.path(),
+            host_machine: host.map(str::to_owned),
+            browser: None,
+            reviews: Some(Reviews::new(
+                mode,
+                Paths::new(dir.path()),
+                dir.path().to_owned(),
+                std::sync::Arc::new(runner),
+            )),
+            connect: &mut connect,
+        };
+        server.serve(input.as_bytes(), &mut output).unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn change_review_is_offered_and_explained_as_the_setting_says() {
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+        let start = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "start_change_review", "arguments": { "request": "Add a flag." } } });
+        let lines = [init, list, start];
+        let told =
+            |answers: &[Value]| answers[0]["result"]["instructions"].as_str().unwrap().to_owned();
+        let offered = |answers: &[Value]| -> Vec<String> {
+            names(answers[1]["result"]["tools"].as_array().unwrap())
+                .iter()
+                .map(|n| n.to_string())
+                .collect()
+        };
+
+        // Off: not listed, not mentioned, and not callable.
+        let off = serve_reviews(ChangeReviewMode::Off, None, &lines);
+        assert!(!told(&off).contains("Change Review"), "{}", told(&off));
+        assert!(offered(&off).is_empty());
+        assert_eq!(off[2]["error"]["message"], "Unknown tool: start_change_review");
+
+        // When asked: there to be called, and not to be run unasked.
+        let asked = serve_reviews(ChangeReviewMode::WhenAsked, None, &lines);
+        assert!(told(&asked).contains("Do not run it unasked."), "{}", told(&asked));
+        // The other tools are all off here, and nothing is said of them.
+        assert!(!told(&asked).contains("launch_agent") && !told(&asked).contains("show_webpage"));
+        assert_eq!(offered(&asked), ["start_change_review", "wait_for_change_review"]);
+        let started: Value =
+            serde_json::from_str(asked[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(started["status"], "running");
+
+        // Before every pull request: the same tools, and told to use them.
+        let always = serve_reviews(ChangeReviewMode::Always, None, &lines);
+        assert!(told(&always).contains("Run it before you open a pull request"));
+        assert_eq!(offered(&always).len(), 2);
+
+        // A failed review comes back from the wait as a tool error.
+        let wait = json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "wait_for_change_review", "arguments": { "review_id": started["review_id"] } } });
+        let unknown = serve_reviews(ChangeReviewMode::Always, None, &[wait]);
+        assert_eq!(unknown[0]["result"]["isError"], true);
+
+        // Not on an SSH host, whatever the setting.
+        let host = serve_reviews(ChangeReviewMode::Always, Some("buildbox"), &lines);
+        assert!(!told(&host).contains("Change Review"));
+        assert!(offered(&host).is_empty());
+        assert_eq!(host[2]["error"]["message"], "Unknown tool: start_change_review");
+    }
+
     #[test]
     fn failures_come_back_as_tool_errors_not_protocol_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -1508,6 +1623,7 @@ mod tests {
             pages: dir.path(),
             host_machine: Some("buildbox".into()),
             browser: None,
+            reviews: None,
             connect: &mut connect,
         };
         let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
@@ -1569,6 +1685,7 @@ mod tests {
             pages: dir.path(),
             host_machine: None,
             browser: None,
+            reviews: None,
             connect: &mut connect,
         };
         let call = json!({
@@ -1649,6 +1766,7 @@ mod tests {
             pages: &pages,
             host_machine: None,
             browser: Some(BrowserClient::new(&paths, BrowserCaller::default(), false)),
+            reviews: None,
             connect: &mut connect,
         };
         let shot_req = json!({

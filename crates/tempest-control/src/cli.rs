@@ -6,9 +6,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tempest_core::change_review::{self, ReviewReport, ReviewRequest, Tier};
-use tempest_core::config::{AppConfig, PathResolver, Paths};
-use tempest_core::pr::understanding::{AgentContext, ProcessRunner};
+use tempest_core::change_review::{self, ReviewReport};
+use tempest_core::config::Paths;
 use tempest_core::schedule::default_scheduler;
 use tempest_hc::labels;
 
@@ -21,6 +20,7 @@ use crate::browser::{
 use crate::format;
 use crate::manual::{HELP_TEXT, SKILL_MANUAL};
 use crate::old_names;
+use crate::review;
 use crate::schedule::{
     self, AddScheduleParams, EditScheduleParams, RunScheduleOptions, ScheduleEnv,
     SystemFailureNotifier, TargetSpec,
@@ -121,22 +121,7 @@ fn launch_params(
 /// Print a change review. What it withheld is counted, and listed only
 /// when asked for: an agent shown a minor finding tends to act on it.
 fn show_review(io: &mut Io, json: bool, report: &ReviewReport, all: bool) {
-    let mut shown = report.clone();
-    if !all {
-        shown.findings.retain(|finding| finding.tier != Tier::Withheld);
-    }
-    let withheld: serde_json::Map<String, Value> = report
-        .withheld_counts()
-        .into_iter()
-        .map(|(kind, count)| (kind.label().to_owned(), json!(count)))
-        .collect();
-    let value = json!({
-        "ok": true,
-        "review": shown,
-        "mustFix": report.in_tier(Tier::MustFix).count(),
-        "worthALook": report.in_tier(Tier::WorthALook).count(),
-        "withheld": withheld,
-    });
+    let value = review::report_json(report, all);
     // Reviewers' words reach a terminal here: no escape sequences.
     let text = tempest_core::browser::snapshot::strip_terminal_escapes(&format::change_review(
         report, all,
@@ -276,25 +261,14 @@ fn execute(
                 ));
             }
             let request = read_prompt_source(&request, request_file.as_deref(), io)?;
-            let worktree =
-                std::path::PathBuf::from(worktree.as_deref().unwrap_or(schedule_env.cwd));
-            let config = AppConfig::load(schedule_env.paths);
-            let resolver = PathResolver::default();
-            let service = tempest_core::secrets::env_var_service()
-                .map_err(|error| ControlError::bad_request(error.to_string()))?;
-            let keychain = tempest_core::secrets::MacKeychain::new(service);
-            let context = AgentContext {
-                config: &config,
-                resolver: &resolver,
-                secrets: Some(&keychain),
-                runner: &ProcessRunner,
+            let ask = review::Ask {
+                worktree: std::path::PathBuf::from(worktree.as_deref().unwrap_or(schedule_env.cwd)),
+                base,
+                request,
+                agents,
+                id: None,
             };
-            let asked = ReviewRequest {
-                base: base.as_deref(),
-                request: request.as_deref(),
-                reviewers: agents,
-            };
-            let report = change_review::run_review(&context, schedule_env.paths, &worktree, &asked)
+            let report = review::run(schedule_env.paths, &ask)
                 .map_err(|message| ControlError::new(422, "review_failed", message))?;
             show_review(io, json, &report, all);
         }

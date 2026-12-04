@@ -147,7 +147,8 @@ targets your current worktree and attaches your agent ID automatically.
   - Pass what the change is for with `--request` (the user's own words, not your summary of what you did): requirements are checked against it.
   - **Must fix**: both reviewers found it. Fix these. **Worth a look**: one reviewer's word; check it and fix it only if it is right. Anything minor, pre-existing or not part of the change is counted and not shown: leave it alone unless the user asks.
   - "No findings" is a normal result. Do not re-run a review to look for more.
-  - `--agent` names the reviewers (at most two; by default two different installed agents, or one twice). Refused on SSH host folders.
+  - `--agent` names the reviewers (at most two; by default Claude and Codex when both are installed, else the one there is, twice; Antigravity only when named). Refused on SSH host folders.
+  - Run a review when the user asks for one, or when Tempest's MCP instructions tell you to before a pull request. Do not run one unasked otherwise: whether agents review before pull requests is the user's setting (Settings → Agents → Change Review, `changeReview` in `config.json`). Where that setting offers them, the MCP tools `start_change_review` and `wait_for_change_review` run the same review without blocking for all of it.
 - `tempest review show <review-id> [--all] [--json]`
   - Shows an earlier review again; `--all` lists what it withheld.
 

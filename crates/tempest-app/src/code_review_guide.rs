@@ -1459,7 +1459,7 @@ fn critique_actions(
     let review_tip = if callbacks.on_add_to_review.is_some() {
         "Opens a review comment with this finding, to edit and add to your review"
     } else {
-        "Comments can be left only on the pull request's latest commit while it is open"
+        "Comments can be left only while the pull request is open"
     };
     let address_tip: SharedString = address_critique_tooltip(
         &callbacks.address_agent,

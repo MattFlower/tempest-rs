@@ -495,6 +495,10 @@ pub struct AppConfig {
     /// What new pull requests are watched for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_defaults: Option<PrDefaultsConfig>,
+    /// When this Mac counts as too busy for a new worktree, which then
+    /// goes to an SSH host that takes work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::placement::PlacementConfig>,
     /// Top-level keys this version does not interpret, written back as read.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -538,6 +542,7 @@ impl Default for AppConfig {
             max_concurrent_agents: None,
             worktree_include_disabled: None,
             pr_defaults: None,
+            placement: None,
             unknown: Map::new(),
         }
     }
@@ -591,6 +596,7 @@ const KNOWN_KEYS: &[&str] = &[
     "maxConcurrentAgents",
     "worktreeIncludeDisabled",
     "prDefaults",
+    "placement",
 ];
 
 fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -838,6 +844,8 @@ pub fn normalize_config(raw: &Value) -> AppConfig {
         .filter(|&n| n >= 1);
     config.worktree_include_disabled = boolean(raw, "worktreeIncludeDisabled");
     config.pr_defaults = section(raw, "prDefaults").and_then(normalize_pr_defaults);
+    config.placement =
+        raw.get("placement").and_then(|value| serde_json::from_value(value.clone()).ok());
 
     config.unknown = raw
         .iter()

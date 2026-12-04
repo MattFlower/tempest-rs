@@ -307,6 +307,9 @@ pub(crate) struct AppCore {
     pub(super) host_launch_epoch_atoms: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
     pub(super) host_probe_gen: HashMap<String, u64>,
     pub(super) pending_editor_retries: HashSet<String>,
+    /// Hosts whose repositories a window is to ask for their worktrees;
+    /// `true` to ask their plain folders whether they are repositories too.
+    pub(super) pending_host_syncs: HashMap<String, bool>,
     pub(super) prepared_epochs: HashMap<(String, String), (String, u64)>,
     pub(super) host_reattach_ready: HashSet<(String, String)>,
     pub(super) browsers: HashMap<String, Entity<crate::browser_view::BrowserView>>,
@@ -574,6 +577,7 @@ impl AppCore {
             host_launch_epoch_atoms: HashMap::new(),
             host_probe_gen: HashMap::new(),
             pending_editor_retries: HashSet::new(),
+            pending_host_syncs: HashMap::new(),
             prepared_epochs: HashMap::new(),
             host_reattach_ready: HashSet::new(),
             browsers: HashMap::new(),

@@ -1504,6 +1504,37 @@ impl WorktreeManager {
         slugs
     }
 
+    /// The address of a Git repository's `origin` (or of its only
+    /// remote), which is what another machine would clone it from.
+    pub fn origin_url(&self, repo_path: &str) -> Option<String> {
+        let git = Tool::new("git", self.config.git_path.clone(), self.resolver.clone());
+        let names = git.output(&["remote"], Path::new(repo_path)).ok()?;
+        let names: Vec<&str> =
+            names.stdout.lines().map(str::trim).filter(|name| !name.is_empty()).collect();
+        let remote = if names.contains(&"origin") {
+            "origin"
+        } else if names.len() == 1 {
+            names[0]
+        } else {
+            return None;
+        };
+        // As configured, not as `insteadOf` rewrites it.
+        let key = format!("remote.{remote}.url");
+        let url = git.output(&["config", "--get", &key], Path::new(repo_path)).ok()?;
+        (url.code == 0)
+            .then(|| url.stdout.lines().next().unwrap_or_default().trim().to_owned())
+            .filter(|url| !url.is_empty())
+    }
+
+    /// [`Self::origin_url`] for every Git repository, by its path.
+    pub fn origin_urls(&self) -> Vec<(String, String)> {
+        self.repos
+            .iter()
+            .filter(|entry| entry.repo.vcs_type == VcsType::Git)
+            .filter_map(|entry| Some((entry.repo.path.clone(), self.origin_url(&entry.repo.path)?)))
+            .collect()
+    }
+
     fn provider_for_worktree(&self, worktree_path: &str) -> Option<(&Worktree, &RepoEntry)> {
         let worktree = self.find_worktree_by_path(worktree_path)?;
         let entry = self.repos.iter().find(|entry| entry.repo.path == worktree.repo_path)?;

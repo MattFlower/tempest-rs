@@ -252,13 +252,24 @@
     <h2>Folders on a host</h2>
     <p>Add a folder on the host and it becomes a worktree in the sidebar's <strong>Hosts</strong> section. Its tabs are that machine's shell, or Claude, Codex, Pi or Antigravity, whichever are installed there.</p>
 
+    <h2>Repositories and worktrees on a host</h2>
+    <p>If the folder you add is a Git repository, Tempest treats it as one. Every worktree its git has is listed with its branch, the <strong>+</strong> beside the repository's name makes a new one (under <code>~/tempest/worktrees</code> on that machine, as on your Mac), and the <strong>&times;</strong> on a worktree deletes it there. Worktrees you make or remove on the host yourself show up within half a minute.</p>
+    <p>When a repository on a host has the same remote as one of your repositories on this Mac, its worktrees are listed under that repository, beside the local ones, each marked with its host.</p>
+
+    <h2>Starting a worktree on a host</h2>
+    <p>Whenever a host is connected, the New Worktree dialog asks <strong>Where</strong>: <strong>This Mac</strong>, a host, or <strong>Automatic</strong>. On a host, the repository is cloned there first if it isn't there yet &mdash; by that machine's own git, with its own access, into <code>~/tempest/repos</code> &mdash; and a new branch starts from the remote's default branch. Commits you haven't pushed aren't on the host. The repository's prepare script runs in the new worktree.</p>
+
+    <h2>When this Mac is busy</h2>
+    <p><strong>Automatic</strong> makes the worktree here unless this Mac is busy and a host has room; the dialog says which it will be, and why, before you create it. In <strong>Settings &rarr; SSH Hosts</strong>, tick <strong>Take new worktrees when this Mac is busy</strong> for each host that may be used this way (none are, until you do), and set what busy means: the load for each core, and the number of agents working.</p>
+
     <h2>When the connection drops</h2>
     <p>Everything you started on a host keeps running there: losing the connection, closing your laptop or quitting Tempest doesn't stop it. While a host is out of reach its tabs say so and wait, and when it's back they pick up where they were. Quitting never stops what runs on a host, whatever <strong>Keep terminals running when Tempest quits</strong> says.</p>
 
-    <h2>What this first version doesn't do</h2>
+    <h2>What it doesn't do yet</h2>
     <ul>
-      <li>The file tree, editor, Git view, scripts and pull requests are for local worktrees only.</li>
-      <li>Agents on a host run without Tempest's hooks and MCP tools, so they show no activity dots.</li>
+      <li>Find in Files, scripts, pull requests and language servers are for local worktrees only.</li>
+      <li>The <code>tempest</code> command line and the agents' tools make worktrees on this Mac only.</li>
+      <li>Jujutsu repositories stay on this Mac.</li>
     </ul>
   </main>
 

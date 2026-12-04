@@ -25,6 +25,7 @@ use gpui_kit::{
 use tempest_core::attention::elapsed;
 use tempest_core::config::{AppConfig, Paths};
 use tempest_core::diff::{Row, RowKind};
+use tempest_core::markdown_diff::{self, DiffBlock};
 use tempest_core::pr::Tools;
 use tempest_core::pr::review::{
     self, AgingTier, AssignedThreads, CheckState, ChecksRollup, Detail, DetailState, DiffSide,
@@ -42,7 +43,7 @@ use tempest_core::pr::unified_diff::{DiffFile, parse_unified_diff_raw};
 use tempest_core::time::{now_ms, parse_iso8601};
 use tempest_core::types::PaneTabKind;
 
-use tempest_core::pr::understanding::{CommandRunner, ProcessRunner};
+use tempest_core::pr::understanding::{CommandRunner, CritiqueFinding, ProcessRunner};
 
 use crate::ai_context_view::{self, AiContext, History};
 use crate::code_review_guide::NoteCallbacks;
@@ -50,6 +51,7 @@ use crate::diff_comments_ui::{
     comment_card_frame, gutter_add_button, gutter_spacer, inline_composer_inner_with_action,
     inline_composer_outer, unplaced_banner,
 };
+use crate::markdown_diff_view;
 use crate::theme;
 use crate::vcs_view::{
     DiffScroll, PreparedDiff, PreparedRow, button, file_row, prepare_patch_diff, section,
@@ -261,6 +263,12 @@ pub struct CodeReviewView {
     show_full_context: bool,
     full_context: HashMap<usize, (Vec<Row>, PreparedDiff)>,
     loading_context: Option<usize>,
+    /// Markdown files are shown rendered, their changes marked, not as text.
+    rendered_markdown: bool,
+    /// Each Markdown file's rendered changes by file index, once worked out.
+    markdown_diffs: HashMap<usize, Result<Rc<Vec<DiffBlock>>, String>>,
+    loading_markdown: Option<usize>,
+    markdown_scroll: ScrollHandle,
     digests: Vec<FileDigest>,
     signals: DiffSignals,
     review_state: Option<PrReviewState>,
@@ -275,8 +283,12 @@ pub struct CodeReviewView {
     show_ai_context: bool,
     /// Active `(pr_slug, file_path, started_at)` for local-only dwell telemetry.
     dwell: Option<(String, String, Instant)>,
-    /// Pending line to scroll to once a target file finishes preparing (e.g. from move jump).
-    pending_scroll_line: Option<(usize, usize)>,
+    /// Pending `(file, line, side)` to scroll to once a target file finishes
+    /// preparing (e.g. from move jump). With no side, the new side's line is
+    /// preferred.
+    pending_scroll_line: Option<(usize, usize, Option<DiffSide>)>,
+    /// A critique finding to add to the review once the diff has loaded.
+    pending_critique: Option<CritiqueFinding>,
     /// Compact bar for jotting beta notes & copying a redacted debrief from a work machine.
     feedback_open: bool,
     feedback_note: Entity<InputState>,
@@ -321,7 +333,12 @@ fn safe_http_url(raw: &str) -> Option<&str> {
     (!host.is_empty() && !host.chars().any(char::is_whitespace)).then_some(trimmed)
 }
 
-fn open_safe_markdown_link(url: &SharedString, _: &ClickEvent, _: &mut Window, cx: &mut App) {
+pub(crate) fn open_safe_markdown_link(
+    url: &SharedString,
+    _: &ClickEvent,
+    _: &mut Window,
+    cx: &mut App,
+) {
     if let Some(safe) = safe_http_url(url.as_ref()) {
         cx.open_url(safe);
     }
@@ -478,6 +495,10 @@ impl CodeReviewView {
             show_full_context: false,
             full_context: HashMap::new(),
             loading_context: None,
+            rendered_markdown: std::env::var_os("TEMPEST_REVIEW_MARKDOWN").is_some(),
+            markdown_diffs: HashMap::new(),
+            loading_markdown: None,
+            markdown_scroll: ScrollHandle::new(),
             digests: Vec::new(),
             signals: DiffSignals::default(),
             review_state: None,
@@ -491,6 +512,7 @@ impl CodeReviewView {
             show_ai_context: false,
             dwell: None,
             pending_scroll_line: None,
+            pending_critique: None,
             feedback_open: false,
             feedback_note,
             review_bar_open: false,
@@ -688,6 +710,8 @@ impl CodeReviewView {
         self.expanded_moves_gen += 1;
         self.show_full_context = false;
         self.full_context.clear();
+        self.markdown_diffs.clear();
+        self.loading_markdown = None;
         self.loading_context = None;
         self.digests.clear();
         self.signals = DiffSignals::default();
@@ -701,6 +725,7 @@ impl CodeReviewView {
         self.show_ai_context = false;
         self.ai.stale();
         self.pending_scroll_line = None;
+        self.pending_critique = None;
         self.workbench.reset();
         if !self.workbench.agents_resolved {
             self.workbench.agents_resolved = true;
@@ -770,6 +795,8 @@ impl CodeReviewView {
                         this.composer_item = None;
                         this.thread_cache = None;
                         this.full_context.clear();
+                        this.markdown_diffs.clear();
+                        this.loading_markdown = None;
                         this.show_full_context = false;
                         this.diff_list.reset(0);
                         if this.page == Page::Changes {
@@ -1427,6 +1454,8 @@ impl CodeReviewView {
                         this.review_state = Some(state);
                         this.interdiff = interdiff;
                         this.full_context.clear();
+                        this.markdown_diffs.clear();
+                        this.loading_markdown = None;
                         this.show_full_context = false;
                         this.loading_context = None;
                         this.expanded_moves.clear();
@@ -1458,6 +1487,7 @@ impl CodeReviewView {
                     }
                     Err(error) => {
                         this.diff = Some(Err(error));
+                        this.pending_critique = None;
                     }
                 }
                 this.showing_orphaned = false;
@@ -1472,6 +1502,23 @@ impl CodeReviewView {
                 this.apply_pending_jump(cx);
                 cx.notify();
             });
+            // A critique finding the reviewer added before the diff was
+            // there: add it now (which needs the window, for its text).
+            let window = this
+                .update(cx, |this, _| this.pending_critique.is_some().then_some(this.window))
+                .ok()
+                .flatten();
+            if let Some(window) = window {
+                let _ = cx.update_window(window, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if matches!(this.diff, Some(Ok(_)))
+                            && let Some(finding) = this.pending_critique.take()
+                        {
+                            this.add_critique_to_review(finding, window, cx);
+                        }
+                    });
+                });
+            }
         })
         .detach();
     }
@@ -1632,6 +1679,105 @@ impl CodeReviewView {
         cx.notify();
     }
 
+    /// Show Markdown files rendered, or as text again.
+    fn toggle_rendered_markdown(&mut self, cx: &mut Context<Self>) {
+        self.rendered_markdown = !self.rendered_markdown;
+        self.ensure_markdown_diff(cx);
+        cx.notify();
+    }
+
+    /// The file shown, when it is one that can be read rendered.
+    fn selected_markdown_file(&self) -> Option<(usize, Arc<DiffFile>)> {
+        let Some(Ok(shown)) = &self.diff else {
+            return None;
+        };
+        if self.showing_orphaned || shown.files.is_empty() {
+            return None;
+        }
+        let selected = shown.selected.min(shown.files.len() - 1);
+        let file = &shown.files[selected];
+        (markdown_diff_view::offers_rendered(&file.path, file.binary) && !file.rows.is_empty())
+            .then(|| (selected, file.clone()))
+    }
+
+    /// Work out the rendered changes of the Markdown file shown, if they
+    /// are to be shown and are not known yet: both sides in full, from the
+    /// patch itself when it adds or deletes the whole file, otherwise from
+    /// the head commit (in a local clone, or else from GitHub).
+    fn ensure_markdown_diff(&mut self, cx: &mut Context<Self>) {
+        if !self.rendered_markdown {
+            return;
+        }
+        let Some((selected, file)) = self.selected_markdown_file() else {
+            return;
+        };
+        if self.markdown_diffs.contains_key(&selected) || self.loading_markdown == Some(selected) {
+            return;
+        }
+        let Some(Ok(shown)) = &self.diff else {
+            return;
+        };
+        let head_oid = shown.head_oid.clone();
+        let Some((owner, repo, _)) = self.selected.clone() else {
+            return;
+        };
+        let repo_path = self.local_repo_path();
+        // A checkout that is behind would show other text than the diff's.
+        let up_to_date = matches!(
+            &self.detail,
+            Some(Ok(detail)) if detail.local.as_ref().is_some_and(|l| l.up_to_date == Some(true))
+        );
+        let worktree = self.local_worktree_path().filter(|_| up_to_date).map(PathBuf::from);
+        let tools = self.tools.clone();
+        let request = self.diff_request;
+        self.loading_markdown = Some(selected);
+        cx.spawn(async move |this, cx| {
+            let blocks = cx
+                .background_executor()
+                .spawn(async move {
+                    use tempest_core::vcs::git_changes::ChangeType;
+                    let rows = match file.status {
+                        ChangeType::Added | ChangeType::Deleted | ChangeType::Untracked => {
+                            file.rows.clone()
+                        }
+                        _ => {
+                            let local = repo_path.as_deref().and_then(|repo_path| {
+                                signals::read_local_file_at_head(
+                                    &tools,
+                                    repo_path,
+                                    worktree.as_deref(),
+                                    &head_oid,
+                                    &file.path,
+                                )
+                            });
+                            let text = match local {
+                                Some(text) => text,
+                                None => review::fetch_file_at(
+                                    &tools, &owner, &repo, &head_oid, &file.path,
+                                )?,
+                            };
+                            signals::expand_diff_with_full_context(&file, &text)
+                        }
+                    };
+                    let (old, new) = markdown_diff::sides_from_rows(&rows);
+                    Ok(markdown_diff::diff_blocks(&old, &new))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.loading_markdown == Some(selected) {
+                    this.loading_markdown = None;
+                }
+                if this.diff_request != request {
+                    return;
+                }
+                this.markdown_diffs.insert(selected, blocks.map(Rc::new));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn toggle_full_context(&mut self, cx: &mut Context<Self>) {
         let Some(Ok(shown)) = &self.diff else {
             return;
@@ -1706,7 +1852,7 @@ impl CodeReviewView {
         line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        self.pending_scroll_line = line.map(|l| (file_index, l));
+        self.pending_scroll_line = line.map(|l| (file_index, l, None));
         let already_selected =
             matches!(&self.diff, Some(Ok(s)) if !self.showing_orphaned && s.selected == file_index);
         if !already_selected {
@@ -1717,7 +1863,7 @@ impl CodeReviewView {
     }
 
     fn apply_pending_scroll_line(&mut self) {
-        let Some((target_file, target_line)) = self.pending_scroll_line else {
+        let Some((target_file, target_line, side)) = self.pending_scroll_line else {
             return;
         };
         let Some(Ok(shown)) = &self.diff else {
@@ -1727,9 +1873,12 @@ impl CodeReviewView {
             return;
         }
         self.ensure_thread_cache();
-        let item = self
-            .item_for_line_anchor(DiffSide::Right, target_line)
-            .or_else(|| self.item_for_line_anchor(DiffSide::Left, target_line));
+        let item = match side {
+            Some(side) => self.item_for_line_anchor(side, target_line),
+            None => self
+                .item_for_line_anchor(DiffSide::Right, target_line)
+                .or_else(|| self.item_for_line_anchor(DiffSide::Left, target_line)),
+        };
         if let Some(item_ix) = item {
             self.diff_list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.) });
         }
@@ -2104,6 +2253,7 @@ impl CodeReviewView {
                 }
             }
             "s" => self.toggle_diff_layout(cx),
+            "r" => self.toggle_rendered_markdown(cx),
             "m" => self.toggle_fold_moves(cx),
             "n" => self.toggle_notes(cx),
             "o" => self.open_current_file_in_editor(cx),
@@ -2212,6 +2362,8 @@ impl CodeReviewView {
             self.recompute_diff_search(cx);
         }
         self.load_selected_ai_context(cx);
+        self.markdown_scroll = ScrollHandle::new();
+        self.ensure_markdown_diff(cx);
         self.start_dwell();
         if let Some(Ok(shown)) = &self.diff
             && let Some(file) = shown.files.get(index)
@@ -2275,8 +2427,15 @@ impl CodeReviewView {
                     // Preserve scroll position on theme-only recolouring when
                     // the item count did not change.
                     let expected = this.diff_item_count();
-                    if this.diff_list.item_count() != expected {
+                    let reset = this.diff_list.item_count() != expected;
+                    if reset {
                         this.diff_list.reset(expected);
+                    }
+                    // A comment box opened while the file was preparing
+                    // finds its row now.
+                    this.composer_item = this.resolve_composer_item();
+                    if !reset && let Some(item) = this.composer_item {
+                        this.remeasure_diff_item(item);
                     }
                     this.apply_pending_scroll_line();
                     if this.diff_search_open {
@@ -3975,7 +4134,23 @@ impl CodeReviewView {
             pending_comments: pending_by_line,
             can_ask: matches!(self.detail, Some(Ok(_))),
         };
-        let body: AnyElement = if file.binary || file.rows.is_empty() {
+        let markdown_offered =
+            markdown_diff_view::offers_rendered(&file.path, file.binary) && !file.rows.is_empty();
+        let rendered_now = self.rendered_markdown && markdown_offered;
+        let body: AnyElement = if rendered_now {
+            match self.markdown_diffs.get(&selected) {
+                Some(Ok(blocks)) => markdown_diff_view::render(
+                    &format!("review-markdown-{selected}"),
+                    blocks,
+                    &self.markdown_scroll,
+                    open_safe_markdown_link,
+                ),
+                Some(Err(error)) => {
+                    note(format!("Could not render this file: {error}"), theme::red())
+                }
+                None => note("Rendering…".into(), theme::overlay()),
+            }
+        } else if file.binary || file.rows.is_empty() {
             let empty_note = if file.binary { "Binary file" } else { "No lines changed" };
             if placed.unplaced.is_empty() && ctx.unplaced_notes.is_empty() {
                 note(empty_note.into(), theme::overlay())
@@ -4266,7 +4441,7 @@ impl CodeReviewView {
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_notes(cx))),
                                 )
                             })
-                            .when(moved_lines > 0 && !self.show_full_context, |row| {
+                            .when(moved_lines > 0 && !self.show_full_context && !rendered_now, |row| {
                                 row.child(
                                     chrome::tool_button(
                                         "review-toggle-moves",
@@ -4286,7 +4461,12 @@ impl CodeReviewView {
                                     )),
                                 )
                             })
-                            .when(has_local_repo && !file.binary && !file.rows.is_empty(), |row| {
+                            .when(
+                                has_local_repo
+                                    && !file.binary
+                                    && !file.rows.is_empty()
+                                    && !rendered_now,
+                                |row| {
                                 let label = if self.loading_context == Some(selected) {
                                     "Loading…"
                                 } else {
@@ -4323,7 +4503,32 @@ impl CodeReviewView {
                                     )),
                                 )
                             })
-                            .child(
+                            .when(markdown_offered, |row| {
+                                let label = if self.loading_markdown == Some(selected) {
+                                    "Rendering…"
+                                } else {
+                                    "Rendered"
+                                };
+                                row.child(
+                                    chrome::tool_button(
+                                        "review-toggle-markdown",
+                                        IconName::BookOpenText,
+                                        Some(label),
+                                        if self.rendered_markdown {
+                                            "Show this file as text (R)"
+                                        } else {
+                                            "Show this Markdown file rendered, its changes marked (R)"
+                                        },
+                                    )
+                                    .selected(self.rendered_markdown)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.toggle_rendered_markdown(cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(!rendered_now, |row| row.child(
                                 chrome::tool_button(
                                     "review-diff-layout",
                                     if self.side_by_side {
@@ -4343,7 +4548,7 @@ impl CodeReviewView {
                                         this.toggle_diff_layout(cx);
                                     },
                                 )),
-                            )
+                            ))
                             .child(
                                 chrome::tool_button(
                                     "review-find-in-diff",
@@ -5151,6 +5356,8 @@ impl Render for CodeReviewView {
         if self.theme_light != is_light {
             self.theme_light = is_light;
             self.full_context.clear();
+            self.markdown_diffs.clear();
+            self.loading_markdown = None;
             if let Some(Ok(shown)) = &mut self.diff {
                 shown.prepared.fill(None);
                 let selected = shown.selected;
@@ -5914,6 +6121,127 @@ mod tests {
         assert_eq!(safe_http_url("https:///no-host"), None);
         assert_eq!(safe_http_url("https://example.com/a\nb"), None);
         assert_eq!(safe_http_url("/relative/path"), None);
+    }
+
+    #[gpui_kit::test]
+    fn markdown_files_read_rendered_with_their_changes_marked(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::Modifiers;
+        use tempest_core::config::PathResolver;
+        use tempest_core::markdown_diff::BlockChange;
+        use tempest_core::vcs::Tool;
+
+        cx.update(gpui_kit::init);
+        let resolver = PathResolver::default();
+        let tools = Tools {
+            git: Tool::new("git", Some("/nonexistent/git".into()), resolver.clone()),
+            jj: Tool::new("jj", Some("/nonexistent/jj".into()), resolver.clone()),
+            gh: Tool::new("gh", Some("/nonexistent/gh".into()), resolver),
+        };
+        let (view, cx) =
+            cx.add_window_view(|window, cx| CodeReviewView::new(tools, Vec::new(), window, cx));
+        cx.run_until_parked();
+
+        // A new file's patch holds all of it; an edited one needs the rest
+        // of the file, which this test's missing gh cannot fetch.
+        let patch = "diff --git a/docs/NEW.md b/docs/NEW.md\n\
+                     new file mode 100644\n\
+                     --- /dev/null\n\
+                     +++ b/docs/NEW.md\n\
+                     @@ -0,0 +1,3 @@\n\
+                     +# Guide\n\
+                     +\n\
+                     +Read me first.\n\
+                     diff --git a/docs/EDIT.md b/docs/EDIT.md\n\
+                     --- a/docs/EDIT.md\n\
+                     +++ b/docs/EDIT.md\n\
+                     @@ -5,1 +5,1 @@\n\
+                     -Old words.\n\
+                     +New words.\n";
+        let files: Vec<Arc<DiffFile>> =
+            parse_unified_diff_raw(patch).into_iter().map(Arc::new).collect();
+        let prepared = files
+            .iter()
+            .map(|file| {
+                Some(
+                    prepare_patch_diff(
+                        &file.path,
+                        file.old_path.as_deref(),
+                        &file.rows,
+                        theme::is_light(),
+                    )
+                    .into(),
+                )
+            })
+            .collect();
+        view.update(cx, |view, cx| {
+            view.selected = Some(("o".into(), "r".into(), 1));
+            view.detail = Some(Ok(Detail {
+                owner: "o".into(),
+                repo: "r".into(),
+                number: 1,
+                title: "Docs".into(),
+                body: String::new(),
+                url: "https://github.com/o/r/pull/1".into(),
+                state: DetailState::Open,
+                author: "alice".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                head_ref_name: "docs".into(),
+                base_ref_name: "main".into(),
+                head_ref_oid: "a".repeat(40),
+                is_cross_repository: false,
+                additions: 4,
+                deletions: 1,
+                changed_files: 2,
+                mergeable: Mergeable::Mergeable,
+                review_decision: None,
+                reviewers: Vec::new(),
+                checks: Vec::new(),
+                labels: Vec::new(),
+                viewer_login: None,
+                local: None,
+            }));
+            view.page = Page::Changes;
+            view.diff = Some(Ok(ShownDiff {
+                head_oid: "a".repeat(40),
+                files,
+                selected: 0,
+                prepared,
+                scroll: DiffScroll::default(),
+            }));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diff-body").is_some(), "starts as text");
+
+        let switch = cx.debug_bounds("review-toggle-markdown").expect("switch for Markdown");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let blocks = view.markdown_diffs.get(&0).unwrap().as_ref().unwrap();
+            assert_eq!(blocks.len(), 2);
+            assert!(blocks.iter().all(|block| block.change == BlockChange::Added));
+        });
+        assert!(cx.debug_bounds("markdown-diff-added").is_some(), "rendered blocks drawn");
+        assert!(cx.debug_bounds("diff-body").is_none(), "the rows give way");
+
+        // The mode holds as files change; this one cannot be read, and says so.
+        view.update(cx, |view, cx| view.select_diff_file(1, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.rendered_markdown);
+            assert!(view.markdown_diffs.get(&1).unwrap().is_err());
+        });
+        assert!(cx.debug_bounds("markdown-diff-added").is_none());
+
+        // Back to text.
+        view.update(cx, |view, cx| view.select_diff_file(0, cx));
+        cx.run_until_parked();
+        let switch = cx.debug_bounds("review-toggle-markdown").expect("switch stays");
+        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diff-body").is_some(), "text again");
+        assert!(cx.debug_bounds("markdown-diff-added").is_none());
     }
 
     #[gpui_kit::test]

@@ -1436,14 +1436,14 @@ impl AppView {
         let incoming_remote_key = remote_mirror_key(url);
 
         enum Action {
-            ReloadExisting(Option<Entity<BrowserView>>),
+            ReloadExisting {
+                view: Option<Entity<BrowserView>>,
+                owner_handle: Option<gpui_kit::AnyWindowHandle>,
+            },
             Added,
             None,
         }
         let action = self.core.update(cx, |core, cx| {
-            if !core.trees.contains_key(worktree) && tempest_core::hosts::is_host_path(worktree) {
-                core.ensure_worktree_tree(worktree, cx);
-            }
             // Check detached windows first for an already-open tab matching `url`.
             for record in &mut core.windows {
                 if record.worktree.as_deref() != Some(worktree) {
@@ -1463,6 +1463,7 @@ impl AppView {
                     })?;
                     Some((pane.id.clone(), tab.id.clone()))
                 }) {
+                    let owner_handle = Some(record.handle);
                     if incoming_remote_key.is_some() {
                         let updated = tree.updating_pane(&pane_id, &|pane| {
                             let mut pane = pane.clone();
@@ -1476,40 +1477,89 @@ impl AppView {
                     }
                     let view = core.browsers.get(&tab_id).cloned();
                     cx.notify();
-                    return Action::ReloadExisting(view);
+                    return Action::ReloadExisting { view, owner_handle };
                 }
+            }
+            // Also check primary tree for an already-open tab matching `url`.
+            if let Some(tree) = core.trees.get(worktree).cloned() {
+                let existing = tree.all_panes().into_iter().find_map(|pane| {
+                    let tab = pane.tabs.iter().find(|tab| {
+                        tab.kind == PaneTabKind::Browser
+                            && tab.browser_url.as_deref().is_some_and(|existing_url| {
+                                existing_url == url
+                                    || (incoming_remote_key.is_some()
+                                        && remote_mirror_key(existing_url) == incoming_remote_key)
+                            })
+                    })?;
+                    Some((pane.id.clone(), tab.id.clone()))
+                });
+                if let Some((pane_id, tab_id)) = existing {
+                    if incoming_remote_key.is_some() {
+                        let updated = tree.updating_pane(&pane_id, &|pane| {
+                            let mut pane = pane.clone();
+                            if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                                tab.browser_url = Some(url.to_owned());
+                            }
+                            pane
+                        });
+                        core.trees.insert(worktree.to_owned(), updated);
+                        core.save_tree(worktree, cx);
+                    }
+                    let view = core.browsers.get(&tab_id).cloned();
+                    let owner_handle = core.primary_window_for(worktree).map(|w| w.handle);
+                    cx.notify();
+                    return Action::ReloadExisting { view, owner_handle };
+                }
+            }
+            // Resolve where the sending terminal lives: if it is in a detached
+            // window and no primary window is showing `worktree`, add the new
+            // page tab into that detached window's tree rather than dropping it
+            // or inserting into a parked/unhydrated primary tree.
+            let sender_detached_win = core
+                .locate_terminal_in_any(worktree, terminal)
+                .and_then(|(detached_id, _, _)| detached_id);
+            if let Some(detached_id) = sender_detached_win
+                && core.primary_window_for(worktree).is_none()
+                && let Some(record) = core.window_by_id_mut(&detached_id)
+                && let Some(tree) = record.detached_tree.clone()
+            {
+                let panes = tree.all_panes();
+                let holds_agent = |pane: &&&tempest_core::pane::Pane| {
+                    pane.tabs.iter().any(|tab| tab.terminal_id.as_deref() == Some(terminal))
+                };
+                let beside =
+                    panes.iter().find(|pane| !holds_agent(pane)).map(|pane| pane.id.clone());
+                let Some(pane_id) =
+                    beside.clone().or_else(|| panes.first().map(|pane| pane.id.clone()))
+                else {
+                    return Action::None;
+                };
+                let mut tab = PaneTab::new(PaneTabKind::Browser, "Page");
+                tab.browser_url = Some(url.to_owned());
+                let in_front = beside.is_some();
+                let updated = tree.updating_pane(&pane_id, &|pane| {
+                    let mut pane = pane.clone();
+                    if in_front {
+                        pane.selected_tab_id = Some(tab.id.clone());
+                    }
+                    pane.tabs.push(tab.clone());
+                    pane
+                });
+                record.detached_tree = Some(updated);
+                core.save_windows_state(cx);
+                if !in_front {
+                    core.notice = Some("The agent's page is in a new “Page” tab.".to_owned());
+                }
+                cx.notify();
+                return Action::Added;
+            }
+            if !core.trees.contains_key(worktree) {
+                core.ensure_worktree_tree(worktree, cx);
             }
             let Some(tree) = core.trees.get(worktree).cloned() else {
                 return Action::None;
             };
             let panes = tree.all_panes();
-            let existing = panes.iter().find_map(|pane| {
-                let tab = pane.tabs.iter().find(|tab| {
-                    tab.kind == PaneTabKind::Browser
-                        && tab.browser_url.as_deref().is_some_and(|existing_url| {
-                            existing_url == url
-                                || (incoming_remote_key.is_some()
-                                    && remote_mirror_key(existing_url) == incoming_remote_key)
-                        })
-                })?;
-                Some((pane.id.clone(), tab.id.clone()))
-            });
-            if let Some((pane_id, tab_id)) = existing {
-                if incoming_remote_key.is_some() {
-                    let updated = tree.updating_pane(&pane_id, &|pane| {
-                        let mut pane = pane.clone();
-                        if let Some(tab) = pane.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                            tab.browser_url = Some(url.to_owned());
-                        }
-                        pane
-                    });
-                    core.trees.insert(worktree.to_owned(), updated);
-                    core.save_tree(worktree, cx);
-                }
-                let view = core.browsers.get(&tab_id).cloned();
-                cx.notify();
-                return Action::ReloadExisting(view);
-            }
             let holds_agent = |pane: &&&tempest_core::pane::Pane| {
                 pane.tabs.iter().any(|tab| tab.terminal_id.as_deref() == Some(terminal))
             };
@@ -1539,8 +1589,29 @@ impl AppView {
             Action::Added
         });
         match action {
-            Action::ReloadExisting(Some(view)) => {
-                if incoming_remote_key.is_some()
+            Action::ReloadExisting { view: Some(view), owner_handle } => {
+                let url_owned = url.to_owned();
+                let is_remote = incoming_remote_key.is_some();
+                if let Some(handle) = owner_handle
+                    && handle != self.window_handle
+                {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, owner_window, cx| {
+                            if is_remote
+                                && let Some(file) =
+                                    tempest_core::url_utils::file_url_to_path(&url_owned)
+                            {
+                                view.update(cx, |view, cx| {
+                                    view.update_confined_remote(&url_owned, file, owner_window, cx)
+                                });
+                            } else {
+                                view.update(cx, |view, cx| {
+                                    view.navigate(&url_owned, owner_window, cx)
+                                });
+                            }
+                        });
+                    });
+                } else if is_remote
                     && let Some(file) = tempest_core::url_utils::file_url_to_path(url)
                 {
                     view.update(cx, |view, cx| view.update_confined_remote(url, file, window, cx));
@@ -1549,7 +1620,7 @@ impl AppView {
                 }
                 cx.notify();
             }
-            Action::ReloadExisting(None) | Action::Added => {
+            Action::ReloadExisting { view: None, .. } | Action::Added => {
                 cx.notify();
             }
             Action::None => {}
@@ -2182,30 +2253,35 @@ impl AppView {
                         return Some(None);
                     }
                     // Check detached windows for `resolved.worktree`.
-                    for record in &mut core.windows {
+                    let found_detached = core.windows.iter().find_map(|record| {
                         if record.worktree.as_deref() != Some(resolved.worktree.as_str()) {
-                            continue;
+                            return None;
                         }
-                        let Some(tree) = record.detached_tree.clone() else {
-                            continue;
-                        };
-                        let Some(pane_id) = tree
+                        let tree = record.detached_tree.as_ref()?;
+                        let pane_id = tree
                             .all_panes()
                             .into_iter()
                             .find(|p| p.tabs.iter().any(|t| t.id == tab_id))
-                            .map(|p| p.id.clone())
-                        else {
-                            continue;
-                        };
+                            .map(|p| p.id.clone())?;
+                        let total_tabs: usize = tree.all_panes().iter().map(|p| p.tabs.len()).sum();
+                        Some((record.id.clone(), record.handle, pane_id, tree.clone(), total_tabs))
+                    });
+                    if let Some((win_id, handle, pane_id, tree, total_tabs)) = found_detached {
+                        // Determine last-tab status BEFORE `tree_without_tab` (which
+                        // synthesizes a replacement shell tab on last-tab removal).
+                        if total_tabs <= 1 && core.window_count() > 1 {
+                            core.unregister_window(&win_id, cx);
+                            return Some(Some(handle));
+                        }
                         let updated = super::tree_without_tab(&tree, &pane_id, &tab_id);
-                        let empty = updated.all_panes().iter().all(|p| p.tabs.is_empty());
-                        let handle = record.handle;
-                        record.detached_tree = Some(updated);
+                        if let Some(record) = core.window_by_id_mut(&win_id) {
+                            record.detached_tree = Some(updated);
+                        }
                         core.drop_closed_terminals(cx);
                         core.browsers.remove(&tab_id);
                         core.save_windows_state(cx);
                         cx.notify();
-                        return Some(empty.then_some(handle));
+                        return Some(None);
                     }
                     None
                 });

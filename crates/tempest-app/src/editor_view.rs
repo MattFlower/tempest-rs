@@ -444,6 +444,7 @@ const DISK_CHECK: Duration = Duration::from_secs(1);
 const REMOTE_DISK_CHECK: Duration = Duration::from_secs(3);
 
 /// Why a save did not happen.
+#[derive(Clone)]
 enum SaveError {
     /// The file is not as we last saw it; it was changed at this stamp.
     ChangedOnDisk(Option<FileStamp>),
@@ -735,19 +736,31 @@ impl EditorView {
             }
             let interval = backing.poll_interval();
             // Then watch for changes made elsewhere, for as long as the tab lives.
+            // Keep polling even while the editor's worktree is parked (its last
+            // window closed); once rebound to a new window it resumes checking.
             loop {
                 cx.background_executor().timer(interval).await;
                 let checking = backing.clone();
                 let written =
                     cx.background_executor().spawn(async move { checking.poll_stamp() }).await;
-                let Ok(Some(target)) = this.read_with(cx, |this, _| this.attached_window) else {
+                let Ok(target) = this.read_with(cx, |this, _| this.attached_window) else {
                     return;
                 };
-                let alive = target.update(cx, |_, window, cx| {
+                let Some(target) = target else {
+                    continue;
+                };
+                match target.update(cx, |_, window, cx| {
                     this.update(cx, |this, cx| this.disk_checked(written, window, cx))
-                });
-                if !matches!(alive, Ok(Ok(()))) {
-                    return;
+                }) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return,
+                    // The previous window closed while this editor is parked; stay
+                    // alive until `rebind_window` attaches a new window.
+                    Err(_) => {
+                        if this.upgrade().is_none() {
+                            return;
+                        }
+                    }
                 }
             }
         })
@@ -1594,7 +1607,8 @@ impl EditorView {
         let lsp = self.sync.as_ref().map(|sync| sync.format_handle(None));
         let saving = self.saving.clone();
         let conflicts = self.conflicts;
-        cx.spawn_in(window, async move |this, cx| {
+        let initial_window = window.window_handle();
+        cx.spawn(async move |this, cx| {
             // One save of a file at a time, in the order they were asked
             // for: a slow one must not land on top of a later one.
             let _turn = saving.lock().await;
@@ -1635,58 +1649,75 @@ impl EditorView {
                     (text, note, written)
                 })
                 .await;
-            this.update_in(cx, |this, window, cx| {
-                let saved = match written {
-                    Ok(written) => {
-                        this.notice = note;
-                        // The write is ours, not a change made elsewhere.
-                        this.disk = written;
-                        this.changed_on_disk = false;
-                        // What was typed while the save ran stays, and stays unsaved.
-                        if this.current_revision() == revision {
-                            this.replace_text(&text, window, cx);
-                            this.dirty = false;
-                        } else {
-                            // Save-time formatting may have sent a temporary snapshot
-                            // to the server; restore the authoritative live buffer.
-                            this.schedule_sync(cx);
+            // Complete against the editor's current attached window (which may have
+            // changed if the tab moved mid-save), falling back to a windowless
+            // update so a completed disk write never leaves the editor stuck dirty.
+            let target = this
+                .read_with(cx, |this, _| this.attached_window)
+                .ok()
+                .flatten()
+                .unwrap_or(initial_window);
+            let apply_result =
+                |this: &mut Self, window: Option<&mut Window>, cx: &mut Context<Self>| {
+                    let saved = match written.clone() {
+                        Ok(written) => {
+                            this.notice = note.clone();
+                            // The write is ours, not a change made elsewhere.
+                            this.disk = written;
+                            this.changed_on_disk = false;
+                            // What was typed while the save ran stays, and stays unsaved.
+                            if this.current_revision() == revision {
+                                if let Some(window) = window {
+                                    this.replace_text(&text, window, cx);
+                                }
+                                this.dirty = false;
+                            } else {
+                                // Save-time formatting may have sent a temporary snapshot
+                                // to the server; restore the authoritative live buffer.
+                                this.schedule_sync(cx);
+                            }
+                            this.refresh_baseline(cx);
+                            cx.emit(EditorViewEvent::DirtyChanged);
+                            cx.emit(EditorViewEvent::Saved);
+                            true
                         }
-                        this.refresh_baseline(cx);
-                        cx.emit(EditorViewEvent::DirtyChanged);
-                        cx.emit(EditorViewEvent::Saved);
-                        true
-                    }
-                    Err(SaveError::ChangedOnDisk(now)) => {
-                        this.conflicts += 1;
-                        this.disk = now;
-                        this.changed_on_disk = true;
-                        this.notice = Some(
+                        Err(SaveError::ChangedOnDisk(now)) => {
+                            this.conflicts += 1;
+                            this.disk = now;
+                            this.changed_on_disk = true;
+                            this.notice = Some(
                             "Not saved: the file was changed on disk. Save again to keep yours."
                                 .to_owned(),
                         );
-                        this.schedule_sync(cx);
-                        false
-                    }
-                    Err(SaveError::MissingOnDisk) => {
-                        this.conflicts += 1;
-                        this.disk = None;
-                        this.changed_on_disk = true;
-                        this.notice = Some(
+                            this.schedule_sync(cx);
+                            false
+                        }
+                        Err(SaveError::MissingOnDisk) => {
+                            this.conflicts += 1;
+                            this.disk = None;
+                            this.changed_on_disk = true;
+                            this.notice = Some(
                             "Not saved: the file was removed on disk. Save again to recreate it."
                                 .to_owned(),
                         );
-                        false
-                    }
-                    Err(SaveError::Write(error)) => {
-                        this.notice = Some(format!("Could not save: {error}"));
-                        this.schedule_sync(cx);
-                        false
-                    }
+                            false
+                        }
+                        Err(SaveError::Write(error)) => {
+                            this.notice = Some(format!("Could not save: {error}"));
+                            this.schedule_sync(cx);
+                            false
+                        }
+                    };
+                    cx.notify();
+                    saved
                 };
-                cx.notify();
-                saved
-            })
-            .unwrap_or(false)
+            match target.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| apply_result(this, Some(window), cx))
+            }) {
+                Ok(Ok(saved)) => saved,
+                Err(_) => this.update(cx, |this, cx| apply_result(this, None, cx)).unwrap_or(false),
+                Ok(Err(_)) => false,
+            }
         })
     }
 

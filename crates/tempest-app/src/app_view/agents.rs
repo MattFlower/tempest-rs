@@ -1917,18 +1917,104 @@ impl AppView {
         if already {
             return;
         }
-        let (host, stopping) = {
+        let (host, stopping, dirty_names) = {
             let core = self.core.read(cx);
-            (core.host.clone(), core.sessions_on_quit == SessionsOnQuit::Stop)
+            (
+                core.host.clone(),
+                core.sessions_on_quit == SessionsOnQuit::Stop,
+                core.dirty_editor_names(cx),
+            )
         };
-        let Some(host) = host else {
-            // Without herdr-core the terminals live in this process and
-            // nothing reports whether they are busy.
+        if host.is_none() && dirty_names.is_empty() {
+            // Without herdr-core and with no unsaved editors, quit immediately.
             cx.quit();
             return;
-        };
+        }
         let core_entity = self.core.clone();
         cx.spawn_in(window, async move |_this, cx| {
+            // Protect unsaved built-in editors across all open windows and parked
+            // primary trees before quitting or stopping any hosted sessions.
+            if !dirty_names.is_empty() {
+                let detail = if dirty_names.len() == 1 {
+                    format!("{} has unsaved changes. Quitting now will discard them.", dirty_names[0])
+                } else {
+                    let preview: Vec<&str> =
+                        dirty_names.iter().take(4).map(String::as_str).collect();
+                    let extra = dirty_names.len().saturating_sub(preview.len());
+                    let list = if extra > 0 {
+                        format!("{}, and {extra} more", preview.join(", "))
+                    } else {
+                        preview.join(", ")
+                    };
+                    format!(
+                        "{} editors have unsaved changes ({list}). Quitting now will discard them.",
+                        dirty_names.len()
+                    )
+                };
+                let answer = cx.update(|window, cx| {
+                    window.prompt(
+                        gpui_kit::PromptLevel::Warning,
+                        "Quit with unsaved changes?",
+                        Some(&detail),
+                        &["Save All and Quit", "Discard Changes and Quit", "Cancel"],
+                        cx,
+                    )
+                });
+                let answer = match answer {
+                    Ok(answer) => answer.await.ok(),
+                    Err(_) => None,
+                };
+                match answer {
+                    Some(0) => {
+                        let dirty_editors: Vec<gpui_kit::Entity<crate::editor_view::EditorView>> =
+                            core_entity.read_with(cx, |core, cx| {
+                                core.editors
+                                    .values()
+                                    .filter(|ed| ed.read(cx).is_dirty())
+                                    .cloned()
+                                    .collect()
+                            });
+                        let mut save_tasks = Vec::with_capacity(dirty_editors.len());
+                        for ed in dirty_editors {
+                            if let Ok(task) = cx
+                                .update(|window, cx| ed.update(cx, |ed, cx| ed.save(window, cx)))
+                            {
+                                save_tasks.push(task);
+                            }
+                        }
+                        for task in save_tasks {
+                            let _ = task.await;
+                        }
+                        let still_dirty = core_entity.read_with(cx, |core, cx| {
+                            !core.dirty_editor_names(cx).is_empty()
+                        });
+                        if still_dirty {
+                            core_entity.update(cx, |core, cx| {
+                                core.quitting = false;
+                                core.updates.quit_cancelled();
+                                core.show_notice(
+                                    "Quit cancelled: some unsaved changes could not be saved."
+                                        .to_owned(),
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
+                    }
+                    Some(1) => {}
+                    _ => {
+                        core_entity.update(cx, |core, _| {
+                            core.quitting = false;
+                            core.updates.quit_cancelled();
+                        });
+                        return;
+                    }
+                }
+            }
+            let Some(host) = host else {
+                core_entity.update(cx, |_, cx| cx.quit());
+                return;
+            };
             let hosted = cx
                 .background_executor()
                 .spawn(async move { host.hosted().unwrap_or_default() })

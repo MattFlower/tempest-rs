@@ -138,16 +138,23 @@ pub struct WindowSessionState {
     pub session_panel_visible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_panel_width: Option<f32>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
-/// Read windows one by one so a single unreadable entry does not lose the rest.
+/// Read windows leniently: a non-array value under `windows` (e.g. from another
+/// build or tool) is ignored rather than failing whole-file deserialization, and
+/// unreadable individual entries do not drop the rest.
 fn lenient_windows<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<WindowSessionState>>, D::Error> {
-    let raw = Option::<Vec<Value>>::deserialize(deserializer)?;
-    Ok(raw.map(|items| {
-        items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect()
-    }))
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    match raw {
+        Some(Value::Array(items)) => Ok(Some(
+            items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect(),
+        )),
+        _ => Ok(None),
+    }
 }
 
 /// Read worktrees one by one, so one unreadable layout does not lose the rest.
@@ -1025,6 +1032,7 @@ mod tests {
                 sidebar_width: Some(260.0),
                 session_panel_visible: Some(false),
                 session_panel_width: Some(320.0),
+                extra: BTreeMap::new(),
             },
             WindowSessionState {
                 id: "win-2".to_owned(),
@@ -1044,6 +1052,7 @@ mod tests {
                 sidebar_width: None,
                 session_panel_visible: None,
                 session_panel_width: None,
+                extra: BTreeMap::new(),
             },
             WindowSessionState {
                 id: "win-doomed-detached".to_owned(),
@@ -1056,6 +1065,7 @@ mod tests {
                 sidebar_width: None,
                 session_panel_visible: None,
                 session_panel_width: None,
+                extra: BTreeMap::new(),
             },
             WindowSessionState {
                 id: "win-doomed-primary".to_owned(),
@@ -1068,6 +1078,7 @@ mod tests {
                 sidebar_width: None,
                 session_panel_visible: None,
                 session_panel_width: None,
+                extra: BTreeMap::new(),
             },
         ]);
 
@@ -1129,5 +1140,52 @@ mod tests {
 
         store.forget_worktree(&w1);
         assert!(store.windows().is_empty());
+    }
+
+    #[test]
+    fn non_array_windows_does_not_corrupt_session_and_unknown_window_fields_survive() {
+        let fixture = Fixture::new();
+        let w1 = fixture.worktree("w1");
+
+        // 1. A legacy/foreign non-array value under `windows` must not fail load.
+        let file = json!({
+            "version": 1,
+            "selectedWorkspacePath": &w1,
+            "workspaces": {
+                &w1: { "workspacePath": &w1, "paneTree": leaf(json!([shell("t1")])) },
+            },
+            "windows": { "legacy": true },
+        });
+        std::fs::write(fixture.dir.path().join("session-state.json"), file.to_string()).unwrap();
+        let store = fixture.reloaded();
+        assert!(store.pane_state(&w1).is_some(), "workspaces must still load");
+        assert!(store.windows().is_empty());
+        assert!(
+            !fixture.dir.path().join("session-state.json.corrupt").exists(),
+            "session file must not be renamed corrupt"
+        );
+
+        // 2. Unknown fields inside a WindowSessionState object survive save/reload.
+        let file2 = json!({
+            "version": 1,
+            "workspaces": {
+                &w1: { "workspacePath": &w1, "paneTree": leaf(json!([shell("t1")])) },
+            },
+            "windows": [
+                { "id": "w-ext", "workspacePath": &w1, "futureWindowField": "keep-me" },
+            ],
+        });
+        std::fs::write(fixture.dir.path().join("session-state.json"), file2.to_string()).unwrap();
+        let mut store2 = fixture.reloaded();
+        let saved = store2.windows().to_vec();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].extra.get("futureWindowField"), Some(&json!("keep-me")));
+        store2.save_windows(saved);
+        store2.flush().unwrap();
+        let raw: Value = serde_json::from_slice(
+            &std::fs::read(fixture.dir.path().join("session-state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["windows"][0]["futureWindowField"], "keep-me");
     }
 }

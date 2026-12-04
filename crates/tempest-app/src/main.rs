@@ -159,20 +159,7 @@ fn main() {
         cx.bind_keys(app_view::about_key_bindings());
         cx.set_menus(menus());
 
-        let core = cx.new(|cx| app_view::AppCore::new(paths.clone(), true, cx));
-        let options = app_view::initial_window_options(&paths, cx);
-        let (_, view) = gpui_kit::open_window(options, cx, |window, cx| {
-            window.set_window_title("Tempest");
-            cx.new(|cx| {
-                app_view::AppView::with_core(
-                    core.clone(),
-                    app_view::WindowInit::initial(),
-                    window,
-                    cx,
-                )
-            })
-        })
-        .expect("open window");
+        let core = cx.new(|cx| app_view::AppCore::new_unloaded(paths.clone(), true, cx));
 
         // A menu item's action reaches these while the window is being
         // updated, when the window cannot be updated again: the work waits
@@ -186,7 +173,6 @@ fn main() {
         });
         // A click on one of Tempest's banners brings the owning window and tab forward.
         let notify_core = core.clone();
-        let smoke_view = view;
         cx.on_system_notification_response(move |response, cx| {
             let terminal_id =
                 tempest_core::attention::notification_terminal(&response.tag).map(str::to_owned);
@@ -199,41 +185,76 @@ fn main() {
         // Reopened: the banner that said sessions were left running when
         // Tempest last quit has done its job.
         native::withdraw_notification(native::SESSIONS_KEPT_NOTIFICATION, cx);
-        register_command_action(core, cx);
-        // Smoke tests run the app beside whatever the user is doing, and must
-        // not take the keyboard from them: TEMPEST_NO_ACTIVATE=1.
-        if std::env::var_os("TEMPEST_NO_ACTIVATE").is_none() {
-            cx.activate(true);
-        } else if std::env::var_os("TEMPEST_SMOKE_FRONT").is_some() {
-            // A window macOS counts as hidden is never drawn, so a
-            // screenshot of it shows its first frame. This brings it in
-            // front for the length of the run, still without the keyboard.
-            native::show_windows_without_focus();
-        }
-        // Development aid: TEMPEST_SMOKE_NOTIFY=seconds posts a notification
-        // about a terminal tab that long after startup, to click.
-        if let Some(delay) =
-            std::env::var("TEMPEST_SMOKE_NOTIFY").ok().and_then(|s| smoke_delay(&s))
-        {
-            let view = smoke_view.clone();
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(delay).await;
-                view.update(cx, |view, cx| view.post_smoke_notification(cx));
-            })
-            .detach();
-        }
-        // Development aid: TEMPEST_SMOKE_CLOSE=seconds presses the window's
-        // close button that long after startup, to see what closing it does.
-        if let Some(delay) = std::env::var("TEMPEST_SMOKE_CLOSE").ok().and_then(|s| smoke_delay(&s))
-        {
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(delay).await;
-                // On the main thread, between updates: AppKit asks the
-                // window whether to close, and that updates the app.
-                native::press_close_buttons();
-            })
-            .detach();
-        }
+        register_command_action(core.clone(), cx);
+
+        // Load session state and workspaces ONCE on the background executor (zero
+        // disk I/O on the main thread), then open Window 1 directly on its saved
+        // frame/display and finish restoring all remaining windows.
+        let startup_paths = paths.clone();
+        cx.spawn(async move |cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { app_view::load(startup_paths, true) })
+                .await;
+            cx.update(|cx| {
+                let first = loaded.session.windows().first();
+                let options = app_view::window_options_for_saved(
+                    first.and_then(|w| w.frame.as_ref()),
+                    first.and_then(|w| w.display_uuid.as_deref()),
+                    cx,
+                );
+                let (_, smoke_view) = gpui_kit::open_window(options, cx, |window, cx| {
+                    window.set_window_title("Tempest");
+                    cx.new(|cx| {
+                        app_view::AppView::with_core(
+                            core.clone(),
+                            app_view::WindowInit::initial(),
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("open window");
+                core.update(cx, |core, cx| core.finish_loading(loaded, cx));
+
+                // Smoke tests run the app beside whatever the user is doing, and must
+                // not take the keyboard from them: TEMPEST_NO_ACTIVATE=1.
+                if std::env::var_os("TEMPEST_NO_ACTIVATE").is_none() {
+                    cx.activate(true);
+                } else if std::env::var_os("TEMPEST_SMOKE_FRONT").is_some() {
+                    // A window macOS counts as hidden is never drawn, so a
+                    // screenshot of it shows its first frame. This brings it in
+                    // front for the length of the run, still without the keyboard.
+                    native::show_windows_without_focus();
+                }
+                // Development aid: TEMPEST_SMOKE_NOTIFY=seconds posts a notification
+                // about a terminal tab that long after startup, to click.
+                if let Some(delay) =
+                    std::env::var("TEMPEST_SMOKE_NOTIFY").ok().and_then(|s| smoke_delay(&s))
+                {
+                    let view = smoke_view.clone();
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(delay).await;
+                        view.update(cx, |view, cx| view.post_smoke_notification(cx));
+                    })
+                    .detach();
+                }
+                // Development aid: TEMPEST_SMOKE_CLOSE=seconds presses the window's
+                // close button that long after startup, to see what closing it does.
+                if let Some(delay) =
+                    std::env::var("TEMPEST_SMOKE_CLOSE").ok().and_then(|s| smoke_delay(&s))
+                {
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(delay).await;
+                        // On the main thread, between updates: AppKit asks the
+                        // window whether to close, and that updates the app.
+                        native::press_close_buttons();
+                    })
+                    .detach();
+                }
+            });
+        })
+        .detach();
     });
 }
 

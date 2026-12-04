@@ -16,7 +16,7 @@ mod core_install;
 mod cutover;
 mod dialogs;
 pub(crate) mod diff_comments;
-pub(crate) use core::{AppCore, WindowInit, initial_window_options};
+pub(crate) use core::{AppCore, WindowInit, window_options_for_saved};
 pub(crate) use dialogs::about_key_bindings;
 mod files;
 mod find;
@@ -53,10 +53,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, Bounds, Context, CursorStyle, Entity, FocusHandle,
-    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
-    Pixels, Point, Render, SharedString, Task, Window, WindowBounds, WindowOptions, anchored,
-    canvas, deferred, div, point, prelude::*, px, relative, size,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, CursorStyle, DisplayId, DragMoveEvent,
+    Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point, Render, SharedString, Task, Window, WindowBounds,
+    WindowOptions, anchored, canvas, deferred, div, point, prelude::*, px, relative, size,
 };
 use tempest_core::commands::{CHORD_TIMEOUT_MS, KeyOutcome};
 use tempest_core::config::{PathResolver, Paths};
@@ -238,9 +238,9 @@ struct DividerDrag {
 }
 
 /// What the background load hands back.
-struct Loaded {
+pub(crate) struct Loaded {
     manager: WorktreeManager,
-    session: SessionStateStore,
+    pub(crate) session: SessionStateStore,
     scrollback_store: ScrollbackStore,
     /// Saved terminal contents by the terminal id they were saved under.
     scrollback: HashMap<String, ScrollbackRecord>,
@@ -284,7 +284,7 @@ fn seed_from_installed_tempest(paths: &Paths) {
     }
 }
 
-fn load(paths: Paths, live: bool) -> Loaded {
+pub(crate) fn load(paths: Paths, live: bool) -> Loaded {
     if live {
         seed_from_installed_tempest(&paths);
     }
@@ -595,6 +595,7 @@ impl AppView {
             sidebar_width,
             session_panel_visible,
             session_panel_width,
+            extra: init.extra,
             is_active: window.is_window_active(),
             visible_terminals: Vec::new(),
             focused_pane: None,
@@ -717,6 +718,7 @@ impl AppView {
                 record.sidebar_width = self.sidebar_width;
                 record.session_panel_visible = self.session_panel_visible;
                 record.session_panel_width = self.session_panel_width;
+                record.extra = spec.extra;
             }
         });
         if spec.detached {
@@ -860,6 +862,13 @@ impl AppView {
         cx.spawn_in(window, async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update_in(cx, |this, window, cx| {
+                    // If other windows closed while the confirmation sheet was open,
+                    // this is now the last window: route through application quit so
+                    // Tempest does not stay alive with zero windows.
+                    if this.core.read(cx).window_count() <= 1 {
+                        this.request_quit(window, cx);
+                        return;
+                    }
                     this.closing_confirmed = true;
                     let id = this.window_id.clone();
                     this.core.update(cx, |core, cx| core.unregister_window(&id, cx));
@@ -1075,22 +1084,30 @@ impl AppView {
             let _ = handle.update(cx, |_, other_window, _| other_window.activate_window());
             return;
         }
-        // If this was a detached window, merge its popped-out tabs back into
-        // its original worktree's primary tree before switching so nothing is lost.
+        // If this was a detached window, ensure the original worktree's primary
+        // tree is hydrated FIRST while `detached_tree` is still intact in
+        // `core.windows` (so `ensure_worktree_tree`'s `drop_closed_terminals`
+        // never drops detached tabs), then take and merge the detached tabs.
         if self.detached {
             let win_id = self.window_id.clone();
             self.core.update(cx, |core, cx| {
-                let detached_info = core.window_by_id_mut(&win_id).and_then(|w| {
-                    w.detached = false;
-                    Some((w.worktree.clone()?, w.detached_tree.take()?))
-                });
-                if let Some((orig_wt, dtree)) = detached_info {
+                let orig_wt = core.window_by_id(&win_id).and_then(|w| w.worktree.clone());
+                if let Some(orig_wt) = orig_wt {
                     core.ensure_worktree_tree(&orig_wt, cx);
-                    if let Some(primary) = core.trees.get(&orig_wt).cloned() {
+                    let dtree = core.window_by_id_mut(&win_id).and_then(|w| {
+                        w.detached = false;
+                        w.detached_tree.take()
+                    });
+                    if let Some(dtree) = dtree
+                        && let Some(primary) = core.trees.get(&orig_wt).cloned()
+                    {
                         let merged = merge_detached_tabs(primary, dtree);
                         core.trees.insert(orig_wt.clone(), merged);
                         core.save_tree(&orig_wt, cx);
                     }
+                } else if let Some(w) = core.window_by_id_mut(&win_id) {
+                    w.detached = false;
+                    w.detached_tree = None;
                 }
             });
             self.detached = false;
@@ -1247,10 +1264,15 @@ impl AppView {
             return;
         }
         // A browser's page, or its address field while it has no page.
+        // Rebind onto `window` first so a moved tab reparents its WKWebView
+        // before taking focus.
         let browser =
             selected_tab.as_ref().and_then(|tab| self.core.read(cx).browsers.get(&tab.id).cloned());
         if let Some(browser) = browser {
-            browser.update(cx, |browser, cx| browser.focus(window, cx));
+            browser.update(cx, |browser, cx| {
+                browser.rebind_window(window, cx);
+                browser.focus(window, cx);
+            });
             return;
         }
         let target = self
@@ -1376,12 +1398,13 @@ impl AppView {
         if self.detached {
             let total_tabs: usize = tree.all_panes().iter().map(|p| p.tabs.len()).sum();
             if total_tabs <= 1 {
+                if self.core.read(cx).window_count() <= 1 {
+                    self.request_quit(window, cx);
+                    return;
+                }
                 self.closing_confirmed = true;
                 let id = self.window_id.clone();
                 self.core.update(cx, |core, cx| {
-                    if let Some(w) = core.window_by_id_mut(&id) {
-                        w.detached_tree = None;
-                    }
                     core.unregister_window(&id, cx);
                 });
                 window.remove_window();
@@ -2323,27 +2346,44 @@ impl AppView {
             }
             return;
         }
-        // One-owner rule: if this file is already open in ANOTHER window for the
-        // same worktree (e.g. popped out into a detached window), bring that window
-        // forward and jump to the requested line rather than opening a duplicate.
+        // One-owner rule: if this file is already open in ANOTHER window or in
+        // the worktree's primary tree (open or parked), bring that owner forward
+        // and jump to the requested line rather than opening a duplicate editor.
         let other_existing = self
             .core
             .read(cx)
             .find_open_file_tab(&worktree_path, path, builtin)
             .filter(|(win_id, _, _)| win_id.as_deref() != Some(self.window_id.as_str()));
-        if let Some((Some(owner_win_id), pane_id, tab_id)) = other_existing {
-            let target =
-                self.core.read(cx).window_by_id(&owner_win_id).map(|w| (w.handle, w.view.clone()));
-            if let Some((handle, view)) = target {
-                let editor_entity = self.core.read(cx).editors.get(&tab_id).cloned();
-                let _ = handle.update(cx, |_, other_win, cx| {
-                    other_win.activate_window();
-                    let _ = view.update(cx, |app, cx| {
-                        app.select_tab(&pane_id, &tab_id, other_win, cx);
+        if let Some((owner_win_id, pane_id, tab_id)) = other_existing {
+            if let Some(owner_win_id) = owner_win_id {
+                let target = self
+                    .core
+                    .read(cx)
+                    .window_by_id(&owner_win_id)
+                    .map(|w| (w.handle, w.view.clone()));
+                if let Some((handle, view)) = target {
+                    let editor_entity = self.core.read(cx).editors.get(&tab_id).cloned();
+                    let _ = handle.update(cx, |_, other_win, cx| {
+                        other_win.activate_window();
+                        let _ = view.update(cx, |app, cx| {
+                            app.select_tab(&pane_id, &tab_id, other_win, cx);
+                        });
+                        if let (Some(line), Some(editor)) = (line, editor_entity) {
+                            editor.update(cx, |editor, cx| editor.go_to_line(line, other_win, cx));
+                        }
                     });
-                    if let (Some(line), Some(editor)) = (line, editor_entity) {
-                        editor.update(cx, |editor, cx| editor.go_to_line(line, other_win, cx));
-                    }
+                    return;
+                }
+            } else if self.detached {
+                self.core.update(cx, |core, cx| {
+                    core.focus_or_open_primary_for_tab(
+                        &worktree_path,
+                        pane_id,
+                        tab_id,
+                        line,
+                        None,
+                        cx,
+                    );
                 });
                 return;
             }
@@ -2461,36 +2501,58 @@ impl AppView {
             }
             return;
         }
-        // Check if another window (e.g. detached) already holds this built-in editor.
+        // Check if another window (detached or primary, open or parked) already
+        // holds this built-in editor.
         let other_existing = self
             .core
             .read(cx)
             .find_open_file_tab(&worktree_path, path, true)
             .filter(|(win_id, _, _)| win_id.as_deref() != Some(self.window_id.as_str()));
-        if let Some((Some(owner_win_id), pane_id, tab_id)) = other_existing {
-            let (target, editor, history, service) = {
-                let core = self.core.read(cx);
-                (
-                    core.window_by_id(&owner_win_id).map(|w| (w.handle, w.view.clone())),
-                    core.editors.get(&tab_id).cloned(),
-                    core.history.clone(),
-                    core.insights_service.clone(),
-                )
-            };
-            if let Some((handle, view)) = target {
-                let _ = handle.update(cx, |_, other_win, cx| {
-                    other_win.activate_window();
-                    let _ = view.update(cx, |app, cx| {
-                        app.select_tab(&pane_id, &tab_id, other_win, cx);
+        if let Some((owner_win_id, pane_id, tab_id)) = other_existing {
+            if let Some(owner_win_id) = owner_win_id {
+                let (target, editor, history, service) = {
+                    let core = self.core.read(cx);
+                    (
+                        core.window_by_id(&owner_win_id).map(|w| (w.handle, w.view.clone())),
+                        core.editors.get(&tab_id).cloned(),
+                        core.history.clone(),
+                        core.insights_service.clone(),
+                    )
+                };
+                if let Some((handle, view)) = target {
+                    let _ = handle.update(cx, |_, other_win, cx| {
+                        other_win.activate_window();
+                        let _ = view.update(cx, |app, cx| {
+                            app.select_tab(&pane_id, &tab_id, other_win, cx);
+                        });
+                        if let Some(editor) = editor {
+                            let baseline = crate::editor_view::SessionBaselineContext {
+                                request,
+                                history,
+                                service,
+                            };
+                            editor
+                                .update(cx, |editor, cx| editor.set_session_baseline(baseline, cx));
+                        }
                     });
-                    if let Some(editor) = editor {
-                        let baseline = crate::editor_view::SessionBaselineContext {
-                            request,
-                            history,
-                            service,
-                        };
-                        editor.update(cx, |editor, cx| editor.set_session_baseline(baseline, cx));
-                    }
+                    return;
+                }
+            } else if self.detached {
+                let (history, service) = {
+                    let core = self.core.read(cx);
+                    (core.history.clone(), core.insights_service.clone())
+                };
+                let baseline =
+                    crate::editor_view::SessionBaselineContext { request, history, service };
+                self.core.update(cx, |core, cx| {
+                    core.focus_or_open_primary_for_tab(
+                        &worktree_path,
+                        pane_id,
+                        tab_id,
+                        None,
+                        Some(baseline),
+                        cx,
+                    );
                 });
                 return;
             }
@@ -3155,11 +3217,25 @@ impl AppView {
 
     // --- Dividers & cross-window tab drag ---
 
-    /// Global screen position of a point in `window`'s local coordinate space.
+    /// Global screen position of a point in `window`'s local coordinate space,
+    /// using actual CoreGraphics global display origins so side-by-side monitors
+    /// never collapse onto `(0, 0)`.
     fn global_cursor_pos(window: &Window, pos: Point<Pixels>, cx: &App) -> Point<Pixels> {
-        let display_origin = window.display(cx).map(|d| d.bounds().origin).unwrap_or_default();
+        let display_rects = resolve_display_rects(cx);
+        let disp_uuid = window.display(cx).and_then(|d| d.uuid().ok()).map(|u| u.to_string());
+        let (dx, dy) = disp_uuid
+            .as_deref()
+            .and_then(|uuid| display_rects.iter().find(|r| r.uuid.as_deref() == Some(uuid)))
+            .map(|r| (r.x, r.y))
+            .unwrap_or_else(|| {
+                let o = window.display(cx).map(|d| d.bounds().origin).unwrap_or_default();
+                (f32::from(o.x), f32::from(o.y))
+            });
         let origin = window.bounds().origin;
-        point(display_origin.x + origin.x + pos.x, display_origin.y + origin.y + pos.y)
+        point(
+            px(dx + f32::from(origin.x) + f32::from(pos.x)),
+            px(dy + f32::from(origin.y) + f32::from(pos.y)),
+        )
     }
 
     /// Find the frontmost *other* open Tempest window whose cached frame contains
@@ -3170,74 +3246,42 @@ impl AppView {
         cx: &App,
     ) -> Option<(String, AnyWindowHandle, Option<String>)> {
         let core = self.core.read(cx);
-        let displays = cx.displays();
-        let cx_x = f32::from(cursor_global.x);
-        let cx_y = f32::from(cursor_global.y);
-        core.windows
+        let display_rects = resolve_display_rects(cx);
+        let candidates: Vec<_> = core
+            .windows
             .iter()
             .filter(|w| w.id != self.window_id)
             .filter_map(|w| {
                 let frame = w.frame.as_ref()?;
-                let disp_origin = w
-                    .display_uuid
-                    .as_deref()
-                    .and_then(|uuid| {
-                        displays
-                            .iter()
-                            .find(|d| d.uuid().ok().is_some_and(|u| u.to_string() == uuid))
-                    })
-                    .map(|d| d.bounds().origin)
-                    .unwrap_or_default();
-                let left = f32::from(disp_origin.x) + frame.x;
-                let top = f32::from(disp_origin.y) + frame.y;
-                if cx_x >= left
-                    && cx_x <= left + frame.width
-                    && cx_y >= top
-                    && cx_y <= top + frame.height
-                {
-                    Some((w.last_active_seq, w.id.clone(), w.handle, w.worktree.clone()))
-                } else {
-                    None
-                }
+                Some((
+                    w.last_active_seq,
+                    w.id.clone(),
+                    w.handle,
+                    w.worktree.clone(),
+                    w.display_uuid.clone(),
+                    frame.clone(),
+                ))
             })
-            .max_by_key(|(seq, _, _, _)| *seq)
-            .map(|(_, id, handle, wt)| (id, handle, wt))
+            .collect();
+        hit_test_window_frames(
+            f32::from(cursor_global.x),
+            f32::from(cursor_global.y),
+            &candidates,
+            &display_rects,
+        )
     }
 
     /// Build `WindowOptions` placing a torn-off detached window near `cursor_global`
-    /// on the display that contains it.
+    /// on the display that actually contains it in global coordinates.
     fn detached_window_options_at(cursor_global: Point<Pixels>, cx: &App) -> WindowOptions {
-        let displays = cx.displays();
-        let matched = displays.iter().find(|d| d.bounds().contains(&cursor_global));
-        let primary = cx.primary_display();
-        let target_display = matched.or(primary.as_ref());
-        let (display_id, local_origin) = if let Some(disp) = target_display {
-            let db = disp.bounds();
-            let lx = f32::from(cursor_global.x - db.origin.x) - 180.0;
-            let ly = f32::from(cursor_global.y - db.origin.y) - 24.0;
-            let dw = f32::from(db.size.width).max(640.0);
-            let dh = f32::from(db.size.height).max(480.0);
-            let w = 1100.0_f32.min(dw);
-            let h = 760.0_f32.min(dh);
-            let x = lx.clamp(0.0, (dw - w).max(0.0));
-            let y = ly.clamp(0.0, (dh - h).max(0.0));
-            (
-                Some(disp.id()),
-                WindowFrameState { x, y, width: w, height: h, maximized: false, fullscreen: false },
-            )
-        } else {
-            (
-                None,
-                WindowFrameState {
-                    x: (f32::from(cursor_global.x) - 180.0).max(0.0),
-                    y: (f32::from(cursor_global.y) - 24.0).max(0.0),
-                    width: 1100.0,
-                    height: 760.0,
-                    maximized: false,
-                    fullscreen: false,
-                },
-            )
-        };
+        let display_rects = resolve_display_rects(cx);
+        let primary_id = cx.primary_display().map(|d| d.id());
+        let (display_id, local_origin) = detached_frame_for_cursor(
+            f32::from(cursor_global.x),
+            f32::from(cursor_global.y),
+            &display_rects,
+            primary_id,
+        );
         let rect = Bounds::new(
             point(px(local_origin.x), px(local_origin.y)),
             size(px(local_origin.width), px(local_origin.height)),
@@ -3246,6 +3290,41 @@ impl AppView {
             window_bounds: Some(WindowBounds::Windowed(rect)),
             display_id,
             ..gpui_kit::component::TitleBar::window_options()
+        }
+    }
+
+    /// Drag-wide capture listener (fires even after the pointer leaves this
+    /// window's hitbox) so cross-window drop targets highlight live and fast
+    /// drags out of the window always mark `tab_drag_active`.
+    fn on_tab_drag_move(
+        &mut self,
+        event: &DragMoveEvent<DraggedTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dragged = event.drag(cx).clone();
+        self.tab_drag_candidate = Some(dragged);
+        self.tab_drag_active = true;
+        let pos = event.event.position;
+        let bounds = window.bounds();
+        let margin = px(12.);
+        let outside = pos.x < -margin
+            || pos.y < -margin
+            || pos.x > bounds.size.width + margin
+            || pos.y > bounds.size.height + margin;
+        let next_target = if outside {
+            let cursor = Self::global_cursor_pos(window, pos, cx);
+            self.hit_test_other_window(cursor, cx)
+                .filter(|(_, _, wt)| wt.is_none() || *wt == self.selected)
+                .map(|(_, handle, _)| handle)
+        } else {
+            None
+        };
+        if self.core.read(cx).cross_window_drag_target != next_target {
+            self.core.update(cx, |core, cx| {
+                core.cross_window_drag_target = next_target;
+                cx.notify();
+            });
         }
     }
 
@@ -3361,7 +3440,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let was_active = std::mem::take(&mut self.tab_drag_active);
+        let was_active = std::mem::take(&mut self.tab_drag_active) || cx.has_active_drag();
         let candidate = self.tab_drag_candidate.take();
         if self.core.read(cx).cross_window_drag_target.is_some() {
             self.core.update(cx, |core, cx| {
@@ -4729,6 +4808,7 @@ impl Render for AppView {
             .when(is_drag_target, |el| el.border_2().border_color(theme::blue()))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key))
+            .on_drag_move(cx.listener(Self::on_tab_drag_move))
             .on_mouse_move(cx.listener(Self::drag_divider))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_divider_drag(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_outside))
@@ -4799,6 +4879,116 @@ pub(super) fn test_shell_command(mut command: Vec<String>) -> Vec<String> {
         }
     }
     command
+}
+
+/// One display's rectangle in global top-left desktop coordinates.
+#[derive(Clone, Debug)]
+pub(super) struct GlobalDisplayRect {
+    pub(super) id: Option<DisplayId>,
+    pub(super) uuid: Option<String>,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) width: f32,
+    pub(super) height: f32,
+}
+
+impl GlobalDisplayRect {
+    fn contains(&self, px_x: f32, px_y: f32) -> bool {
+        px_x >= self.x
+            && px_x < self.x + self.width
+            && px_y >= self.y
+            && px_y < self.y + self.height
+    }
+}
+
+fn resolve_display_rects(cx: &App) -> Vec<GlobalDisplayRect> {
+    let global_by_uuid = crate::native::global_display_bounds();
+    cx.displays()
+        .into_iter()
+        .map(|d| {
+            let uuid = d.uuid().ok().map(|u| u.to_string());
+            let gb = uuid.as_deref().and_then(|u| global_by_uuid.get(u).copied());
+            let bounds = d.bounds();
+            let (x, y, width, height) = gb.unwrap_or((
+                f32::from(bounds.origin.x),
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+            ));
+            GlobalDisplayRect { id: Some(d.id()), uuid, x, y, width, height }
+        })
+        .collect()
+}
+
+pub(super) type HitTestWindowCandidate =
+    (u64, String, AnyWindowHandle, Option<String>, Option<String>, WindowFrameState);
+
+pub(super) fn hit_test_window_frames(
+    cursor_x: f32,
+    cursor_y: f32,
+    candidates: &[HitTestWindowCandidate],
+    displays: &[GlobalDisplayRect],
+) -> Option<(String, AnyWindowHandle, Option<String>)> {
+    candidates
+        .iter()
+        .filter_map(|(seq, id, handle, wt, display_uuid, frame)| {
+            let (dx, dy) = display_uuid
+                .as_deref()
+                .and_then(|uuid| displays.iter().find(|d| d.uuid.as_deref() == Some(uuid)))
+                .map(|d| (d.x, d.y))
+                .unwrap_or((0.0, 0.0));
+            let left = dx + frame.x;
+            let top = dy + frame.y;
+            if cursor_x >= left
+                && cursor_x <= left + frame.width
+                && cursor_y >= top
+                && cursor_y <= top + frame.height
+            {
+                Some((*seq, id.clone(), *handle, wt.clone()))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(seq, _, _, _)| *seq)
+        .map(|(_, id, handle, wt)| (id, handle, wt))
+}
+
+pub(super) fn detached_frame_for_cursor(
+    cursor_x: f32,
+    cursor_y: f32,
+    displays: &[GlobalDisplayRect],
+    primary_id: Option<DisplayId>,
+) -> (Option<DisplayId>, WindowFrameState) {
+    let matched = displays.iter().find(|d| d.contains(cursor_x, cursor_y));
+    let fallback = primary_id
+        .and_then(|pid| displays.iter().find(|d| d.id == Some(pid)))
+        .or_else(|| displays.first());
+    if let Some(disp) = matched.or(fallback) {
+        let lx = (cursor_x - disp.x) - 180.0;
+        let ly = (cursor_y - disp.y) - 24.0;
+        let dw = disp.width.max(640.0);
+        let dh = disp.height.max(480.0);
+        let w = 1100.0_f32.min(dw);
+        let h = 760.0_f32.min(dh);
+        let x = lx.clamp(0.0, (dw - w).max(0.0));
+        let y = ly.clamp(0.0, (dh - h).max(0.0));
+        (
+            disp.id,
+            WindowFrameState { x, y, width: w, height: h, maximized: false, fullscreen: false },
+        )
+    } else {
+        (
+            None,
+            WindowFrameState {
+                x: (cursor_x - 180.0).max(0.0),
+                y: (cursor_y - 24.0).max(0.0),
+                width: 1100.0,
+                height: 760.0,
+                maximized: false,
+                fullscreen: false,
+            },
+        )
+    }
 }
 
 #[cfg(test)]

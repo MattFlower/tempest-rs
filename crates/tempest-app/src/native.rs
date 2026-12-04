@@ -516,6 +516,103 @@ pub fn play_sound(name: &str) {
     });
 }
 
+/// Global top-left display rectangles `(x, y, width, height)` keyed by display
+/// UUID (lowercase hyphenated, matching GPUI's `PlatformDisplay::uuid()`).
+///
+/// Pinned `gpui-pre-macos 0.3.15` zeros `Display::bounds().origin`, so cross-window
+/// drag hit-testing and tear-off positioning query CoreGraphics directly to get
+/// each monitor's actual global origin.
+#[cfg(target_os = "macos")]
+pub fn global_display_bounds() -> std::collections::HashMap<String, (f32, f32, f32, f32)> {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CFUUIDBytes {
+        bytes: [u8; 16],
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> i32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+    }
+    #[link(name = "ColorSync", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFUUIDGetUUIDBytes(uuid: *const c_void) -> CFUUIDBytes;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let mut out = HashMap::new();
+    // SAFETY: CoreGraphics/ColorSync/CoreFoundation C calls with stack buffers
+    // and immediate CFRelease on every non-null CFUUIDRef.
+    unsafe {
+        let mut count: u32 = 0;
+        if CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) != 0 || count == 0 {
+            return out;
+        }
+        let mut ids = vec![0u32; count as usize];
+        let mut actual: u32 = 0;
+        if CGGetActiveDisplayList(count, ids.as_mut_ptr(), &mut actual) != 0 {
+            return out;
+        }
+        ids.truncate(actual as usize);
+        for id in ids {
+            let cf_uuid = CGDisplayCreateUUIDFromDisplayID(id);
+            if cf_uuid.is_null() {
+                continue;
+            }
+            let raw = CFUUIDGetUUIDBytes(cf_uuid);
+            CFRelease(cf_uuid);
+            let key = uuid::Uuid::from_bytes(raw.bytes).to_string();
+            let rect = CGDisplayBounds(id);
+            out.insert(
+                key,
+                (
+                    rect.origin.x as f32,
+                    rect.origin.y as f32,
+                    rect.size.width as f32,
+                    rect.size.height as f32,
+                ),
+            );
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn global_display_bounds() -> std::collections::HashMap<String, (f32, f32, f32, f32)> {
+    std::collections::HashMap::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

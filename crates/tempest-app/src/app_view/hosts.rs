@@ -1962,13 +1962,32 @@ impl AppView {
     }
 
     fn forget_host_folder(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.core.update(cx, |core, cx| {
+        let own_id = self.window_id.clone();
+        let (other_affected, next) = self.core.update(cx, |core, cx| {
             core.host_folders.remove(path);
             core.save_host_folders(cx);
             core.trees.remove(path);
+            let mut close_detached_ids = Vec::new();
+            let mut other_affected = Vec::new();
             for win in &mut core.windows {
-                if win.detached && win.worktree.as_deref() == Some(path) {
+                if win.worktree.as_deref() != Some(path) {
+                    continue;
+                }
+                if win.detached {
                     win.detached_tree = None;
+                    if win.id != own_id {
+                        close_detached_ids.push((win.id.clone(), win.handle));
+                    }
+                } else if win.id != own_id {
+                    other_affected.push((win.handle, win.view.clone()));
+                }
+            }
+            for (win_id, handle) in close_detached_ids {
+                if core.window_count() > 1 {
+                    core.unregister_window(&win_id, cx);
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, w, _| w.remove_window());
+                    });
                 }
             }
             core.file_trees.remove(path);
@@ -1977,25 +1996,56 @@ impl AppView {
             if let Some(session) = &mut core.session {
                 session.forget_worktree(path);
             }
+            core.sync_session_windows(cx);
             core.schedule_save(cx);
             cx.notify();
-            core.worktrees
+            let next = core
+                .worktrees
                 .values()
                 .flatten()
+                .find(|w| core.primary_window_for(&w.path).is_none())
                 .map(|worktree| worktree.path.clone())
-                .next()
-                .or_else(|| core.host_worktree_paths().into_iter().next())
+                .or_else(|| {
+                    core.host_worktree_paths()
+                        .into_iter()
+                        .find(|p| core.primary_window_for(p).is_none())
+                });
+            (other_affected, next)
         });
         self.focused_panes.remove(path);
         self.git_views.remove(path);
         self.vcs_mode.remove(path);
         if self.selected.as_deref() == Some(path) {
             self.selected = None;
+            self.detached = false;
             if let Some(next) = next {
                 self.select_worktree(&next, window, cx);
             } else {
                 self.sync_window_record(cx);
             }
+        }
+        let path_owned = path.to_owned();
+        for (handle, view) in other_affected {
+            let path_owned = path_owned.clone();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, other_win, cx| {
+                    let _ = view.update(cx, |app, cx| {
+                        app.focused_panes.remove(&path_owned);
+                        app.git_views.remove(&path_owned);
+                        app.vcs_mode.remove(&path_owned);
+                        if app.selected.as_deref() == Some(path_owned.as_str()) {
+                            app.selected = None;
+                            let next = app.core.read(cx).next_free_worktree();
+                            if let Some(next) = next {
+                                app.select_worktree(&next, other_win, cx);
+                            } else {
+                                app.sync_window_record(cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            });
         }
         cx.notify();
     }
@@ -2059,9 +2109,12 @@ impl AppView {
                 }
                 // Detach the views only: herdr-core no longer lists the
                 // machine's terminals, so nothing there is ended.
-                let (paths, next) = this.core.update(cx, |core, cx| {
+                let own_id = this.window_id.clone();
+                let (paths, other_affected, next) = this.core.update(cx, |core, cx| {
                     let paths: Vec<String> =
                         core.host_folders.of(&machine).map(HostFolder::worktree_path).collect();
+                    let mut close_detached_ids = Vec::new();
+                    let mut other_affected = Vec::new();
                     for path in &paths {
                         if let Some(tree) = core.trees.remove(path) {
                             for pane in tree.all_panes() {
@@ -2074,18 +2127,27 @@ impl AppView {
                             }
                         }
                         for win in &mut core.windows {
-                            if win.detached
-                                && win.worktree.as_deref() == Some(path.as_str())
-                                && let Some(tree) = win.detached_tree.take()
-                            {
-                                for pane in tree.all_panes() {
-                                    for id in
-                                        pane.tabs.iter().filter_map(|tab| tab.terminal_id.as_ref())
-                                    {
-                                        core.terminals.remove(&(path.clone(), id.clone()));
-                                        core.tab_terminals.remove(&(path.clone(), id.clone()));
+                            if win.worktree.as_deref() != Some(path.as_str()) {
+                                continue;
+                            }
+                            if win.detached {
+                                if let Some(tree) = win.detached_tree.take() {
+                                    for pane in tree.all_panes() {
+                                        for id in pane
+                                            .tabs
+                                            .iter()
+                                            .filter_map(|tab| tab.terminal_id.as_ref())
+                                        {
+                                            core.terminals.remove(&(path.clone(), id.clone()));
+                                            core.tab_terminals.remove(&(path.clone(), id.clone()));
+                                        }
                                     }
                                 }
+                                if win.id != own_id {
+                                    close_detached_ids.push((win.id.clone(), win.handle));
+                                }
+                            } else if win.id != own_id {
+                                other_affected.push((win.handle, win.view.clone()));
                             }
                         }
                         core.file_trees.remove(path);
@@ -2094,16 +2156,25 @@ impl AppView {
                             session.forget_worktree(path);
                         }
                     }
+                    for (win_id, handle) in close_detached_ids {
+                        if core.window_count() > 1 {
+                            core.unregister_window(&win_id, cx);
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |_, w, _| w.remove_window());
+                            });
+                        }
+                    }
                     core.host_folders.remove_machine(&machine);
                     core.host_helpers.remove(&machine);
                     core.bump_host_probe_gen(&machine);
                     core.bump_host_launch_epoch(&machine);
                     host_fs::clear_codex_host_trust_cache(&machine);
                     core.save_host_folders(cx);
+                    core.sync_session_windows(cx);
                     core.schedule_save(cx);
                     core.refresh_machines(cx);
-                    let next = core.worktrees.values().flatten().map(|ws| ws.path.clone()).next();
-                    (paths, next)
+                    let next = core.next_free_worktree();
+                    (paths, other_affected, next)
                 });
                 for path in &paths {
                     this.focused_panes.remove(path);
@@ -2112,11 +2183,40 @@ impl AppView {
                 }
                 if this.selected.as_ref().is_some_and(|selected| paths.contains(selected)) {
                     this.selected = None;
+                    this.detached = false;
                     if let Some(next) = next {
                         this.select_worktree(&next, window, cx);
                     } else {
                         this.sync_window_record(cx);
                     }
+                }
+                for (handle, view) in other_affected {
+                    let paths = paths.clone();
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, other_win, cx| {
+                            let _ = view.update(cx, |app, cx| {
+                                for path in &paths {
+                                    app.focused_panes.remove(path);
+                                    app.git_views.remove(path);
+                                    app.vcs_mode.remove(path);
+                                }
+                                if app
+                                    .selected
+                                    .as_ref()
+                                    .is_some_and(|selected| paths.contains(selected))
+                                {
+                                    app.selected = None;
+                                    let next = app.core.read(cx).next_free_worktree();
+                                    if let Some(next) = next {
+                                        app.select_worktree(&next, other_win, cx);
+                                    } else {
+                                        app.sync_window_record(cx);
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        });
+                    });
                 }
             });
         })

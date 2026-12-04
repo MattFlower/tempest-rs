@@ -602,14 +602,11 @@ impl AppCore {
 
 impl AppView {
     /// Whether this window owns painting the Run pane for `worktree`.
-    /// Primary windows always own their worktree's Run pane; detached windows
-    /// only show it when no primary window is showing that worktree, so a
-    /// `TerminalView` is never painted in two windows at once.
+    /// Delegates to `AppCore::window_for_worktree` (primary window if open,
+    /// else one elected detached window) so rendering, visibility, and click-through
+    /// agree on a single owner and a `TerminalView` is never painted in two windows.
     pub(super) fn owns_run_pane(&self, worktree: &str, cx: &gpui_kit::App) -> bool {
-        if !self.detached {
-            return true;
-        }
-        self.core.read(cx).primary_window_for_worktree(worktree).is_none()
+        self.core.read(cx).window_for_worktree(worktree).is_some_and(|w| w.id == self.window_id)
     }
 
     /// Find the scripts of the worktree in front again, for the toolbar's

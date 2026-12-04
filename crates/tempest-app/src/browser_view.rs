@@ -794,9 +794,12 @@ impl BrowserView {
             self.pending_reattach = true;
             return;
         }
-        self.pending_reattach = false;
         if let Some(page) = &mut self.page {
-            page.reattach(window, cx);
+            // Keep `pending_reattach` set if reattaching to the destination window
+            // fails so the next render retries rather than leaving the view blank.
+            self.pending_reattach = !page.reattach(window, cx);
+        } else {
+            self.pending_reattach = false;
         }
     }
 

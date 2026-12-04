@@ -29,11 +29,13 @@ use tempest_hc::{HcNotice, HcTerminal};
 use tempest_term::hosted::SessionHost;
 use tempest_term::osc::ProgressState;
 
+#[cfg(test)]
+use super::load;
 use super::{
     AppView, Loaded, PendingScrollback, SAVE_DELAY, SCROLLBACK_LINES, SCROLLBACK_SAVE_INTERVAL,
     SIDEBAR_REFRESH, SessionWrite, agents, browser, connect_session_host, diff_comments, files,
-    hosts, layout, load, new_worktree_tree, pr_watch, run, running_matches_worktree,
-    tree_without_tab, updates, without_code_review_tabs,
+    hosts, layout, new_worktree_tree, pr_watch, run, running_matches_worktree, tree_without_tab,
+    updates, without_code_review_tabs,
 };
 use crate::editor_view::EditorView;
 use crate::lsp::LspNotice;
@@ -56,6 +58,7 @@ pub(crate) struct WindowInit {
     pub(crate) sidebar_width: Option<f32>,
     pub(crate) session_panel_visible: Option<bool>,
     pub(crate) session_panel_width: Option<f32>,
+    pub(crate) extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl WindowInit {
@@ -69,6 +72,7 @@ impl WindowInit {
             sidebar_width: None,
             session_panel_visible: None,
             session_panel_width: None,
+            extra: BTreeMap::new(),
         }
     }
 
@@ -82,6 +86,7 @@ impl WindowInit {
             sidebar_width: None,
             session_panel_visible: None,
             session_panel_width: None,
+            extra: BTreeMap::new(),
         }
     }
 
@@ -95,6 +100,7 @@ impl WindowInit {
             sidebar_width: None,
             session_panel_visible: Some(false),
             session_panel_width: None,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -115,6 +121,7 @@ pub(super) struct WindowRecord {
     pub(super) sidebar_width: f32,
     pub(super) session_panel_visible: bool,
     pub(super) session_panel_width: f32,
+    pub(super) extra: BTreeMap<String, serde_json::Value>,
     pub(super) is_active: bool,
     pub(super) visible_terminals: Vec<String>,
     pub(super) focused_pane: Option<String>,
@@ -134,6 +141,7 @@ impl WindowRecord {
             sidebar_width: Some(self.sidebar_width),
             session_panel_visible: Some(self.session_panel_visible),
             session_panel_width: Some(self.session_panel_width),
+            extra: self.extra.clone(),
         }
     }
 }
@@ -214,19 +222,6 @@ pub(crate) fn window_options_for_saved(
         display_id,
         ..gpui_kit::component::TitleBar::window_options()
     }
-}
-
-/// Read the first saved window's frame/display from `session-state.json` before
-/// opening Window 1 at startup so it lands directly on its saved monitor/frame.
-pub(crate) fn initial_window_options(paths: &Paths, cx: &App) -> WindowOptions {
-    let mut store = SessionStateStore::new(paths);
-    store.load();
-    let first = store.windows().first();
-    window_options_for_saved(
-        first.and_then(|w| w.frame.as_ref()),
-        first.and_then(|w| w.display_uuid.as_deref()),
-        cx,
-    )
 }
 
 /// Process-wide state shared by every Tempest window.
@@ -391,8 +386,11 @@ pub(crate) struct AppCore {
 }
 
 impl AppCore {
-    pub(crate) fn new(paths: Paths, live: bool, cx: &mut Context<Self>) -> Self {
-        let load_paths = paths.clone();
+    /// Create a process-wide [`AppCore`] without spawning its own background
+    /// `load()` task (the caller runs `load()` once on the background executor
+    /// and passes the result to [`Self::finish_loading`]). Performs zero disk I/O
+    /// on the main thread.
+    pub(crate) fn new_unloaded(paths: Paths, live: bool, cx: &mut Context<Self>) -> Self {
         let history = crate::ai_context_view::open_history(&paths);
         let home = tempest_core::config::home_dir();
         let insights_service =
@@ -402,15 +400,9 @@ impl AppCore {
                 home.join(".gemini/antigravity-cli/brain"),
             )));
 
-        let load_task = cx.spawn(async move |this, cx| {
-            let loaded =
-                cx.background_executor().spawn(async move { load(load_paths, live) }).await;
-            let _ = this.update(cx, |this, cx| this.finish_loading(loaded, cx));
-        });
-
         let diff_comments_path = tempest_core::diff_comments::DiffCommentStore::file(&paths);
         let perf_log_file = paths.perf_log_file();
-        let mut extra_tasks = vec![load_task];
+        let mut extra_tasks = Vec::new();
         if live {
             let socket_path = paths.browser_socket();
             let server_task = cx.spawn(async move |this, cx| {
@@ -619,6 +611,21 @@ impl AppCore {
         }
     }
 
+    /// Create a process-wide [`AppCore`] and immediately start background loading
+    /// (used by tests and standalone fixtures).
+    #[cfg(test)]
+    pub(crate) fn new(paths: Paths, live: bool, cx: &mut Context<Self>) -> Self {
+        let load_paths = paths.clone();
+        let mut core = Self::new_unloaded(paths, live, cx);
+        let load_task = cx.spawn(async move |this, cx| {
+            let loaded =
+                cx.background_executor().spawn(async move { load(load_paths, live) }).await;
+            let _ = this.update(cx, |this, cx| this.finish_loading(loaded, cx));
+        });
+        core._tasks.push(load_task);
+        core
+    }
+
     // --- Window registry & routing ---
 
     pub(super) fn register_window(&mut self, mut record: WindowRecord, cx: &mut Context<Self>) {
@@ -715,11 +722,84 @@ impl AppCore {
     /// detached window on `worktree`.
     pub(super) fn window_for_worktree(&self, worktree: &str) -> Option<&WindowRecord> {
         self.primary_window_for(worktree).or_else(|| {
-            self.windows
-                .iter()
-                .filter(|w| w.worktree.as_deref() == Some(worktree))
-                .max_by_key(|w| w.last_active_seq)
+            self.windows.iter().filter(|w| w.worktree.as_deref() == Some(worktree)).max_by(
+                |a, b| a.last_active_seq.cmp(&b.last_active_seq).then_with(|| a.id.cmp(&b.id)),
+            )
         })
+    }
+
+    /// Names of all built-in editors currently holding unsaved changes across
+    /// every open window and parked primary tree.
+    pub(super) fn dirty_editor_names(&self, cx: &App) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .editors
+            .values()
+            .filter_map(|ed| {
+                let view = ed.read(cx);
+                view.is_dirty().then(|| view.file_name())
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Focus an existing tab in `worktree_path`'s primary tree — activating the
+    /// primary window if one is open, or opening a primary window on the parked
+    /// tree if none is open yet (preserving one-owner without duplicating tabs).
+    pub(super) fn focus_or_open_primary_for_tab(
+        &mut self,
+        worktree_path: &str,
+        pane_id: String,
+        tab_id: String,
+        line: Option<u32>,
+        baseline: Option<crate::editor_view::SessionBaselineContext>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(win) = self.primary_window_for(worktree_path) {
+            let handle = win.handle;
+            let view = win.view.clone();
+            let editor = self.editors.get(&tab_id).cloned();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, other_win, cx| {
+                    other_win.activate_window();
+                    let _ = view.update(cx, |app, cx| {
+                        app.select_tab(&pane_id, &tab_id, other_win, cx);
+                    });
+                    if let Some(editor) = editor {
+                        if let Some(line) = line {
+                            editor.update(cx, |ed, cx| ed.go_to_line(line, other_win, cx));
+                        }
+                        if let Some(baseline) = baseline {
+                            editor.update(cx, |ed, cx| ed.set_session_baseline(baseline, cx));
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        // Primary tree is parked in `self.trees` with no primary window open.
+        // Select the tab in the parked tree, apply any baseline, and open a
+        // primary window on `worktree_path` so the existing editor is shown once.
+        if let Some(tree) = self.trees.get(worktree_path).cloned() {
+            let updated = tree.updating_pane(&pane_id, &|pane| {
+                let mut pane = pane.clone();
+                pane.selected_tab_id = Some(tab_id.clone());
+                if let Some(line) = line
+                    && let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == tab_id)
+                {
+                    tab.editor_line_number = Some(line);
+                }
+                pane
+            });
+            self.trees.insert(worktree_path.to_owned(), updated);
+            self.save_tree(worktree_path, cx);
+        }
+        if let Some(editor) = self.editors.get(&tab_id).cloned()
+            && let Some(baseline) = baseline
+        {
+            editor.update(cx, |ed, cx| ed.set_session_baseline(baseline, cx));
+        }
+        self.open_new_window(WindowInit::blank(Some(worktree_path.to_owned())), None, cx);
     }
 
     /// The window currently displaying `terminal_id`, checking detached windows
@@ -1560,7 +1640,7 @@ impl AppCore {
 
     // --- Finish loading (runs ONCE per process) ---
 
-    fn finish_loading(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
+    pub(crate) fn finish_loading(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
         let Loaded {
             manager,
             session,
@@ -1910,6 +1990,7 @@ impl AppCore {
                 init.sidebar_width = saved.sidebar_width;
                 init.session_panel_visible = saved.session_panel_visible;
                 init.session_panel_width = saved.session_panel_width;
+                init.extra = saved.extra.clone();
                 hydrated.push((init, saved.frame.clone(), saved.display_uuid.clone()));
             } else {
                 let wt = wt.filter(|path| claimed_primary.insert(path.clone()));
@@ -1922,6 +2003,7 @@ impl AppCore {
                     sidebar_width: saved.sidebar_width,
                     session_panel_visible: saved.session_panel_visible,
                     session_panel_width: saved.session_panel_width,
+                    extra: saved.extra.clone(),
                 };
                 hydrated.push((init, saved.frame.clone(), saved.display_uuid.clone()));
             }

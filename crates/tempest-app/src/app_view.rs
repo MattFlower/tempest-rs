@@ -240,6 +240,7 @@ struct Loaded {
     running: Option<BTreeMap<String, HcTerminal>>,
     layout: layout::Layout,
     host_folders: tempest_core::hosts::HostFolders,
+    issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
     diff_comments: tempest_core::diff_comments::DiffCommentStore,
     diff_comments_warning: Option<String>,
     /// Sessions an earlier Tempest's daemon still keeps.
@@ -301,6 +302,7 @@ fn load(paths: Paths, live: bool) -> Loaded {
     }
     let layout = layout::Layout::load(&load_paths);
     let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
+    let issue_links = tempest_core::issue::IssueLinkStore::load(&load_paths).all().clone();
     let (diff_comments, diff_comments_warning) =
         tempest_core::diff_comments::DiffCommentStore::load_checked(
             tempest_core::diff_comments::DiffCommentStore::file(&load_paths),
@@ -319,6 +321,7 @@ fn load(paths: Paths, live: bool) -> Loaded {
         running,
         layout,
         host_folders,
+        issue_links,
         diff_comments,
         diff_comments_warning,
         previous,
@@ -597,6 +600,9 @@ pub struct AppView {
     first_prompts: HashMap<(String, String), String>,
     /// Each repository's settings, as last read or saved.
     repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
+    /// Linked issue per worktree path (`issue-links.json`), kept fresh off the
+    /// main thread alongside worktree refreshes.
+    issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
     /// The settings are being written; and they changed again meanwhile.
     saving_config: bool,
     config_changed_while_saving: bool,
@@ -910,6 +916,7 @@ impl AppView {
             layout_written: Arc::new(parking_lot::Mutex::new(0)),
             layout_unwritten: None,
             repo_settings: HashMap::new(),
+            issue_links: BTreeMap::new(),
             saving_config: false,
             config_changed_while_saving: false,
             git_list_width: None,
@@ -980,12 +987,14 @@ impl AppView {
             running,
             layout,
             host_folders,
+            issue_links,
             diff_comments,
             diff_comments_warning,
             previous,
             core_missing,
         } = loaded;
         self.host_folders = host_folders;
+        self.issue_links = issue_links;
         self.diff_comments.merge_from_disk(diff_comments);
         self.diff_comments_loaded = true;
         if let Some(warning) = diff_comments_warning {
@@ -1127,11 +1136,13 @@ impl AppView {
         // Keep the sidebar's branch names and diff counts fresh, and notice
         // worktrees added or removed outside Tempest.
         let perf_trace = self.perf_trace.clone();
+        let refresh_paths = self.paths.clone();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
                 let manager = manager.clone();
                 let trace = perf_trace.clone();
-                let (changes, infos) = cx
+                let paths = refresh_paths.clone();
+                let (changes, infos, issue_links) = cx
                     .background_executor()
                     .spawn(async move {
                         trace.measure_sync("sidebar.refresh", None, || {
@@ -1145,13 +1156,18 @@ impl AppView {
                                     Some((target.worktree_path.clone(), target.info()?))
                                 })
                                 .collect();
-                            (changes, infos)
+                            let issue_links =
+                                tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
+                            (changes, infos, issue_links)
                         })
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
                     this.apply_worktree_changes(changes, cx);
                     this.sidebar_info.extend(infos);
+                    if this.issue_links != issue_links {
+                        this.issue_links = issue_links;
+                    }
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -1525,19 +1541,28 @@ impl AppView {
         let Some(manager) = self.manager.clone() else {
             return;
         };
+        let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
-            let changes = cx
+            let (changes, issue_links) = cx
                 .background_executor()
-                .spawn(async move { manager.lock().check_for_worktree_changes() })
+                .spawn(async move {
+                    let changes = manager.lock().check_for_worktree_changes();
+                    let links = tempest_core::issue::IssueLinkStore::load(&paths).all().clone();
+                    (changes, links)
+                })
                 .await;
-            if changes.is_empty() {
-                return;
-            }
             let _ = this.update(cx, |this, cx| {
+                let mut changed = !changes.is_empty();
                 for (repo_id, worktrees) in changes {
                     this.worktrees.insert(repo_id, worktrees);
                 }
-                cx.notify();
+                if this.issue_links != issue_links {
+                    this.issue_links = issue_links;
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -4340,6 +4365,7 @@ impl AppView {
             .or_else(|| {
                 worktree.title.is_some().then(|| (IconName::Folder, worktree.name.clone()))
             });
+        let linked_issue = self.issue_links.get(&worktree.path).cloned();
 
         div()
             .id(SharedString::from(format!("worktree-{}", worktree.id)))
@@ -4423,17 +4449,41 @@ impl AppView {
                                     )
                             })),
                     )
-                    .children(branch.map(|(icon, branch)| {
-                        div()
-                            .h(px(16.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_size(px(11.))
-                            .text_color(theme::overlay())
-                            .child(Icon::new(icon).with_size(px(10.)))
-                            .child(div().truncate().child(branch))
-                    })),
+                    .when(branch.is_some() || linked_issue.is_some(), |col| {
+                        let worktree_id = worktree.id.clone();
+                        col.child(
+                            div()
+                                .h(px(16.))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(px(11.))
+                                .text_color(theme::overlay())
+                                .children(branch.map(|(icon, branch)| {
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(Icon::new(icon).with_size(px(10.)))
+                                        .child(div().truncate().child(branch))
+                                }))
+                                .children(linked_issue.map(|issue| {
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("worktree-issue-{worktree_id}")
+                                        })
+                                        .flex_none()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(theme::surface0())
+                                        .text_size(px(10.))
+                                        .text_color(theme::blue())
+                                        .child(format!("#{}", issue.number))
+                                })),
+                        )
+                    }),
             )
     }
 

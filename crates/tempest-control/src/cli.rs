@@ -123,7 +123,16 @@ fn execute(
             let set = connect()?.set_worktree_title(worktree.as_deref(), title.as_deref())?;
             io.show(json, &set, format::titled_worktree(&set));
         }
-        Command::WorktreeCreate { name, title, repo, branch, use_existing_branch, launch } => {
+        Command::WorktreeCreate {
+            name,
+            title,
+            repo,
+            branch,
+            use_existing_branch,
+            from_pr,
+            from_issue,
+            launch,
+        } => {
             let agent = match &launch {
                 Some(launch) => Some(launch_params(launch, None, io)?),
                 None => None,
@@ -137,6 +146,8 @@ fn execute(
                 cwd_fallback: None,
                 branch,
                 use_existing_branch,
+                from_pr,
+                from_issue,
                 agent: agent.agent,
                 prompt: agent.prompt,
                 model: agent.model,

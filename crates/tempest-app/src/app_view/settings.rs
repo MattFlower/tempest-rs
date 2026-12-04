@@ -622,6 +622,19 @@ fn pages(view: &WeakEntity<AppView>, app: &AppView) -> Vec<SettingPage> {
                         ),
                     )
                     .description("Where new worktrees are made."),
+                )
+                .item(
+                    SettingItem::new(
+                        "Copy .worktreeinclude files",
+                        switch(
+                            view,
+                            |config| config.worktree_include_disabled != Some(true),
+                            |config, on| config.worktree_include_disabled = Some(!on),
+                        ),
+                    )
+                    .description(
+                        "Copy gitignored files matched by .worktreeinclude into new worktrees before the prepare script runs.",
+                    ),
                 ),
         )
         .group(

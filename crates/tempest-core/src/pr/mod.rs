@@ -12,11 +12,11 @@ pub mod understanding;
 pub mod unified_diff;
 pub mod watch;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::config::{AppConfig, PathResolver};
 use crate::types::VcsType;
-use crate::vcs::{Tool, VcsError};
+use crate::vcs::{Output, Tool, VcsError, detect_vcs_type};
 
 /// The tools pull requests are made with, found as the config says.
 #[derive(Clone, Debug)]
@@ -74,11 +74,148 @@ pub fn parse_github_remote(remote: &str) -> Option<String> {
     Some(format!("{owner}/{}", repo.strip_suffix(".git").unwrap_or(repo)))
 }
 
+/// Run `git` inside `repo_path` with `GIT_CEILING_DIRECTORIES` set to its
+/// parent so Git never silently discovers an enclosing repository.
+pub(crate) fn run_git_bounded(
+    git: &Tool,
+    args: &[&str],
+    repo_path: &Path,
+) -> Result<Output, VcsError> {
+    let mut ceilings = Vec::new();
+    if let Some(parent) = repo_path.parent() {
+        ceilings.push(parent.to_string_lossy().into_owned());
+    }
+    if let Ok(canon) = std::fs::canonicalize(repo_path)
+        && let Some(parent) = canon.parent()
+    {
+        let s = parent.to_string_lossy().into_owned();
+        if !ceilings.contains(&s) {
+            ceilings.push(s);
+        }
+    }
+    let ceiling_env = ceilings.join(":");
+    if ceiling_env.is_empty() {
+        git.output(args, repo_path)
+    } else {
+        git.output_with_env(args, repo_path, &[("GIT_CEILING_DIRECTORIES", &ceiling_env)])
+    }
+}
+
+/// True when `repo_path` is a non-colocated Jujutsu repository (`.jj` without `.git`).
+pub(crate) fn is_non_colocated_jj(repo_path: &Path) -> bool {
+    detect_vcs_type(repo_path) == Ok(VcsType::Jj) && !repo_path.join(".git").exists()
+}
+
+/// For a non-colocated Jujutsu repository, return the path to its backing Git
+/// store (`jj git root`). Returns `Ok(None)` for standard Git and colocated
+/// Jujutsu repositories.
+pub(crate) fn repo_git_dir(tools: &Tools, repo_path: &Path) -> Result<Option<PathBuf>, String> {
+    if !is_non_colocated_jj(repo_path) {
+        return Ok(None);
+    }
+    let output = tools
+        .jj
+        .output(&["--no-pager", "--color=never", "git", "root"], repo_path)
+        .map_err(|error| format!("Could not locate Jujutsu Git store: {error}"))?;
+    if output.code != 0 {
+        let said = output.stderr.trim();
+        return Err(if said.is_empty() {
+            "Could not locate Jujutsu Git store (jj git root failed).".to_owned()
+        } else {
+            format!("Could not locate Jujutsu Git store: {said}")
+        });
+    }
+    let trimmed = output.stdout.trim();
+    if trimmed.is_empty() {
+        return Err("Jujutsu repository has no backing Git store.".to_owned());
+    }
+    let path = PathBuf::from(trimmed);
+    Ok(Some(if path.is_absolute() { path } else { repo_path.join(path) }))
+}
+
+/// List `(remote_name, url)` pairs for a Git or Jujutsu repository (colocated
+/// or non-colocated).
+pub(crate) fn list_repo_remotes(
+    tools: &Tools,
+    repo_path: &Path,
+) -> Result<Vec<(String, String)>, String> {
+    if is_non_colocated_jj(repo_path) {
+        let output = tools
+            .jj
+            .output(&["--no-pager", "--color=never", "git", "remote", "list"], repo_path)
+            .map_err(|error| format!("Could not list Jujutsu Git remotes: {error}"))?;
+        if output.code != 0 {
+            let said = output.stderr.trim();
+            return Err(if said.is_empty() {
+                "Could not list Jujutsu Git remotes.".to_owned()
+            } else {
+                format!("Could not list Jujutsu Git remotes: {said}")
+            });
+        }
+        let mut remotes = Vec::new();
+        for line in output.stdout.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(name), Some(url)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if !remotes.iter().any(|(existing, _)| existing == name) {
+                remotes.push((name.to_owned(), url.to_owned()));
+            }
+        }
+        return Ok(remotes);
+    }
+
+    let output = run_git_bounded(&tools.git, &["remote", "-v"], repo_path)
+        .map_err(|error| format!("Could not list git remotes: {error}"))?;
+    if output.code != 0 {
+        let said = output.stderr.trim();
+        return Err(if said.is_empty() {
+            "Could not list git remotes.".to_owned()
+        } else {
+            format!("Could not list git remotes: {said}")
+        });
+    }
+    let mut remotes: Vec<(String, String)> = Vec::new();
+    for line in output.stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(url)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let kind = parts.next();
+        if kind == Some("(push)") && remotes.iter().any(|(existing, _)| existing == name) {
+            continue;
+        }
+        if let Some(existing) = remotes.iter_mut().find(|(existing, _)| existing == name) {
+            if kind == Some("(fetch)") {
+                existing.1 = url.to_owned();
+            }
+        } else {
+            remotes.push((name.to_owned(), url.to_owned()));
+        }
+    }
+    Ok(remotes)
+}
+
+/// `owner/repo` of a repository's `origin`, supporting Git as well as colocated
+/// and non-colocated Jujutsu repositories.
+pub(crate) fn origin_slug_result(tools: &Tools, repo_path: &Path) -> Result<String, String> {
+    let remotes = list_repo_remotes(tools, repo_path)?;
+    let (_, remote_url) = remotes
+        .into_iter()
+        .find(|(name, _)| name == "origin")
+        .ok_or_else(|| "Could not get git remote 'origin'.".to_owned())?;
+    parse_github_remote(&remote_url)
+        .ok_or_else(|| format!("Could not parse GitHub remote from '{remote_url}'"))
+}
+
+/// `owner/repo` of a repository's `origin`.
+pub fn origin_slug(tools: &Tools, repo_path: &Path) -> Option<String> {
+    origin_slug_result(tools, repo_path).ok()
+}
+
 /// `owner/repo` of a repository's `origin`.
 fn origin(tools: &Tools, repo_path: &Path) -> Result<String, VcsError> {
-    let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path)?;
-    parse_github_remote(&remote)
-        .ok_or_else(|| VcsError::new(format!("Could not parse GitHub remote from '{remote}'")))
+    origin_slug_result(tools, repo_path).map_err(VcsError::new)
 }
 
 /// The `gh` arguments that show a branch's pull request as JSON. Most
@@ -126,10 +263,7 @@ pub(crate) fn view_by_branch<'a>(
 /// The address of the pull request a branch has, or why there is none
 /// to give, in words for the user.
 pub fn lookup_pr_url(tools: &Tools, repo_path: &Path, branch: &str) -> Result<String, String> {
-    let remote = run(&tools.git, &["remote", "get-url", "origin"], repo_path)
-        .map_err(|error| format!("Could not get git remote: {error}"))?;
-    let owner_repo = parse_github_remote(&remote)
-        .ok_or_else(|| format!("Could not parse GitHub remote from '{remote}'"))?;
+    let owner_repo = origin_slug_result(tools, repo_path)?;
     let output = tools
         .gh
         .output(
@@ -266,12 +400,16 @@ pub fn open_pr(
     new: &NewPr,
 ) -> Result<String, VcsError> {
     let bookmark = new.bookmark_name.as_deref().filter(|_| vcs == VcsType::Jj);
-    push(tools, worktree, vcs, bookmark)?;
+    // Resolve the target GitHub repository before pushing so a missing or
+    // non-GitHub origin fails before mutating the remote, and non-colocated
+    // Jujutsu repos resolve through `jj git remote list` rather than climbing
+    // into an enclosing Git repository.
     let owner_repo = origin(tools, repo_path)?;
     let head = match bookmark {
         Some(bookmark) => bookmark.to_owned(),
         None => run(&tools.git, &["rev-parse", "--abbrev-ref", "HEAD"], worktree)?,
     };
+    push(tools, worktree, vcs, bookmark)?;
     let mut args = vec!["pr", "create"];
     if new.draft {
         args.push("--draft");

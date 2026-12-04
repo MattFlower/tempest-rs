@@ -1125,6 +1125,210 @@ fn host_mode_agent_control_launches_messages_shows_pages_and_refuses_worktree_op
 }
 
 #[test]
+fn create_worktree_from_pr_and_issue_with_worktreeinclude() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let root = scratch.dir.path();
+    let bare = root.join("origin.git");
+    let repo = PathBuf::from(scratch.repo());
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let done = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+        assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8_lossy(&done.stdout).trim().to_owned()
+    };
+
+    // Configure bare origin and push main + a PR head ref (`refs/pull/7/head`).
+    run_git(root, &["init", "-q", "--bare", "-b", "main", &bare.to_string_lossy()]);
+    std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+    std::fs::write(repo.join(".worktreeinclude"), ".env\n").unwrap();
+    run_git(&repo, &["add", ".gitignore", ".worktreeinclude"]);
+    run_git(
+        &repo,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "setup include"],
+    );
+    std::fs::write(repo.join(".env"), "SECRET=demo\n").unwrap();
+    run_git(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    run_git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    // Create a PR commit on refs/pull/7/head on the bare remote.
+    run_git(&repo, &["checkout", "-q", "-b", "pr-head"]);
+    std::fs::write(repo.join("pr-file.txt"), "from pr\n").unwrap();
+    run_git(&repo, &["add", "pr-file.txt"]);
+    run_git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "pr work"]);
+    let pr_oid = run_git(&repo, &["rev-parse", "HEAD"]);
+    run_git(&repo, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+    run_git(&repo, &["checkout", "-q", "main"]);
+    // Make `origin` look like GitHub while a `git` shim redirects `fetch` to our local bare repo.
+    run_git(&repo, &["remote", "set-url", "origin", "https://github.com/owner/repo.git"]);
+    let real_git = tempest_core::config::PathResolver::default().resolve("git", None).unwrap();
+    let git_shim = root.join("git-shim");
+    std::fs::write(
+        &git_shim,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"fetch\" ]; then\n  exec '{}' -c 'url.{}.insteadOf=https://github.com/owner/repo.git' \"$@\"\nelse\n  exec '{}' \"$@\"\nfi\n",
+            real_git.display(),
+            bare.display(),
+            real_git.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Stand-in `gh` returning PR #7 and Issue #42 metadata.
+    let gh = root.join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  echo '{{"title":"Add health check","headRefName":"pr-head","headRefOid":"{pr_oid}","url":"https://github.com/owner/repo/pull/7","isCrossRepository":false}}'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  echo '{{"number":42,"title":"Fix login timeout","body":"Times out after 5s","url":"https://github.com/owner/repo/issues/42","state":"OPEN","author":{{"login":"alice"}},"labels":[{{"name":"bug"}}]}}'
+  exit 0
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let worktrees_root = root.join("worktrees");
+    let data = root.join("data");
+    let config = serde_json::json!({
+        "worktreeRoot": worktrees_root,
+        "gitPath": git_shim,
+        "ghPath": gh,
+        "claudePath": root.join("fake-agent"),
+        "claudeArgs": [],
+    });
+    std::fs::write(data.join("config.json"), config.to_string()).unwrap();
+
+    // Configure a repository prepare script that writes a sentinel file.
+    // Noninteractive PR checkouts (CLI and MCP) must skip it so untrusted PR
+    // code is never auto-executed.
+    let prepare_sentinel = root.join("prepare-ran");
+    let mut ctrl = scratch.control(None);
+    let registered_repo_path = ctrl.manager().repos()[0].path.clone();
+    ctrl.manager()
+        .save_repo_settings(
+            &registered_repo_path,
+            &tempest_core::config::RepoSettings {
+                prepare_script: format!("touch '{}'", prepare_sentinel.display()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1a. End-to-end CLI dispatch (`tempest worktree create --from-pr 7 --json`).
+    let mut cli_out = Vec::new();
+    let mut cli_err = Vec::new();
+    let mut cli_in: &[u8] = &[];
+    let mut cli_io =
+        tempest_control::cli::Io { out: &mut cli_out, err: &mut cli_err, stdin: &mut cli_in };
+    let mut cli_connect = || Ok(scratch.control(None));
+    let cli_args: Vec<String> =
+        ["worktree", "create", "--from-pr", "7", "--json"].into_iter().map(str::to_owned).collect();
+    let exit_code = tempest_control::cli::run(&cli_args, &mut cli_io, &mut cli_connect);
+    assert_eq!(
+        exit_code,
+        0,
+        "CLI worktree create --from-pr failed: {}",
+        String::from_utf8_lossy(&cli_err)
+    );
+    let cli_json: serde_json::Value = serde_json::from_slice(&cli_out).unwrap();
+    assert_eq!(cli_json["worktree"]["name"], "pr-7-add-health-check");
+    assert_eq!(cli_json["prUrl"], "https://github.com/owner/repo/pull/7");
+    assert_eq!(cli_json["prepareScriptSkipped"], serde_json::Value::Bool(true));
+    assert!(!prepare_sentinel.exists(), "CLI --from-pr must not run prepare_script");
+    let pr_wt_path = cli_json["worktree"]["path"].as_str().unwrap();
+    assert!(Path::new(pr_wt_path).join("pr-file.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(Path::new(pr_wt_path).join(".env")).unwrap(),
+        "SECRET=demo\n"
+    );
+    assert_eq!(cli_json["worktreeInclude"]["copied"], serde_json::json!([".env"]));
+
+    // 1b. MCP path: archive the first PR worktree (and its local branch), then
+    //     create via MCP `create_worktree` and verify prepare sentinel stays untouched.
+    let repo_id = ctrl.manager().repos()[0].id.clone();
+    let pr_wt_id = ctrl
+        .manager()
+        .refresh_worktrees(&repo_id)
+        .into_iter()
+        .find(|w| w.name == "pr-7-add-health-check")
+        .unwrap()
+        .id;
+    ctrl.manager().archive_worktree(&pr_wt_id, true).unwrap();
+    let pages = root.join("mcp-pages");
+    let mut mcp_out = Vec::new();
+    let mut connect = || Ok(scratch.control(None));
+    let mut server = tempest_control::mcp::Server {
+        config: None,
+        pages: &pages,
+        host_machine: None,
+        browser: None,
+        connect: &mut connect,
+    };
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "create_worktree",
+            "arguments": { "from_pr": "7" }
+        }
+    });
+    server.serve(format!("{req}\n").as_bytes(), &mut mcp_out).unwrap();
+    let mcp_reply: serde_json::Value = serde_json::from_slice(&mcp_out).unwrap();
+    assert!(
+        mcp_reply["result"]["isError"] != serde_json::Value::Bool(true),
+        "MCP create_worktree failed: {mcp_reply}"
+    );
+    let mcp_text = mcp_reply["result"]["content"][0]["text"].as_str().unwrap_or_default();
+    let mcp_json: serde_json::Value = serde_json::from_str(mcp_text).unwrap();
+    assert_eq!(
+        mcp_json["prepareScriptSkipped"],
+        serde_json::Value::Bool(true),
+        "MCP reply should report prepareScriptSkipped: {mcp_text}"
+    );
+    assert!(!prepare_sentinel.exists(), "MCP create_worktree from_pr must not run prepare_script");
+
+    // 2. Create from Issue #42, verify branch name, prepare script DOES run for
+    //    local base branch, issue link persisted, and `.env` copied.
+    let mut ctrl = scratch.control(None);
+    let issue_created = ctrl
+        .create_worktree(tempest_control::types::CreateWorktreeParams {
+            from_issue: Some("https://github.com/owner/repo/issues/42".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!issue_created.prepare_script_skipped);
+    assert!(
+        prepare_sentinel.exists(),
+        "issue worktree starts from trusted local base and runs prepare"
+    );
+    assert_eq!(issue_created.worktree.name, "issue-42-fix-login-timeout");
+    assert_eq!(
+        run_git(Path::new(&issue_created.worktree.path), &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "issue-42-fix-login-timeout"
+    );
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&issue_created.worktree.path).join(".env")).unwrap(),
+        "SECRET=demo\n"
+    );
+    let linked = issue_created.issue.as_ref().expect("issue linked");
+    assert_eq!(linked.number, 42);
+    assert_eq!(linked.title, "Fix login timeout");
+    let store = tempest_core::issue::IssueLinkStore::load(&Paths::new(&data));
+    assert_eq!(store.get(&issue_created.worktree.path), Some(linked));
+}
+
+#[test]
 fn send_with_expected_identity_routes_to_exact_remote_and_refuses_colliding_local_fallback() {
     let Some(scratch) = Scratch::start() else {
         eprintln!("skipped: hc is not installed");

@@ -53,7 +53,7 @@ pub const ASK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 // --- Lenient parsing of agent output ---
 
 /// `"Scrutinize"`, `"SCRUTINIZE"` and `"scrutinize"` are the same word.
-fn loose_key(text: &str) -> String {
+pub(crate) fn loose_key(text: &str) -> String {
     text.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
 }
 
@@ -113,6 +113,9 @@ macro_rules! lenient_enum {
     };
 }
 
+// Shared with the change review, which reads agents' replies the same way.
+pub(crate) use lenient_enum;
+
 fn value_usize(value: &Value) -> Option<usize> {
     match value {
         Value::Number(n) => n
@@ -125,7 +128,7 @@ fn value_usize(value: &Value) -> Option<usize> {
 }
 
 /// A line number or index the agent may have written as `42`, `"42"` or `null`.
-fn lenient_usize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+pub(crate) fn lenient_usize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
     Ok(value_usize(&Value::deserialize(deserializer)?).unwrap_or(0))
 }
 
@@ -170,7 +173,7 @@ mod side_serde {
 }
 
 /// Remove every `null` member, so `#[serde(default)]` fills it in.
-fn strip_nulls(value: &mut Value) {
+pub(crate) fn strip_nulls(value: &mut Value) {
     match value {
         Value::Object(map) => {
             map.retain(|_, v| !v.is_null());
@@ -591,12 +594,12 @@ impl AuthorCorpus {
 // --- Verification ---
 
 /// Whitespace runs to one space, trimmed; case kept.
-fn normalize_ws(text: &str) -> String {
+pub(crate) fn normalize_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A quote without the quotation marks an agent may have wrapped it in.
-fn strip_quote_marks(text: &str) -> &str {
+pub(crate) fn strip_quote_marks(text: &str) -> &str {
     const MARKS: &[char] = &['"', '\'', '`', '“', '”', '‘', '’', '«', '»'];
     let trimmed = text.trim();
     let inner = trimmed.trim_matches(MARKS).trim();
@@ -1568,7 +1571,7 @@ pub struct AgentContext<'a> {
 }
 
 impl AgentContext<'_> {
-    fn run(
+    pub(crate) fn run(
         &self,
         agent: ReviewAgentKind,
         cwd: &Path,

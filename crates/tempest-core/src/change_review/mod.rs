@@ -1,0 +1,548 @@
+//! Change review: a review of a worktree's change before a pull request
+//! is opened, for the agent (or person) who wrote it.
+//!
+//! Two reviewers, each a fresh read-only agent run that has not seen the
+//! author's conversation, look for defects on their own ([`prompt`]).
+//! They report facts, not severities. What happens next is code
+//! ([`decide`]): each finding is checked against the diff, rated by a
+//! fixed table, and placed in one of three tiers. Only a defect both
+//! reviewers found is "must fix"; what is minor, pre-existing or not tied
+//! to the change is withheld and counted, not shown. A review that finds
+//! nothing says so, and that is an ordinary result.
+//!
+//! Everything here blocks (agent runs take minutes) and touches disk;
+//! callers run it off the main thread. No GPUI.
+
+pub mod decide;
+pub mod prompt;
+pub mod scope;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+
+use crate::config::{Paths, write_atomic_private_under};
+use crate::pr::understanding::{
+    AgentContext, AgentInvocation, ReviewAgentKind, agent_invocation, extract_json_object,
+    lenient_enum, lenient_usize, loose_key, strip_nulls,
+};
+use decide::{Assessed, Sources, assess, pair_by_text};
+use scope::ChangeScope;
+
+pub const REPORT_SCHEMA_VERSION: u32 = 1;
+/// How long one reviewer may take.
+pub const REVIEW_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long pairing the two reviewers' findings may take.
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// More findings than this from one reviewer are not paired by a model.
+const MAX_PAIRED: usize = 60;
+
+lenient_enum! {
+    /// What a defect costs. The classes of the review rubric.
+    pub enum Consequence {
+        DataLoss => "data_loss" | "data_corruption",
+        SecretLeak => "secret_leak" | "privacy_leak",
+        BoundaryBreak => "boundary_break" | "security_boundary",
+        Outage => "outage",
+        Crash => "crash" | "hang",
+        WrongResult => "wrong_result",
+        SilentFailure => "silent_failure",
+        LostWork => "lost_work" | "repeated_work",
+        BypassableCheck => "bypassable_check",
+        CompatBreak => "compat_break" | "compatibility_break",
+        UnmetRequirement => "unmet_requirement",
+        RuleViolation => "rule_violation",
+        TestGap => "test_gap" | "test_only",
+        Nuisance => "nuisance" | "cosmetic",
+        Style => "style" | "nit",
+        Unclear => "unclear",
+    }
+    default Unclear
+}
+
+lenient_enum! {
+    /// What it takes for the defect to happen.
+    pub enum Trigger {
+        NormalUse => "normal_use" | "normal" | "realistic",
+        Unusual => "unusual" | "contrived",
+        OperatorAction => "operator_action" | "manual",
+        Unclear => "unclear",
+    }
+    default Unclear
+}
+
+lenient_enum! {
+    /// Where the defect comes from, by the reviewer's account.
+    pub enum Origin {
+        Introduced => "introduced",
+        NewlyExposed => "newly_exposed" | "exposed",
+        Requested => "requested",
+        PreExisting => "pre_existing" | "preexisting",
+        Unclear => "unclear",
+    }
+    default Unclear
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Nit,
+    Minor,
+    Major,
+    Blocker,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nit => "nit",
+            Self::Minor => "minor",
+            Self::Major => "major",
+            Self::Blocker => "blocker",
+        }
+    }
+}
+
+/// Where a finding stands in the report, most pressing first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    /// Major or worse, and found by both reviewers independently.
+    MustFix,
+    /// Major or worse, on one reviewer's word.
+    WorthALook,
+    /// Kept, and not shown unless asked for.
+    Withheld,
+}
+
+/// Why a finding is not shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WithheldAs {
+    Minor,
+    Nit,
+    /// It was there before the change.
+    PreExisting,
+    /// It is not tied to a line the change touches.
+    OutOfScope,
+    /// Only one reviewer reported it, and enough of those are shown already.
+    Unconfirmed,
+}
+
+impl WithheldAs {
+    pub const ALL: [WithheldAs; 5] =
+        [Self::Unconfirmed, Self::Minor, Self::Nit, Self::PreExisting, Self::OutOfScope];
+
+    /// As a count is worded: "3 minor", "1 not tied to the change".
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minor => "minor",
+            Self::Nit => "style",
+            Self::PreExisting => "pre-existing",
+            Self::OutOfScope => "not tied to the change",
+            Self::Unconfirmed => "more from one reviewer only",
+        }
+    }
+}
+
+fn lenient_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Bool(value) => value,
+        Value::String(text) => matches!(loose_key(&text).as_str(), "true" | "yes"),
+        _ => false,
+    })
+}
+
+fn lenient_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(text) => text,
+        Value::Null => String::new(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| item.as_str().map_or_else(|| item.to_string(), str::to_owned))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    })
+}
+
+/// A finding as a reviewer wrote it, read leniently.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RawFinding {
+    #[serde(deserialize_with = "lenient_text")]
+    pub title: String,
+    #[serde(deserialize_with = "lenient_text")]
+    pub file: String,
+    #[serde(deserialize_with = "lenient_usize")]
+    pub line: usize,
+    #[serde(deserialize_with = "lenient_text")]
+    pub caused_by_file: String,
+    #[serde(deserialize_with = "lenient_usize")]
+    pub caused_by_line: usize,
+    #[serde(deserialize_with = "lenient_text")]
+    pub failure_scenario: String,
+    pub consequence: Consequence,
+    pub trigger: Trigger,
+    pub origin: Origin,
+    #[serde(deserialize_with = "lenient_text")]
+    pub evidence: String,
+    #[serde(deserialize_with = "lenient_text")]
+    pub rule: String,
+    #[serde(deserialize_with = "lenient_bool")]
+    pub security: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawReview {
+    #[serde(deserialize_with = "lenient_text")]
+    summary: String,
+    findings: Vec<RawFinding>,
+}
+
+/// What a reviewer printed, as a review. A finding with neither a title
+/// nor a scenario says nothing and is left out.
+fn parse_review(raw: &str) -> Result<RawReview, String> {
+    let json = extract_json_object(raw)?;
+    let mut value: Value =
+        serde_json::from_str(&json).map_err(|e| format!("The review is not valid JSON: {e}"))?;
+    strip_nulls(&mut value);
+    if !value.get("findings").is_some_and(Value::is_array) {
+        return Err("The reviewer's reply has no list of findings.".to_owned());
+    }
+    let mut review: RawReview = serde_json::from_value(value)
+        .map_err(|e| format!("The review does not match the schema: {e}"))?;
+    let written = review.findings.len();
+    review.findings.retain(|finding| {
+        !finding.title.trim().is_empty() || !finding.failure_scenario.trim().is_empty()
+    });
+    // Findings in some other shape are not a clean review.
+    if written > 0 && review.findings.is_empty() {
+        return Err("None of the reviewer's findings could be read.".to_owned());
+    }
+    Ok(review)
+}
+
+/// The pairs a pairing reply names, as indices: `{"a":"A1","b":"B2"}` is `(0, 1)`.
+fn parse_pairs(raw: &str) -> Result<Vec<(usize, usize)>, String> {
+    let json = extract_json_object(raw)?;
+    let value: Value =
+        serde_json::from_str(&json).map_err(|e| format!("The pairing is not valid JSON: {e}"))?;
+    let pairs = value
+        .get("pairs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "The pairing reply has no list of pairs.".to_owned())?;
+    let index = |pair: &Value, key: &str, label: char| -> Option<usize> {
+        let text = pair.get(key)?.as_str()?.trim();
+        let number =
+            text.strip_prefix(label).or_else(|| text.strip_prefix(label.to_ascii_lowercase()))?;
+        number.parse::<usize>().ok()?.checked_sub(1)
+    };
+    let read: Vec<(usize, usize)> = pairs
+        .iter()
+        .filter_map(|pair| Some((index(pair, "a", 'A')?, index(pair, "b", 'B')?)))
+        .collect();
+    // Pairs in some other shape are not "no pairs".
+    if read.is_empty() && !pairs.is_empty() {
+        return Err("None of the pairs could be read.".to_owned());
+    }
+    Ok(read)
+}
+
+/// A finding as the report gives it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Finding {
+    /// `F1`, `F2`, … in the report's order.
+    pub id: String,
+    pub tier: Tier,
+    pub severity: Severity,
+    pub title: String,
+    pub file: String,
+    pub line: usize,
+    pub failure_scenario: String,
+    pub consequence: Consequence,
+    pub trigger: Trigger,
+    pub origin: Origin,
+    pub evidence: String,
+    /// The repository rule it breaks, when it quotes one that is there.
+    pub rule: String,
+    pub security: bool,
+    /// Who reported it.
+    pub reviewers: Vec<String>,
+    /// Both reviewers found it.
+    pub corroborated: bool,
+    /// The code it quotes is in the file it names.
+    pub grounded: bool,
+    /// Why it stands where it does.
+    pub why: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub withheld_as: Option<WithheldAs>,
+}
+
+/// How one reviewer's run went.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewerRun {
+    pub agent: String,
+    /// What it says it checked.
+    pub summary: String,
+    /// How many findings it reported, before anything was decided.
+    pub reported: usize,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub error: Option<String>,
+}
+
+/// A finished review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewReport {
+    pub schema_version: u32,
+    pub id: String,
+    pub worktree: String,
+    pub base_name: String,
+    pub base: String,
+    pub head: String,
+    pub created_at_ms: u64,
+    pub files_changed: usize,
+    pub additions: usize,
+    pub deletions: usize,
+    pub reviewers: Vec<ReviewerRun>,
+    /// Must-fix first, then worth a look, then what is withheld.
+    pub findings: Vec<Finding>,
+    /// What a reader should know about how far the review reached.
+    pub notes: Vec<String>,
+}
+
+impl ReviewReport {
+    pub fn in_tier(&self, tier: Tier) -> impl Iterator<Item = &Finding> {
+        self.findings.iter().filter(move |finding| finding.tier == tier)
+    }
+
+    /// How many findings are withheld, by reason, leaving out the empty ones.
+    pub fn withheld_counts(&self) -> Vec<(WithheldAs, usize)> {
+        WithheldAs::ALL
+            .into_iter()
+            .map(|kind| {
+                (kind, self.findings.iter().filter(|f| f.withheld_as == Some(kind)).count())
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    }
+}
+
+/// What to review and how.
+#[derive(Clone, Debug, Default)]
+pub struct ReviewRequest<'a> {
+    /// What the change is measured against. Trunk when `None`.
+    pub base: Option<&'a str>,
+    /// What the change is for, in the words of whoever asked for it.
+    pub request: Option<&'a str>,
+    /// Who reviews: one or two agents. Chosen from those installed when empty.
+    pub reviewers: Vec<ReviewAgentKind>,
+}
+
+/// Two reviewers: the ones named, else two different installed agents,
+/// else the one there is, twice (two samples of one reviewer still find
+/// more than one does).
+fn choose_reviewers(
+    context: &AgentContext<'_>,
+    named: &[ReviewAgentKind],
+) -> Result<[ReviewAgentKind; 2], String> {
+    let pool = if named.is_empty() {
+        ReviewAgentKind::available_agents(context.config, context.resolver)
+    } else {
+        named.to_vec()
+    };
+    match pool.as_slice() {
+        [] => {
+            Err("No agent to review with: Claude, Codex or Antigravity must be installed."
+                .to_owned())
+        }
+        [only] => Ok([*only, *only]),
+        [first, second, ..] => Ok([*first, *second]),
+    }
+}
+
+const REVIEWS_DIR: &str = "change-reviews";
+
+fn reviews_dir(paths: &Paths) -> PathBuf {
+    paths.root().join(REVIEWS_DIR)
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+pub fn save_report(paths: &Paths, report: &ReviewReport) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(report).map_err(|e| e.to_string())?;
+    if !valid_id(&report.id) {
+        return Err(format!("'{}' is not a review's id.", report.id));
+    }
+    // It quotes the user's source: for their eyes only.
+    write_atomic_private_under(paths.root(), &[REVIEWS_DIR], &format!("{}.json", report.id), &json)
+        .map(|_| ())
+        .map_err(|e| format!("The review could not be saved: {e}"))
+}
+
+pub fn load_report(paths: &Paths, id: &str) -> Result<ReviewReport, String> {
+    if !valid_id(id) {
+        return Err(format!("'{id}' is not a review's id."));
+    }
+    let bytes = std::fs::read(reviews_dir(paths).join(format!("{id}.json")))
+        .map_err(|_| format!("There is no review {id}."))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("Review {id} could not be read: {e}"))
+}
+
+fn new_id() -> String {
+    format!("cr-{:x}-{:x}", crate::time::now_ms(), std::process::id())
+}
+
+/// Review the change in `worktree` and save the report.
+pub fn run_review(
+    context: &AgentContext<'_>,
+    paths: &Paths,
+    worktree: &Path,
+    request: &ReviewRequest<'_>,
+) -> Result<ReviewReport, String> {
+    let git = context
+        .resolver
+        .resolve("git", context.config.git_path.as_deref())
+        .map_err(|e| format!("git is not available: {e}"))?;
+    let scope = ChangeScope::collect(worktree, &git, request.base)?;
+    let agents = choose_reviewers(context, &request.reviewers)?;
+    let has_request = request.request.is_some_and(|text| !text.trim().is_empty());
+    let prompt = prompt::review_prompt(&scope, request.request);
+    // The repository's root, wherever in it the review was asked for.
+    let worktree: &Path = &scope.worktree;
+
+    // Both at once, each knowing nothing of the other.
+    let invocations: Vec<Result<AgentInvocation, String>> = agents
+        .iter()
+        .map(|agent| {
+            agent_invocation(*agent, context.config, context.resolver, context.secrets, &prompt)
+        })
+        .collect();
+    let runner = context.runner;
+    let replies: Vec<Result<RawReview, String>> = std::thread::scope(|threads| {
+        let running: Vec<_> = invocations
+            .iter()
+            .map(|invocation| {
+                threads.spawn(move || {
+                    let invocation = invocation.as_ref().map_err(Clone::clone)?;
+                    let printed = runner.run(invocation, worktree, REVIEW_TIMEOUT)?;
+                    parse_review(&printed)
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|thread| {
+                thread.join().unwrap_or_else(|_| Err("The reviewer's run panicked.".to_owned()))
+            })
+            .collect()
+    });
+
+    // One agent reviewing twice is still two reviewers, told apart by number.
+    let names: Vec<String> = if agents[0] == agents[1] {
+        (1..=2).map(|run| format!("{} {run}", agents[0].display_name())).collect()
+    } else {
+        agents.iter().map(|agent| agent.display_name().to_owned()).collect()
+    };
+    if let [Err(first), Err(second)] = replies.as_slice() {
+        return Err(if first == second {
+            format!("Neither reviewer finished: {first}")
+        } else {
+            format!("Neither reviewer finished. {}: {first} {}: {second}", names[0], names[1])
+        });
+    }
+
+    let mut notes = Vec::new();
+    if request.request.is_some_and(|text| text.trim().chars().count() > prompt::MAX_REQUEST_CHARS) {
+        notes.push(format!(
+            "The request is longer than the reviewers are shown: they saw its first {} characters.",
+            prompt::MAX_REQUEST_CHARS
+        ));
+    }
+    let mut runs = Vec::new();
+    let mut raw: Vec<Vec<RawFinding>> = Vec::new();
+    for (reply, name) in replies.into_iter().zip(&names) {
+        let (summary, findings, error) = match reply {
+            Ok(review) => (review.summary.trim().to_owned(), review.findings, None),
+            Err(error) => (String::new(), Vec::new(), Some(error)),
+        };
+        if error.is_some() {
+            notes.push(format!(
+                "{name} did not finish, so this is one reviewer's review: nothing in it could be confirmed by a second, and nothing is marked must-fix."
+            ));
+        }
+        runs.push(ReviewerRun { agent: name.clone(), summary, reported: findings.len(), error });
+        raw.push(findings);
+    }
+
+    // Which findings are the same defect: asked of a model, checked in
+    // `decide`, and worked out from the text when the model fails.
+    let pairs = if raw[0].is_empty() || raw[1].is_empty() {
+        Vec::new()
+    } else if raw[0].len() > MAX_PAIRED || raw[1].len() > MAX_PAIRED {
+        notes.push(format!(
+            "A reviewer reported more than {MAX_PAIRED} findings, so the two reviewers' findings were matched by their wording. Fewer may be marked must-fix than should be."
+        ));
+        pair_by_text(&raw[0], &raw[1])
+    } else {
+        let asked = context
+            .run(agents[0], worktree, &prompt::pairing_prompt(&raw[0], &raw[1]), PAIRING_TIMEOUT)
+            .and_then(|printed| parse_pairs(&printed));
+        asked.unwrap_or_else(|_| {
+            notes.push(
+                "The reviewers' findings were matched by their wording, because the step that compares them failed. Fewer may be marked must-fix than should be."
+                    .to_owned(),
+            );
+            pair_by_text(&raw[0], &raw[1])
+        })
+    };
+
+    let mut sources = Sources::new(&scope);
+    let mut assessed: Vec<Vec<Assessed>> = Vec::new();
+    for (reviewer, findings) in raw.into_iter().enumerate() {
+        assessed.push(
+            findings.into_iter().map(|f| assess(&mut sources, f, reviewer, has_request)).collect(),
+        );
+    }
+    let findings = decide::decide(&assessed[0], &assessed[1], &pairs, &names);
+
+    if !scope.untracked.is_empty() {
+        let shown: Vec<&str> = scope.untracked.iter().take(5).map(String::as_str).collect();
+        let more = scope.untracked.len().saturating_sub(shown.len());
+        notes.push(format!(
+            "Not reviewed, because git does not track {} yet: {}{}. Add them (`git add`) and review again if they are part of the change.",
+            if scope.untracked.len() == 1 { "it" } else { "them" },
+            shown.join(", "),
+            if more > 0 { format!(" and {more} more") } else { String::new() },
+        ));
+    }
+
+    let report = ReviewReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        id: new_id(),
+        worktree: worktree.to_string_lossy().into_owned(),
+        base_name: scope.base_name.clone(),
+        base: scope.base.clone(),
+        head: scope.head.clone(),
+        created_at_ms: crate::time::now_ms(),
+        files_changed: scope.files.len(),
+        additions: scope.additions(),
+        deletions: scope.deletions(),
+        reviewers: runs,
+        findings,
+        notes,
+    };
+    save_report(paths, &report)?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests;

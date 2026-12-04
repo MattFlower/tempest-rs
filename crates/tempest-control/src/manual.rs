@@ -24,6 +24,10 @@ Usage:
   tempest agent wait <id> [--timeout <sec>] [--for <any|idle|needs-input|exit|message>] [--json]
   tempest agent whoami [--json]
 
+  tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->]
+      [--agent <claude|codex|antigravity>]... [--all] [--json]
+  tempest review show <review-id> [--all] [--json]
+
   tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...>
       [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>]
       [--repo <id|name>] [--from <id>] [--no-header] [--json]
@@ -136,6 +140,16 @@ targets your current worktree and attaches your agent ID automatically.
   - Waits until the agent finishes its turn, needs input, sends you a message, or exits (default `--for any`, `--timeout 300`, `0` = no timeout). Use `--for message` or `--for exit` on Pi or hookless agents.
 - `tempest agent whoami [--json]`
   - Prints your own `agentId`, `kind`, `worktree`, `parentAgentId`, and `lastSenderAgentId`.
+
+### Change Review (before a pull request)
+- `tempest review [--base <ref>] [--worktree <path>] [--request <text> | --request-file <path|->] [--agent <claude|codex|antigravity>]... [--all] [--json]`
+  - Reviews everything the worktree has changed since it left trunk (or `--base`), committed or not. Two reviewers that have not seen your conversation look for defects independently; it takes a few minutes and blocks until done.
+  - Pass what the change is for with `--request` (the user's own words, not your summary of what you did): requirements are checked against it.
+  - **Must fix**: both reviewers found it. Fix these. **Worth a look**: one reviewer's word; check it and fix it only if it is right. Anything minor, pre-existing or not part of the change is counted and not shown: leave it alone unless the user asks.
+  - "No findings" is a normal result. Do not re-run a review to look for more.
+  - `--agent` names the reviewers (at most two; by default two different installed agents, or one twice). Refused on SSH host folders.
+- `tempest review show <review-id> [--all] [--json]`
+  - Shows an earlier review again; `--all` lists what it withheld.
 
 ### Multi-Agent Fan-Out Runs
 - `tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>] [--repo <id|name>] [--from <id>] [--no-header] [--json]`

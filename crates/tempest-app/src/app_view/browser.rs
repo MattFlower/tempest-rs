@@ -697,15 +697,24 @@ impl AppCore {
     }
 
     /// Canonicalize known local worktree paths off the main thread so
-    /// `browser.sock` caller matching never blocks the GUI thread.
+    /// `browser.sock` caller matching and editor worktree-guard matching never
+    /// block the GUI thread.
     pub(super) fn refresh_worktree_canon_cache(&mut self, cx: &mut Context<Self>) {
+        self.sync_known_worktree_guards();
         let local_paths: Vec<String> = self
             .trees
             .keys()
-            .chain(self.worktrees.values().flatten().map(|w| &w.path))
+            .map(String::as_str)
+            .chain(self.worktrees.values().flatten().map(|w| w.path.as_str()))
+            .chain(
+                self.fan_out_runs
+                    .iter()
+                    .flat_map(|run| run.contestants.iter().map(|c| c.worktree_path.as_str())),
+            )
+            .chain(self.keep_deleting_worktrees.iter().map(String::as_str))
             .filter(|p| !tempest_core::hosts::is_host_path(p))
             .filter(|p| !self.worktree_canon_cache.contains_key(*p))
-            .cloned()
+            .map(str::to_owned)
             .collect();
         if local_paths.is_empty() {
             return;
@@ -721,7 +730,10 @@ impl AppCore {
                 })
                 .await;
             let _ = this.update(cx, |core, _| {
+                let mut reg =
+                    core.worktree_guard_registry.lock().unwrap_or_else(|e| e.into_inner());
                 for (raw, canon) in resolved {
+                    reg.insert_canon_root(raw.clone(), canon.clone());
                     core.worktree_canon_cache.insert(raw, canon);
                 }
             });

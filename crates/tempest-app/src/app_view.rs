@@ -3038,9 +3038,10 @@ impl AppView {
                         service: insights_service,
                     })
                 });
-                let worktree_guards = self.core.update(cx, |core, _| {
-                    core.worktree_guards_for_local_file(self.selected.as_deref(), &path)
-                });
+                let (worktree_registry, owner_wt, initial_guards) = self
+                    .core
+                    .read(cx)
+                    .worktree_guard_context_for_local_file(self.selected.as_deref(), &path);
                 let ed = cx.new(|cx| {
                     EditorView::open(
                         PathBuf::from(path),
@@ -3053,9 +3054,9 @@ impl AppView {
                         cx,
                     )
                 });
-                if !worktree_guards.is_empty() {
-                    ed.update(cx, |ed, _| ed.set_worktree_guards(worktree_guards));
-                }
+                ed.update(cx, |ed, _| {
+                    ed.set_worktree_guard_context(worktree_registry, owner_wt, initial_guards);
+                });
                 ed
             };
             // Subscribe on `AppCore` so moving an editor tab to another window

@@ -4916,20 +4916,7 @@ impl AppCore {
                         return;
                     }
                 }
-                #[allow(clippy::type_complexity)]
-                let gate_result: Result<
-                    (
-                        std::sync::Arc<std::sync::atomic::AtomicU64>,
-                        u64,
-                        Vec<(
-                            std::sync::Arc<std::sync::atomic::AtomicBool>,
-                            std::sync::Arc<std::sync::atomic::AtomicU64>,
-                            u64,
-                        )>,
-                        std::collections::HashMap<String, u64>,
-                    ),
-                    String,
-                > = this
+                let gate_result: Result<_, String> = this
                     .update(cx, |core, cx| {
                         if core.keep_run_generation(&keep_context.run_id)
                             != keep_context.run_generation
@@ -4975,20 +4962,34 @@ impl AppCore {
                         }
                         let wt_epoch = core.worktree_editor_epoch(&worktree.path);
                         let baseline_wt_epoch = wt_epoch.load(Ordering::Acquire);
-                        let (watches, baseline_epochs) =
+                        let (watches, baseline_epochs, deferred_editors) =
                             core.editor_change_watches_in_worktree(&worktree.path, cx);
-                        core.keep_deleting_worktrees.insert(worktree.path.clone());
-                        Ok((wt_epoch, baseline_wt_epoch, watches, baseline_epochs))
+                        core.mark_keep_deleting(worktree.path.clone());
+                        let guard_registry = core.worktree_guard_registry.clone();
+                        Ok((
+                            wt_epoch,
+                            baseline_wt_epoch,
+                            watches,
+                            baseline_epochs,
+                            deferred_editors,
+                            guard_registry,
+                        ))
                     })
                     .unwrap_or_else(|_| Err("Window closed.".to_owned()));
-                let (wt_epoch, baseline_wt_epoch, editor_watches, baseline_editor_epochs) =
-                    match gate_result {
-                        Ok(tuple) => tuple,
-                        Err(err) => {
-                            fail_gate(err, cx);
-                            return;
-                        }
-                    };
+                let (
+                    wt_epoch,
+                    baseline_wt_epoch,
+                    mut editor_watches,
+                    baseline_editor_epochs,
+                    deferred_editors,
+                    guard_registry,
+                ) = match gate_result {
+                    Ok(tuple) => tuple,
+                    Err(err) => {
+                        fail_gate(err, cx);
+                        return;
+                    }
+                };
 
                 // Phase 2 (off main thread): acquire `manager.lock()`, the
                 // exclusive per-worktree archive lock, and the `fan-out-runs.json`
@@ -5001,6 +5002,13 @@ impl AppCore {
                     let keep_context = keep_context.clone();
                     cx.background_executor()
                         .spawn(async move {
+                            let canon_wt = std::fs::canonicalize(&worktree.path).ok();
+                            if let Some(canon) = &canon_wt {
+                                guard_registry
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert_canon_root(worktree.path.clone(), canon.clone());
+                            }
                             #[cfg(test)]
                             if let Some((entered_tx, release_rx)) = phase2_gate {
                                 let _ = entered_tx.send(());
@@ -5018,6 +5026,18 @@ impl AppCore {
                                         worktree.name
                                     ))
                                 })?;
+                            if let Some(canon_wt) = &canon_wt {
+                                for (cached_canon, raw_path, dirty, epoch_atom, baseline) in
+                                    deferred_editors
+                                {
+                                    let resolved = cached_canon.or_else(|| {
+                                        crate::editor_view::canonicalize_or_ancestor(&raw_path)
+                                    });
+                                    if resolved.as_ref().is_some_and(|p| p.starts_with(canon_wt)) {
+                                        editor_watches.push((dirty, epoch_atom, baseline));
+                                    }
+                                }
+                            }
                             let (_runs_lock, store) =
                                 tempest_core::fan_out::FanOutStore::read_locked(&paths).map_err(
                                     |err| {
@@ -5201,7 +5221,7 @@ impl AppCore {
         }
         let follow_up = this
             .update(cx, |this, cx| {
-                this.keep_deleting_worktrees.remove(&worktree.path);
+                this.unmark_keep_deleting(&worktree.path);
                 match archived {
                     Ok((repo_id, worktrees, archived)) => {
                         let (preserved_detached, preserved_any_dirty) = if forget_on_ok {
@@ -5520,6 +5540,10 @@ impl AppCore {
         self.browser_tokens.retain(|_, grant| grant.worktree != path);
         self.trusted_terminal_worktrees.retain(|_, wt| wt != path);
         self.worktree_canon_cache.remove(path);
+        self.worktree_guard_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_canon_root(path);
         let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
         let owned = path.to_owned();
         cx.defer(move |cx| {
@@ -5563,6 +5587,10 @@ impl AppCore {
         self.browser_tokens.retain(|_, grant| grant.worktree != path);
         self.trusted_terminal_worktrees.retain(|_, wt| wt != path);
         self.worktree_canon_cache.remove(path);
+        self.worktree_guard_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_canon_root(path);
         let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
         let owned = path.to_owned();
         cx.defer(move |cx| {

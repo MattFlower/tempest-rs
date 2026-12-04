@@ -187,9 +187,15 @@ impl AppCore {
             }
         }
         let wt_root = Path::new(worktree_path);
+        let canon_wt = self.worktree_canon_cache.get(worktree_path);
         self.editors.values().any(|ed| {
             let editor = ed.read(cx);
-            editor.is_dirty() && editor.path().starts_with(wt_root)
+            editor.is_dirty()
+                && (editor.path().starts_with(wt_root)
+                    || canon_wt.is_some_and(|cw| {
+                        editor.path().starts_with(cw)
+                            || editor.canonical_path().is_some_and(|cf| cf.starts_with(cw))
+                    }))
         })
     }
 

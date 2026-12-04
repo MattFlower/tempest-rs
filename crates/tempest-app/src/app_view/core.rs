@@ -343,10 +343,11 @@ pub(crate) struct AppCore {
     /// Worktree paths currently in Phase 2 Keep deletion; prevents another
     /// window from designating them as a winner or opening new editors in them.
     pub(super) keep_deleting_worktrees: HashSet<String>,
-    /// Per-worktree monotonic edit/save counter shared with every `EditorView`
-    /// opened under that worktree (including tabs materialized during Phase 2
-    /// or closed right after saving).
-    pub(super) worktree_editor_epochs: HashMap<String, Arc<std::sync::atomic::AtomicU64>>,
+    /// Shared registry mapping local worktrees to monotonic edit/save counters
+    /// and off-thread-cached canonical roots (never performs filesystem I/O on
+    /// the main UI thread).
+    pub(super) worktree_guard_registry:
+        Arc<std::sync::Mutex<crate::editor_view::WorktreeGuardRegistry>>,
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(super) keep_post_lock_busy_probe: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
@@ -504,6 +505,10 @@ impl AppCore {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
+        let worktree_guard_registry = Arc::new(std::sync::Mutex::new(
+            crate::editor_view::WorktreeGuardRegistry::new(paths.clone()),
+        ));
+
         Self {
             manager: None,
             session: None,
@@ -600,7 +605,7 @@ impl AppCore {
             fan_out_runs: Vec::new(),
             keep_run_generations: HashMap::new(),
             keep_deleting_worktrees: HashSet::new(),
-            worktree_editor_epochs: HashMap::new(),
+            worktree_guard_registry,
             #[cfg(test)]
             keep_post_lock_busy_probe: None,
             #[cfg(test)]
@@ -1031,15 +1036,17 @@ impl AppCore {
             .unwrap_or(0)
     }
 
+    /// Pure in-memory check against actively deleting worktrees and their
+    /// off-thread-cached canonical roots (never performs filesystem I/O).
     pub(super) fn is_path_in_deleting_worktree(&self, path: &str) -> bool {
         if self.keep_deleting_worktrees.is_empty() {
             return false;
         }
         let p = std::path::Path::new(path);
-        let canon = Self::canonicalize_or_ancestor(p);
         self.keep_deleting_worktrees.iter().any(|wt| {
             wt == path
-                || Self::path_inside_worktree(p, canon.as_deref(), wt, &self.worktree_canon_cache)
+                || p.starts_with(wt)
+                || self.worktree_canon_cache.get(wt).is_some_and(|cw| p.starts_with(cw))
         })
     }
 
@@ -1047,115 +1054,75 @@ impl AppCore {
         &mut self,
         worktree_path: &str,
     ) -> Arc<std::sync::atomic::AtomicU64> {
-        self.worktree_editor_epochs
-            .entry(worktree_path.to_owned())
-            .or_insert_with(|| Arc::new(std::sync::atomic::AtomicU64::new(0)))
-            .clone()
+        self.worktree_guard_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ensure_epoch(worktree_path)
     }
 
-    /// Canonicalize `path`, falling back to canonicalizing the nearest existing
-    /// ancestor and re-attaching the remaining components (for new/unsaved files
-    /// inside a symlinked directory such as `/var` vs `/private/var` on macOS).
-    fn canonicalize_or_ancestor(path: &std::path::Path) -> Option<std::path::PathBuf> {
-        if let Ok(c) = std::fs::canonicalize(path) {
-            return Some(c);
-        }
-        let mut tail = Vec::new();
-        let mut cur = path;
-        while let Some(parent) = cur.parent() {
-            if let Some(name) = cur.file_name() {
-                tail.push(name.to_os_string());
-            }
-            if let Ok(mut canon) = std::fs::canonicalize(parent) {
-                for comp in tail.into_iter().rev() {
-                    canon.push(comp);
-                }
-                return Some(canon);
-            }
-            cur = parent;
-        }
-        None
+    pub(super) fn mark_keep_deleting(&mut self, worktree_path: String) {
+        self.keep_deleting_worktrees.insert(worktree_path.clone());
+        self.worktree_guard_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_deleting(worktree_path);
     }
 
-    fn path_inside_worktree(
-        target_path: &std::path::Path,
-        canon_target: Option<&std::path::Path>,
-        wt_path: &str,
-        canon_cache: &HashMap<String, std::path::PathBuf>,
-    ) -> bool {
-        if tempest_core::hosts::is_host_path(wt_path) {
-            return false;
-        }
-        let wt_root = std::path::Path::new(wt_path);
-        if target_path.starts_with(wt_root) {
-            return true;
-        }
-        if let Some(canon_file) = canon_target {
-            if let Some(canon_wt) = canon_cache.get(wt_path) {
-                return canon_file.starts_with(canon_wt);
-            }
-            if let Ok(canon_wt) = std::fs::canonicalize(wt_root) {
-                return canon_file.starts_with(&canon_wt);
-            }
-        }
-        false
+    pub(super) fn unmark_keep_deleting(&mut self, worktree_path: &str) {
+        self.keep_deleting_worktrees.remove(worktree_path);
+        self.worktree_guard_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unmark_deleting(worktree_path);
     }
 
-    /// Return `(worktree_epoch, (paths, worktree_path))` guards for BOTH the
-    /// tab's owning worktree and any known local worktree whose directory
-    /// contains `file_path` (sorted and deduped for canonical lock order).
-    pub(super) fn worktree_guards_for_local_file(
-        &mut self,
+    /// Pure in-memory sync of all known local worktrees into the shared
+    /// `WorktreeGuardRegistry` (zero filesystem I/O).
+    pub(super) fn sync_known_worktree_guards(&self) {
+        let mut reg = self.worktree_guard_registry.lock().unwrap_or_else(|e| e.into_inner());
+        for wt in self.worktrees.values().flatten() {
+            reg.register_local_worktree(&wt.path);
+        }
+        for run in &self.fan_out_runs {
+            for c in &run.contestants {
+                reg.register_local_worktree(&c.worktree_path);
+            }
+        }
+        for wt in self.trees.keys() {
+            reg.register_local_worktree(wt);
+        }
+        for wt in &self.keep_deleting_worktrees {
+            reg.register_local_worktree(wt);
+        }
+    }
+
+    /// Pure in-memory worktree guard lookup for `file_path` (zero filesystem
+    /// I/O). Returns the shared registry handle, local owning worktree (if
+    /// any), and initial in-memory guards for `EditorView::set_worktree_guard_context`.
+    pub(super) fn worktree_guard_context_for_local_file(
+        &self,
         owner_worktree: Option<&str>,
         file_path: &str,
-    ) -> Vec<(Arc<std::sync::atomic::AtomicU64>, (Paths, String))> {
-        let mut targets: Vec<String> = Vec::new();
-        if let Some(wt) = owner_worktree
-            && !tempest_core::hosts::is_host_path(wt)
-        {
-            targets.push(wt.to_owned());
-        }
-        let target_path = std::path::Path::new(file_path);
-        let canon_target = Self::canonicalize_or_ancestor(target_path);
-        let candidates = self
-            .worktrees
-            .values()
-            .flatten()
-            .map(|wt| wt.path.as_str())
-            .chain(
-                self.fan_out_runs
-                    .iter()
-                    .flat_map(|run| run.contestants.iter().map(|c| c.worktree_path.as_str())),
-            )
-            .chain(self.worktree_editor_epochs.keys().map(|s| s.as_str()))
-            .chain(self.keep_deleting_worktrees.iter().map(|s| s.as_str()));
-        let matching_wts: Vec<String> = candidates
-            .filter(|wt_path| {
-                Self::path_inside_worktree(
-                    target_path,
-                    canon_target.as_deref(),
-                    wt_path,
-                    &self.worktree_canon_cache,
-                )
-            })
-            .map(str::to_owned)
-            .collect();
-        targets.extend(matching_wts);
-        targets.sort();
-        targets.dedup();
-        let paths = self.paths.clone();
-        targets
-            .into_iter()
-            .map(|wt| {
-                let epoch = self.worktree_editor_epoch(&wt);
-                (epoch, (paths.clone(), wt))
-            })
-            .collect()
+    ) -> (
+        Arc<std::sync::Mutex<crate::editor_view::WorktreeGuardRegistry>>,
+        Option<String>,
+        Vec<crate::editor_view::WorktreeGuard>,
+    ) {
+        self.sync_known_worktree_guards();
+        let owner =
+            owner_worktree.filter(|wt| !tempest_core::hosts::is_host_path(wt)).map(str::to_owned);
+        let initial_guards = self
+            .worktree_guard_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .guards_in_memory(owner.as_deref(), std::path::Path::new(file_path), None);
+        (self.worktree_guard_registry.clone(), owner, initial_guards)
     }
 
     /// Snapshot cross-thread dirty + change-epoch watches (plus per-tab baseline
-    /// epochs for teardown recovery) for every open editor belonging to
-    /// `worktree_path` across primary trees, detached windows, and path prefixes.
+    /// epochs for teardown recovery, and any local editors whose canonical path
+    /// or worktree canonical root must be checked off-thread) with ZERO
+    /// filesystem I/O on the main UI thread.
     #[allow(clippy::type_complexity)]
     pub(super) fn editor_change_watches_in_worktree(
         &self,
@@ -1164,10 +1131,18 @@ impl AppCore {
     ) -> (
         Vec<(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicU64>, u64)>,
         HashMap<String, u64>,
+        Vec<(
+            Option<PathBuf>,
+            PathBuf,
+            Arc<std::sync::atomic::AtomicBool>,
+            Arc<std::sync::atomic::AtomicU64>,
+            u64,
+        )>,
     ) {
         let mut seen = HashSet::new();
         let mut watches = Vec::new();
         let mut baseline_epochs = HashMap::new();
+        let mut deferred_editors = Vec::new();
         for (_, tree) in self.all_trees().into_iter().filter(|(wt, _)| *wt == worktree_path) {
             for pane in tree.all_panes() {
                 for tab in &pane.tabs {
@@ -1181,23 +1156,39 @@ impl AppCore {
                 }
             }
         }
+        let wt_root = std::path::Path::new(worktree_path);
+        let canon_wt = self.worktree_canon_cache.get(worktree_path);
         for (tab_id, ed) in &self.editors {
             if !seen.contains(tab_id) {
                 let editor = ed.read(cx);
-                let canon_file = Self::canonicalize_or_ancestor(editor.path());
-                if Self::path_inside_worktree(
-                    editor.path(),
-                    canon_file.as_deref(),
-                    worktree_path,
-                    &self.worktree_canon_cache,
-                ) {
+                if editor.is_remote() {
+                    continue;
+                }
+                let raw_match = editor.path().starts_with(wt_root);
+                let canon_match = canon_wt.is_some_and(|cw| {
+                    editor.path().starts_with(cw)
+                        || editor.canonical_path().is_some_and(|cf| cf.starts_with(cw))
+                });
+                if raw_match || canon_match {
                     let (dirty, epoch_atom, epoch) = editor.change_watch();
                     baseline_epochs.insert(tab_id.clone(), epoch);
                     watches.push((dirty, epoch_atom, epoch));
+                } else if canon_wt.is_none() || editor.canonical_path().is_none() {
+                    // Either the worktree's canonical root or this editor's
+                    // canonical path isn't cached yet: let the Phase-2
+                    // background worker check canonical containment off-thread.
+                    let (dirty, epoch_atom, epoch) = editor.change_watch();
+                    deferred_editors.push((
+                        editor.canonical_path().map(std::path::Path::to_path_buf),
+                        editor.path().to_path_buf(),
+                        dirty,
+                        epoch_atom,
+                        epoch,
+                    ));
                 }
             }
         }
-        (watches, baseline_epochs)
+        (watches, baseline_epochs, deferred_editors)
     }
 
     pub(super) fn update_window_frame(

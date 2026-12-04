@@ -2,11 +2,12 @@
 //! small changes. Reading and writing the file happen off the main thread.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{
@@ -267,7 +268,7 @@ impl FileStore {
 
     fn canonical(&self) -> Option<PathBuf> {
         match self {
-            FileStore::Local(path) => std::fs::canonicalize(path).ok(),
+            FileStore::Local(path) => canonicalize_or_ancestor(path),
             FileStore::Remote { .. } => None,
         }
     }
@@ -297,6 +298,162 @@ impl FileStore {
     }
 }
 
+/// Canonicalize `path` on a background thread, falling back to canonicalizing
+/// the nearest existing ancestor and re-attaching remaining components (for
+/// new/unsaved files under symlinked paths like `/var` vs `/private/var`).
+/// Never call this on the main UI thread.
+pub(crate) fn canonicalize_or_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return Some(c);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for comp in tail.into_iter().rev() {
+                canon.push(comp);
+            }
+            return Some(canon);
+        }
+        cur = parent;
+    }
+    None
+}
+
+pub(crate) type WorktreeGuard = (Arc<AtomicU64>, (tempest_core::config::Paths, String));
+
+/// Shared registry mapping local worktree paths to monotonic edit/save epochs
+/// and off-thread-cached canonical roots. All UI-thread lookups are pure
+/// in-memory prefix checks; filesystem canonicalization happens strictly on
+/// background executors.
+#[derive(Debug)]
+pub(crate) struct WorktreeGuardRegistry {
+    paths: tempest_core::config::Paths,
+    epochs: HashMap<String, Arc<AtomicU64>>,
+    canon_roots: HashMap<String, PathBuf>,
+    deleting_worktrees: HashSet<String>,
+}
+
+impl WorktreeGuardRegistry {
+    pub(crate) fn new(paths: tempest_core::config::Paths) -> Self {
+        Self {
+            paths,
+            epochs: HashMap::new(),
+            canon_roots: HashMap::new(),
+            deleting_worktrees: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn ensure_epoch(&mut self, wt_path: &str) -> Arc<AtomicU64> {
+        self.epochs.entry(wt_path.to_owned()).or_insert_with(|| Arc::new(AtomicU64::new(0))).clone()
+    }
+
+    pub(crate) fn register_local_worktree(&mut self, wt_path: &str) {
+        if !tempest_core::hosts::is_host_path(wt_path) {
+            self.epochs.entry(wt_path.to_owned()).or_insert_with(|| Arc::new(AtomicU64::new(0)));
+        }
+    }
+
+    pub(crate) fn insert_canon_root(&mut self, wt_path: String, canon: PathBuf) {
+        self.canon_roots.insert(wt_path, canon);
+    }
+
+    pub(crate) fn remove_canon_root(&mut self, wt_path: &str) {
+        self.canon_roots.remove(wt_path);
+    }
+
+    pub(crate) fn mark_deleting(&mut self, wt_path: String) {
+        self.register_local_worktree(&wt_path);
+        self.deleting_worktrees.insert(wt_path);
+    }
+
+    pub(crate) fn unmark_deleting(&mut self, wt_path: &str) {
+        self.deleting_worktrees.remove(wt_path);
+    }
+
+    /// Pure in-memory match against known local worktrees and cached canonical
+    /// roots. Safe to call on the main UI thread (zero filesystem I/O).
+    pub(crate) fn guards_in_memory(
+        &mut self,
+        owner_worktree: Option<&str>,
+        target_path: &Path,
+        canon_target: Option<&Path>,
+    ) -> Vec<WorktreeGuard> {
+        let mut targets: Vec<String> = Vec::new();
+        if let Some(wt) = owner_worktree
+            && !tempest_core::hosts::is_host_path(wt)
+        {
+            targets.push(wt.to_owned());
+        }
+        let matching: Vec<String> = self
+            .epochs
+            .keys()
+            .filter(|wt| {
+                if tempest_core::hosts::is_host_path(wt) {
+                    return false;
+                }
+                if target_path.starts_with(Path::new(wt.as_str())) {
+                    return true;
+                }
+                if let Some(canon_file) = canon_target
+                    && let Some(canon_wt) = self.canon_roots.get(wt.as_str())
+                {
+                    return canon_file.starts_with(canon_wt);
+                }
+                false
+            })
+            .cloned()
+            .collect();
+        targets.extend(matching);
+        targets.sort();
+        targets.dedup();
+        let paths = self.paths.clone();
+        targets
+            .into_iter()
+            .map(|wt| {
+                let epoch = self.ensure_epoch(&wt);
+                (epoch, (paths.clone(), wt))
+            })
+            .collect()
+    }
+
+    /// Background-thread guard resolution: canonicalizes `target_path` (the
+    /// file itself) and any actively-deleting local worktrees missing from the
+    /// cache, without touching unrelated worktree volumes.
+    pub(crate) fn resolve_guards_on_background(
+        registry: &Arc<Mutex<Self>>,
+        owner_worktree: Option<&str>,
+        target_path: &Path,
+    ) -> (Option<PathBuf>, Vec<WorktreeGuard>) {
+        let canon_target = canonicalize_or_ancestor(target_path);
+        let uncached_deleting: Vec<String> = {
+            let guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .deleting_worktrees
+                .iter()
+                .filter(|wt| {
+                    !tempest_core::hosts::is_host_path(wt)
+                        && !guard.canon_roots.contains_key(wt.as_str())
+                })
+                .cloned()
+                .collect()
+        };
+        let resolved_deleting: Vec<(String, PathBuf)> = uncached_deleting
+            .into_iter()
+            .filter_map(|wt| std::fs::canonicalize(&wt).ok().map(|c| (wt, c)))
+            .collect();
+        let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+        for (wt, canon) in resolved_deleting {
+            guard.canon_roots.insert(wt, canon);
+        }
+        let guards = guard.guards_in_memory(owner_worktree, target_path, canon_target.as_deref());
+        (canon_target, guards)
+    }
+}
+
 enum Content {
     Loading,
     Failed(String),
@@ -314,12 +471,17 @@ pub struct EditorView {
     /// Monotonic cross-thread counter bumped on every buffer change and save so
     /// Keep Phase-2 and teardown detect an edit+save sequence that cleared `dirty`.
     change_epoch: Arc<AtomicU64>,
+    /// Shared registry of local worktree epochs and cached canonical roots.
+    worktree_guard_registry: Option<Arc<Mutex<WorktreeGuardRegistry>>>,
+    /// Local worktree owning the tab hosting this editor (if any).
+    worktree_guard_owner: Option<String>,
     /// Worktree-level `(epoch, (paths, worktree_path))` guards for BOTH the
     /// tab's owning worktree and any known local worktree containing this file,
     /// sorted by worktree path. Every edit bumps every guard's epoch, and
-    /// `save()` holds the shared per-worktree lock around the local disk write
-    /// + epoch bump, strictly interlocking with Keep Phase 2's exclusive lock.
-    worktree_guards: Vec<(Arc<AtomicU64>, (tempest_core::config::Paths, String))>,
+    /// `save()` resolves guards off-thread and holds the shared per-worktree
+    /// locks around the local disk write + epoch bump, strictly interlocking
+    /// with Keep Phase 2's exclusive lock.
+    worktree_guards: Vec<WorktreeGuard>,
     /// Why the last save or format failed, shown until the next one works.
     notice: Option<String>,
     /// The settings that decide how the file is formatted.
@@ -649,6 +811,8 @@ impl EditorView {
             dirty: false,
             dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             change_epoch: Arc::new(AtomicU64::new(0)),
+            worktree_guard_registry: None,
+            worktree_guard_owner: None,
             worktree_guards: Vec::new(),
             notice: None,
             vim: None,
@@ -712,6 +876,7 @@ impl EditorView {
         if let Some(pending) = self.pending_initial_load.take() {
             self.disk = pending.written;
             self.canonical = pending.canonical;
+            self.refresh_worktree_guards_in_memory();
             self.loaded(pending.text, pending.line, pending.restored, window, cx);
         }
         if let Some((rev, text)) = self.pending_saved_text.take()
@@ -769,6 +934,7 @@ impl EditorView {
                 this.update(cx, |this, cx| {
                     this.disk = written.clone();
                     this.canonical = canonical.clone();
+                    this.refresh_worktree_guards_in_memory();
                     this.loaded(text.clone(), line, restored.clone(), window, cx)
                 })
             });
@@ -827,6 +993,8 @@ impl EditorView {
             dirty: false,
             dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             change_epoch: Arc::new(AtomicU64::new(0)),
+            worktree_guard_registry: None,
+            worktree_guard_owner: None,
             worktree_guards: Vec::new(),
             notice: None,
             vim: format
@@ -932,6 +1100,7 @@ impl EditorView {
             }
             this.text_revision = this.text_revision.wrapping_add(1);
             this.change_epoch.fetch_add(1, Ordering::AcqRel);
+            this.refresh_worktree_guards_in_memory();
             for (wt_epoch, _) in &this.worktree_guards {
                 wt_epoch.fetch_add(1, Ordering::AcqRel);
             }
@@ -1397,14 +1566,63 @@ impl EditorView {
         (self.dirty_atom.clone(), self.change_epoch.clone(), epoch)
     }
 
-    /// Attach worktree-level edit/save epoch and lock guards for the tab's
-    /// owning worktree and any local worktree containing this file so edits and
-    /// saves interlock strictly with Keep Phase-2 worktree deletion.
-    pub fn set_worktree_guards(
+    /// Attach the shared worktree guard registry, owning local worktree, and
+    /// initial in-memory guards (computed with zero filesystem I/O on the main
+    /// thread). Canonical resolution completes off-thread in `open()` and
+    /// `save()`, ensuring edits and saves interlock strictly with Keep Phase 2.
+    pub(crate) fn set_worktree_guard_context(
         &mut self,
-        worktree_guards: Vec<(Arc<AtomicU64>, (tempest_core::config::Paths, String))>,
+        registry: Arc<Mutex<WorktreeGuardRegistry>>,
+        owner_worktree: Option<String>,
+        initial_guards: Vec<WorktreeGuard>,
     ) {
-        self.worktree_guards = worktree_guards;
+        self.worktree_guard_registry = Some(registry);
+        self.worktree_guard_owner = owner_worktree;
+        self.worktree_guards = initial_guards;
+        self.refresh_worktree_guards_in_memory();
+    }
+
+    /// Pure in-memory refresh of `self.worktree_guards` from the shared
+    /// registry using `self.path` and the already-resolved off-thread
+    /// `self.canonical`. If the editor was already modified before a newly
+    /// matched guard was added, bumps that new guard's epoch immediately.
+    fn refresh_worktree_guards_in_memory(&mut self) {
+        let Some(registry) = &self.worktree_guard_registry else {
+            return;
+        };
+        if self.store.is_remote() {
+            return;
+        }
+        let resolved = {
+            let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+            guard.guards_in_memory(
+                self.worktree_guard_owner.as_deref(),
+                &self.path,
+                self.canonical.as_deref(),
+            )
+        };
+        let already_edited = self.change_epoch.load(Ordering::Acquire) > 0;
+        let existing: HashSet<String> =
+            self.worktree_guards.iter().map(|(_, (_, wt))| wt.clone()).collect();
+        for (wt_epoch, (paths, wt)) in resolved {
+            if !existing.contains(&wt) {
+                if already_edited {
+                    wt_epoch.fetch_add(1, Ordering::AcqRel);
+                }
+                self.worktree_guards.push((wt_epoch, (paths, wt)));
+            }
+        }
+        self.worktree_guards.sort_by(|a, b| a.1.1.cmp(&b.1.1));
+    }
+
+    /// Off-thread canonicalized path for this local file, once resolved.
+    pub fn canonical_path(&self) -> Option<&Path> {
+        self.canonical.as_deref()
+    }
+
+    /// True if this editor edits a file on an SSH host rather than locally.
+    pub fn is_remote(&self) -> bool {
+        self.store.is_remote()
     }
 
     /// Current monotonic change/save epoch for this editor.
@@ -1457,6 +1675,7 @@ impl EditorView {
             self.dirty = true;
             self.dirty_atom.store(true, Ordering::Release);
             self.change_epoch.fetch_add(1, Ordering::AcqRel);
+            self.refresh_worktree_guards_in_memory();
             for (wt_epoch, _) in &self.worktree_guards {
                 wt_epoch.fetch_add(1, Ordering::AcqRel);
             }
@@ -1713,7 +1932,9 @@ impl EditorView {
         let saving = self.saving.clone();
         let conflicts = self.conflicts;
         let initial_window = window.window_handle();
-        let worktree_guards = self.worktree_guards.clone();
+        let worktree_guard_registry = self.worktree_guard_registry.clone();
+        let worktree_guard_owner = self.worktree_guard_owner.clone();
+        let initial_worktree_guards = self.worktree_guards.clone();
         cx.spawn(async move |this, cx| {
             // One save of a file at a time, in the order they were asked
             // for: a slow one must not land on top of a later one.
@@ -1751,12 +1972,29 @@ impl EditorView {
                             Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), true);
                         (text, note)
                     };
-                    // Hold the shared per-worktree lock for every guarded local
-                    // worktree (both the tab's owner and any worktree containing
-                    // this file) around disk write + epoch increment so a
-                    // concurrent Keep Phase-2 exclusive archive lock either
-                    // observes the bumped epoch and aborts, or blocks this save
-                    // cleanly keeping `dirty = true`.
+                    // Resolve local worktree guards off-thread (canonicalizing
+                    // `path` and any actively-deleting local worktree roots)
+                    // so saves always wait for full guard resolution and hold
+                    // every matching shared lock in canonical order across the
+                    // disk write + epoch increment.
+                    let mut worktree_guards = initial_worktree_guards;
+                    if !store.is_remote()
+                        && let Some(registry) = &worktree_guard_registry
+                    {
+                        let (_, resolved) = WorktreeGuardRegistry::resolve_guards_on_background(
+                            registry,
+                            worktree_guard_owner.as_deref(),
+                            &path,
+                        );
+                        let mut seen: HashSet<String> =
+                            worktree_guards.iter().map(|(_, (_, wt))| wt.clone()).collect();
+                        for guard in resolved {
+                            if seen.insert(guard.1.1.clone()) {
+                                worktree_guards.push(guard);
+                            }
+                        }
+                        worktree_guards.sort_by(|a, b| a.1.1.cmp(&b.1.1));
+                    }
                     let mut _save_locks = Vec::with_capacity(worktree_guards.len());
                     for (_, (paths, wt)) in &worktree_guards {
                         match tempest_core::fan_out::try_acquire_worktree_launch_lock(paths, wt) {

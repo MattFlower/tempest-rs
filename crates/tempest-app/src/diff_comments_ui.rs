@@ -3,7 +3,7 @@
 //! pending-comments tray and "This Session" diff scope loader.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path};
 use std::rc::Rc;
@@ -31,12 +31,13 @@ use tempest_core::diff_comments::{
 use tempest_core::pr::review::{self, DiffSide};
 use tempest_core::types::PaneTabKind;
 use tempest_core::vcs::git_changes::{ChangeType, FileDiff, ScopedFile};
+use tempest_core::vcs::git_patch::{HunkAction, PatchHunk, PatchRowMeta, SplitRowMeta};
 use tempest_history::insights::service::{AgentKind, BoundedBaseline, Request, Service};
 
 use crate::ai_context_view::History;
 use crate::browser_view::PickAgent;
 use crate::theme;
-use crate::vcs_view::{ShownDiff, split_row, unified_row, wrap_diff_h_scroll};
+use crate::vcs_view::{ShownDiff, split_row, split_row_side, unified_row, wrap_diff_h_scroll};
 
 /// Width of one line-comment `+` gutter column.
 pub(crate) const GUTTER_WIDTH: f32 = 22.;
@@ -275,6 +276,56 @@ pub(crate) fn agent_kind_label(kind: PaneTabKind) -> &'static str {
 /// Every coding agent Tempest can start to receive diff comments.
 pub(crate) const STARTABLE_AGENTS: [PaneTabKind; 4] =
     [PaneTabKind::Claude, PaneTabKind::Codex, PaneTabKind::Pi, PaneTabKind::Antigravity];
+
+pub(crate) type HunkActionHandler<V> =
+    fn(&mut V, usize, bool, HunkAction, &mut Window, &mut Context<V>);
+pub(crate) type UnifiedLineClickHandler<V> =
+    fn(&mut V, usize, usize, bool, bool, bool, &mut Context<V>);
+pub(crate) type SplitLineClickHandler<V> =
+    fn(&mut V, usize, usize, DiffSide, Option<(usize, bool)>, bool, bool, &mut Context<V>);
+
+/// Optional per-hunk and per-line staging/unstaging/discarding state passed
+/// from `GitView` (in `CurrentChange` scope) into [`LocalDiffComments`].
+/// `JjView` and historical scopes pass `None`.
+pub(crate) struct HunkUiBridge<V: 'static> {
+    pub staged: bool,
+    pub is_binary: bool,
+    pub is_non_utf8: bool,
+    pub is_conflict: bool,
+    pub whole_file_only_reason: Option<String>,
+    pub busy: bool,
+    pub hunks: Arc<Vec<PatchHunk>>,
+    pub row_meta: Arc<Vec<PatchRowMeta>>,
+    pub split_meta: Arc<Vec<SplitRowMeta>>,
+    pub active_hunk: usize,
+    pub selected_lines: Rc<BTreeSet<usize>>,
+    pub on_action: HunkActionHandler<V>,
+    pub on_select_hunk: fn(&mut V, usize, &mut Context<V>),
+    pub on_click_unified_line: UnifiedLineClickHandler<V>,
+    pub on_click_split_line: SplitLineClickHandler<V>,
+}
+
+impl<V: 'static> Clone for HunkUiBridge<V> {
+    fn clone(&self) -> Self {
+        Self {
+            staged: self.staged,
+            is_binary: self.is_binary,
+            is_non_utf8: self.is_non_utf8,
+            is_conflict: self.is_conflict,
+            whole_file_only_reason: self.whole_file_only_reason.clone(),
+            busy: self.busy,
+            hunks: self.hunks.clone(),
+            row_meta: self.row_meta.clone(),
+            split_meta: self.split_meta.clone(),
+            active_hunk: self.active_hunk,
+            selected_lines: self.selected_lines.clone(),
+            on_action: self.on_action,
+            on_select_hunk: self.on_select_hunk,
+            on_click_unified_line: self.on_click_unified_line,
+            on_click_split_line: self.on_click_split_line,
+        }
+    }
+}
 
 /// Actions emitted by `GitView` and `JjView` to `AppView` for comment persistence
 /// and delivery.
@@ -1071,6 +1122,14 @@ impl LocalDiffComments {
         }
     }
 
+    /// Scroll the diff list to reveal a specific 0-based diff row index.
+    pub fn scroll_to_diff_row(&mut self, row_index: usize) {
+        let item = row_index + 1;
+        if item < self.diff_list.item_count() {
+            self.diff_list.scroll_to_reveal_item(item);
+        }
+    }
+
     pub fn request_jump(
         &mut self,
         file_path: String,
@@ -1544,6 +1603,39 @@ impl LocalDiffComments {
         layout_of: fn(&V) -> bool,
         emit: fn(&mut V, DiffCommentAction, &mut Context<V>),
     ) -> AnyElement {
+        self.render_commented_diff_with_hunks(
+            shown,
+            diff_error,
+            baseline_note,
+            scope,
+            side_by_side,
+            None,
+            cx,
+            access,
+            diff_of,
+            layout_of,
+            emit,
+        )
+    }
+
+    /// Same as [`render_commented_diff`], with optional per-hunk and per-line
+    /// staging/unstaging/discarding controls (used by `GitView` in
+    /// `CurrentChange` scope).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_commented_diff_with_hunks<V: 'static>(
+        &mut self,
+        shown: Option<&ShownDiff>,
+        diff_error: Option<&str>,
+        baseline_note: Option<&str>,
+        scope: String,
+        side_by_side: bool,
+        hunks: Option<HunkUiBridge<V>>,
+        cx: &mut Context<V>,
+        access: fn(&mut V) -> &mut LocalDiffComments,
+        diff_of: fn(&V) -> Option<&ShownDiff>,
+        layout_of: fn(&V) -> bool,
+        emit: fn(&mut V, DiffCommentAction, &mut Context<V>),
+    ) -> AnyElement {
         let message = |text: String, is_error: bool| {
             div()
                 .size_full()
@@ -1608,13 +1700,26 @@ impl LocalDiffComments {
                 )
             });
 
+        let is_binary = hunks.as_ref().is_some_and(|h| h.is_binary);
+        let is_non_utf8 = hunks.as_ref().is_some_and(|h| h.is_non_utf8);
+        let is_conflict = hunks.as_ref().is_some_and(|h| h.is_conflict);
+        let whole_file_reason = hunks.as_ref().and_then(|h| h.whole_file_only_reason.clone());
+        let empty_text: String = if is_binary {
+            "Binary file — stage, unstage, or discard the whole file instead.".to_owned()
+        } else if is_non_utf8 {
+            "Non-UTF-8 file — stage, unstage, or discard the whole file instead.".to_owned()
+        } else if is_conflict {
+            "Merge conflicts — resolve conflicts before staging or discarding hunks.".to_owned()
+        } else if let Some(reason) = whole_file_reason {
+            reason
+        } else if shown.empty {
+            "Nothing to show for this file".to_owned()
+        } else {
+            "No differences".to_owned()
+        };
         let body: AnyElement = if shown.prepared.rows.is_empty() {
             if placed.unplaced.is_empty() {
-                message(
-                    if shown.empty { "Nothing to show for this file" } else { "No differences" }
-                        .to_owned(),
-                    false,
-                )
+                message(empty_text, false)
             } else {
                 let render_ctx = LocalRenderCtx {
                     file_path: Rc::<str>::from(shown.path.as_str()),
@@ -1625,6 +1730,7 @@ impl LocalDiffComments {
                     composer: self.composer.clone(),
                     textarea: self.inline_textarea.clone(),
                     h_scroll: 0.,
+                    hunks: None,
                     view: cx.weak_entity(),
                     access,
                     diff_of,
@@ -1638,13 +1744,13 @@ impl LocalDiffComments {
                     .flex()
                     .flex_col()
                     .child(render_unplaced_local_comments(&render_ctx))
-                    .child(div().p_4().text_size(px(12.)).text_color(theme::overlay()).child(
-                        if shown.empty {
-                            "Nothing to show for this file"
-                        } else {
-                            "No differences"
-                        },
-                    ))
+                    .child(
+                        div()
+                            .p_4()
+                            .text_size(px(12.))
+                            .text_color(theme::overlay())
+                            .child(empty_text),
+                    )
                     .into_any_element()
             }
         } else {
@@ -1657,6 +1763,7 @@ impl LocalDiffComments {
                 composer: self.composer.clone(),
                 textarea: self.inline_textarea.clone(),
                 h_scroll: shown.scroll.offset(),
+                hunks,
                 view: cx.weak_entity(),
                 access,
                 diff_of,
@@ -2267,11 +2374,173 @@ struct LocalRenderCtx<V: 'static> {
     composer: Option<LocalComposer>,
     textarea: Entity<TextareaState>,
     h_scroll: f32,
+    hunks: Option<HunkUiBridge<V>>,
     view: gpui_kit::WeakEntity<V>,
     access: fn(&mut V) -> &mut LocalDiffComments,
     diff_of: fn(&V) -> Option<&ShownDiff>,
     layout_of: fn(&V) -> bool,
     emit: fn(&mut V, DiffCommentAction, &mut Context<V>),
+}
+
+/// Render a full-width hunk header bar with GPUI Kit buttons for staging,
+/// unstaging, or discarding the hunk (and selected lines when any are selected
+/// inside this hunk).
+fn render_hunk_header_bar<V: 'static>(
+    hunk_index: usize,
+    bridge: &HunkUiBridge<V>,
+    ctx: &LocalRenderCtx<V>,
+) -> AnyElement {
+    let label = bridge
+        .hunks
+        .get(hunk_index)
+        .map(PatchHunk::header_label)
+        .unwrap_or_else(|| format!("Hunk {}", hunk_index + 1));
+    let is_content = bridge.hunks.get(hunk_index).is_some_and(PatchHunk::is_content);
+    let is_active = bridge.active_hunk == hunk_index;
+    let selected_count = if is_active && is_content { bridge.selected_lines.len() } else { 0 };
+    let busy = bridge.busy;
+    let on_action = bridge.on_action;
+    let on_select_hunk = bridge.on_select_hunk;
+
+    let make_btn = |id: String,
+                    text: String,
+                    tooltip: &'static str,
+                    selected_only: bool,
+                    action: HunkAction,
+                    primary: bool,
+                    danger: bool| {
+        let selector = id.clone();
+        let view = ctx.view.clone();
+        let btn = Button::new(SharedString::from(id))
+            .xsmall()
+            .label(text)
+            .tooltip(tooltip)
+            .disabled(busy)
+            .debug_selector(move || selector.clone())
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = view.update(cx, |this, cx| {
+                    on_action(this, hunk_index, selected_only, action, window, cx);
+                });
+            });
+        let btn = if primary { btn.primary() } else { btn.ghost() };
+        if danger { btn.text_color(theme::red()) } else { btn }
+    };
+
+    let mut actions = div().flex_none().flex().items_center().gap_1();
+    if bridge.staged {
+        if selected_count > 0 {
+            let line_label = if selected_count == 1 {
+                "Unstage Selected Line".to_owned()
+            } else {
+                format!("Unstage Selected Lines ({selected_count})")
+            };
+            actions = actions.child(make_btn(
+                format!("hunk-unstage-lines-{hunk_index}"),
+                line_label,
+                "Unstage Selected Lines (⌘⌥⇧U)",
+                true,
+                HunkAction::Unstage,
+                true,
+                false,
+            ));
+        }
+        actions = actions.child(make_btn(
+            format!("hunk-unstage-{hunk_index}"),
+            "Unstage Hunk".to_owned(),
+            "Unstage Hunk (⌘⌥U)",
+            false,
+            HunkAction::Unstage,
+            false,
+            false,
+        ));
+    } else {
+        if selected_count > 0 {
+            let stage_label = if selected_count == 1 {
+                "Stage Selected Line".to_owned()
+            } else {
+                format!("Stage Selected Lines ({selected_count})")
+            };
+            let discard_label = if selected_count == 1 {
+                "Discard Selected Line".to_owned()
+            } else {
+                format!("Discard Selected Lines ({selected_count})")
+            };
+            actions = actions
+                .child(make_btn(
+                    format!("hunk-stage-lines-{hunk_index}"),
+                    stage_label,
+                    "Stage Selected Lines (⌘⌥⇧S)",
+                    true,
+                    HunkAction::Stage,
+                    true,
+                    false,
+                ))
+                .child(make_btn(
+                    format!("hunk-discard-lines-{hunk_index}"),
+                    discard_label,
+                    "Discard Selected Lines (⌘⌥⇧⌫)",
+                    true,
+                    HunkAction::Discard,
+                    false,
+                    true,
+                ));
+        }
+        actions = actions
+            .child(make_btn(
+                format!("hunk-stage-{hunk_index}"),
+                "Stage Hunk".to_owned(),
+                "Stage Hunk (⌘⌥S)",
+                false,
+                HunkAction::Stage,
+                false,
+                false,
+            ))
+            .child(make_btn(
+                format!("hunk-discard-{hunk_index}"),
+                "Discard Hunk".to_owned(),
+                "Discard Hunk (⌘⌥⌫)",
+                false,
+                HunkAction::Discard,
+                false,
+                true,
+            ));
+    }
+
+    let view_select = ctx.view.clone();
+    let header_id = format!("hunk-header-{hunk_index}");
+    let header_selector = header_id.clone();
+    div()
+        .id(SharedString::from(header_id))
+        .debug_selector(move || header_selector.clone())
+        .w_full()
+        .h(px(26.))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_2()
+        .bg(theme::surface0())
+        .border_y_1()
+        .border_color(theme::surface1())
+        .when(is_active, |bar| bar.border_l_2().border_color(theme::blue()))
+        .cursor_pointer()
+        .on_click(move |_, _, cx| {
+            let _ = view_select.update(cx, |this, cx| {
+                on_select_hunk(this, hunk_index, cx);
+            });
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family("Menlo")
+                .text_size(px(11.))
+                .text_color(if is_active { theme::text() } else { theme::subtext() })
+                .child(label),
+        )
+        .child(actions)
+        .into_any_element()
 }
 
 fn composer_range_for_file(
@@ -2365,6 +2634,24 @@ fn render_local_unified_item<V: 'static>(
     row: &crate::vcs_view::PreparedRow,
     ctx: &LocalRenderCtx<V>,
 ) -> AnyElement {
+    let row_meta = ctx.hunks.as_ref().and_then(|h| h.row_meta.get(row_index).copied());
+    if let (Some(bridge), Some(PatchRowMeta::HunkHeader { hunk_index })) = (&ctx.hunks, row_meta) {
+        return render_hunk_header_bar(hunk_index, bridge, ctx);
+    }
+    let leading_header = match (&ctx.hunks, row_meta) {
+        (Some(bridge), Some(PatchRowMeta::Line { header_before: Some(hunk_index), .. })) => {
+            Some(render_hunk_header_bar(hunk_index, bridge, ctx))
+        }
+        _ => None,
+    };
+    let line_selected = match (&ctx.hunks, row_meta) {
+        (
+            Some(bridge),
+            Some(PatchRowMeta::Line { hunk_index, line_index, selectable: true, .. }),
+        ) => bridge.active_hunk == hunk_index && bridge.selected_lines.contains(&line_index),
+        _ => false,
+    };
+
     let target = review::comment_target_for_line(row.kind, row.old_line, row.new_line)
         .map(|(side, line)| (side, line as usize));
     let active_range = composer_range_for_file(&ctx.composer, &ctx.file_path, &ctx.scope);
@@ -2400,6 +2687,42 @@ fn render_local_unified_item<V: 'static>(
         None => gutter_spacer(row.kind == RowKind::Gap).into_any_element(),
     };
 
+    let content: AnyElement = match (&ctx.hunks, row_meta) {
+        (Some(bridge), Some(PatchRowMeta::Line { hunk_index, line_index, selectable, .. })) => {
+            let view = ctx.view.clone();
+            let on_click = bridge.on_click_unified_line;
+            let row_id = format!("hunk-line-{hunk_index}-{line_index}");
+            let selector = row_id.clone();
+            div()
+                .id(SharedString::from(row_id))
+                .debug_selector(move || selector.clone())
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .font_family("Menlo")
+                .when(selectable, |el| el.cursor_pointer())
+                .when(line_selected, |el| {
+                    el.bg(theme::blue().opacity(0.18)).border_l_2().border_color(theme::blue())
+                })
+                .on_click(move |event: &ClickEvent, _, cx| {
+                    let shift = event.modifiers().shift;
+                    let platform = event.modifiers().platform || event.modifiers().control;
+                    let _ = view.update(cx, |this, cx| {
+                        on_click(this, hunk_index, line_index, selectable, shift, platform, cx);
+                    });
+                })
+                .child(unified_row(row, ctx.h_scroll))
+                .into_any_element()
+        }
+        _ => div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .font_family("Menlo")
+            .child(unified_row(row, ctx.h_scroll))
+            .into_any_element(),
+    };
+
     let line_bar = div()
         .w_full()
         .flex()
@@ -2408,20 +2731,17 @@ fn render_local_unified_item<V: 'static>(
             bar.bg(theme::blue().opacity(0.08)).border_l_2().border_color(theme::blue())
         })
         .child(gutter)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .font_family("Menlo")
-                .child(unified_row(row, ctx.h_scroll)),
-        );
+        .child(content);
 
     let attached = ctx.placed.by_row.get(&row_index);
-    if attached.is_none() && composer_here.is_none() {
+    if leading_header.is_none() && attached.is_none() && composer_here.is_none() {
         return line_bar.into_any_element();
     }
-    let mut column = div().w_full().flex().flex_col().child(line_bar);
+    let mut column = div().w_full().flex().flex_col();
+    if let Some(header) = leading_header {
+        column = column.child(header);
+    }
+    column = column.child(line_bar);
     if let Some(indices) = attached {
         for &comment_index in indices {
             column = column.child(render_local_comment_card(comment_index, item_index, false, ctx));
@@ -2439,6 +2759,18 @@ fn render_local_split_item<V: 'static>(
     pair: &(Option<crate::vcs_view::PreparedRow>, Option<crate::vcs_view::PreparedRow>),
     ctx: &LocalRenderCtx<V>,
 ) -> AnyElement {
+    let split_meta = ctx.hunks.as_ref().and_then(|h| h.split_meta.get(row_index).copied());
+    if let (Some(bridge), Some(SplitRowMeta::HunkHeader { hunk_index })) = (&ctx.hunks, split_meta)
+    {
+        return render_hunk_header_bar(hunk_index, bridge, ctx);
+    }
+    let leading_header = match (&ctx.hunks, split_meta) {
+        (Some(bridge), Some(SplitRowMeta::Pair { header_before: Some(hunk_index), .. })) => {
+            Some(render_hunk_header_bar(hunk_index, bridge, ctx))
+        }
+        _ => None,
+    };
+
     let left_line =
         pair.0.as_ref().filter(|row| row.kind != RowKind::Gap).and_then(|row| row.old_line);
     let right_line =
@@ -2494,28 +2826,127 @@ fn render_local_split_item<V: 'static>(
         None => gutter_spacer(is_gap).into_any_element(),
     };
 
+    let middle: AnyElement = match (&ctx.hunks, split_meta) {
+        (
+            Some(bridge),
+            Some(SplitRowMeta::Pair { hunk_index, left_line: l_meta, right_line: r_meta, .. }),
+        ) => {
+            let left_selected = bridge.active_hunk == hunk_index
+                && l_meta.is_some_and(|(idx, sel)| sel && bridge.selected_lines.contains(&idx));
+            let right_selected = bridge.active_hunk == hunk_index
+                && r_meta.is_some_and(|(idx, sel)| sel && bridge.selected_lines.contains(&idx));
+            let on_click = bridge.on_click_split_line;
+            let view_left = ctx.view.clone();
+            let view_right = ctx.view.clone();
+            let left_id = format!("hunk-split-left-{hunk_index}-{row_index}");
+            let left_sel = left_id.clone();
+            let right_id = format!("hunk-split-right-{hunk_index}-{row_index}");
+            let right_sel = right_id.clone();
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(18.))
+                .flex()
+                .overflow_hidden()
+                .font_family("Menlo")
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .id(SharedString::from(left_id))
+                        .debug_selector(move || left_sel.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .overflow_hidden()
+                        .when(l_meta.is_some_and(|(_, sel)| sel), |el| el.cursor_pointer())
+                        .when(left_selected, |el| {
+                            el.bg(theme::blue().opacity(0.18))
+                                .border_l_2()
+                                .border_color(theme::blue())
+                        })
+                        .on_click(move |event: &ClickEvent, _, cx| {
+                            let shift = event.modifiers().shift;
+                            let platform = event.modifiers().platform || event.modifiers().control;
+                            let _ = view_left.update(cx, |this, cx| {
+                                on_click(
+                                    this,
+                                    hunk_index,
+                                    row_index,
+                                    DiffSide::Left,
+                                    l_meta,
+                                    shift,
+                                    platform,
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(split_row_side(&pair.0, true, ctx.h_scroll)),
+                )
+                .child(div().w(px(1.)).h_full().flex_none().bg(theme::surface0()))
+                .child(
+                    div()
+                        .id(SharedString::from(right_id))
+                        .debug_selector(move || right_sel.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .overflow_hidden()
+                        .when(r_meta.is_some_and(|(_, sel)| sel), |el| el.cursor_pointer())
+                        .when(right_selected, |el| {
+                            el.bg(theme::blue().opacity(0.18))
+                                .border_l_2()
+                                .border_color(theme::blue())
+                        })
+                        .on_click(move |event: &ClickEvent, _, cx| {
+                            let shift = event.modifiers().shift;
+                            let platform = event.modifiers().platform || event.modifiers().control;
+                            let _ = view_right.update(cx, |this, cx| {
+                                on_click(
+                                    this,
+                                    hunk_index,
+                                    row_index,
+                                    DiffSide::Right,
+                                    r_meta,
+                                    shift,
+                                    platform,
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(split_row_side(&pair.1, false, ctx.h_scroll)),
+                )
+                .into_any_element()
+        }
+        _ => div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .font_family("Menlo")
+            .child(split_row(pair, ctx.h_scroll))
+            .into_any_element(),
+    };
+
     let line_bar = div()
         .w_full()
         .flex()
         .items_center()
         .when(is_highlighted, |bar| bar.bg(theme::blue().opacity(0.08)))
         .child(left_gutter)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .font_family("Menlo")
-                .child(split_row(pair, ctx.h_scroll)),
-        )
+        .child(middle)
         .child(right_gutter);
 
     let attached = ctx.placed.by_row.get(&row_index);
     let composer_here = left_composer.or(right_composer);
-    if attached.is_none() && composer_here.is_none() {
+    if leading_header.is_none() && attached.is_none() && composer_here.is_none() {
         return line_bar.into_any_element();
     }
-    let mut column = div().w_full().flex().flex_col().child(line_bar);
+    let mut column = div().w_full().flex().flex_col();
+    if let Some(header) = leading_header {
+        column = column.child(header);
+    }
+    column = column.child(line_bar);
     if let Some(indices) = attached {
         for &comment_index in indices {
             column = column.child(render_local_comment_card(comment_index, item_index, false, ctx));

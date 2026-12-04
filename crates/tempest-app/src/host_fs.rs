@@ -16,12 +16,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
-use tempest_core::diff_comments::ContainedFileRead;
+use tempest_core::diff_comments::{ContainedFileBytes, ContainedFileRead};
 use tempest_core::file_tree::{self, DirEntry, FsError};
 use tempest_core::files::MAX_FILES;
 use tempest_core::hosts::{
-    self, CONTAINED_DELETE_SCRIPT, CONTAINED_READ_PYTHON, CREATE_DIR_SCRIPT, CREATE_FILE_SCRIPT,
-    GIT_TOPLEVEL_SCRIPT, LIST_DIR_SCRIPT, LIST_FILES_SCRIPT, PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
+    self, CONTAINED_DELETE_SCRIPT, CONTAINED_READ_PYTHON, CONTAINED_READ_WITH_MODE_PYTHON,
+    CREATE_DIR_SCRIPT, CREATE_EXCLUSIVE_PYTHON, CREATE_FILE_SCRIPT, GIT_TOPLEVEL_SCRIPT,
+    LIST_DIR_SCRIPT, LIST_FILES_SCRIPT, PRE_SAVE_CHECK_SCRIPT, STAT_SCRIPT,
 };
 use tempest_core::vcs::git_changes::GitHost;
 use tempest_core::vcs::{self, VcsError};
@@ -54,6 +55,14 @@ pub struct RemoteStamp {
     pub stat: Option<String>,
 }
 
+/// Outcome of a remote file read distinguishing confirmed absence from
+/// transient transport, permission, or binary/size errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteReadError {
+    Missing,
+    Other(String),
+}
+
 /// Outcome of a guarded remote file save.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteWriteError {
@@ -66,15 +75,27 @@ pub enum RemoteWriteError {
 /// Read an entire UTF-8 text file via paged `file.read` calls up to
 /// [`MAX_REMOTE_BYTES`] raw bytes, so files with heavy JSON escaping that fit
 /// within the 8 MiB `file.write` cap can always be reopened.
-fn read_text_paged(client: &HcClient, machine: &str, remote_path: &str) -> Result<String, String> {
+fn read_text_paged_checked(
+    client: &HcClient,
+    machine: &str,
+    remote_path: &str,
+) -> Result<String, RemoteReadError> {
     let mut text = String::new();
     let mut offset: Option<usize> = None;
     loop {
-        let out = client
-            .file_read_range(Some(machine), remote_path, None, offset, None)
-            .map_err(|error| hc_error(machine, error))?;
+        let out = client.file_read_range(Some(machine), remote_path, None, offset, None).map_err(
+            |error| {
+                if error.kind() == Some("not_found") {
+                    RemoteReadError::Missing
+                } else {
+                    RemoteReadError::Other(hc_error(machine, error))
+                }
+            },
+        )?;
         if text.len().saturating_add(out.text.len()) > MAX_REMOTE_BYTES {
-            return Err("This file is too large to open here (over 8 MB).".to_owned());
+            return Err(RemoteReadError::Other(
+                "This file is too large to open here (over 8 MB).".to_owned(),
+            ));
         }
         text.push_str(&out.text);
         if !out.is_truncated() {
@@ -83,10 +104,19 @@ fn read_text_paged(client: &HcClient, machine: &str, remote_path: &str) -> Resul
         let next = out.last.saturating_add(1);
         // Guard against a zero-progress page (e.g. a single >8 MB line).
         if offset.is_some_and(|prev| next <= prev) || out.last == 0 {
-            return Err("This file is too large to open here (over 8 MB).".to_owned());
+            return Err(RemoteReadError::Other(
+                "This file is too large to open here (over 8 MB).".to_owned(),
+            ));
         }
         offset = Some(next);
     }
+}
+
+fn read_text_paged(client: &HcClient, machine: &str, remote_path: &str) -> Result<String, String> {
+    read_text_paged_checked(client, machine, remote_path).map_err(|err| match err {
+        RemoteReadError::Missing => "Not found".to_owned(),
+        RemoteReadError::Other(msg) => msg,
+    })
 }
 
 /// Filesystem operations on one remote machine reached through herdr-core.
@@ -411,7 +441,19 @@ impl HostFs {
     /// its text and a [`RemoteStamp`] whose checksum is computed from the exact
     /// bytes read (eliminating read-vs-stat races).
     pub fn read_file(&self, remote_path: &str) -> Result<(String, RemoteStamp), String> {
-        let text = read_text_paged(&self.client(), &self.machine, remote_path)?;
+        self.read_file_checked(remote_path).map_err(|err| match err {
+            RemoteReadError::Missing => "Not found".to_owned(),
+            RemoteReadError::Other(msg) => msg,
+        })
+    }
+
+    /// Variant of [`Self::read_file`] that distinguishes confirmed absence
+    /// (`RemoteReadError::Missing`) from transient/permission/binary failures.
+    pub fn read_file_checked(
+        &self,
+        remote_path: &str,
+    ) -> Result<(String, RemoteStamp), RemoteReadError> {
+        let text = read_text_paged_checked(&self.client(), &self.machine, remote_path)?;
         let cksum = hosts::posix_cksum(text.as_bytes());
         let stat = self.file_stat(remote_path);
         Ok((text, RemoteStamp { cksum, stat }))
@@ -451,6 +493,12 @@ impl HostFs {
                 self.machine
             )));
         }
+        // When recreating a file that was confirmed absent (`"MISSING"`), write
+        // and publish it in a single atomic no-replace RPC (`os.link`) so a
+        // competing file created meanwhile can never be silently overwritten.
+        if expected_cksum == Some("MISSING") {
+            return self.write_file_exclusive_script(CREATE_EXCLUSIVE_PYTHON, remote_path, bytes);
+        }
         let check = self
             .exec_sh(PRE_SAVE_CHECK_SCRIPT, &[remote_path, expected_cksum.unwrap_or("")], None)
             .map_err(|error| RemoteWriteError::Other(hc_error(&self.machine, error)))?;
@@ -486,6 +534,48 @@ impl HostFs {
             .file_write(Some(&self.machine), remote_path, None, bytes)
             .map_err(|error| RemoteWriteError::Other(hc_error(&self.machine, error)))?;
         Ok(RemoteStamp { cksum: hosts::posix_cksum(bytes), stat: self.file_stat(remote_path) })
+    }
+
+    pub(crate) fn write_file_exclusive_script(
+        &self,
+        script: &str,
+        remote_path: &str,
+        bytes: &[u8],
+    ) -> Result<RemoteStamp, RemoteWriteError> {
+        let argv = ["python3", "-c", script, remote_path];
+        let out = self
+            .client()
+            .exec_argv(Some(&self.machine), &argv, None, &BTreeMap::new(), Some(bytes), FS_TIMEOUT)
+            .map_err(|error| RemoteWriteError::Other(hc_error(&self.machine, error)))?;
+        if out.timed_out {
+            return Err(RemoteWriteError::Other(format!(
+                "Timed out creating {remote_path} on {}.",
+                self.machine
+            )));
+        }
+        match out.code {
+            Some(0) => Ok(RemoteStamp {
+                cksum: hosts::posix_cksum(bytes),
+                stat: self.file_stat(remote_path),
+            }),
+            Some(13) => Err(RemoteWriteError::PermissionDenied),
+            Some(17) => Err(RemoteWriteError::ChangedOnDisk),
+            Some(45) => Err(RemoteWriteError::Other(
+                "Refusing to write through a dangling symbolic link.".to_owned(),
+            )),
+            Some(127) => Err(RemoteWriteError::Other(format!(
+                "python3 is required on {} for safe file recreation.",
+                self.machine
+            ))),
+            _ => {
+                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(RemoteWriteError::Other(if reason.is_empty() {
+                    format!("Could not create {remote_path} on {}.", self.machine)
+                } else {
+                    reason
+                }))
+            }
+        }
     }
 
     /// The file's last committed version on the host, for editor gutter marks.
@@ -626,10 +716,13 @@ impl RemoteGit {
         *self.verified_root.lock() = true;
         Ok(())
     }
-}
 
-impl GitHost for RemoteGit {
-    fn run_git(&self, args: &[&str]) -> Result<vcs::Output, VcsError> {
+    fn run_git_raw_inner(
+        &self,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        max_stdout_bytes: Option<u64>,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
         self.ensure_repo_root()?;
         let mut argv = Vec::with_capacity(args.len() + 1);
         argv.push("git");
@@ -641,7 +734,7 @@ impl GitHost for RemoteGit {
                 &argv,
                 Some(&self.worktree),
                 &BTreeMap::new(),
-                None,
+                stdin,
                 GIT_TIMEOUT,
             )
             .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
@@ -659,11 +752,44 @@ impl GitHost for RemoteGit {
                 self.machine
             )));
         }
-        Ok(vcs::Output {
-            code: out.code.unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        if let Some(limit) = max_stdout_bytes
+            && out.stdout.len() as u64 > limit
+        {
+            return Err(VcsError::new(format!(
+                "Diff is too large to display (exceeds {} MB).",
+                (limit / (1024 * 1024)).max(1)
+            )));
+        }
+        Ok((out.code.unwrap_or(-1), out.stdout, String::from_utf8_lossy(&out.stderr).into_owned()))
+    }
+
+    fn run_git_inner(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<vcs::Output, VcsError> {
+        let (code, stdout, stderr) = self.run_git_raw_inner(args, stdin, None)?;
+        Ok(vcs::Output { code, stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr })
+    }
+}
+
+impl GitHost for RemoteGit {
+    fn run_git(&self, args: &[&str]) -> Result<vcs::Output, VcsError> {
+        self.run_git_inner(args, None)
+    }
+
+    fn run_git_raw_bounded(
+        &self,
+        args: &[&str],
+        max_bytes: u64,
+    ) -> Result<(i32, Vec<u8>, String), VcsError> {
+        self.run_git_raw_inner(args, None, Some(max_bytes))
+    }
+
+    fn run_git_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<vcs::Output, VcsError> {
+        const MAX_REMOTE_PATCH_BYTES: usize = 8 * 1024 * 1024;
+        if stdin.len() > MAX_REMOTE_PATCH_BYTES {
+            return Err(VcsError::new(
+                "Patch exceeds the 8 MB limit for remote SSH host operations.",
+            ));
+        }
+        self.run_git_inner(args, Some(stdin))
     }
 
     fn read_file(&self, relative: &str) -> Option<String> {
@@ -671,6 +797,69 @@ impl GitHost for RemoteGit {
         let relative = self.safe_relative(relative)?;
         let full = hosts::join_remote_path(&self.worktree, relative);
         read_text_paged(&self.client(), &self.machine, &full).ok()
+    }
+
+    fn read_working_file_checked(
+        &self,
+        relative: &str,
+        max_bytes: u64,
+    ) -> Result<ContainedFileBytes, VcsError> {
+        self.ensure_repo_root()?;
+        let Some(relative) = self.safe_relative(relative) else {
+            return Err(VcsError::new("Path escapes the worktree."));
+        };
+        let cap_str = max_bytes.to_string();
+        let argv =
+            ["python3", "-c", CONTAINED_READ_WITH_MODE_PYTHON, &self.worktree, relative, &cap_str];
+        let out = self
+            .client()
+            .exec_argv(Some(&self.machine), &argv, None, &BTreeMap::new(), None, FS_TIMEOUT)
+            .map_err(|error| VcsError::new(hc_error(&self.machine, error)))?;
+        if out.timed_out {
+            return Err(VcsError::new(format!(
+                "Timed out reading {relative} on {}.",
+                self.machine
+            )));
+        }
+        match out.code {
+            Some(0) => {
+                if out.truncated
+                    || out.stdout.is_empty()
+                    || (out.stdout.len() - 1) as u64 > max_bytes
+                {
+                    return Err(VcsError::new(format!(
+                        "{relative} is too large to diff (exceeds {} MB).",
+                        (max_bytes / (1024 * 1024)).max(1)
+                    )));
+                }
+                let executable = out.stdout[0] == b'1';
+                Ok(ContainedFileBytes::Contents { bytes: out.stdout[1..].to_vec(), executable })
+            }
+            Some(2) => Ok(ContainedFileBytes::NotFound),
+            Some(13) => Err(VcsError::new(format!(
+                "Permission denied reading {relative} on {}.",
+                self.machine
+            ))),
+            Some(18) => Err(VcsError::new("Refusing to read through a symbolic link.")),
+            Some(21) => Err(VcsError::new("Cannot diff a non-regular file.")),
+            Some(22) => Err(VcsError::new("Path escapes the worktree.")),
+            Some(27) => Err(VcsError::new(format!(
+                "{relative} is too large to diff (exceeds {} MB).",
+                (max_bytes / (1024 * 1024)).max(1)
+            ))),
+            Some(127) => Err(VcsError::new(format!(
+                "python3 is required on {} for safe file reads.",
+                self.machine
+            ))),
+            _ => {
+                let reason = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(VcsError::new(if reason.is_empty() {
+                    format!("Could not read {relative} on {}.", self.machine)
+                } else {
+                    reason
+                }))
+            }
+        }
     }
 
     fn remove_file(&self, relative: &str) -> Result<(), VcsError> {
@@ -708,6 +897,23 @@ impl GitHost for RemoteGit {
                     reason
                 }))
             }
+        }
+    }
+
+    fn restore_target(&self) -> Option<tempest_core::vcs::git_patch::RestoreTarget> {
+        use tempest_core::vcs::git_patch::RestoreTarget;
+        let machine =
+            self.client().machines().ok().and_then(|list| {
+                list.into_iter().find(|m| m.name == self.machine && m.is_connected())
+            });
+        match machine {
+            Some(m) if !m.via && !m.target.is_empty() => {
+                Some(RestoreTarget::Ssh { target: m.target, remote_root: self.worktree.clone() })
+            }
+            _ => Some(RestoreTarget::HerdrMachine {
+                machine: self.machine.clone(),
+                remote_root: self.worktree.clone(),
+            }),
         }
     }
 }
@@ -1752,7 +1958,7 @@ mod tests {
                 .contains("Add the repository root folder")
         );
 
-        // RemoteGit at repo root: status, diff, stage, commit, revert.
+        // RemoteGit at repo root: status, diff, hunk stage/unstage/discard, stage, commit, revert.
         let remote_git = RemoteGit::new(host.client.clone(), &host.machine, &repo_str);
         let changes = GitChanges::on_host(&remote_git);
         let status = changes.status().unwrap();
@@ -1772,6 +1978,116 @@ mod tests {
             (diff.original_content.as_str(), diff.modified_content.as_str()),
             ("one\ntwo\n", "one\nTWO\n")
         );
+
+        // Hunk stage and unstage over `RemoteGit` via `machine.exec` stdin.
+        let patch = changes.file_patch("notes.txt", None, false, false).unwrap();
+        assert_eq!(patch.hunks.len(), 1);
+        changes
+            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
+                path: "notes.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: tempest_core::vcs::git_patch::HunkAction::Stage,
+                expected_fingerprint: &patch.fingerprint,
+                backup_dir: None,
+                worktree_label: "remote",
+            })
+            .unwrap();
+        assert!(changes.status().unwrap().files.iter().any(|f| f.path == "notes.txt" && f.staged));
+        let staged_patch = changes.file_patch("notes.txt", None, true, false).unwrap();
+        changes
+            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
+                path: "notes.txt",
+                old_path: None,
+                staged: true,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: tempest_core::vcs::git_patch::HunkAction::Unstage,
+                expected_fingerprint: &staged_patch.fingerprint,
+                backup_dir: None,
+                worktree_label: "remote",
+            })
+            .unwrap();
+        assert!(changes.status().unwrap().files.iter().any(|f| f.path == "notes.txt" && !f.staged));
+
+        // Hunk discard over `RemoteGit` saves a local backup with SSH restore
+        // command and reverts the remote file cleanly.
+        let backups = tempfile::tempdir().unwrap();
+        let host_label = tempest_core::hosts::host_path(&host.machine, &repo_str).unwrap();
+        let pre_discard = changes.file_patch("notes.txt", None, false, false).unwrap();
+        let discard_res = changes
+            .apply_hunk_action(&tempest_core::vcs::git_changes::HunkActionRequest {
+                path: "notes.txt",
+                old_path: None,
+                staged: false,
+                untracked: false,
+                hunk_index: 0,
+                selected_lines: None,
+                action: tempest_core::vcs::git_patch::HunkAction::Discard,
+                expected_fingerprint: &pre_discard.fingerprint,
+                backup_dir: Some(backups.path()),
+                worktree_label: &host_label,
+            })
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("notes.txt")).unwrap(), "one\ntwo\n");
+        let backup_path = discard_res.backup_path.unwrap();
+        let backup_contents = std::fs::read_to_string(&backup_path).unwrap();
+        // ScratchHost connects via custom `via` transport, so header must not guess `ssh 'box'`.
+        assert!(!backup_contents.contains("ssh 'box'"), "backup_contents={backup_contents}");
+        // Re-apply the backup through the verified `RemoteGit` transport (`machine.exec` stdin)!
+        changes.restore_discard_backup(&backup_path).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("notes.txt")).unwrap(), "one\nTWO\n");
+
+        // Remote checked reads distinguish confirmed absence from binary errors,
+        // and `write_file_checked(..., Some("MISSING"))` refuses to overwrite a
+        // recreated remote file.
+        let ephem_local = repo.join("ephemeral.txt");
+        let ephem_remote = format!("{repo_str}/ephemeral.txt");
+        assert_eq!(fs.read_file_checked(&ephem_remote), Err(RemoteReadError::Missing));
+        // Invalid UTF-8 / binary bytes fail as `Other` (never `Missing`).
+        std::fs::write(&ephem_local, [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
+        assert!(matches!(fs.read_file_checked(&ephem_remote), Err(RemoteReadError::Other(_))));
+        // Unreadable file also fails as `Other` (never `Missing`).
+        std::fs::write(&ephem_local, "secret\n").unwrap();
+        std::fs::set_permissions(&ephem_local, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(matches!(fs.read_file_checked(&ephem_remote), Err(RemoteReadError::Other(_))));
+        std::fs::set_permissions(&ephem_local, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&ephem_local, "recreated on host\n").unwrap();
+        assert_eq!(
+            fs.write_file_checked(&ephem_remote, b"old buffer\n", Some("MISSING")),
+            Err(RemoteWriteError::ChangedOnDisk)
+        );
+        assert_eq!(std::fs::read_to_string(&ephem_local).unwrap(), "recreated on host\n");
+        std::fs::remove_file(&ephem_local).unwrap();
+        assert!(
+            fs.write_file_checked(&ephem_remote, b"recreated by save\n", Some("MISSING")).is_ok()
+        );
+        assert_eq!(std::fs::read_to_string(&ephem_local).unwrap(), "recreated by save\n");
+        std::fs::remove_file(&ephem_local).unwrap();
+
+        // Race test: another process creates the remote file AFTER the temp file
+        // is written/synced and BEFORE `os.link` publishes it. Must return
+        // `ChangedOnDisk` and leave the competing file untouched!
+        let racing_script = CREATE_EXCLUSIVE_PYTHON
+            .replace("# __BEFORE_PUBLISH__", "open(dest, 'wb').write(b'competing creator\\n')");
+        assert_eq!(
+            fs.write_file_exclusive_script(&racing_script, &ephem_remote, b"my buffer\n"),
+            Err(RemoteWriteError::ChangedOnDisk)
+        );
+        assert_eq!(std::fs::read_to_string(&ephem_local).unwrap(), "competing creator\n");
+        std::fs::remove_file(&ephem_local).unwrap();
+
+        // Remote `file_patch` refuses an external symlink without reading it.
+        let ext_secret = tempfile::tempdir().unwrap();
+        std::fs::write(ext_secret.path().join("secret.txt"), "top secret\n").unwrap();
+        std::os::unix::fs::symlink(ext_secret.path().join("secret.txt"), repo.join("escape.txt"))
+            .unwrap();
+        assert!(changes.file_patch("escape.txt", None, false, true).is_err());
+        std::fs::remove_file(repo.join("escape.txt")).unwrap();
 
         changes.stage(&["notes.txt".into()]).unwrap();
         let hash = changes.commit("update notes", false).unwrap();

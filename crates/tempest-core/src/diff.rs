@@ -462,27 +462,27 @@ pub fn mark_words_with_budget(rows: &mut [Row], budget: &mut usize) {
     }
 }
 
-/// The diff as two columns: each pair is the original's row and the
-/// modified text's row. Matched replacements sit directly across from each
-/// other; unmatched lines sit beside blanks or pair positionally within
-/// unmatched gaps.
-pub fn side_by_side(rows: &[Row]) -> Vec<(Option<Row>, Option<Row>)> {
+/// The diff as two columns, returning the exact source indices into `rows` for
+/// the left (original) and right (modified) side of each visual pair.
+pub fn side_by_side_indexed(rows: &[Row]) -> Vec<(Option<usize>, Option<usize>)> {
     let mut pairs = Vec::new();
     let mut budget = MAX_DIFF_WORK;
     let mut index = 0;
-    let emit_zip =
-        |pairs: &mut Vec<(Option<Row>, Option<Row>)>, rem_slice: &[Row], add_slice: &[Row]| {
-            for offset in 0..rem_slice.len().max(add_slice.len()) {
-                let left = rem_slice.get(offset).cloned();
-                let right = add_slice.get(offset).cloned();
-                pairs.push((left, right));
-            }
-        };
+    let emit_zip = |pairs: &mut Vec<(Option<usize>, Option<usize>)>,
+                    rem_range: Range<usize>,
+                    add_range: Range<usize>| {
+        let count = rem_range.len().max(add_range.len());
+        for offset in 0..count {
+            let left = (offset < rem_range.len()).then_some(rem_range.start + offset);
+            let right = (offset < add_range.len()).then_some(add_range.start + offset);
+            pairs.push((left, right));
+        }
+    };
     while index < rows.len() {
         let row = &rows[index];
         match row.kind {
             RowKind::Context | RowKind::Gap => {
-                pairs.push((Some(row.clone()), Some(row.clone())));
+                pairs.push((Some(index), Some(index)));
                 index += 1;
             }
             RowKind::Removed | RowKind::Added => {
@@ -490,24 +490,42 @@ pub fn side_by_side(rows: &[Row]) -> Vec<(Option<Row>, Option<Row>)> {
                 let matched =
                     align_block(rows, block.removed.clone(), block.added.clone(), &mut budget);
                 let (mut r_cur, mut a_cur) = (0usize, 0usize);
-                let rem_rows = &rows[block.removed.clone()];
-                let add_rows = &rows[block.added.clone()];
+                let r_base = block.removed.start;
+                let a_base = block.added.start;
                 for (r_match, a_match, _) in matched {
-                    emit_zip(&mut pairs, &rem_rows[r_cur..r_match], &add_rows[a_cur..a_match]);
-                    pairs.push((Some(rem_rows[r_match].clone()), Some(add_rows[a_match].clone())));
+                    emit_zip(
+                        &mut pairs,
+                        (r_base + r_cur)..(r_base + r_match),
+                        (a_base + a_cur)..(a_base + a_match),
+                    );
+                    pairs.push((Some(r_base + r_match), Some(a_base + a_match)));
                     r_cur = r_match + 1;
                     a_cur = a_match + 1;
                 }
-                emit_zip(&mut pairs, &rem_rows[r_cur..], &add_rows[a_cur..]);
+                emit_zip(
+                    &mut pairs,
+                    (r_base + r_cur)..block.removed.end,
+                    (a_base + a_cur)..block.added.end,
+                );
                 if let Some(note_idx) = block.mid_note {
-                    let note = &rows[note_idx];
-                    pairs.push((Some(note.clone()), Some(note.clone())));
+                    pairs.push((Some(note_idx), Some(note_idx)));
                 }
                 index = block.next_index;
             }
         }
     }
     pairs
+}
+
+/// The diff as two columns: each pair is the original's row and the
+/// modified text's row. Matched replacements sit directly across from each
+/// other; unmatched lines sit beside blanks or pair positionally within
+/// unmatched gaps.
+pub fn side_by_side(rows: &[Row]) -> Vec<(Option<Row>, Option<Row>)> {
+    side_by_side_indexed(rows)
+        .into_iter()
+        .map(|(left, right)| (left.map(|i| rows[i].clone()), right.map(|i| rows[i].clone())))
+        .collect()
 }
 
 /// How many lines the diff adds and removes.

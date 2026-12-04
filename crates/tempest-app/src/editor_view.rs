@@ -32,7 +32,7 @@ use tempest_core::vim;
 use serde_json::Value;
 use tempest_lsp::edits::{EditHunk, diff_hunks, map_offset};
 
-use crate::host_fs::{HostFs, RemoteStamp, RemoteWriteError};
+use crate::host_fs::{HostFs, RemoteReadError, RemoteStamp, RemoteWriteError};
 use crate::lsp::{DocumentSync, LspContext, LspFormat, Provider, file_uri, uri_path};
 use crate::theme;
 
@@ -204,7 +204,22 @@ pub(super) enum FileStore {
 #[derive(Clone, PartialEq, Eq)]
 enum FileStamp {
     Local(SystemTime),
+    /// Confirmed absent on disk (e.g. after discarding an untracked file).
+    /// Saving uses exclusive creation (`create_new(true)`) so a file recreated
+    /// externally before Save is never silently overwritten.
+    LocalMissing,
     Remote(RemoteStamp),
+    /// Confirmed absent on the remote host; saving passes `"MISSING"` so an
+    /// externally recreated file triggers `ChangedOnDisk`.
+    RemoteMissing,
+}
+
+enum ReloadRead {
+    Ok(String, Option<FileStamp>),
+    /// Confirmed absent (`NotFound`) on disk or remote host.
+    Missing,
+    /// Transient transport error, permission failure, binary/oversized file, etc.
+    Error(String),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -220,6 +235,25 @@ impl FileStore {
             FileStore::Remote { host, remote_path } => match host.read_file(remote_path) {
                 Ok((text, stamp)) => (Ok(text), Some(FileStamp::Remote(stamp))),
                 Err(error) => (Err(error), None),
+            },
+        }
+    }
+
+    fn read_for_reload(&self) -> ReloadRead {
+        match self {
+            FileStore::Local(path) => match read(path) {
+                Ok(text) => ReloadRead::Ok(text, modified(path).map(FileStamp::Local)),
+                Err(error) => match std::fs::symlink_metadata(path) {
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                        ReloadRead::Missing
+                    }
+                    _ => ReloadRead::Error(error),
+                },
+            },
+            FileStore::Remote { host, remote_path } => match host.read_file_checked(remote_path) {
+                Ok((text, stamp)) => ReloadRead::Ok(text, Some(FileStamp::Remote(stamp))),
+                Err(RemoteReadError::Missing) => ReloadRead::Missing,
+                Err(RemoteReadError::Other(error)) => ReloadRead::Error(error),
             },
         }
     }
@@ -240,6 +274,13 @@ impl FileStore {
     ) -> Result<Option<FileStamp>, SaveError> {
         match self {
             FileStore::Local(path) => {
+                if matches!(known, Some(FileStamp::LocalMissing)) {
+                    // Write and sync a private sibling temp file first, then
+                    // publish atomically without replacement so a write error
+                    // leaves no partial file and a competing creation returns
+                    // `ChangedOnDisk`.
+                    return write_exclusive_atomic(path, bytes);
+                }
                 let now = modified(path).map(FileStamp::Local);
                 if now.is_some() && known.is_some() && now.as_ref() != known {
                     return Err(SaveError::ChangedOnDisk(now));
@@ -251,6 +292,7 @@ impl FileStore {
             FileStore::Remote { host, remote_path } => {
                 let expected = match known {
                     Some(FileStamp::Remote(stamp)) => Some(stamp.cksum.as_str()),
+                    Some(FileStamp::RemoteMissing) => Some("MISSING"),
                     _ => None,
                 };
                 match host.write_file_checked(remote_path, bytes, expected) {
@@ -488,6 +530,9 @@ pub struct EditorView {
     format: Option<FormatSettings>,
     /// When the file was last written, as of our last read or save of it.
     disk: Option<FileStamp>,
+    /// Most recent stamp observed by background polling, kept separate from
+    /// `disk` so a failed reload never advances the loaded-content stamp.
+    observed_poll: Option<PollStamp>,
     /// The file changed on disk while there were unsaved changes here.
     changed_on_disk: bool,
     /// Held by the save that is running; the next waits for it.
@@ -645,6 +690,41 @@ enum SaveError {
 /// Write a file's new contents where the file really is: through a link
 /// to what it points at, and with the permissions it had (a script stays
 /// one that can be run). A file the user may not write is not replaced.
+/// Write `bytes` to a private sibling temp file, `sync_all`, and publish at
+/// `path` atomically without replacing any existing file (`hard_link` on Unix),
+/// cleaning up the temp file on every exit path.
+fn write_exclusive_atomic(path: &PathBuf, bytes: &[u8]) -> Result<Option<FileStamp>, SaveError> {
+    use std::io::Write as _;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let tmp = parent.join(format!(".tempest-new-{}.tmp", uuid::Uuid::new_v4().simple()));
+
+    #[cfg(unix)]
+    let open_res = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
+    };
+    #[cfg(not(unix))]
+    let open_res = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp);
+
+    let mut file = open_res.map_err(|error| SaveError::Write(error.to_string()))?;
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(SaveError::Write(error.to_string()));
+    }
+
+    let publish = std::fs::hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    match publish {
+        Ok(()) => Ok(modified(path).map(FileStamp::Local)),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(SaveError::ChangedOnDisk(modified(path).map(FileStamp::Local)))
+        }
+        Err(error) => Err(SaveError::Write(error.to_string())),
+    }
+}
+
 pub(crate) fn write_in_place(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let Ok(metadata) = std::fs::metadata(&target) else {
@@ -818,6 +898,7 @@ impl EditorView {
             vim: None,
             format: None,
             disk: None,
+            observed_poll: None,
             changed_on_disk: false,
             saving: Default::default(),
             conflicts: 0,
@@ -875,6 +956,7 @@ impl EditorView {
         self.attached_window = Some(handle);
         if let Some(pending) = self.pending_initial_load.take() {
             self.disk = pending.written;
+            self.observed_poll = None;
             self.canonical = pending.canonical;
             self.refresh_worktree_guards_in_memory();
             self.loaded(pending.text, pending.line, pending.restored, window, cx);
@@ -933,6 +1015,7 @@ impl EditorView {
             let opened = target.update(cx, |_, window, cx| {
                 this.update(cx, |this, cx| {
                     this.disk = written.clone();
+                    this.observed_poll = None;
                     this.canonical = canonical.clone();
                     this.refresh_worktree_guards_in_memory();
                     this.loaded(text.clone(), line, restored.clone(), window, cx)
@@ -1003,6 +1086,7 @@ impl EditorView {
                 .then(vim::Vim::new),
             format,
             disk: None,
+            observed_poll: None,
             changed_on_disk: false,
             saving: Default::default(),
             conflicts: 0,
@@ -1242,6 +1326,36 @@ impl EditorView {
         self.changes
     }
 
+    /// Refresh this editor after a VCS operation (such as staging, unstaging,
+    /// discarding a hunk, reverting, or committing) touched its file or index.
+    ///
+    /// When `working_tree_modified` is true, clean buffers reload from disk
+    /// (which also refreshes the baseline and line-change markers), while dirty
+    /// buffers raise the changed-on-disk banner without clobbering unsaved
+    /// edits. Otherwise only the baseline and line-change markers are refreshed.
+    pub(crate) fn refresh_after_vcs_change(
+        &mut self,
+        working_tree_modified: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.content, Content::Ready(_)) {
+            return;
+        }
+        if working_tree_modified {
+            self.conflicts += 1;
+            if self.dirty {
+                self.changed_on_disk = true;
+                self.refresh_baseline(cx);
+                cx.notify();
+            } else {
+                self.reload(window, cx);
+            }
+        } else {
+            self.refresh_baseline(cx);
+        }
+    }
+
     /// Tell the language server about the change shortly, so a burst of
     /// typing sends the text once rather than on every key.
     fn schedule_sync(&mut self, cx: &mut Context<Self>) {
@@ -1405,24 +1519,25 @@ impl EditorView {
         if !matches!(self.content, Content::Ready(_)) {
             return;
         }
+        if self.observed_poll.as_ref() == Some(&polled) {
+            return;
+        }
         let changed = match (&polled, &self.disk) {
             (PollStamp::Local(now), Some(FileStamp::Local(known))) => now != known,
+            (PollStamp::Local(_), Some(FileStamp::LocalMissing)) => true,
             (PollStamp::Local(_), None) => true,
             (PollStamp::RemoteStat(now), Some(FileStamp::Remote(known))) => {
                 known.stat.as_deref() != Some(now.as_str())
             }
+            (PollStamp::RemoteStat(now), Some(FileStamp::RemoteMissing)) => now != "missing",
             (PollStamp::RemoteStat(_), None) => false,
             _ => false,
         };
+        // Record what polling observed without touching `self.disk`, which
+        // strictly tracks the content loaded into (or acknowledged by) the buffer.
+        self.observed_poll = Some(polled.clone());
         if !changed {
             return;
-        }
-        match (&polled, &mut self.disk) {
-            (PollStamp::Local(now), slot) => *slot = Some(FileStamp::Local(*now)),
-            (PollStamp::RemoteStat(now), Some(FileStamp::Remote(stamp))) => {
-                stamp.stat = Some(now.clone());
-            }
-            _ => {}
         }
         // A save asked for before this was seen must not go ahead on the
         // strength of the new time: it has not seen the new contents.
@@ -1434,6 +1549,33 @@ impl EditorView {
         } else {
             self.reload(window, cx);
         }
+    }
+
+    /// Acknowledge the observed external change ("Keep My Changes") without
+    /// disabling conflict detection for newer concurrent writes that arrive
+    /// before the user saves.
+    fn acknowledge_external_change(&mut self, cx: &mut Context<Self>) {
+        self.changed_on_disk = false;
+        match (&self.disk, &self.observed_poll) {
+            (Some(FileStamp::LocalMissing), Some(PollStamp::Local(observed))) => {
+                self.disk = Some(FileStamp::Local(*observed));
+            }
+            (Some(FileStamp::LocalMissing), _) => {}
+            (Some(FileStamp::RemoteMissing), Some(PollStamp::RemoteStat(stat)))
+                if stat != "missing" =>
+            {
+                self.disk = None;
+            }
+            (Some(FileStamp::RemoteMissing), _) => {}
+            (_, Some(PollStamp::Local(observed))) => {
+                self.disk = Some(FileStamp::Local(*observed));
+            }
+            _ if self.store.is_remote() => {
+                self.disk = None;
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 
     /// Replace the text with the file's, keeping the cursor where it was.
@@ -1450,8 +1592,8 @@ impl EditorView {
         };
         let store = self.store.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (text, stamp) =
-                cx.background_executor().spawn(async move { store.read_with_stamp() }).await;
+            let loaded =
+                cx.background_executor().spawn(async move { store.read_for_reload() }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // Typed in while the file was being read: what was typed
                 // stays, and the user is asked, as for any unsaved change.
@@ -1464,11 +1606,49 @@ impl EditorView {
                     cx.notify();
                     return;
                 }
-                let (Ok(text), Content::Ready(state)) = (text, &this.content) else {
+                let Content::Ready(state) = &this.content else {
                     return;
+                };
+                let (text, stamp) = match loaded {
+                    ReloadRead::Ok(text, stamp) => (text, stamp),
+                    ReloadRead::Missing => {
+                        // Confirmed absent on disk (for instance, after
+                        // discarding an untracked file). Keep the buffer visible
+                        // so no text is silently lost, record an explicit
+                        // missing stamp so Save refuses to overwrite any file
+                        // recreated externally in the meantime, and mark dirty.
+                        this.changed_on_disk = true;
+                        this.disk = Some(if this.store.is_remote() {
+                            FileStamp::RemoteMissing
+                        } else {
+                            FileStamp::LocalMissing
+                        });
+                        this.observed_poll = None;
+                        this.notice =
+                            Some("This file was removed on disk. Save to recreate it.".to_owned());
+                        if !this.dirty {
+                            this.dirty = true;
+                            this.dirty_atom.store(true, Ordering::Release);
+                            this.change_epoch.fetch_add(1, Ordering::AcqRel);
+                            cx.emit(EditorViewEvent::DirtyChanged);
+                        }
+                        this.refresh_baseline(cx);
+                        cx.notify();
+                        return;
+                    }
+                    ReloadRead::Error(err) => {
+                        // Transient read/transport/permission/binary error:
+                        // preserve `this.disk` and `this.dirty` so a later Save
+                        // still checks conflict against the last known stamp.
+                        this.changed_on_disk = true;
+                        this.notice = Some(format!("Could not reload from disk: {err}"));
+                        cx.notify();
+                        return;
+                    }
                 };
                 if stamp.is_some() {
                     this.disk = stamp;
+                    this.observed_poll = None;
                 }
                 let changed = state.read(cx).value().as_ref() != text;
                 if changed {
@@ -1494,6 +1674,8 @@ impl EditorView {
                 }
                 this.changed_on_disk = false;
                 if std::mem::take(&mut this.dirty) {
+                    this.dirty_atom.store(false, Ordering::Release);
+                    this.change_epoch.fetch_add(1, Ordering::AcqRel);
                     cx.emit(EditorViewEvent::DirtyChanged);
                 }
                 this.refresh_baseline(cx);
@@ -2044,6 +2226,7 @@ impl EditorView {
                             this.notice = note.clone();
                             // The write is ours, not a change made elsewhere.
                             this.disk = written;
+                            this.observed_poll = None;
                             this.changed_on_disk = false;
                             // What was typed while the save ran stays, and stays unsaved.
                             if this.current_revision() == revision {
@@ -2071,6 +2254,7 @@ impl EditorView {
                         Err(SaveError::ChangedOnDisk(now)) => {
                             this.conflicts += 1;
                             this.disk = now;
+                            this.observed_poll = None;
                             this.changed_on_disk = true;
                             this.notice = Some(
                             "Not saved: the file was changed on disk. Save again to keep yours."
@@ -2081,7 +2265,12 @@ impl EditorView {
                         }
                         Err(SaveError::MissingOnDisk) => {
                             this.conflicts += 1;
-                            this.disk = None;
+                            this.disk = Some(if this.store.is_remote() {
+                                FileStamp::RemoteMissing
+                            } else {
+                                FileStamp::LocalMissing
+                            });
+                            this.observed_poll = None;
                             this.changed_on_disk = true;
                             this.notice = Some(
                             "Not saved: the file was removed on disk. Save again to recreate it."
@@ -2847,17 +3036,9 @@ impl Render for EditorView {
                         choice("editor-reload", "Reload from Disk")
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     )
-                    .child(choice("editor-keep", "Keep My Changes").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.changed_on_disk = false;
-                            // User acknowledged the external change: allow the next
-                            // save to overwrite with this buffer.
-                            if this.store.is_remote() {
-                                this.disk = None;
-                            }
-                            cx.notify();
-                        },
-                    )))
+                    .child(choice("editor-keep", "Keep My Changes").on_click(
+                        cx.listener(|this, _, _, cx| this.acknowledge_external_change(cx)),
+                    ))
             }))
             .child(div().flex_1().overflow_hidden().child(body))
             .children(self.vim.as_ref().map(|vim| {
@@ -3523,5 +3704,166 @@ mod tests {
             pasted_ranges(&[(edit(9, 9, 11), after1), (edit(0, 0, 2), after2)]),
             vec![0..2, 11..13]
         );
+    }
+
+    #[test]
+    fn reload_distinguishes_read_error_from_deletion_and_guards_recreation_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("doc.txt");
+        std::fs::write(&file, "initial\n").unwrap();
+        let store = FileStore::Local(file.clone());
+
+        let (initial, stamp0) = store.read_with_stamp();
+        assert_eq!(initial.unwrap(), "initial\n");
+        assert!(stamp0.is_some());
+
+        // Replacing the file with binary content yields `ReloadRead::Error`, NOT `Missing`.
+        std::fs::write(&file, [0u8, 1, 2, 3]).unwrap();
+        assert!(matches!(store.read_for_reload(), ReloadRead::Error(_)));
+
+        // Removing the file yields `ReloadRead::Missing`.
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(store.read_for_reload(), ReloadRead::Missing));
+
+        // If another process recreates the file before Save, saving with
+        // `FileStamp::LocalMissing` refuses to overwrite it (`ChangedOnDisk`).
+        std::fs::write(&file, "created externally\n").unwrap();
+        let conflict = store.save_bytes(b"my buffer\n", Some(&FileStamp::LocalMissing));
+        assert!(matches!(conflict, Err(SaveError::ChangedOnDisk(_))));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "created externally\n");
+
+        // When the file is genuinely absent, saving with `LocalMissing` recreates it.
+        std::fs::remove_file(&file).unwrap();
+        let saved = store.save_bytes(b"my buffer\n", Some(&FileStamp::LocalMissing));
+        assert!(saved.is_ok());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "my buffer\n");
+    }
+
+    #[gpui_kit::test]
+    fn poll_failed_reload_preserves_loaded_stamp_so_save_does_not_clobber_binary_file(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("doc.txt");
+        std::fs::write(&file, "hello text\n").unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            EditorView::open(file.clone(), None, None, None, None, None, window, cx)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !view.read_with(cx, |ed, _| ed.is_ready()) {
+            assert!(std::time::Instant::now() < deadline, "editor never became ready");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Replace the text file with binary bytes with a strictly newer mtime.
+        let binary = [0u8, 1, 2, 3, 255, 0, 99];
+        let old_mtime = modified(&file).unwrap();
+        let future_mtime = old_mtime + Duration::from_secs(10);
+        std::fs::write(&file, binary).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(future_mtime)
+            .unwrap();
+        let new_mtime = modified(&file).unwrap();
+        assert_ne!(new_mtime, old_mtime);
+
+        // Simulate polling observing the new mtime -> triggers reload -> ReloadRead::Error.
+        view.update_in(cx, |ed, window, cx| {
+            ed.disk_checked(Some(PollStamp::Local(new_mtime)), window, cx);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !view.read_with(cx, |ed, _| ed.has_conflict_for_test()) {
+            assert!(std::time::Instant::now() < deadline, "failed reload never flagged conflict");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Edit the stale buffer and press Save: must refuse with ChangedOnDisk
+        // because `self.disk` kept `old_mtime`, preserving the binary file.
+        view.update_in(cx, |ed, window, cx| {
+            ed.set_text_for_test("edited stale text\n", window, cx);
+        });
+        let save_task = view.update_in(cx, |ed, window, cx| ed.save(window, cx));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if view.read_with(cx, |ed, _| {
+                ed.notice.as_deref().is_some_and(|n| n.contains("changed on disk"))
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(save_task);
+        assert_eq!(std::fs::read(&file).unwrap(), binary);
+    }
+
+    #[gpui_kit::test]
+    fn acknowledge_revision_b_still_refuses_overwriting_newer_revision_c_before_poll(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("doc.txt");
+        std::fs::write(&file, "rev A\n").unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            EditorView::open(file.clone(), None, None, None, None, None, window, cx)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !view.read_with(cx, |ed, _| ed.is_ready()) {
+            assert!(std::time::Instant::now() < deadline, "editor never became ready");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Make local buffer dirty, then external writer produces rev B.
+        view.update_in(cx, |ed, window, cx| {
+            ed.set_text_for_test("my local edit\n", window, cx);
+        });
+        let mtime_a = modified(&file).unwrap();
+        let mtime_b = mtime_a + Duration::from_secs(10);
+        std::fs::write(&file, "rev B\n").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(mtime_b).unwrap();
+        let mtime_b = modified(&file).unwrap();
+
+        // Poll observes rev B and shows conflict banner.
+        view.update_in(cx, |ed, window, cx| {
+            ed.disk_checked(Some(PollStamp::Local(mtime_b)), window, cx);
+        });
+        assert!(view.read_with(cx, |ed, _| ed.has_conflict_for_test()));
+
+        // User clicks "Keep My Changes" — acknowledges rev B ONLY.
+        view.update_in(cx, |ed, _, cx| {
+            ed.acknowledge_external_change(cx);
+        });
+        assert!(!view.read_with(cx, |ed, _| ed.has_conflict_for_test()));
+
+        // Before the next poll, another writer produces rev C on disk.
+        let mtime_c = mtime_b + Duration::from_secs(10);
+        std::fs::write(&file, "rev C\n").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(mtime_c).unwrap();
+
+        // Saving now MUST detect ChangedOnDisk against acknowledged rev B and preserve rev C!
+        let save_task = view.update_in(cx, |ed, window, cx| ed.save(window, cx));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if view.read_with(cx, |ed, _| {
+                ed.notice.as_deref().is_some_and(|n| n.contains("changed on disk"))
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(save_task);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "rev C\n");
     }
 }

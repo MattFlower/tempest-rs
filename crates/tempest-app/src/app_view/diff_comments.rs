@@ -258,8 +258,35 @@ pub(crate) fn load_checked_git_file_diff_remote(
         (original, modified)
     } else if scope_key == "staged" {
         let original = if remote_git_rev_exists(remote, "HEAD^{tree}")? {
-            remote_git_show_bounded(remote, &format!("HEAD:{file_path}"), MAX_SESSION_DIFF_BYTES)?
-                .unwrap_or_default()
+            match remote_git_show_bounded(
+                remote,
+                &format!("HEAD:{file_path}"),
+                MAX_SESSION_DIFF_BYTES,
+            )? {
+                Some(text) => text,
+                None => {
+                    let status = tempest_core::vcs::git_changes::GitChanges::on_host(remote)
+                        .status()
+                        .map_err(|e| e.0)?;
+                    let rename_old = status
+                        .files
+                        .into_iter()
+                        .find(|f| f.staged && f.path == file_path)
+                        .and_then(|f| f.old_path);
+                    if let Some(old) = rename_old
+                        && validate_safe_rel_path(&old).is_ok()
+                    {
+                        remote_git_show_bounded(
+                            remote,
+                            &format!("HEAD:{old}"),
+                            MAX_SESSION_DIFF_BYTES,
+                        )?
+                        .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                }
+            }
         } else if remote_git_is_unborn_head(remote)? {
             String::new()
         } else {
@@ -375,13 +402,38 @@ pub(crate) fn load_checked_git_file_diff_local(
         (original, modified)
     } else if scope_key == "staged" {
         let original = if git_rev_exists(git_tool, worktree_path, "HEAD^{tree}")? {
-            git_show_bounded(
+            match git_show_bounded(
                 git_tool,
                 worktree_path,
                 &format!("HEAD:{file_path}"),
                 MAX_SESSION_DIFF_BYTES,
-            )?
-            .unwrap_or_default()
+            )? {
+                Some(text) => text,
+                None => {
+                    let status =
+                        tempest_core::vcs::git_changes::GitChanges::new(git_tool, worktree_path)
+                            .status()
+                            .map_err(|e| e.0)?;
+                    let rename_old = status
+                        .files
+                        .into_iter()
+                        .find(|f| f.staged && f.path == file_path)
+                        .and_then(|f| f.old_path);
+                    if let Some(old) = rename_old
+                        && validate_safe_rel_path(&old).is_ok()
+                    {
+                        git_show_bounded(
+                            git_tool,
+                            worktree_path,
+                            &format!("HEAD:{old}"),
+                            MAX_SESSION_DIFF_BYTES,
+                        )?
+                        .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                }
+            }
         } else if git_is_unborn_head(git_tool, worktree_path)? {
             String::new()
         } else {

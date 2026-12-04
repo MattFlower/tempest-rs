@@ -247,6 +247,16 @@ pub enum ContainedFileRead {
     NotFound,
 }
 
+/// Raw-byte result of inspecting and reading a worktree-contained regular file,
+/// preserving exact bytes and executable bit without lossy UTF-8 decoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContainedFileBytes {
+    /// Confirmed regular file inside the worktree, read up to `max_bytes`.
+    Contents { bytes: Vec<u8>, executable: bool },
+    /// Confirmed absent (`NotFound`) under an ancestor inside the worktree.
+    NotFound,
+}
+
 /// Validate that `rel_path` contains only normal relative components and open
 /// every intermediate directory and the final file relative to an opened
 /// worktree root directory descriptor with `O_NOFOLLOW` (eliminating
@@ -258,6 +268,16 @@ pub fn read_contained_regular_file(
     max_bytes: u64,
 ) -> Result<ContainedFileRead, String> {
     read_contained_regular_file_inner(worktree, rel_path, max_bytes, false, &mut |_| {})
+}
+
+/// Raw-byte counterpart to [`read_contained_regular_file`] that preserves exact
+/// bytes and reports whether the file has any execute permission bit set.
+pub fn read_contained_regular_file_bytes(
+    worktree: &Path,
+    rel_path: &str,
+    max_bytes: u64,
+) -> Result<ContainedFileBytes, String> {
+    read_contained_regular_file_bytes_inner(worktree, rel_path, max_bytes, false, &mut |_| {})
 }
 
 /// Variant of [`read_contained_regular_file`] that treats an absent (`ENOENT`)
@@ -279,6 +299,27 @@ fn read_contained_regular_file_inner(
     missing_root_is_not_found: bool,
     on_dir_opened: &mut dyn FnMut(&str),
 ) -> Result<ContainedFileRead, String> {
+    match read_contained_regular_file_bytes_inner(
+        worktree,
+        rel_path,
+        max_bytes,
+        missing_root_is_not_found,
+        on_dir_opened,
+    )? {
+        ContainedFileBytes::Contents { bytes, .. } => {
+            Ok(ContainedFileRead::Contents(String::from_utf8_lossy(&bytes).into_owned()))
+        }
+        ContainedFileBytes::NotFound => Ok(ContainedFileRead::NotFound),
+    }
+}
+
+fn read_contained_regular_file_bytes_inner(
+    worktree: &Path,
+    rel_path: &str,
+    max_bytes: u64,
+    missing_root_is_not_found: bool,
+    on_dir_opened: &mut dyn FnMut(&str),
+) -> Result<ContainedFileBytes, String> {
     if rel_path.is_empty() || rel_path.contains('\0') {
         return Err("Invalid empty path.".to_owned());
     }
@@ -305,6 +346,7 @@ fn read_contained_regular_file_inner(
         use std::ffi::CString;
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
         use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
 
         let root_cstr = CString::new(worktree.as_os_str().as_bytes())
             .map_err(|_| "Worktree path contains a NUL byte.".to_owned())?;
@@ -316,7 +358,7 @@ fn read_contained_regular_file_inner(
         if root_raw < 0 {
             let err = std::io::Error::last_os_error();
             if missing_root_is_not_found && err.raw_os_error() == Some(libc::ENOENT) {
-                return Ok(ContainedFileRead::NotFound);
+                return Ok(ContainedFileBytes::NotFound);
             }
             return Err(format!("Worktree path is unavailable: {err}"));
         }
@@ -338,7 +380,7 @@ fn read_contained_regular_file_inner(
             if next_raw < 0 {
                 let err = std::io::Error::last_os_error();
                 return match err.raw_os_error() {
-                    Some(libc::ENOENT) => Ok(ContainedFileRead::NotFound),
+                    Some(libc::ENOENT) => Ok(ContainedFileBytes::NotFound),
                     Some(libc::ELOOP | libc::ENOTDIR) => {
                         Err("Path traverses a symbolic link or non-directory inside the worktree."
                             .to_owned())
@@ -367,7 +409,7 @@ fn read_contained_regular_file_inner(
         if file_raw < 0 {
             let err = std::io::Error::last_os_error();
             return match err.raw_os_error() {
-                Some(libc::ENOENT) => Ok(ContainedFileRead::NotFound),
+                Some(libc::ENOENT) => Ok(ContainedFileBytes::NotFound),
                 Some(libc::ELOOP) => Err("Refusing to follow a symbolic link.".to_owned()),
                 _ => Err(format!("Could not open file: {err}")),
             };
@@ -381,9 +423,11 @@ fn read_contained_regular_file_inner(
         if meta.len() > max_bytes {
             return Err(format!(
                 "File is too large to diff (exceeds {} MB).",
-                max_bytes / (1024 * 1024)
+                (max_bytes / (1024 * 1024)).max(1)
             ));
         }
+        // Match Git's own executable-bit semantics (owner execute `0o100`).
+        let executable = meta.permissions().mode() & 0o100 != 0;
         let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
         file.take(max_bytes + 1)
             .read_to_end(&mut buf)
@@ -391,10 +435,10 @@ fn read_contained_regular_file_inner(
         if buf.len() as u64 > max_bytes {
             return Err(format!(
                 "File is too large to diff (exceeds {} MB).",
-                max_bytes / (1024 * 1024)
+                (max_bytes / (1024 * 1024)).max(1)
             ));
         }
-        Ok(ContainedFileRead::Contents(String::from_utf8_lossy(&buf).into_owned()))
+        Ok(ContainedFileBytes::Contents { bytes: buf, executable })
     }
 
     #[cfg(not(unix))]
@@ -403,7 +447,7 @@ fn read_contained_regular_file_inner(
         let canonical_worktree = match std::fs::canonicalize(worktree) {
             Ok(p) => p,
             Err(e) if missing_root_is_not_found && e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ContainedFileRead::NotFound);
+                return Ok(ContainedFileBytes::NotFound);
             }
             Err(e) => return Err(format!("Worktree path is unavailable: {e}")),
         };
@@ -424,7 +468,7 @@ fn read_contained_regular_file_inner(
                 if meta.len() > max_bytes {
                     return Err(format!(
                         "File is too large to diff (exceeds {} MB).",
-                        max_bytes / (1024 * 1024)
+                        (max_bytes / (1024 * 1024)).max(1)
                     ));
                 }
                 let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
@@ -434,13 +478,13 @@ fn read_contained_regular_file_inner(
                 if buf.len() as u64 > max_bytes {
                     return Err(format!(
                         "File is too large to diff (exceeds {} MB).",
-                        max_bytes / (1024 * 1024)
+                        (max_bytes / (1024 * 1024)).max(1)
                     ));
                 }
-                Ok(ContainedFileRead::Contents(String::from_utf8_lossy(&buf).into_owned()))
+                Ok(ContainedFileBytes::Contents { bytes: buf, executable: false })
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                Ok(ContainedFileRead::NotFound)
+                Ok(ContainedFileBytes::NotFound)
             }
             Err(err) => Err(format!("Could not inspect file: {err}")),
         }

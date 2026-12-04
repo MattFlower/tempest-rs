@@ -127,6 +127,8 @@ paths! {
     review_cache_dir => "review-cache";
     /// Local-only beta telemetry for Code Review comprehension work.
     review_telemetry_file => "review-telemetry.jsonl";
+    /// Reverse patches saved before discarding hunks or lines in the Git view.
+    discard_backups_dir => "discard-backups";
     /// Multi-agent fan-out runs.
     fan_out_runs_file => "fan-out-runs.json";
     /// Scheduled Work definitions (Tempest 3's own file, separate from tempest2).

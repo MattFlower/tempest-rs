@@ -1,41 +1,48 @@
-//! The companion API over HTTP and WebSocket (`docs/companion-api.md`).
+//! The companion API's routes (`docs/companion-api.md`). `listen` serves
+//! them over TLS; nothing here listens.
 //!
-//! For now it is served on localhost with a development token. Pairing
-//! and TLS come later (mobile plan, session 4), and until then the daemon
-//! refuses to listen anywhere but the loopback address.
+//! Every request passes `gate` before it is routed: without a live
+//! session only `hello`, `pair` and the two `auth` calls go any further.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::rejection::QueryRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Extension, Query, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::api::{
-    API_VERSIONS, AgentList, ApiError, ErrorReply, Event, FEATURES, Hello, WorktreeList,
+    API_VERSIONS, AgentList, ApiError, ChallengeReply, ErrorReply, Event, FEATURES, Hello,
+    PairReply, PairRequest, SessionReply, SessionRequest, WorktreeList,
 };
+use crate::auth::{Auth, Granted};
 use crate::hub::Hub;
+use crate::listen::Conn;
 
 /// How often a quiet event stream says it is still there.
 pub const HEARTBEAT: Duration = Duration::from_secs(15);
+/// The most a request's body may hold.
+pub const MAX_BODY: usize = 16 * 1024;
+/// The WebSocket close code for "the session this was opened under has
+/// ended".
+pub const SESSION_ENDED: u16 = 4401;
 
 pub struct Companion {
     pub hub: Arc<Hub>,
-    /// The development token every request but `hello` must carry.
-    pub token: String,
+    pub auth: Arc<Auth>,
     pub heartbeat: Duration,
 }
 
 /// An error reply with a stable `kind`.
-pub struct Failure(StatusCode, &'static str, String);
+pub struct Failure(pub StatusCode, pub &'static str, pub String);
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
@@ -45,62 +52,106 @@ impl IntoResponse for Failure {
     }
 }
 
-pub fn hello() -> Hello {
+/// What `hello` says. The exact version is for those entitled to it: a
+/// caller on this Mac (the app's update check) or one with a session.
+pub fn hello(with_version: bool) -> Hello {
     Hello {
         name: "tempest-companion".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: if with_version { env!("CARGO_PKG_VERSION").into() } else { String::new() },
         api_versions: API_VERSIONS.iter().map(|v| (*v).to_owned()).collect(),
         features: FEATURES.iter().map(|f| (*f).to_owned()).collect(),
     }
 }
 
+/// What answers without a session. Everything else, unknown paths
+/// included, is refused before it is routed.
+const OPEN: &[(&str, &str)] = &[
+    ("GET", "/v1/hello"),
+    ("POST", "/v1/pair"),
+    ("POST", "/v1/auth/challenge"),
+    ("POST", "/v1/auth/session"),
+];
+
 pub fn router(companion: Arc<Companion>) -> Router {
     Router::new()
-        .route("/v1/hello", get(|| async { Json(hello()) }))
+        .route("/v1/hello", get(say_hello))
+        .route("/v1/pair", post(pair))
+        .route("/v1/auth/challenge", post(challenge))
+        .route("/v1/auth/session", post(session))
         .route("/v1/worktrees", get(worktrees))
         .route("/v1/agents", get(agents))
         .route("/v1/events", get(events))
         .fallback(|| async {
             Failure(StatusCode::NOT_FOUND, "not_found", "No such endpoint".into())
         })
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(axum::middleware::from_fn_with_state(companion.clone(), gate))
         .with_state(companion)
 }
 
-/// Serve on `address`, which must be a loopback address until pairing
-/// exists.
-pub async fn serve(companion: Arc<Companion>, address: SocketAddr) -> std::io::Result<()> {
-    let listener = bind(address).await?;
-    axum::serve(listener, router(companion)).await
-}
-
-pub async fn bind(address: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
-    if !address.ip().is_loopback() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "the companion listens only on the loopback address until phones can be paired",
-        ));
+/// The one place a request is let in or turned away.
+async fn gate(
+    State(companion): State<Arc<Companion>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let open = OPEN.iter().any(|(method, path)| {
+        request.method() == Method::from_bytes(method.as_bytes()).expect("a method")
+            && request.uri().path() == *path
+    });
+    if !open {
+        match companion.auth.authorize(request.headers()) {
+            Ok(granted) => drop(request.extensions_mut().insert(granted)),
+            Err(failure) => return failure.into_response(),
+        }
     }
-    tokio::net::TcpListener::bind(address).await
+    next.run(request).await
 }
 
-fn authorize(companion: &Companion, headers: &HeaderMap) -> Result<(), Failure> {
-    let given = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim);
-    match given {
-        Some(token) if constant_time_eq(token.as_bytes(), companion.token.as_bytes()) => Ok(()),
-        _ => Err(Failure(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Send the development token as `Authorization: Bearer <token>`".into(),
-        )),
-    }
+fn bad_request(message: String) -> Failure {
+    Failure(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+/// A body that is not the JSON asked for. One that is too large keeps
+/// its own status (413).
+fn bad_body(rejection: JsonRejection) -> Failure {
+    let status = match rejection.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    Failure(status, "bad_request", rejection.body_text())
+}
+
+async fn say_hello(
+    State(companion): State<Arc<Companion>>,
+    Extension(conn): Extension<Conn>,
+    headers: HeaderMap,
+) -> Json<Hello> {
+    let entitled = conn.peer.ip().is_loopback() || companion.auth.authorize(&headers).is_ok();
+    Json(hello(entitled))
+}
+
+async fn pair(
+    State(companion): State<Arc<Companion>>,
+    Extension(conn): Extension<Conn>,
+    body: Result<Json<PairRequest>, JsonRejection>,
+) -> Result<Json<PairReply>, Failure> {
+    let Json(request) = body.map_err(bad_body)?;
+    companion.auth.pair(request, conn.peer.ip()).await.map(Json)
+}
+
+async fn challenge(
+    State(companion): State<Arc<Companion>>,
+) -> Result<Json<ChallengeReply>, Failure> {
+    companion.auth.challenge().map(Json)
+}
+
+async fn session(
+    State(companion): State<Arc<Companion>>,
+    body: Result<Json<SessionRequest>, JsonRejection>,
+) -> Result<Json<SessionReply>, Failure> {
+    let Json(request) = body.map_err(bad_body)?;
+    companion.auth.open_session(&request).map(Json)
 }
 
 fn require_core(companion: &Companion) -> Result<(), Failure> {
@@ -115,20 +166,12 @@ fn require_core(companion: &Companion) -> Result<(), Failure> {
     }
 }
 
-async fn worktrees(
-    State(companion): State<Arc<Companion>>,
-    headers: HeaderMap,
-) -> Result<Json<WorktreeList>, Failure> {
-    authorize(&companion, &headers)?;
+async fn worktrees(State(companion): State<Arc<Companion>>) -> Result<Json<WorktreeList>, Failure> {
     require_core(&companion)?;
     Ok(Json(WorktreeList { worktrees: companion.hub.worktrees() }))
 }
 
-async fn agents(
-    State(companion): State<Arc<Companion>>,
-    headers: HeaderMap,
-) -> Result<Json<AgentList>, Failure> {
-    authorize(&companion, &headers)?;
+async fn agents(State(companion): State<Arc<Companion>>) -> Result<Json<AgentList>, Failure> {
     require_core(&companion)?;
     Ok(Json(AgentList { agents: companion.hub.agents() }))
 }
@@ -142,15 +185,20 @@ pub struct Resume {
 
 async fn events(
     State(companion): State<Arc<Companion>>,
-    headers: HeaderMap,
+    Extension(granted): Extension<Granted>,
+    Extension(conn): Extension<Conn>,
     resume: Result<Query<Resume>, QueryRejection>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, Failure> {
-    authorize(&companion, &headers)?;
-    let bad = |message: String| Failure(StatusCode::BAD_REQUEST, "bad_request", message);
-    let Query(resume) = resume.map_err(|rejection| bad(rejection.body_text()))?;
-    let upgrade = upgrade.map_err(|_| bad("/v1/events is a WebSocket".into()))?;
-    Ok(upgrade.on_upgrade(move |socket| stream_events(companion, resume, socket)))
+    let Query(resume) = resume.map_err(|rejection| bad_request(rejection.body_text()))?;
+    let upgrade = upgrade.map_err(|_| bad_request("/v1/events is a WebSocket".into()))?;
+    Ok(upgrade.on_upgrade(move |socket| stream_events(companion, resume, socket, granted, conn)))
+}
+
+/// Tell the phone its session is over, and why the stream stops.
+async fn end_session(mut socket: WebSocket) {
+    let frame = CloseFrame { code: SESSION_ENDED, reason: "session ended".into() };
+    let _ = socket.send(Message::Close(Some(frame))).await;
 }
 
 async fn send(socket: &mut WebSocket, event: &Event) -> bool {
@@ -160,7 +208,15 @@ async fn send(socket: &mut WebSocket, event: &Event) -> bool {
     socket.send(Message::Text(text.into())).await.is_ok()
 }
 
-async fn stream_events(companion: Arc<Companion>, resume: Resume, mut socket: WebSocket) {
+/// The stream lives no longer than the session it was opened under, the
+/// phone's pairing, or the listener it came in through.
+async fn stream_events(
+    companion: Arc<Companion>,
+    resume: Resume,
+    mut socket: WebSocket,
+    mut granted: Granted,
+    mut conn: Conn,
+) {
     let since = match (&resume.epoch, resume.since) {
         (Some(epoch), Some(seq)) => Some((epoch.as_str(), seq)),
         _ => None,
@@ -177,8 +233,15 @@ async fn stream_events(companion: Arc<Companion>, resume: Resume, mut socket: We
     }
     let mut heartbeat = tokio::time::interval(companion.heartbeat);
     heartbeat.tick().await;
+    let session_over = tokio::time::sleep_until(granted.expires.into());
+    tokio::pin!(session_over);
     loop {
         tokio::select! {
+            // Out of time, the phone was removed, or its network was
+            // turned off.
+            _ = &mut session_over => return end_session(socket).await,
+            _ = granted.ended.changed() => return end_session(socket).await,
+            _ = conn.closed.changed() => return end_session(socket).await,
             received = subscription.live.recv() => match received {
                 Ok(event) => {
                     last = event.seq();

@@ -1,6 +1,14 @@
 //! The `tempest` command line: turning arguments into a [`Command`].
 //! Flags, defaults and messages match Tempest 2.
 
+use tempest_core::agents::PermissionMode;
+use tempest_core::browser::console::ConsoleFilter;
+use tempest_core::browser::protocol::{CaptureRect, NavigateTarget};
+use tempest_core::browser::snapshot::is_valid_ref;
+use tempest_core::schedule::{
+    ScheduleCadence, ScheduledAgent, parse_calendar_interval, parse_hhmm, parse_weekly_spec,
+};
+
 use crate::types::{AgentKind, WaitTarget};
 
 /// What the user asked for.
@@ -13,11 +21,19 @@ pub enum Command {
     WorktreeList {
         repo: Option<String>,
     },
+    /// Give a worktree a title, or with none take it away.
+    WorktreeTitle {
+        title: Option<String>,
+        worktree: Option<String>,
+    },
     WorktreeCreate {
         name: String,
+        title: Option<String>,
         repo: Option<String>,
         branch: Option<String>,
         use_existing_branch: bool,
+        from_pr: Option<String>,
+        from_issue: Option<String>,
         launch: Option<Launch>,
     },
     AgentLaunch {
@@ -66,6 +82,129 @@ pub enum Command {
         id: Option<String>,
         all: bool,
     },
+    ScheduleList {
+        repo: Option<String>,
+        enabled: Option<bool>,
+    },
+    ScheduleAdd {
+        name: String,
+        repo: Option<String>,
+        worktree: Option<String>,
+        new_worktree: Option<String>,
+        base_branch: Option<String>,
+        agent: ScheduledAgent,
+        model: Option<String>,
+        effort: Option<String>,
+        permission_mode: PermissionMode,
+        prompt: Option<String>,
+        prompt_file: Option<String>,
+        cadence: ScheduleCadence,
+        enabled: bool,
+    },
+    ScheduleEdit {
+        target: String,
+        name: Option<String>,
+        repo: Option<String>,
+        worktree: Option<String>,
+        new_worktree: Option<String>,
+        base_branch: Option<String>,
+        agent: Option<ScheduledAgent>,
+        model: Option<Option<String>>,
+        effort: Option<Option<String>>,
+        permission_mode: Option<PermissionMode>,
+        prompt: Option<String>,
+        prompt_file: Option<String>,
+        cadence: Option<ScheduleCadence>,
+        enabled: Option<bool>,
+    },
+    ScheduleRemove {
+        target: String,
+    },
+    ScheduleEnable {
+        target: String,
+    },
+    ScheduleDisable {
+        target: String,
+    },
+    ScheduleRun {
+        target: String,
+        scheduled: bool,
+        force: bool,
+    },
+    ScheduleHistory {
+        target: Option<String>,
+        limit: Option<usize>,
+    },
+    BrowserList,
+    BrowserOpen {
+        url: String,
+        focus: bool,
+        ephemeral: bool,
+    },
+    BrowserNavigate {
+        tab_id: String,
+        target: NavigateTarget,
+    },
+    BrowserSnapshot {
+        tab_id: String,
+        selector: Option<String>,
+        max_depth: Option<u32>,
+        interactive_only: bool,
+    },
+    BrowserScreenshot {
+        tab_id: String,
+        element_ref: Option<String>,
+        selector: Option<String>,
+        rect: Option<CaptureRect>,
+        save_path: Option<String>,
+    },
+    BrowserConsole {
+        tab_id: String,
+        level: ConsoleFilter,
+        since: Option<u64>,
+        clear: bool,
+    },
+    BrowserClick {
+        tab_id: String,
+        element_ref: Option<String>,
+        selector: Option<String>,
+        x: Option<f64>,
+        y: Option<f64>,
+    },
+    BrowserType {
+        tab_id: String,
+        element_ref: Option<String>,
+        selector: Option<String>,
+        text: String,
+        clear: bool,
+        submit: bool,
+    },
+    BrowserPress {
+        tab_id: String,
+        key: String,
+        element_ref: Option<String>,
+    },
+    BrowserWait {
+        tab_id: String,
+        selector: Option<String>,
+        text: Option<String>,
+        load: bool,
+        network_idle: bool,
+        timeout_ms: Option<u64>,
+    },
+    BrowserAskUser {
+        tab_id: String,
+        reason: String,
+        url: Option<String>,
+        timeout_secs: Option<u64>,
+    },
+    BrowserEval {
+        tab_id: String,
+        expression: String,
+    },
+    BrowserClose {
+        tab_id: String,
+    },
 }
 
 /// The options shared by `agent launch` and `worktree create --agent`.
@@ -101,6 +240,7 @@ pub struct ArgError {
 
 /// A flag a command accepts: its name, a one-letter form, and whether it
 /// takes a value.
+#[derive(Clone, Copy)]
 struct Flag(&'static str, Option<char>, bool);
 
 const JSON: Flag = Flag("json", None, false);
@@ -122,6 +262,19 @@ impl Flags {
         let value = self.values.remove(index).1;
         self.values.retain(|(flag, _)| *flag != name);
         Some(value)
+    }
+
+    fn take_all(&mut self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        self.values.retain(|(flag, value)| {
+            if *flag == name {
+                out.push(value.clone());
+                false
+            } else {
+                true
+            }
+        });
+        out
     }
 
     fn has(&mut self, name: &str) -> bool {
@@ -242,6 +395,97 @@ fn launch_options(flags: &mut Flags, json: bool) -> Result<Launch, ArgError> {
     Ok(launch)
 }
 
+fn scheduled_agent_kind(text: &str, json: bool) -> Result<ScheduledAgent, ArgError> {
+    ScheduledAgent::parse(text).ok_or_else(|| ArgError {
+        message: format!(
+            "Unsupported agent '{text}'. Expected one of: claude, codex, pi, antigravity"
+        ),
+        json,
+    })
+}
+
+fn permission_mode_arg(text: &str, json: bool) -> Result<PermissionMode, ArgError> {
+    PermissionMode::parse(text).ok_or_else(|| ArgError {
+        message: format!(
+            "Invalid --permission-mode '{text}'. Expected one of: default, plan, auto-edit, bypass"
+        ),
+        json,
+    })
+}
+
+fn parse_cadence_flags(flags: &mut Flags, json: bool) -> Result<Option<ScheduleCadence>, ArgError> {
+    let fail = |message: String| Err(ArgError { message, json });
+    let hourly = flags.take("hourly");
+    let daily = flags.take("daily");
+    let weekdays = flags.take("weekdays");
+    let weekly = flags.take("weekly");
+    let calendars = flags.take_all("calendar");
+
+    let count = usize::from(hourly.is_some())
+        + usize::from(daily.is_some())
+        + usize::from(weekdays.is_some())
+        + usize::from(weekly.is_some())
+        + usize::from(!calendars.is_empty());
+    if count == 0 {
+        return Ok(None);
+    }
+    if count > 1 {
+        return fail(
+            "Specify only one schedule cadence (--hourly, --daily, --weekdays, --weekly, or --calendar)."
+                .into(),
+        );
+    }
+    let cadence = if let Some(raw) = hourly {
+        let minute =
+            raw.trim().strip_prefix(':').unwrap_or(raw.trim()).parse::<u8>().map_err(|_| {
+                ArgError {
+                    message: format!("Invalid --hourly minute '{raw}': expected 0..=59"),
+                    json,
+                }
+            })?;
+        ScheduleCadence::Hourly { minute }
+    } else if let Some(raw) = daily {
+        let (hour, minute) = parse_hhmm(&raw).map_err(|message| ArgError { message, json })?;
+        ScheduleCadence::Daily { hour, minute }
+    } else if let Some(raw) = weekdays {
+        let (hour, minute) = parse_hhmm(&raw).map_err(|message| ArgError { message, json })?;
+        ScheduleCadence::Weekdays { hour, minute }
+    } else if let Some(raw) = weekly {
+        let (weekday, hour, minute) =
+            parse_weekly_spec(&raw).map_err(|message| ArgError { message, json })?;
+        ScheduleCadence::Weekly { weekday, hour, minute }
+    } else {
+        let mut intervals = Vec::with_capacity(calendars.len());
+        for raw in calendars {
+            intervals
+                .push(parse_calendar_interval(&raw).map_err(|message| ArgError { message, json })?);
+        }
+        ScheduleCadence::Custom { intervals }
+    };
+    cadence.validate().map_err(|message| ArgError { message, json })?;
+    Ok(Some(cadence))
+}
+
+const SCHEDULE_SPEC_FLAGS: [Flag; 17] = [
+    Flag("repo", Some('r'), true),
+    Flag("worktree", Some('w'), true),
+    Flag("new-worktree", None, true),
+    Flag("base-branch", Some('b'), true),
+    Flag("agent", Some('a'), true),
+    Flag("model", Some('m'), true),
+    Flag("effort", Some('e'), true),
+    Flag("permission-mode", None, true),
+    Flag("prompt", Some('p'), true),
+    Flag("prompt-file", None, true),
+    Flag("hourly", None, true),
+    Flag("daily", None, true),
+    Flag("weekdays", None, true),
+    Flag("weekly", None, true),
+    Flag("calendar", None, true),
+    Flag("paused", None, false),
+    JSON,
+];
+
 fn agent_kind(text: &str, json: bool) -> Result<AgentKind, ArgError> {
     AgentKind::parse(text).ok_or_else(|| ArgError {
         message: format!(
@@ -310,19 +554,52 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
                 Flag("repo", Some('r'), true),
                 Flag("branch", Some('b'), true),
                 Flag("use-existing-branch", None, false),
+                Flag("from-pr", None, true),
+                Flag("from-issue", None, true),
+                Flag("title", None, true),
                 Flag("agent", Some('a'), true),
                 JSON,
             ];
             spec.extend(LAUNCH_FLAGS);
             let mut flags = parse_flags(rest, &spec)?;
             let json = flags.has("json");
-            let Some(name) = flags.positionals.first().cloned() else {
+            let from_pr = flags.take("from-pr").filter(|s| !s.trim().is_empty());
+            let from_issue = flags.take("from-issue").filter(|s| !s.trim().is_empty());
+            if from_pr.is_some() && from_issue.is_some() {
                 return Err(ArgError {
-                    message: "Usage: tempest worktree create <name> [options]".into(),
+                    message: "Pass either --from-pr or --from-issue, not both".into(),
                     json,
                 });
+            }
+            let name = match flags.positionals.first().cloned() {
+                Some(name) => {
+                    no_extra(&flags.positionals[1..], json)?;
+                    name
+                }
+                None if from_pr.is_some() || from_issue.is_some() => String::new(),
+                None => {
+                    return Err(ArgError {
+                        message: "Usage: tempest worktree create <name> [options]".into(),
+                        json,
+                    });
+                }
             };
-            no_extra(&flags.positionals[1..], json)?;
+            let branch = flags.take("branch");
+            let use_existing_branch = flags.has("use-existing-branch");
+            if from_pr.is_some() && (branch.is_some() || use_existing_branch) {
+                return Err(ArgError {
+                    message: "--from-pr cannot be combined with --branch or --use-existing-branch"
+                        .into(),
+                    json,
+                });
+            }
+            if from_issue.is_some() && use_existing_branch {
+                return Err(ArgError {
+                    message: "--from-issue creates a new branch and cannot be combined with --use-existing-branch"
+                        .into(),
+                    json,
+                });
+            }
             let agent = flags.take("agent").map(|agent| agent_kind(&agent, json)).transpose()?;
             let options = launch_options(&mut flags, json)?;
             let wants_agent = options.prompt.is_some()
@@ -340,16 +617,35 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             done(
                 Command::WorktreeCreate {
                     name,
+                    title: flags.take("title"),
                     repo: flags.take("repo"),
-                    branch: flags.take("branch"),
-                    use_existing_branch: flags.has("use-existing-branch"),
+                    branch,
+                    use_existing_branch,
+                    from_pr,
+                    from_issue,
                     launch: agent.map(|agent| Launch { agent: Some(agent), ..options }),
                 },
                 json,
             )
         }
+        ("worktree" | "workspace", Some("title")) => {
+            let mut flags = parse_flags(
+                rest,
+                &[Flag("worktree", Some('w'), true), Flag("clear", None, false), JSON],
+            )?;
+            let json = flags.has("json");
+            let title = flags.positionals.first().cloned();
+            if title.is_some() == flags.has("clear") {
+                return Err(ArgError {
+                    message: "Usage: tempest worktree title <title> | --clear [--worktree <id|name|path>]".into(),
+                    json,
+                });
+            }
+            no_extra(flags.positionals.get(1..).unwrap_or_default(), json)?;
+            done(Command::WorktreeTitle { title, worktree: flags.take("worktree") }, json)
+        }
         ("worktree" | "workspace", verb) => fail(format!(
-            "Unknown worktree command '{}'. Expected: list, create",
+            "Unknown worktree command '{}'. Expected: list, create, title",
             verb.unwrap_or_default()
         )),
 
@@ -567,6 +863,278 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             verb.unwrap_or_default()
         )),
 
+        ("schedule" | "schedules", Some("list") | None) if verb.is_some() || rest.is_empty() => {
+            let mut flags = parse_flags(
+                rest,
+                &[
+                    Flag("repo", Some('r'), true),
+                    Flag("enabled", None, false),
+                    Flag("paused", None, false),
+                    JSON,
+                ],
+            )?;
+            let json = flags.has("json");
+            no_extra(&flags.positionals, json)?;
+            let only_enabled = flags.has("enabled");
+            let only_paused = flags.has("paused");
+            if only_enabled && only_paused {
+                return Err(ArgError {
+                    message: "Cannot specify both --enabled and --paused".into(),
+                    json,
+                });
+            }
+            let enabled = if only_enabled {
+                Some(true)
+            } else if only_paused {
+                Some(false)
+            } else {
+                None
+            };
+            done(Command::ScheduleList { repo: flags.take("repo"), enabled }, json)
+        }
+        ("schedule" | "schedules", Some("add")) => {
+            let mut flags = parse_flags(rest, &SCHEDULE_SPEC_FLAGS)?;
+            let json = flags.has("json");
+            let Some(name) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest schedule add <name> --agent <claude|codex|pi|antigravity> --prompt <text> (--hourly <min>|--daily <HH:MM>|--weekdays <HH:MM>|--weekly <day@HH:MM>|--calendar <spec>) [options]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let worktree = flags.take("worktree");
+            let new_worktree = flags.take("new-worktree");
+            let base_branch = flags.take("base-branch");
+            if worktree.is_some() && new_worktree.is_some() {
+                return Err(ArgError {
+                    message: "Specify either --worktree or --new-worktree, not both".into(),
+                    json,
+                });
+            }
+            if base_branch.is_some() && new_worktree.is_none() {
+                return Err(ArgError {
+                    message: "--base-branch requires --new-worktree".into(),
+                    json,
+                });
+            }
+            let Some(agent_raw) = flags.take("agent") else {
+                return Err(ArgError {
+                    message: "--agent <claude|codex|pi|antigravity> is required".into(),
+                    json,
+                });
+            };
+            let agent = scheduled_agent_kind(&agent_raw, json)?;
+            let prompt = flags.take("prompt");
+            let prompt_file = flags.take("prompt-file");
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err(ArgError {
+                    message: "Provide either --prompt or --prompt-file (not both)".into(),
+                    json,
+                });
+            }
+            if prompt.is_none() && prompt_file.is_none() {
+                return Err(ArgError {
+                    message: "--prompt <text> or --prompt-file <path|-> is required".into(),
+                    json,
+                });
+            }
+            let Some(cadence) = parse_cadence_flags(&mut flags, json)? else {
+                return Err(ArgError {
+                    message: "Specify when to run: --hourly <min>, --daily <HH:MM>, --weekdays <HH:MM>, --weekly <day@HH:MM>, or --calendar <spec>".into(),
+                    json,
+                });
+            };
+            let permission_mode = match flags.take("permission-mode") {
+                Some(raw) => permission_mode_arg(&raw, json)?,
+                None => PermissionMode::Default,
+            };
+            done(
+                Command::ScheduleAdd {
+                    name,
+                    repo: flags.take("repo"),
+                    worktree,
+                    new_worktree,
+                    base_branch,
+                    agent,
+                    model: flags.take("model"),
+                    effort: flags.take("effort"),
+                    permission_mode,
+                    prompt,
+                    prompt_file,
+                    cadence,
+                    enabled: !flags.has("paused"),
+                },
+                json,
+            )
+        }
+        ("schedule" | "schedules", Some("edit")) => {
+            let mut spec = SCHEDULE_SPEC_FLAGS.to_vec();
+            spec.extend([
+                Flag("name", None, true),
+                Flag("enabled", None, false),
+                Flag("clear-model", None, false),
+                Flag("clear-effort", None, false),
+            ]);
+            let mut flags = parse_flags(rest, &spec)?;
+            let json = flags.has("json");
+            let Some(target) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest schedule edit <id|name> [options]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let worktree = flags.take("worktree");
+            let new_worktree = flags.take("new-worktree");
+            let base_branch = flags.take("base-branch");
+            if worktree.is_some() && new_worktree.is_some() {
+                return Err(ArgError {
+                    message: "Specify either --worktree or --new-worktree, not both".into(),
+                    json,
+                });
+            }
+            let prompt = flags.take("prompt");
+            let prompt_file = flags.take("prompt-file");
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err(ArgError {
+                    message: "Provide either --prompt or --prompt-file (not both)".into(),
+                    json,
+                });
+            }
+            let agent =
+                flags.take("agent").map(|raw| scheduled_agent_kind(&raw, json)).transpose()?;
+            let permission_mode = flags
+                .take("permission-mode")
+                .map(|raw| permission_mode_arg(&raw, json))
+                .transpose()?;
+            let cadence = parse_cadence_flags(&mut flags, json)?;
+            let set_enabled = flags.has("enabled");
+            let set_paused = flags.has("paused");
+            if set_enabled && set_paused {
+                return Err(ArgError {
+                    message: "Cannot specify both --enabled and --paused".into(),
+                    json,
+                });
+            }
+            let enabled = if set_enabled {
+                Some(true)
+            } else if set_paused {
+                Some(false)
+            } else {
+                None
+            };
+            let model =
+                if flags.has("clear-model") { Some(None) } else { flags.take("model").map(Some) };
+            let effort =
+                if flags.has("clear-effort") { Some(None) } else { flags.take("effort").map(Some) };
+            done(
+                Command::ScheduleEdit {
+                    target,
+                    name: flags.take("name"),
+                    repo: flags.take("repo"),
+                    worktree,
+                    new_worktree,
+                    base_branch,
+                    agent,
+                    model,
+                    effort,
+                    permission_mode,
+                    prompt,
+                    prompt_file,
+                    cadence,
+                    enabled,
+                },
+                json,
+            )
+        }
+        ("schedule" | "schedules", Some("remove" | "delete" | "rm")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let Some(target) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest schedule remove <id|name> [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(Command::ScheduleRemove { target }, json)
+        }
+        ("schedule" | "schedules", Some("enable")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let Some(target) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest schedule enable <id|name> [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(Command::ScheduleEnable { target }, json)
+        }
+        ("schedule" | "schedules", Some("disable" | "pause")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let Some(target) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest schedule disable <id|name> [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(Command::ScheduleDisable { target }, json)
+        }
+        ("schedule" | "schedules", Some("run")) => {
+            let mut flags = parse_flags(
+                rest,
+                &[Flag("scheduled", None, false), Flag("force", None, false), JSON],
+            )?;
+            let json = flags.has("json");
+            let Some(target) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message:
+                        "Usage: tempest schedule run <id|name> [--scheduled] [--force] [--json]"
+                            .into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(
+                Command::ScheduleRun {
+                    target,
+                    scheduled: flags.has("scheduled"),
+                    force: flags.has("force"),
+                },
+                json,
+            )
+        }
+        ("schedule" | "schedules", Some("history")) => {
+            let mut flags = parse_flags(rest, &[Flag("limit", Some('n'), true), JSON])?;
+            let json = flags.has("json");
+            no_extra(flags.positionals.get(1..).unwrap_or_default(), json)?;
+            let limit = match flags.take("limit") {
+                None => None,
+                Some(text) => match text.parse::<usize>() {
+                    Ok(limit) if limit > 0 => Some(limit),
+                    _ => {
+                        return Err(ArgError {
+                            message: format!(
+                                "Invalid --limit value '{text}': expected positive integer"
+                            ),
+                            json,
+                        });
+                    }
+                },
+            };
+            done(
+                Command::ScheduleHistory { target: flags.positionals.first().cloned(), limit },
+                json,
+            )
+        }
+        ("schedule" | "schedules", verb) => fail(format!(
+            "Unknown schedule command '{}'. Expected: list, add, edit, remove, enable, disable, run, history",
+            verb.unwrap_or_default()
+        )),
+
         ("sessions", verb) => {
             let words: Vec<&String> = args[1..].iter().filter(|arg| *arg != "--json").collect();
             match (verb.filter(|verb| *verb != "--json"), words.as_slice()) {
@@ -587,10 +1155,424 @@ pub fn parse(args: &[String]) -> Result<Parsed, ArgError> {
             }
         }
 
+        ("browser", Some("list" | "tabs")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            no_extra(&flags.positionals, json)?;
+            done(Command::BrowserList, json)
+        }
+        ("browser", Some("open")) => {
+            let mut flags = parse_flags(
+                rest,
+                &[Flag("focus", None, false), Flag("ephemeral", None, false), JSON],
+            )?;
+            let json = flags.has("json");
+            let Some(url) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest browser open <url> [--focus] [--ephemeral] [--json]"
+                        .into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(
+                Command::BrowserOpen {
+                    url,
+                    focus: flags.has("focus"),
+                    ephemeral: flags.has("ephemeral"),
+                },
+                json,
+            )
+        }
+        ("browser", Some("navigate")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let [tab_id, dest] = flags.positionals.as_slice() else {
+                return Err(ArgError {
+                    message: "Usage: tempest browser navigate <tab_id> <url|back|forward|reload> [--json]".into(),
+                    json,
+                });
+            };
+            let target = match dest.trim().to_ascii_lowercase().as_str() {
+                "back" => NavigateTarget::Back,
+                "forward" => NavigateTarget::Forward,
+                "reload" => NavigateTarget::Reload,
+                _ => NavigateTarget::Url { url: dest.clone() },
+            };
+            done(Command::BrowserNavigate { tab_id: tab_id.clone(), target }, json)
+        }
+        ("browser", Some("snapshot")) => {
+            let mut flags = parse_flags(
+                rest,
+                &[
+                    Flag("selector", None, true),
+                    Flag("max-depth", None, true),
+                    Flag("interactive-only", None, false),
+                    JSON,
+                ],
+            )?;
+            let json = flags.has("json");
+            let Some(tab_id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest browser snapshot <tab_id> [--selector <css>] [--max-depth <n>] [--interactive-only] [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let max_depth = match flags.take("max-depth") {
+                None => None,
+                Some(raw) => match raw.parse::<u32>() {
+                    Ok(n) if n > 0 => Some(n),
+                    _ => {
+                        return Err(ArgError {
+                            message: format!(
+                                "Invalid --max-depth '{raw}': expected positive integer"
+                            ),
+                            json,
+                        });
+                    }
+                },
+            };
+            done(
+                Command::BrowserSnapshot {
+                    tab_id,
+                    selector: flags.take("selector"),
+                    max_depth,
+                    interactive_only: flags.has("interactive-only"),
+                },
+                json,
+            )
+        }
+        ("browser", Some("screenshot")) => {
+            let mut flags = parse_flags(
+                rest,
+                &[
+                    Flag("ref", None, true),
+                    Flag("selector", None, true),
+                    Flag("rect", None, true),
+                    Flag("save", None, true),
+                    JSON,
+                ],
+            )?;
+            let json = flags.has("json");
+            let Some(tab_id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest browser screenshot <tab_id> [--ref <eN> | --selector <css> | --rect x,y,w,h] [--save <path>] [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let element_ref = flags.take("ref");
+            if let Some(ref r) = element_ref
+                && !is_valid_ref(r)
+            {
+                return Err(ArgError {
+                    message: format!("Invalid --ref '{r}': expected format like e1, e2"),
+                    json,
+                });
+            }
+            let rect = match flags.take("rect") {
+                None => None,
+                Some(raw) => Some(parse_rect_csv(&raw, json)?),
+            };
+            done(
+                Command::BrowserScreenshot {
+                    tab_id,
+                    element_ref,
+                    selector: flags.take("selector"),
+                    rect,
+                    save_path: flags.take("save"),
+                },
+                json,
+            )
+        }
+        ("browser", Some("console")) => {
+            let mut flags = parse_flags(
+                rest,
+                &[
+                    Flag("level", None, true),
+                    Flag("since", None, true),
+                    Flag("clear", None, false),
+                    JSON,
+                ],
+            )?;
+            let json = flags.has("json");
+            let Some(tab_id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest browser console <tab_id> [--level error|warn|log|all] [--since <seq>] [--clear] [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let level = match flags.take("level") {
+                None => ConsoleFilter::All,
+                Some(raw) => ConsoleFilter::parse(&raw).ok_or_else(|| ArgError {
+                    message: format!("Invalid --level '{raw}': expected all, error, warn, or log"),
+                    json,
+                })?,
+            };
+            let since = match flags.take("since") {
+                None => None,
+                Some(raw) => Some(raw.parse::<u64>().map_err(|_| ArgError {
+                    message: format!("Invalid --since '{raw}': expected non-negative integer"),
+                    json,
+                })?),
+            };
+            done(Command::BrowserConsole { tab_id, level, since, clear: flags.has("clear") }, json)
+        }
+        ("browser", Some("click")) => {
+            let mut flags = parse_flags(
+                rest,
+                &[
+                    Flag("ref", None, true),
+                    Flag("selector", None, true),
+                    Flag("x", None, true),
+                    Flag("y", None, true),
+                    JSON,
+                ],
+            )?;
+            let json = flags.has("json");
+            let Some(tab_id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest browser click <tab_id> (--ref <eN> | --selector <css> | --x <x> --y <y>) [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let element_ref = flags.take("ref");
+            if let Some(ref r) = element_ref
+                && !is_valid_ref(r)
+            {
+                return Err(ArgError {
+                    message: format!("Invalid --ref '{r}': expected format like e1, e2"),
+                    json,
+                });
+            }
+            let selector = flags.take("selector");
+            let x = parse_opt_f64(flags.take("x"), "--x", json)?;
+            let y = parse_opt_f64(flags.take("y"), "--y", json)?;
+            if x.is_some() != y.is_some() {
+                return Err(ArgError {
+                    message: "--x and --y must be passed together".into(),
+                    json,
+                });
+            }
+            if element_ref.is_none() && selector.is_none() && x.is_none() {
+                return Err(ArgError {
+                    message: "Specify one of --ref, --selector, or --x and --y".into(),
+                    json,
+                });
+            }
+            done(Command::BrowserClick { tab_id, element_ref, selector, x, y }, json)
+        }
+        ("browser", Some(sub @ ("type" | "fill"))) => {
+            let mut flags = parse_flags(
+                rest,
+                &[
+                    Flag("ref", None, true),
+                    Flag("selector", None, true),
+                    Flag("clear", None, false),
+                    Flag("submit", None, false),
+                    JSON,
+                ],
+            )?;
+            let json = flags.has("json");
+            if flags.positionals.len() < 2 {
+                return Err(ArgError {
+                    message: "Usage: tempest browser type <tab_id> (--ref <eN> | --selector <css>) <text> [--clear] [--submit] [--json]".into(),
+                    json,
+                });
+            }
+            let tab_id = flags.positionals[0].clone();
+            let text = flags.positionals[1..].join(" ");
+            let element_ref = flags.take("ref");
+            if let Some(ref r) = element_ref
+                && !is_valid_ref(r)
+            {
+                return Err(ArgError {
+                    message: format!("Invalid --ref '{r}': expected format like e1, e2"),
+                    json,
+                });
+            }
+            let selector = flags.take("selector");
+            if element_ref.is_none() && selector.is_none() {
+                return Err(ArgError {
+                    message: "Specify either --ref or --selector".into(),
+                    json,
+                });
+            }
+            done(
+                Command::BrowserType {
+                    tab_id,
+                    element_ref,
+                    selector,
+                    text,
+                    clear: sub == "fill" || flags.has("clear"),
+                    submit: flags.has("submit"),
+                },
+                json,
+            )
+        }
+        ("browser", Some("press")) => {
+            let mut flags = parse_flags(rest, &[Flag("ref", None, true), JSON])?;
+            let json = flags.has("json");
+            let [tab_id, key] = flags.positionals.as_slice() else {
+                return Err(ArgError {
+                    message: "Usage: tempest browser press <tab_id> <key> [--ref <eN>] [--json]"
+                        .into(),
+                    json,
+                });
+            };
+            let (tab_id, key) = (tab_id.clone(), key.clone());
+            let element_ref = flags.take("ref");
+            if let Some(ref r) = element_ref
+                && !is_valid_ref(r)
+            {
+                return Err(ArgError {
+                    message: format!("Invalid --ref '{r}': expected format like e1, e2"),
+                    json,
+                });
+            }
+            done(Command::BrowserPress { tab_id, key, element_ref }, json)
+        }
+        ("browser", Some("wait")) => {
+            let mut flags = parse_flags(
+                rest,
+                &[
+                    Flag("selector", None, true),
+                    Flag("text", None, true),
+                    Flag("load", None, false),
+                    Flag("network-idle", None, false),
+                    Flag("timeout", None, true),
+                    JSON,
+                ],
+            )?;
+            let json = flags.has("json");
+            let Some(tab_id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest browser wait <tab_id> [--selector <css>] [--text <str>] [--load] [--network-idle] [--timeout <ms>] [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            let selector = flags.take("selector");
+            let text = flags.take("text");
+            let load = flags.has("load");
+            let network_idle = flags.has("network-idle");
+            if selector.is_none() && text.is_none() && !load && !network_idle {
+                return Err(ArgError {
+                    message:
+                        "Specify at least one of --selector, --text, --load, or --network-idle"
+                            .into(),
+                    json,
+                });
+            }
+            let timeout_ms = match flags.take("timeout") {
+                None => None,
+                Some(raw) => Some(raw.parse::<u64>().map_err(|_| ArgError {
+                    message: format!("Invalid --timeout '{raw}': expected milliseconds integer"),
+                    json,
+                })?),
+            };
+            done(
+                Command::BrowserWait { tab_id, selector, text, load, network_idle, timeout_ms },
+                json,
+            )
+        }
+        ("browser", Some("ask-user")) => {
+            let mut flags =
+                parse_flags(rest, &[Flag("url", None, true), Flag("timeout", None, true), JSON])?;
+            let json = flags.has("json");
+            if flags.positionals.len() < 2 {
+                return Err(ArgError {
+                    message: "Usage: tempest browser ask-user <tab_id> <reason> [--url <url>] [--timeout <sec>] [--json]".into(),
+                    json,
+                });
+            }
+            let tab_id = flags.positionals[0].clone();
+            let reason = flags.positionals[1..].join(" ");
+            let timeout_secs = match flags.take("timeout") {
+                None => None,
+                Some(raw) => Some(raw.parse::<u64>().map_err(|_| ArgError {
+                    message: format!("Invalid --timeout '{raw}': expected seconds integer"),
+                    json,
+                })?),
+            };
+            done(
+                Command::BrowserAskUser { tab_id, reason, url: flags.take("url"), timeout_secs },
+                json,
+            )
+        }
+        ("browser", Some("eval")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            if flags.positionals.len() < 2 {
+                return Err(ArgError {
+                    message: "Usage: tempest browser eval <tab_id> <expression> [--json]".into(),
+                    json,
+                });
+            }
+            let tab_id = flags.positionals[0].clone();
+            let expression = flags.positionals[1..].join(" ");
+            done(Command::BrowserEval { tab_id, expression }, json)
+        }
+        ("browser", Some("close")) => {
+            let mut flags = parse_flags(rest, &[JSON])?;
+            let json = flags.has("json");
+            let Some(tab_id) = flags.positionals.first().cloned() else {
+                return Err(ArgError {
+                    message: "Usage: tempest browser close <tab_id> [--json]".into(),
+                    json,
+                });
+            };
+            no_extra(&flags.positionals[1..], json)?;
+            done(Command::BrowserClose { tab_id }, json)
+        }
+        ("browser", verb) => fail(format!(
+            "Unknown browser command '{}'. Expected: list, open, navigate, snapshot, screenshot, console, click, type, fill, press, wait, ask-user, eval, close",
+            verb.unwrap_or_default()
+        )),
+
         (other, _) => fail(format!(
             "Unknown command '{other}'. Run `tempest --help` for usage or `tempest --skill` for the agent manual."
         )),
     }
+}
+
+fn parse_opt_f64(raw: Option<String>, flag: &str, json: bool) -> Result<Option<f64>, ArgError> {
+    match raw {
+        None => Ok(None),
+        Some(text) => match text.parse::<f64>() {
+            Ok(v) if v.is_finite() => Ok(Some(v)),
+            _ => {
+                Err(ArgError { message: format!("Invalid {flag} '{text}': expected number"), json })
+            }
+        },
+    }
+}
+
+fn parse_rect_csv(raw: &str, json: bool) -> Result<CaptureRect, ArgError> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 4 {
+        return Err(ArgError {
+            message: format!("Invalid --rect '{raw}': expected x,y,w,h"),
+            json,
+        });
+    }
+    let nums: Result<Vec<f64>, _> = parts.iter().map(|p| p.trim().parse::<f64>()).collect();
+    let Ok(nums) = nums else {
+        return Err(ArgError {
+            message: format!("Invalid --rect '{raw}': expected four finite numbers x,y,w,h"),
+            json,
+        });
+    };
+    if nums.iter().any(|n| !n.is_finite()) || nums[2] <= 0.0 || nums[3] <= 0.0 {
+        return Err(ArgError {
+            message: format!("Invalid --rect '{raw}': width and height must be positive"),
+            json,
+        });
+    }
+    Ok(CaptureRect { x: nums[0], y: nums[1], width: nums[2], height: nums[3] })
 }
 
 #[cfg(test)]
@@ -659,12 +1641,47 @@ mod tests {
         assert_eq!(
             command("worktree create fix-login --repo api -b main --use-existing-branch"),
             Command::WorktreeCreate {
+                title: None,
                 name: "fix-login".into(),
                 repo: Some("api".into()),
                 branch: Some("main".into()),
                 use_existing_branch: true,
+                from_pr: None,
+                from_issue: None,
                 launch: None,
             }
+        );
+        assert_eq!(
+            command("worktree create --from-pr 42 --repo api"),
+            Command::WorktreeCreate {
+                name: String::new(),
+                title: None,
+                repo: Some("api".into()),
+                branch: None,
+                use_existing_branch: false,
+                from_pr: Some("42".into()),
+                from_issue: None,
+                launch: None,
+            }
+        );
+        assert_eq!(
+            command("workspace create custom --from-issue owner/repo#9 --agent claude"),
+            Command::WorktreeCreate {
+                name: "custom".into(),
+                title: None,
+                repo: None,
+                branch: None,
+                use_existing_branch: false,
+                from_pr: None,
+                from_issue: Some("owner/repo#9".into()),
+                launch: Some(Launch { agent: Some(AgentKind::Claude), ..Default::default() }),
+            }
+        );
+        assert!(error("worktree create --from-pr 1 --from-issue 2").contains("not both"));
+        assert!(error("worktree create --from-pr 1 --branch x").contains("cannot be combined"));
+        assert!(
+            error("worktree create --from-issue 2 --use-existing-branch")
+                .contains("cannot be combined")
         );
         let Command::WorktreeCreate { launch: Some(launch), .. } =
             command("worktree create x --agent codex --prompt go --focus")
@@ -675,6 +1692,30 @@ mod tests {
         assert_eq!(launch.prompt.as_deref(), Some("go"));
         assert!(launch.focus);
         assert_eq!(error("worktree create"), "Usage: tempest worktree create <name> [options]");
+        let Command::WorktreeCreate { title, .. } = command("worktree create x --title Login")
+        else {
+            panic!("not a create");
+        };
+        assert_eq!(title.as_deref(), Some("Login"));
+    }
+
+    #[test]
+    fn giving_a_worktree_a_title_and_taking_it_away() {
+        let words =
+            |words: &[&str]| parse(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            words(&["worktree", "title", "Fix login loop", "-w", "api"]).unwrap().command,
+            Command::WorktreeTitle {
+                title: Some("Fix login loop".into()),
+                worktree: Some("api".into())
+            }
+        );
+        assert_eq!(
+            command("worktree title --clear"),
+            Command::WorktreeTitle { title: None, worktree: None }
+        );
+        assert!(error("worktree title").starts_with("Usage: tempest worktree title"));
+        assert!(error("worktree title x --clear").starts_with("Usage: tempest worktree title"));
         assert!(error("worktree create x --prompt go").ends_with("require --agent"));
         assert!(error("worktree create x --agent gpt").starts_with("Unsupported agent 'gpt'"));
     }
@@ -829,5 +1870,185 @@ mod tests {
         assert!(run("agent read --json").unwrap_err().json);
         assert!(!run("agent read").unwrap_err().json);
         assert!(run("agent launch --json gemini").unwrap_err().json);
+    }
+
+    #[test]
+    fn schedule_commands_parse_presets_custom_calendar_and_flags() {
+        let added = run(
+            "schedule add Nightly --agent claude --prompt Check --weekdays 09:00 --new-worktree nightly-{date} --base-branch main --model sonnet --effort high --permission-mode auto-edit --paused --json",
+        )
+        .unwrap();
+        assert!(added.json);
+        assert_eq!(
+            added.command,
+            Command::ScheduleAdd {
+                name: "Nightly".into(),
+                repo: None,
+                worktree: None,
+                new_worktree: Some("nightly-{date}".into()),
+                base_branch: Some("main".into()),
+                agent: ScheduledAgent::Claude,
+                model: Some("sonnet".into()),
+                effort: Some("high".into()),
+                permission_mode: PermissionMode::AutoEdit,
+                prompt: Some("Check".into()),
+                prompt_file: None,
+                cadence: ScheduleCadence::Weekdays { hour: 9, minute: 0 },
+                enabled: false,
+            }
+        );
+
+        let custom = run(
+            "schedule add Monthly --agent codex --prompt Audit --calendar day=1,hour=8,minute=0 --calendar day=15,hour=8,minute=0",
+        )
+        .unwrap();
+        match custom.command {
+            Command::ScheduleAdd { cadence: ScheduleCadence::Custom { intervals }, .. } => {
+                assert_eq!(intervals.len(), 2);
+                assert_eq!(intervals[0].day, Some(1));
+                assert_eq!(intervals[1].day, Some(15));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        assert!(
+            run("schedule add Bad --agent claude --prompt x --hourly 0 --daily 09:00").is_err()
+        );
+        assert!(
+            run("schedule add Bad --agent claude --prompt x --daily 09:00 --worktree a --new-worktree b")
+                .is_err()
+        );
+        assert!(
+            run("schedule add Bad --agent claude --prompt x --daily 09:00 --base-branch main")
+                .is_err()
+        );
+
+        assert_eq!(
+            run("schedule run s-123 --scheduled --force").unwrap().command,
+            Command::ScheduleRun { target: "s-123".into(), scheduled: true, force: true }
+        );
+        assert_eq!(
+            run("schedule history s-123 --limit 10").unwrap().command,
+            Command::ScheduleHistory { target: Some("s-123".into()), limit: Some(10) }
+        );
+        assert_eq!(
+            run("schedule list --paused").unwrap().command,
+            Command::ScheduleList { repo: None, enabled: Some(false) }
+        );
+    }
+
+    #[test]
+    fn browser_subcommands_parse_and_validate() {
+        assert_eq!(command("browser list"), Command::BrowserList);
+        assert_eq!(command("browser tabs"), Command::BrowserList);
+        assert_eq!(
+            command("browser open http://localhost:3000 --focus --ephemeral"),
+            Command::BrowserOpen {
+                url: "http://localhost:3000".into(),
+                focus: true,
+                ephemeral: true,
+            }
+        );
+        assert_eq!(
+            command("browser navigate t1 reload"),
+            Command::BrowserNavigate { tab_id: "t1".into(), target: NavigateTarget::Reload }
+        );
+        assert_eq!(
+            command("browser navigate t1 http://localhost:5173/home"),
+            Command::BrowserNavigate {
+                tab_id: "t1".into(),
+                target: NavigateTarget::Url { url: "http://localhost:5173/home".into() },
+            }
+        );
+        assert_eq!(
+            command("browser snapshot t1 --selector main --max-depth 8 --interactive-only"),
+            Command::BrowserSnapshot {
+                tab_id: "t1".into(),
+                selector: Some("main".into()),
+                max_depth: Some(8),
+                interactive_only: true,
+            }
+        );
+        assert_eq!(
+            command("browser screenshot t1 --rect 10,20,300,200 --save /tmp/a.png"),
+            Command::BrowserScreenshot {
+                tab_id: "t1".into(),
+                element_ref: None,
+                selector: None,
+                rect: Some(CaptureRect { x: 10.0, y: 20.0, width: 300.0, height: 200.0 }),
+                save_path: Some("/tmp/a.png".into()),
+            }
+        );
+        assert_eq!(
+            command("browser console t1 --level error --since 12 --clear"),
+            Command::BrowserConsole {
+                tab_id: "t1".into(),
+                level: ConsoleFilter::Error,
+                since: Some(12),
+                clear: true,
+            }
+        );
+        assert_eq!(
+            command("browser click t1 --ref e4"),
+            Command::BrowserClick {
+                tab_id: "t1".into(),
+                element_ref: Some("e4".into()),
+                selector: None,
+                x: None,
+                y: None,
+            }
+        );
+        assert_eq!(
+            command("browser fill t1 --ref e2 hello world --submit"),
+            Command::BrowserType {
+                tab_id: "t1".into(),
+                element_ref: Some("e2".into()),
+                selector: None,
+                text: "hello world".into(),
+                clear: true,
+                submit: true,
+            }
+        );
+        assert_eq!(
+            command("browser press t1 Enter --ref e2"),
+            Command::BrowserPress {
+                tab_id: "t1".into(),
+                key: "Enter".into(),
+                element_ref: Some("e2".into()),
+            }
+        );
+        assert_eq!(
+            command("browser wait t1 --selector .toast --timeout 5000"),
+            Command::BrowserWait {
+                tab_id: "t1".into(),
+                selector: Some(".toast".into()),
+                text: None,
+                load: false,
+                network_idle: false,
+                timeout_ms: Some(5000),
+            }
+        );
+        assert_eq!(
+            command(
+                "browser ask-user t1 please sign in --url https://staging.example.com --timeout 120"
+            ),
+            Command::BrowserAskUser {
+                tab_id: "t1".into(),
+                reason: "please sign in".into(),
+                url: Some("https://staging.example.com".into()),
+                timeout_secs: Some(120),
+            }
+        );
+        assert_eq!(
+            command("browser eval t1 document.title"),
+            Command::BrowserEval { tab_id: "t1".into(), expression: "document.title".into() }
+        );
+        assert_eq!(command("browser close t1"), Command::BrowserClose { tab_id: "t1".into() });
+
+        // Validation errors.
+        assert!(error("browser click t1 --ref bad").contains("Invalid --ref"));
+        assert!(error("browser click t1 --x 10").contains("--x and --y"));
+        assert!(error("browser screenshot t1 --rect 1,2,0,4").contains("width and height"));
+        assert!(error("browser wait t1").contains("Specify at least one"));
     }
 }

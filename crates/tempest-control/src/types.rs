@@ -2,6 +2,8 @@
 //! wire are camelCase, as in Tempest 2, so `--json` output is unchanged.
 
 use serde::{Deserialize, Serialize};
+use tempest_core::agents::PermissionMode;
+use tempest_core::schedule::ScheduledAgent;
 
 /// The coding agents Tempest can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -38,6 +40,28 @@ impl AgentKind {
             AgentKind::Codex => "Codex",
             AgentKind::Pi => "Pi",
             AgentKind::Antigravity => "Antigravity",
+        }
+    }
+}
+
+impl From<ScheduledAgent> for AgentKind {
+    fn from(agent: ScheduledAgent) -> Self {
+        match agent {
+            ScheduledAgent::Claude => AgentKind::Claude,
+            ScheduledAgent::Codex => AgentKind::Codex,
+            ScheduledAgent::Pi => AgentKind::Pi,
+            ScheduledAgent::Antigravity => AgentKind::Antigravity,
+        }
+    }
+}
+
+impl From<AgentKind> for ScheduledAgent {
+    fn from(kind: AgentKind) -> Self {
+        match kind {
+            AgentKind::Claude => ScheduledAgent::Claude,
+            AgentKind::Codex => ScheduledAgent::Codex,
+            AgentKind::Pi => ScheduledAgent::Pi,
+            AgentKind::Antigravity => ScheduledAgent::Antigravity,
         }
     }
 }
@@ -209,6 +233,9 @@ pub struct WorktreeInfo {
     pub repo_id: String,
     pub repo_name: String,
     pub repo_path: String,
+    /// What it has been called, shown in the sidebar in place of its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// The most urgent activity among its agents, or "none".
     pub activity_state: String,
     /// tempest2's `WorkspaceStatus`: "idle", "working" or "needsInput".
@@ -256,11 +283,20 @@ pub struct LaunchAgentParams {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub plan_mode: bool,
+    /// Explicit permission mode for scheduled runs; `None` keeps interactive defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
     pub label: Option<String>,
     pub focus: bool,
     /// The sending agent, for the header on the prompt.
     pub from_agent_id: Option<String>,
     pub no_header: bool,
+    /// Set when launched by Scheduled Work (`tempest.schedule` label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
+    /// Set when launched by Scheduled Work (`tempest.schedule-run` label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_run_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,11 +322,17 @@ pub struct LaunchAgentResult {
 #[serde(rename_all = "camelCase", default)]
 pub struct CreateWorktreeParams {
     pub name: String,
+    /// What to call it in the sidebar, when the name says too little.
+    pub title: Option<String>,
     pub repo: Option<String>,
     pub caller_worktree: Option<String>,
     pub cwd_fallback: Option<String>,
     pub branch: Option<String>,
     pub use_existing_branch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_pr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_issue: Option<String>,
     pub agent: Option<AgentKind>,
     pub prompt: Option<String>,
     pub model: Option<String>,
@@ -307,9 +349,34 @@ pub struct CreateWorktreeParams {
 pub struct CreateWorktreeResult {
     pub worktree: WorktreeInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_include: Option<tempest_core::worktree_include::WorktreeIncludeReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare_script_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prepare_script_skipped: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<tempest_core::issue::LinkedIssue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    /// The title asked for was not given: why, and what it is called instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<LaunchAgentResult>,
+}
+
+/// What came of giving a worktree a title.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetWorktreeTitleResult {
+    /// The worktree, with the title it has now.
+    pub worktree: WorktreeInfo,
+    /// False when the title the user chose themselves was kept instead.
+    pub changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

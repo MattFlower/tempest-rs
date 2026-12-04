@@ -6,6 +6,7 @@
 //! around messages. It has no UI dependency.
 
 pub mod args;
+pub mod browser;
 pub mod cli;
 pub mod format;
 pub mod inbox;
@@ -13,6 +14,7 @@ pub mod manual;
 pub mod mcp;
 pub mod old_names;
 pub mod resolve;
+pub mod schedule;
 pub mod service;
 pub mod text;
 pub mod time;

@@ -74,6 +74,9 @@ pub struct RepoSettings {
     /// No language servers for worktrees of this repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_lsp: Option<bool>,
+    /// Do not copy `.worktreeinclude` files into new worktrees of this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_worktree_include: Option<bool>,
     /// Overrides merged over the global formatting settings.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub formatting: Option<FormattingConfig>,

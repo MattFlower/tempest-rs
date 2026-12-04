@@ -1,8 +1,13 @@
 //! What the `tempest` command line prints when `--json` is not given.
 
+use tempest_core::schedule::{RunRecord, ScheduleTarget};
+
+use crate::schedule::{
+    RemoveScheduleResult, RunScheduleResult, ScheduleMutationResult, ScheduleSummary,
+};
 use crate::types::{
     AgentInfo, AgentMessagesResult, CreateWorktreeResult, Delivery, LaunchAgentResult, RepoInfo,
-    SendMessageResult, WaitResult, WaitStatus, WhoamiResult, WorktreeInfo,
+    SendMessageResult, SetWorktreeTitleResult, WaitResult, WaitStatus, WhoamiResult, WorktreeInfo,
 };
 
 /// Columns padded to their widest cell, with no trailing spaces.
@@ -52,10 +57,23 @@ pub fn worktrees(worktrees: &[WorktreeInfo]) -> String {
                 ws.activity_state.clone(),
                 ws.id.clone(),
                 ws.path.clone(),
+                // Last, being words: the columns before it stay where
+                // tempest2 put them for whatever reads them by position.
+                ws.title.clone().unwrap_or_default(),
             ]
         })
         .collect();
-    table(&["REPO", "WORKTREE", "ACTIVITY", "ID", "PATH"], &rows)
+    table(&["REPO", "WORKTREE", "ACTIVITY", "ID", "PATH", "TITLE"], &rows)
+}
+
+pub fn titled_worktree(result: &SetWorktreeTitleResult) -> String {
+    let worktree = &result.worktree;
+    let name = format!("{}/{}", worktree.repo_name, worktree.name);
+    match (&result.note, &worktree.title) {
+        (Some(note), _) => note.clone(),
+        (None, Some(title)) => format!("Worktree {name} is now titled “{title}”"),
+        (None, None) => format!("Worktree {name} has no title now"),
+    }
 }
 
 fn activity_notes(agent: &LaunchAgentResult, prefix: &str) -> Vec<String> {
@@ -73,10 +91,32 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
     let mut lines = vec![
         format!("Created worktree {}/{}", worktree.repo_name, worktree.name),
         format!("  id:   {}", worktree.id),
-        format!("  path: {}", worktree.path),
     ];
+    lines.extend(worktree.title.iter().map(|title| format!("  title: {title}")));
+    lines.push(format!("  path: {}", worktree.path));
+    if let Some(issue) = &result.issue {
+        lines.push(format!("  issue: #{} {} ({})", issue.number, issue.title, issue.url));
+    }
+    if let Some(url) = &result.pr_url {
+        lines.push(format!("  pr:   {url}"));
+    }
+    if let Some(summary) = result.worktree_include.as_ref().and_then(|r| r.summary()) {
+        lines.push(format!("  .worktreeinclude: {summary}"));
+    }
+    if result.prepare_script_skipped {
+        lines.push(
+            "  note: skipped repository prepare script for pull request checkout; run it manually if you trust this PR."
+                .to_owned(),
+        );
+    }
     if let Some(error) = &result.prepare_script_error {
         lines.push(format!("  warning: {error}"));
+    }
+    if let Some(note) = &result.title_note {
+        lines.push(format!("  note: {note}"));
+    }
+    for warning in &result.warnings {
+        lines.push(format!("  warning: {warning}"));
     }
     if let Some(agent) = &result.agent {
         lines.push(format!("Launched {} agent {}", agent.kind, agent.id));
@@ -238,6 +278,142 @@ pub fn messages(result: &AgentMessagesResult) -> String {
     blocks.join("\n\n---\n\n")
 }
 
+pub fn schedules(items: &[ScheduleSummary]) -> String {
+    if items.is_empty() {
+        return "No schedules configured.".to_owned();
+    }
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|item| {
+            let s = &item.schedule;
+            let state = if s.enabled { "enabled" } else { "paused" }.to_owned();
+            let target = match &s.target {
+                ScheduleTarget::ExistingWorktree { worktree_path } => worktree_path
+                    .rsplit('/')
+                    .find(|part| !part.is_empty())
+                    .unwrap_or(worktree_path)
+                    .to_owned(),
+                ScheduleTarget::NewWorktree { name_pattern, .. } => {
+                    format!("new:{name_pattern}")
+                }
+            };
+            let last = match &item.last_run {
+                Some(run) => format!("{} ({})", run.outcome.label(), run.trigger.label()),
+                None => "-".to_owned(),
+            };
+            let next = item.next_run_at.clone().unwrap_or_else(|| "-".to_owned());
+            vec![
+                s.id.clone(),
+                s.name.clone(),
+                state,
+                s.agent.to_string(),
+                item.cadence_label.clone(),
+                target,
+                next,
+                last,
+            ]
+        })
+        .collect();
+    table(&["ID", "NAME", "STATE", "AGENT", "WHEN", "TARGET", "NEXT RUN", "LAST RUN"], &rows)
+}
+
+pub fn schedule_mutation(verb: &str, result: &ScheduleMutationResult) -> String {
+    let s = &result.schedule;
+    let state = if s.enabled { "enabled" } else { "paused" };
+    let mut lines = vec![
+        format!("{verb} schedule '{}' ({})", s.name, s.id),
+        format!("  state:      {state}"),
+        format!("  agent:      {} (permissions: {})", s.agent, s.permission_mode.as_str()),
+        format!("  when:       {}", s.cadence.describe()),
+        format!("  launchd:    {}", result.launchd_label),
+    ];
+    if let Some(next) = &result.next_run_at {
+        lines.push(format!("  next run:   {next}"));
+    }
+    if let Some(warning) = &result.permission_warning {
+        lines.push(format!("  warning:    {warning}"));
+    }
+    lines.join("\n")
+}
+
+pub fn schedule_removed(result: &RemoveScheduleResult) -> String {
+    format!(
+        "Removed schedule '{}' ({}) and unloaded {}.",
+        result.name, result.id, result.launchd_label
+    )
+}
+
+pub fn schedule_run(result: &RunScheduleResult) -> String {
+    let r = &result.record;
+    let mut lines = vec![format!(
+        "Schedule '{}' ({}) — {} [{}]",
+        r.schedule_name,
+        r.schedule_id,
+        r.outcome.label(),
+        r.trigger.label()
+    )];
+    if let Some(wt) = &r.worktree_path {
+        lines.push(format!("  worktree: {wt}"));
+    }
+    if let Some(agent_id) = &r.agent_id {
+        lines.push(format!("  agent:    {agent_id}"));
+    }
+    if let Some(warning) = &r.warning {
+        lines.push(format!("  warning:  {warning}"));
+    }
+    if let Some(error) = &r.error {
+        lines.push(format!("  detail:   {error}"));
+    }
+    lines.join("\n")
+}
+
+pub fn schedule_history(records: &[RunRecord]) -> String {
+    if records.is_empty() {
+        return "No scheduled run history yet.".to_owned();
+    }
+    let rows: Vec<Vec<String>> = records
+        .iter()
+        .map(|r| {
+            vec![
+                r.started_at.clone(),
+                r.schedule_name.clone(),
+                r.trigger.label().to_owned(),
+                r.outcome.label().to_owned(),
+                r.agent_id.clone().unwrap_or_else(|| "-".to_owned()),
+                r.worktree_path.clone().unwrap_or_else(|| "-".to_owned()),
+                r.error.clone().or_else(|| r.warning.clone()).unwrap_or_else(|| "-".to_owned()),
+            ]
+        })
+        .collect();
+    table(&["TIME", "SCHEDULE", "TRIGGER", "OUTCOME", "AGENT", "WORKTREE", "DETAIL"], &rows)
+}
+
+pub fn browser_tabs(resp: &tempest_core::browser::protocol::TabsResponse) -> String {
+    if resp.tabs.is_empty() {
+        return format!("No browser tabs open in {}.", resp.worktree_path);
+    }
+    let rows: Vec<Vec<String>> = resp
+        .tabs
+        .iter()
+        .map(|tab| {
+            let state = match tab.control_state {
+                tempest_core::browser::control::ControlStateKind::UserOwned => "user_owned",
+                tempest_core::browser::control::ControlStateKind::AgentDriving => "agent_driving",
+                tempest_core::browser::control::ControlStateKind::UserDriving => "user_driving",
+                tempest_core::browser::control::ControlStateKind::Revoked => "revoked",
+            };
+            vec![
+                tab.tab_id.clone(),
+                state.to_owned(),
+                if tab.visible { "yes".into() } else { "no".into() },
+                tempest_core::browser::snapshot::sanitize_untrusted_inline(&tab.url, 120),
+                tempest_core::browser::snapshot::sanitize_untrusted_inline(&tab.title, 80),
+            ]
+        })
+        .collect();
+    table(&["TAB ID", "STATE", "VISIBLE", "URL", "TITLE (untrusted)"], &rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,12 +482,19 @@ mod tests {
             repo_id: "r1".into(),
             repo_name: "api".into(),
             repo_path: "/code/api".into(),
+            title: None,
             activity_state: "none".into(),
             status: "idle".into(),
         };
         let result = CreateWorktreeResult {
             worktree,
+            worktree_include: None,
             prepare_script_error: Some("prepare failed".into()),
+            prepare_script_skipped: false,
+            warnings: Vec::new(),
+            issue: None,
+            pr_url: None,
+            title_note: None,
             agent: None,
         };
         assert_eq!(

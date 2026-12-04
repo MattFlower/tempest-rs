@@ -3,7 +3,22 @@
 //! go, what is a download, and what a downloaded file is named. What is
 //! sent to an agent about a part of a page is in [`pick`].
 
+pub mod console;
+pub mod control;
 pub mod pick;
+pub mod policy;
+pub mod protocol;
+pub mod snapshot;
+
+/// Minimal, read-only console and failed-request observer injected at document
+/// start into `WKContentWorld.pageWorld`. Posts only to the unprivileged
+/// `tempestConsole` handler.
+pub const CONSOLE_SHIM_SCRIPT: &str = include_str!("console_shim.js");
+
+/// Isolated-world (`pick::CONTENT_WORLD`) agent overlay, animated cursor,
+/// capture-phase `isTrusted` input shield, DOM snapshot + element ref map,
+/// and synthetic action helpers. Invisible to page scripts.
+pub const AGENT_OVERLAY_SCRIPT: &str = include_str!("agent_overlay.js");
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

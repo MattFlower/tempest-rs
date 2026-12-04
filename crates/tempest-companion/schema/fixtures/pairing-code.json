@@ -1,0 +1,11 @@
+{
+  "tempest": 1,
+  "name": "Studio Mac",
+  "addresses": [
+    "192.168.1.20",
+    "100.101.102.103"
+  ],
+  "port": 7419,
+  "fingerprint": "e462565a8800aa9d8a282cb5f0bab264c5b8b58d829df0db25e64376a47e7df0",
+  "code": "f180ad41bc93e4bf306e87e54a42cd31"
+}

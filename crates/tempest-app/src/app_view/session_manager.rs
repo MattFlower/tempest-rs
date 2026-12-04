@@ -26,6 +26,8 @@ impl AppView {
         if self.session_manager_view().is_some() {
             return;
         }
+        // Scheduled Work covers the same place: one at a time.
+        self.scheduled_work = None;
         let own = self.host.as_ref().map(|host| host.client().clone());
         let links = self.session_links();
         let name = tempest_hc::session_name();

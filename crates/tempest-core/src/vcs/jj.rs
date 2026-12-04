@@ -111,6 +111,60 @@ impl VcsProvider for JjProvider {
         Ok(())
     }
 
+    fn create_worktree_from_base(
+        &self,
+        name: &str,
+        at_path: &Path,
+        base_branch: Option<&str>,
+    ) -> Result<(), VcsError> {
+        // Without `-r`, `jj workspace add` starts from `@-`, omitting work in `@`.
+        // Pass `@` when no base is specified so the new workspace starts from
+        // the current working copy, matching Git's HEAD behavior.
+        let rev = base_branch.unwrap_or("@");
+        self.jj
+            .run(
+                &["workspace", "add", path_str(at_path), "--name", name, "--revision", rev],
+                &self.repo_path,
+            )
+            .map(drop)
+    }
+
+    fn create_worktree_at_ref(
+        &self,
+        name: &str,
+        at_path: &Path,
+        _branch: &str,
+        start_point: &str,
+        head_oid: &str,
+    ) -> Result<(), VcsError> {
+        self.jj.run(&["workspace", "add", path_str(at_path), "--name", name], &self.repo_path)?;
+        let result = (|| -> Result<(), VcsError> {
+            self.jj.run(&["git", "import"], at_path)?;
+            self.jj.run(&["new", head_oid], at_path)?;
+            Ok(())
+        })();
+        // Remove the temporary synthetic remote ref (`refs/remotes/__tempest_pr__/...`)
+        // once imported (or on failure) so `jj` does not keep synthetic remote bookmarks.
+        if start_point.starts_with("refs/remotes/__tempest_pr__/")
+            && let Ok(git_root) =
+                self.jj.run(&["--no-pager", "--color=never", "git", "root"], &self.repo_path)
+        {
+            let git_root = git_root.trim();
+            if !git_root.is_empty() {
+                let git = Tool::new("git", None, self.jj.resolver.clone());
+                let _ = git.output(
+                    &["--git-dir", git_root, "update-ref", "-d", start_point],
+                    &self.repo_path,
+                );
+                let _ = self.jj.run(&["git", "import"], &self.repo_path);
+            }
+        }
+        if result.is_err() {
+            let _ = self.archive_worktree(name, at_path);
+        }
+        result
+    }
+
     fn list_worktrees(&self, worktree_root: &Path) -> Result<Vec<WorktreeEntry>, VcsError> {
         let output = self.jj.run(&["workspace", "list"], &self.repo_path)?;
         Ok(output

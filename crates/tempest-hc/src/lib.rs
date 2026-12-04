@@ -550,6 +550,7 @@ impl HcClient {
         let started = Command::new(hc_path)
             .args(["server", "start"])
             .env("HC_SESSION", session)
+            .env_remove("TEMPEST_BROWSER_CLI_TOKEN")
             .stdin(Stdio::null())
             .output()
             .map_err(|error| {

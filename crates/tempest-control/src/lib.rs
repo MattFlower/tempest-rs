@@ -6,6 +6,7 @@
 //! around messages. It has no UI dependency.
 
 pub mod args;
+pub mod browser;
 pub mod cli;
 pub mod format;
 pub mod inbox;

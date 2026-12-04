@@ -93,12 +93,30 @@ pub fn created_worktree(result: &CreateWorktreeResult) -> String {
         format!("  id:   {}", worktree.id),
     ];
     lines.extend(worktree.title.iter().map(|title| format!("  title: {title}")));
-    lines.extend([format!("  path: {}", worktree.path)]);
+    lines.push(format!("  path: {}", worktree.path));
+    if let Some(issue) = &result.issue {
+        lines.push(format!("  issue: #{} {} ({})", issue.number, issue.title, issue.url));
+    }
+    if let Some(url) = &result.pr_url {
+        lines.push(format!("  pr:   {url}"));
+    }
+    if let Some(summary) = result.worktree_include.as_ref().and_then(|r| r.summary()) {
+        lines.push(format!("  .worktreeinclude: {summary}"));
+    }
+    if result.prepare_script_skipped {
+        lines.push(
+            "  note: skipped repository prepare script for pull request checkout; run it manually if you trust this PR."
+                .to_owned(),
+        );
+    }
     if let Some(error) = &result.prepare_script_error {
         lines.push(format!("  warning: {error}"));
     }
     if let Some(note) = &result.title_note {
         lines.push(format!("  note: {note}"));
+    }
+    for warning in &result.warnings {
+        lines.push(format!("  warning: {warning}"));
     }
     if let Some(agent) = &result.agent {
         lines.push(format!("Launched {} agent {}", agent.kind, agent.id));
@@ -370,6 +388,32 @@ pub fn schedule_history(records: &[RunRecord]) -> String {
     table(&["TIME", "SCHEDULE", "TRIGGER", "OUTCOME", "AGENT", "WORKTREE", "DETAIL"], &rows)
 }
 
+pub fn browser_tabs(resp: &tempest_core::browser::protocol::TabsResponse) -> String {
+    if resp.tabs.is_empty() {
+        return format!("No browser tabs open in {}.", resp.worktree_path);
+    }
+    let rows: Vec<Vec<String>> = resp
+        .tabs
+        .iter()
+        .map(|tab| {
+            let state = match tab.control_state {
+                tempest_core::browser::control::ControlStateKind::UserOwned => "user_owned",
+                tempest_core::browser::control::ControlStateKind::AgentDriving => "agent_driving",
+                tempest_core::browser::control::ControlStateKind::UserDriving => "user_driving",
+                tempest_core::browser::control::ControlStateKind::Revoked => "revoked",
+            };
+            vec![
+                tab.tab_id.clone(),
+                state.to_owned(),
+                if tab.visible { "yes".into() } else { "no".into() },
+                tempest_core::browser::snapshot::sanitize_untrusted_inline(&tab.url, 120),
+                tempest_core::browser::snapshot::sanitize_untrusted_inline(&tab.title, 80),
+            ]
+        })
+        .collect();
+    table(&["TAB ID", "STATE", "VISIBLE", "URL", "TITLE (untrusted)"], &rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,7 +488,12 @@ mod tests {
         };
         let result = CreateWorktreeResult {
             worktree,
+            worktree_include: None,
             prepare_script_error: Some("prepare failed".into()),
+            prepare_script_skipped: false,
+            warnings: Vec::new(),
+            issue: None,
+            pr_url: None,
             title_note: None,
             agent: None,
         };

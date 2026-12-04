@@ -24,6 +24,9 @@ tempest-lsp = { path = "../tempest-lsp" }
 tempest-term = { path = "../tempest-term" }
 uuid = { version = "1.29.3", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"

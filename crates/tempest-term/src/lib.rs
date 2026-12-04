@@ -340,6 +340,7 @@ fn start_local_pty(options: SpawnOptions, size: TermSize) -> std::io::Result<Sta
             command
         }
     };
+    command.env_remove("TEMPEST_BROWSER_CLI_TOKEN");
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
     for (key, value) in &options.env {

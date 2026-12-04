@@ -1662,6 +1662,7 @@ mod tests {
             address: address.to_owned(),
             worktree: String::new(),
             kind: kind.to_owned(),
+            pid: None,
             state: Some(state.to_owned()),
             labelled_at: 0,
             turn: 0,

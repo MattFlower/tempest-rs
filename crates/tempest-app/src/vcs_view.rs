@@ -1251,7 +1251,7 @@ impl GitView {
         cx.notify();
     }
 
-    fn set_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
+    pub(crate) fn set_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
         if self.scope == scope
             && !(scope == DiffScope::SessionChanges && self.pinned_session_request.is_some())
         {

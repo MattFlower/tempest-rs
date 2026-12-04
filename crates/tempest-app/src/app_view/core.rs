@@ -141,6 +141,7 @@ pub(super) struct WindowRecord {
     pub(super) is_active: bool,
     pub(super) visible_terminals: Vec<String>,
     pub(super) focused_pane: Option<String>,
+    pub(super) fan_out_view_open: bool,
     pub(super) last_active_seq: u64,
 }
 
@@ -333,6 +334,11 @@ pub(crate) struct AppCore {
     pub(super) layout_written: Arc<parking_lot::Mutex<u64>>,
     pub(super) layout_unwritten: Option<(u64, layout::Layout, Arc<Vec<u8>>)>,
     pub(super) first_prompts: HashMap<(String, String), String>,
+    pub(super) launch_overrides: HashMap<(String, String), super::fan_out::AgentLaunchOverride>,
+    pub(super) fan_out_runs: Vec<tempest_core::fan_out::FanOutRun>,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(super) keep_post_lock_busy_probe: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     pub(super) repo_settings: HashMap<String, tempest_core::config::RepoSettings>,
     pub(super) issue_links: BTreeMap<String, tempest_core::issue::LinkedIssue>,
     pub(super) saving_config: bool,
@@ -575,6 +581,10 @@ impl AppCore {
             layout_written: Arc::new(parking_lot::Mutex::new(0)),
             layout_unwritten: None,
             first_prompts: HashMap::new(),
+            launch_overrides: HashMap::new(),
+            fan_out_runs: Vec::new(),
+            #[cfg(test)]
+            keep_post_lock_busy_probe: None,
             repo_settings: HashMap::new(),
             issue_links: BTreeMap::new(),
             saving_config: false,
@@ -972,6 +982,12 @@ impl AppCore {
     pub(super) fn set_window_focused_pane(&mut self, window_id: &str, pane_id: Option<String>) {
         if let Some(w) = self.window_by_id_mut(window_id) {
             w.focused_pane = pane_id;
+        }
+    }
+
+    pub(super) fn set_window_fan_out_open(&mut self, window_id: &str, open: bool) {
+        if let Some(w) = self.window_by_id_mut(window_id) {
+            w.fan_out_view_open = open;
         }
     }
 
@@ -1844,6 +1860,7 @@ impl AppCore {
             review_sessions,
             previous,
             core_missing,
+            fan_out_runs,
         } = loaded;
         self.loaded = true;
         #[cfg(test)]
@@ -1856,6 +1873,7 @@ impl AppCore {
             self.save_review_sessions(cx);
         }
         self.host_folders = host_folders;
+        self.fan_out_runs = fan_out_runs;
         self.issue_links = issue_links;
         self.diff_comments.merge_from_disk(diff_comments);
         self.diff_comments_loaded = true;
@@ -2095,6 +2113,9 @@ impl AppCore {
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
+                    if !changes.is_empty() || this.windows.iter().any(|w| w.fan_out_view_open) {
+                        this.reload_fan_out_runs(cx);
+                    }
                     this.apply_worktree_changes(changes, cx);
                     this.sidebar_info.extend(infos);
                     if this.issue_links != issue_links {
@@ -2410,6 +2431,7 @@ impl AppCore {
                 for (repo_id, worktrees) in changes {
                     this.worktrees.insert(repo_id, worktrees);
                 }
+                this.reload_fan_out_runs(cx);
                 if this.issue_links != issue_links {
                     this.issue_links = issue_links;
                     changed = true;
@@ -2433,6 +2455,7 @@ impl AppCore {
         }
         for entry @ (worktree, id) in &closed_entries {
             self.first_prompts.remove(entry);
+            self.launch_overrides.remove(entry);
             if self.pending_launch_comments.get(id).is_some_and(|p| p.worktree == *worktree) {
                 self.fail_pending_launch_comments(
                     id,

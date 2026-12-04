@@ -1263,6 +1263,7 @@ impl AppCore {
             && !self.worktrees.values().flatten().any(|ws| ws.path == worktree)
         {
             self.refresh_worktrees(cx);
+            self.reload_fan_out_runs(cx);
         }
         if !self.trees.contains_key(&worktree) {
             self.running.insert(terminal_id.to_owned(), terminal);
@@ -1511,6 +1512,7 @@ impl AppCore {
         let paths = self.paths.clone();
         let hook = self.hook_binary.clone();
         let tab_kind = tab.kind;
+        let launch_override = self.launch_overrides.remove(&launch_key);
         let params = LaunchParams {
             worktree_path: worktree_path.to_owned(),
             terminal_id: Some(terminal_id.to_owned()),
@@ -1520,7 +1522,13 @@ impl AppCore {
             // What the agent was started to do, if anything. Kept until creation
             // is confirmed so hiding/reopening a hosted tab before creation
             // completes does not lose the prompt.
-            prompt: self.first_prompts.get(&launch_key).cloned(),
+            prompt: self
+                .first_prompts
+                .get(&launch_key)
+                .cloned()
+                .or_else(|| launch_override.as_ref().and_then(|o| o.prompt.clone())),
+            model: launch_override.as_ref().and_then(|o| o.model.clone()),
+            effort: launch_override.as_ref().and_then(|o| o.effort.clone()),
             ..Default::default()
         };
         let tab_id = tab.id.clone();
@@ -1599,6 +1607,7 @@ impl AppView {
     ) {
         self.set_code_review_open(false, window, cx);
         self.managing = None;
+        self.fan_out_view = None;
         self.scheduled_work = None;
         self.vcs_mode.remove(path);
         if self.maximized_panes.get(path).is_some_and(|maximized| maximized != pane_id) {
@@ -1722,6 +1731,7 @@ impl AppView {
             (None, Some(path)) if self.core.read(cx).trees.contains_key(&path) => {
                 self.set_code_review_open(false, window, cx);
                 self.managing = None;
+                self.fan_out_view = None;
                 self.scheduled_work = None;
                 self.vcs_mode.remove(&path);
                 self.select_worktree(&path, window, cx);

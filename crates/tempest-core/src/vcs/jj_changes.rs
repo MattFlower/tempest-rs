@@ -119,7 +119,7 @@ const BOOKMARK_TEMPLATE: &str =
 
 /// One record per changed file, carrying the status character and the exact
 /// repo-relative path without trimming spaces or formatting renames as `{a => b}`.
-const CHANGED_FILES_TEMPLATE: &str = r#"status_char ++ "\x00" ++ path ++ "\x03""#;
+pub(crate) const CHANGED_FILES_TEMPLATE: &str = r#"status_char ++ "\x00" ++ path ++ "\x03""#;
 
 /// Each workspace's name and the change it is on, from `jj workspace list`
 /// (`name: changeid commitid description`).

@@ -145,6 +145,9 @@ pub const COMMANDS: &[Command] = &[
     command("terminal-view", "Terminal View", View, None, false),
     // Not in tempest2: every worktree of a repository, its size and pull request.
     command("worktree-manager", "Worktree Manager", View, None, false),
+    // Not in tempest2: run one prompt across several agents side by side.
+    command("fan-out.start", "Run with Several Agents…", Worktree, None, false),
+    command("fan-out.compare", "Compare Agent Runs", View, None, false),
     // Not in tempest2: every terminal herdr-core keeps, and where each shows.
     command("session-manager", "Session Manager", View, None, false),
     // Rebuilt over macOS launchd so schedules run with Tempest closed.

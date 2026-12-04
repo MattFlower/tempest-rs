@@ -24,6 +24,12 @@ Usage:
   tempest agent wait <id> [--timeout <sec>] [--for <any|idle|needs-input|exit|message>] [--json]
   tempest agent whoami [--json]
 
+  tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...>
+      [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>]
+      [--repo <id|name>] [--from <id>] [--no-header] [--json]
+  tempest run list [--repo <id|name>] [--json]
+  tempest run show <run-id> [--json]
+
   tempest browser list [--json]
   tempest browser open <url> [--focus] [--ephemeral] [--json]
   tempest browser navigate <tab_id> <url|back|forward|reload> [--json]
@@ -130,6 +136,17 @@ targets your current worktree and attaches your agent ID automatically.
   - Waits until the agent finishes its turn, needs input, sends you a message, or exits (default `--for any`, `--timeout 300`, `0` = no timeout). Use `--for message` or `--for exit` on Pi or hookless agents.
 - `tempest agent whoami [--json]`
   - Prints your own `agentId`, `kind`, `worktree`, `parentAgentId`, and `lastSenderAgentId`.
+
+### Multi-Agent Fan-Out Runs
+- `tempest run fan-out --prompt <text> --agent <agent[:model[:effort]]> --agent <...> [--prompt-file <path|->] [--base <trunk|head|branch>] [--name <name>] [--repo <id|name>] [--from <id>] [--no-header] [--json]`
+  - Creates one sibling worktree per contestant from the exact same resolved base commit (`trunk` by default, `head` for the current worktree's HEAD, or a branch/ref), runs the repository's prepare script in each, launches each agent with the identical prompt, and records the run in `fan-out-runs.json` for side-by-side comparison.
+  - Requires 2 to 5 `--agent` specs (the same agent kind may appear more than once with different models/efforts) and respects the global concurrent-agent cap (`maxConcurrentAgents`, default 8).
+  - Refused on SSH host folders.
+- `tempest run list [--repo <id|name>] [--json]`
+  - Lists recorded fan-out runs, newest first.
+- `tempest run show <run-id> [--json]`
+  - Shows details and contestants for one fan-out run.
+
 - `tempest --skill` (alias: `tempest manual`)
   - Prints this manual.
 

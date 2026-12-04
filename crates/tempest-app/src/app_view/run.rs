@@ -700,9 +700,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.set_code_review_open(false, window, cx);
-        // Always dismiss covering overlays (Worktree Manager / Scheduled Work / menus)
+        // Always dismiss covering overlays (Worktree Manager / Compare Agent Runs / Scheduled Work / menus)
         // even when we skip `select_worktree` to keep an elected detached window detached.
         self.managing = None;
+        self.fan_out_view = None;
         self.scheduled_work = None;
         self.file_menu = None;
         self.tab_menu = None;

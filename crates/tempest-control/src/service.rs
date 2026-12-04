@@ -20,6 +20,10 @@ use tempest_core::agents::{
     HostAgentArgs, LaunchParams, MCP_TOOLS_ENV, probe_codex_hook_trust, terminal_context_env,
 };
 use tempest_core::config::{AppConfig, McpToolConfig, PathResolver, Paths};
+use tempest_core::fan_out::{
+    FanOutContestant, FanOutError, FanOutRun, FanOutStore, WorktreeIdentity, plan_run,
+    reserve_agent_slots,
+};
 use tempest_core::host_helpers::format_remote_show_label;
 use tempest_core::hosts;
 use tempest_core::secrets::MacKeychain;
@@ -33,8 +37,8 @@ use crate::text::{
 use crate::time::{iso8601, now_ms};
 use crate::types::{
     ActivityCapabilities, ActivityLabel, AgentInfo, AgentKind, AgentMessagesResult, ControlError,
-    CreateWorktreeParams, CreateWorktreeResult, Delivery, ExitCode, InboxMessage, InboxStatus,
-    IncomingMessage, LaunchAgentParams, LaunchAgentResult, ReadOutputResult, RepoInfo,
+    CreateWorktreeParams, CreateWorktreeResult, Delivery, ExitCode, FanOutParams, InboxMessage,
+    InboxStatus, IncomingMessage, LaunchAgentParams, LaunchAgentResult, ReadOutputResult, RepoInfo,
     SendMessageParams, SendMessageResult, SetWorktreeTitleResult, WaitResult, WaitStatus,
     WaitTarget, WhoamiResult, WorktreeInfo,
 };
@@ -646,6 +650,43 @@ impl Control {
     /// local agent, and oldest wins ties consistently.
     fn agent_priority(terminal: &HcTerminal) -> (bool, bool, u64) {
         (!terminal.is_live(), terminal.address.contains('/'), terminal.created_ms)
+    }
+
+    /// Number of currently live coding-agent terminals across this core.
+    pub fn live_agent_count(&self) -> Result<usize, ControlError> {
+        Ok(self.all_agents()?.iter().filter(|agent| agent.terminal.is_live()).count())
+    }
+
+    /// True if any live **local** coding-agent terminal in `worktree_path` is
+    /// still running (working, needs_input, unknown, or idle). Queries
+    /// `hc.list_all` directly BEFORE agent-ID deduplication and ignores
+    /// federated remote terminals (`address.contains('/')`) so a remote machine
+    /// sharing the same filesystem path can never interfere with local cleanup
+    /// or shadow a local agent.
+    pub fn has_live_local_agent_in_worktree(
+        &self,
+        worktree_path: &str,
+    ) -> Result<bool, ControlError> {
+        let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
+        let target_canonical = std::fs::canonicalize(worktree_path).ok();
+        Ok(self
+            .hc
+            .list_all(&ours)
+            .map_err(hc_error)?
+            .into_iter()
+            .filter(|terminal| !terminal.address.contains('/') && terminal.is_live())
+            .filter_map(Agent::of)
+            .any(|agent| {
+                agent.label(labels::WORKTREE).as_deref().is_some_and(|label_wt| {
+                    label_wt == worktree_path
+                        || target_canonical.as_ref().is_some_and(|canon| {
+                            std::fs::canonicalize(label_wt)
+                                .ok()
+                                .as_ref()
+                                .is_some_and(|l| l == canon)
+                        })
+                })
+            }))
     }
 
     /// Every agent terminal, live local ones first where an id appears twice.
@@ -1267,6 +1308,225 @@ impl Control {
         })
     }
 
+    // --- Multi-agent fan-out runs ---
+
+    fn ensure_not_on_host(&self, action: &str) -> Result<(), ControlError> {
+        if let Some(host) = &self.caller.host {
+            return Err(ControlError::new(
+                400,
+                "unsupported_on_host",
+                format!("{action} is not supported on SSH host '{}' folders.", host.machine),
+            ));
+        }
+        if self.caller.worktree_path.as_deref().is_some_and(hosts::is_host_path) {
+            return Err(ControlError::new(
+                400,
+                "unsupported_on_host",
+                format!("{action} is not supported on SSH host folders."),
+            ));
+        }
+        Ok(())
+    }
+
+    fn map_fan_out_error(error: FanOutError) -> ControlError {
+        let code = match &error {
+            FanOutError::EmptyPrompt => "invalid_request",
+            FanOutError::TooFewContestants(_) => "too_few_contestants",
+            FanOutError::TooManyContestants(_) => "too_many_contestants",
+            FanOutError::InvalidContestant(_) => "invalid_contestant",
+            FanOutError::InvalidRunName(_) => "invalid_run_name",
+            FanOutError::GlobalCapExceeded { .. } => "agent_cap_exceeded",
+            FanOutError::ReservationFailed(_) => "reservation_failed",
+        };
+        ControlError::new(400, code, error.to_string())
+    }
+
+    /// Start one prompt across two to five coding agents in sibling worktrees
+    /// branched from the exact same base commit, and record the run.
+    pub fn fan_out(&mut self, params: FanOutParams) -> Result<FanOutRun, ControlError> {
+        self.ensure_not_on_host("Fan-out runs")?;
+
+        let (repos, all_worktrees) = self.repos_and_worktrees();
+        let context = self.caller.context_path().to_owned();
+        let repo =
+            resolve::repo(&repos, &all_worktrees, params.repo.as_deref(), Some(&context))?.clone();
+
+        let max_concurrent_agents = self.manager().config().max_concurrent_agents;
+        let existing_worktrees: Vec<String> =
+            self.manager().worktrees(&repo.id).into_iter().map(|wt| wt.name).collect();
+        let existing_branches = self.manager().branches(&repo.id);
+
+        // Validate prompt, contestant count, and name collisions before acquiring
+        // the cross-process reservation lock (the authoritative live-agent count
+        // is sampled INSIDE `reserve_agent_slots` while the lock is held).
+        let plan = plan_run(
+            &params.prompt,
+            params.name.as_deref(),
+            params.base,
+            params.contestants,
+            &existing_worktrees,
+            &existing_branches,
+            0,
+            max_concurrent_agents,
+        )
+        .map_err(Self::map_fan_out_error)?;
+
+        let mut reservation =
+            reserve_agent_slots(&self.paths, plan.contestants.len(), max_concurrent_agents, || {
+                self.live_agent_count().map_err(|err| err.message)
+            })
+            .map_err(Self::map_fan_out_error)?;
+
+        // Fail before side effects if `fan-out-runs.json` is corrupt.
+        FanOutStore::load_strict(&self.paths).map_err(|error| {
+            ControlError::new(
+                500,
+                "run_store_corrupt",
+                format!("Cannot start fan-out run: {error}"),
+            )
+        })?;
+
+        let current_worktree = resolve::worktree_for_path(&all_worktrees, &context)
+            .filter(|wt| wt.repo_path == repo.path)
+            .map(|wt| PathBuf::from(&wt.path));
+        let resolved_base = self
+            .manager()
+            .resolve_base(&repo.id, &plan.base, current_worktree.as_deref())
+            .map_err(|error| ControlError::new(400, "invalid_base", error.0))?;
+
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let created_at_ms = now_ms();
+        let mut run = FanOutRun {
+            id: run_id,
+            name: plan.run_name,
+            repo_id: repo.id.clone(),
+            repo_path: repo.path.clone(),
+            repo_name: repo.name.clone(),
+            prompt: plan.prompt.clone(),
+            base_label: resolved_base.label,
+            base_commit: resolved_base.commit.clone(),
+            created_at_ms,
+            kept_worktree_path: None,
+            contestants: Vec::with_capacity(plan.contestants.len()),
+        };
+
+        for planned in plan.contestants {
+            reservation.touch();
+            let created = match self.manager().create_worktree_at(
+                &repo.id,
+                &planned.worktree_name,
+                &planned.branch_name,
+                &resolved_base.commit,
+            ) {
+                Ok(created) => created,
+                Err(error) => {
+                    let note = if !run.contestants.is_empty() {
+                        match FanOutStore::checkpoint_run(&self.paths, run.clone(), false) {
+                            Ok(_) => format!(
+                                " (run {} saved with {} earlier contestant(s))",
+                                run.id,
+                                run.contestants.len()
+                            ),
+                            Err(save_err) => format!(
+                                " ({} earlier contestant(s) were created, and saving run {} failed: {save_err})",
+                                run.contestants.len(),
+                                run.id
+                            ),
+                        }
+                    } else {
+                        String::new()
+                    };
+                    return Err(ControlError::new(
+                        400,
+                        "workspace_create_failed",
+                        format!("{}{note}", error.0),
+                    ));
+                }
+            };
+            let identity = WorktreeIdentity::capture(Path::new(&created.worktree.path));
+
+            let launched = self.launch(LaunchAgentParams {
+                agent: Some(planned.spec.agent),
+                prompt: Some(plan.prompt.clone()),
+                worktree: Some(created.worktree.path.clone()),
+                cwd_fallback: None,
+                model: planned.spec.model.clone(),
+                effort: planned.spec.effort.clone(),
+                plan_mode: false,
+                label: Some(planned.tab_label.clone()),
+                focus: false,
+                from_agent_id: params.from_agent_id.clone(),
+                no_header: params.no_header,
+                ..Default::default()
+            });
+            reservation.consume_one();
+
+            let (agent_id, launch_error) = match launched {
+                Ok(result) => (Some(result.id), None),
+                Err(error) => (None, Some(error.message)),
+            };
+
+            let is_initial = run.contestants.is_empty();
+            run.contestants.push(FanOutContestant {
+                id: uuid::Uuid::new_v4().to_string(),
+                agent: planned.spec.agent,
+                model: planned.spec.model,
+                effort: planned.spec.effort,
+                worktree_id: created.worktree.id,
+                worktree_name: created.worktree.name,
+                worktree_path: created.worktree.path,
+                branch_name: planned.branch_name,
+                worktree_identity: identity,
+                agent_id,
+                prepare_error: created.prepare_error,
+                launch_error,
+            });
+            if let Err(save_err) = FanOutStore::checkpoint_run(&self.paths, run.clone(), is_initial)
+            {
+                return Err(ControlError::new(
+                    500,
+                    "run_persist_failed",
+                    format!(
+                        "Launched {} contestant(s) for run {}, but failed to save run record: {save_err}",
+                        run.contestants.len(),
+                        run.id
+                    ),
+                ));
+            }
+        }
+
+        reservation.release();
+        Ok(run)
+    }
+
+    /// List recorded fan-out runs, optionally filtered by repository.
+    pub fn fan_out_runs(&mut self, repo: Option<&str>) -> Result<Vec<FanOutRun>, ControlError> {
+        self.ensure_not_on_host("Listing fan-out runs")?;
+        let only = match repo.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(spec) => {
+                let (repos, all) = self.repos_and_worktrees();
+                Some(resolve::repo(&repos, &all, Some(spec), None)?.id.clone())
+            }
+            None => None,
+        };
+        let store = FanOutStore::load(&self.paths);
+        Ok(store
+            .runs
+            .into_iter()
+            .filter(|run| only.as_ref().is_none_or(|id| run.repo_id == *id))
+            .collect())
+    }
+
+    /// Look up one recorded fan-out run by id.
+    pub fn fan_out_run(&mut self, id: &str) -> Result<FanOutRun, ControlError> {
+        self.ensure_not_on_host("Viewing fan-out runs")?;
+        let id = id.trim();
+        let store = FanOutStore::load(&self.paths);
+        store.find(id).cloned().ok_or_else(|| {
+            ControlError::not_found("run_not_found", format!("Fan-out run not found: {id}"))
+        })
+    }
+
     // --- Agents ---
 
     /// The agents of one worktree: the one named, or else the caller's.
@@ -1770,6 +2030,39 @@ impl Control {
         let worktree =
             resolve::worktree(&repos, &worktrees, params.worktree.as_deref(), Some(&context))?
                 .clone();
+        // Hold a shared per-worktree launch lock across `hc.run` so any
+        // concurrent Keep archive holding the exclusive archive lock refuses
+        // this launch cleanly, and any Keep archive starting after us waits
+        // until our terminal is registered in herdr-core.
+        let _launch_lock = tempest_core::fan_out::try_acquire_worktree_launch_lock(
+            &self.paths,
+            &worktree.path,
+        )
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                ControlError::new(
+                    409,
+                    "worktree_archiving",
+                    format!(
+                        "Cannot launch an agent in {}: this worktree is currently being deleted.",
+                        worktree.name
+                    ),
+                )
+            } else {
+                ControlError::new(
+                    500,
+                    "archive_lock_failed",
+                    format!("Could not verify archive lock for {}: {error}", worktree.name),
+                )
+            }
+        })?;
+        if !std::path::Path::new(&worktree.path).is_dir() {
+            return Err(ControlError::new(
+                404,
+                "worktree_not_found",
+                format!("Worktree directory no longer exists: {}", worktree.path),
+            ));
+        }
         let repo = repos.iter().find(|repo| repo.path == worktree.repo_path);
 
         let sender = self.sender(params.from_agent_id.as_deref())?;

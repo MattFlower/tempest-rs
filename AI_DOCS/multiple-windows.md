@@ -7,7 +7,7 @@ How Tempest runs several full windows in one process without duplicating state, 
 One process-wide `Entity<AppCore>` (`crates/tempest-app/src/app_view/core.rs`) owns everything that belongs to the application as a whole:
 
 - Configuration, keymap overrides, paths, repositories, worktrees, SSH hosts and host folders (`WorktreeManager`, `HostFolders`, `machines`).
-- Session state (`SessionStateStore`), scrollback store, layout store, diff comments, review sessions, issue links, PR watch store.
+- Session state (`SessionStateStore`), scrollback store, layout store, diff comments, review sessions, issue links, PR watch store, multi-agent fan-out runs (`fan_out_runs`, `launch_overrides`).
 - Live backend resources: the `SessionHost` (`hc`) connection, hosted terminal metadata (`hosted`, `running`), terminal views (`terminals`), built-in editors (`editors`), live `BrowserView` / `WKWebView` tabs (`browsers`), history views (`history_views`), file trees (`file_trees`), run panes (`run_panes`).
 - Process-wide services and background loops: `LspRegistry` and LSP memory sampler, `browser.sock` listener, `Attention` and notification policy, usage & subscription pollers, sidebar refresh timer, scrollback autosave timer, updater, phone daemon status watcher.
 - The open-window registry (`windows: Vec<WindowRecord>`), singleton Settings owner (`settings_window`), and `pending_detached_trees` (in-flight tabs moving to a newly opening window so `drop_closed_terminals` never tears them down in transit).
@@ -15,7 +15,7 @@ One process-wide `Entity<AppCore>` (`crates/tempest-app/src/app_view/core.rs`) o
 Each window is an `Entity<AppView>` (`crates/tempest-app/src/app_view.rs`) holding only per-window UI state:
 
 - `window_id`, `window_handle`, `detached` flag, `selected` worktree, `focused_panes`, `maximized_panes`.
-- Per-window chrome and overlays: sidebar visibility/width/mode, Session panel visibility/width, command palette, dialogs, Code Review, Worktree Manager, Session Manager, Scheduled Work, Find in Files, VCS view, tab drag state, and focus handle.
+- Per-window chrome and overlays: sidebar visibility/width/mode, Session panel visibility/width, command palette, dialogs, Code Review, Worktree Manager, Agent Runs (`fan_out_view`), Session Manager, Scheduled Work, Find in Files, VCS view, tab drag state, and focus handle.
 - `AppView` observes `Entity<AppCore>` so shared mutations repaint every window, while `AppCore` background loops start strictly once per process.
 
 ### GPUI entity re-entrancy rule
@@ -23,7 +23,7 @@ Each window is an `Entity<AppView>` (`crates/tempest-app/src/app_view.rs`) holdi
 `AppView` frequently calls `self.core.update(cx, ...)`. Therefore, `AppCore` must **never** synchronously call `view.read(cx)` or `view.update(cx, ...)` on an `AppView` (or `handle.update(cx, ...)`) while `AppCore` is being updated:
 
 - Always fan out `AppCore -> AppView` notifications via `cx.defer(move |cx| ...)` or after `AppCore::update` returns in an async task.
-- Cache small per-window fields `AppCore` needs synchronously (`worktree`, `detached`, `detached_tree`, `focused_pane`, `frame`, `display_uuid`, `is_active`, `visible_terminals`) on `WindowRecord`.
+- Cache small per-window fields `AppCore` needs synchronously (`worktree`, `detached`, `detached_tree`, `focused_pane`, `fan_out_view_open`, `frame`, `display_uuid`, `is_active`, `visible_terminals`) on `WindowRecord`.
 
 ## Primary vs detached windows and one-owner rules
 

@@ -122,7 +122,7 @@ const HOST_ITEMS: [(&str, PaneTabKind, bool); 11] = [
 ];
 
 /// The commands that are still local-only on a host folder.
-const LOCAL_ONLY: [&str; 11] = [
+const LOCAL_ONLY: [&str; 12] = [
     "session-panel.toggle",
     "open-repo-in-browser",
     "view-pr-in-browser",
@@ -134,6 +134,7 @@ const LOCAL_ONLY: [&str; 11] = [
     "find-in-files",
     "open-plan",
     "open-workspace-claude-settings",
+    "fan-out.start",
 ];
 
 fn state_color(machine: Option<&Machine>) -> Hsla {
@@ -922,6 +923,7 @@ impl AppCore {
             attach_only,
             expected_machine_target,
             launch_guard,
+            pre_launch_lock: None,
         };
         let (terminal, events): (_, futures::channel::mpsc::UnboundedReceiver<TerminalEvent>) =
             host.open(spec, size);

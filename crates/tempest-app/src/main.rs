@@ -18,6 +18,7 @@ mod code_review_panels;
 mod code_review_view;
 mod diff_comments_ui;
 mod editor_view;
+mod fan_out_view;
 mod history_view;
 mod host_fs;
 mod jj_view;

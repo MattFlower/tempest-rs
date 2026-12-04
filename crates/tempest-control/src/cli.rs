@@ -111,8 +111,13 @@ fn execute(
             let worktrees = connect()?.worktrees(repo.as_deref())?;
             io.show(json, &json!({ "worktrees": worktrees }), format::worktrees(&worktrees));
         }
+        Command::WorktreeTitle { title, worktree } => {
+            let set = connect()?.set_worktree_title(worktree.as_deref(), title.as_deref())?;
+            io.show(json, &set, format::titled_worktree(&set));
+        }
         Command::WorktreeCreate {
             name,
+            title,
             repo,
             branch,
             use_existing_branch,
@@ -127,6 +132,7 @@ fn execute(
             let agent = agent.unwrap_or_default();
             let created = connect()?.create_worktree(CreateWorktreeParams {
                 name,
+                title,
                 repo,
                 caller_worktree: None,
                 cwd_fallback: None,

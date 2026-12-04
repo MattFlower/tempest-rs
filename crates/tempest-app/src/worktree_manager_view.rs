@@ -191,7 +191,11 @@ impl WorktreeManagerView {
                     && group.repo.name == repo.name
                     && group.repo.path == repo.path
                     && group.worktrees.len() == listed.len()
-                    && group.worktrees.iter().zip(listed).all(|(old, new)| old.id == new.id)
+                    && group
+                        .worktrees
+                        .iter()
+                        .zip(listed)
+                        .all(|(old, new)| old.id == new.id && old.title == new.title)
             });
         if unchanged {
             return;
@@ -408,7 +412,7 @@ impl WorktreeManagerView {
         let mut rows: Vec<&Worktree> = worktrees.iter().collect();
         let details = |ws: &Worktree| self.details.get(&ws.path);
         match self.sort {
-            SortBy::Name => rows.sort_by_key(|ws| (!is_main(ws), ws.name.to_lowercase())),
+            SortBy::Name => rows.sort_by_key(|ws| (!is_main(ws), ws.label().to_lowercase())),
             // Those still being measured go last, until they are.
             SortBy::Size => rows.sort_by_key(|ws| {
                 std::cmp::Reverse(self.sizes.get(&ws.path).copied().unwrap_or(0))
@@ -659,10 +663,10 @@ impl WorktreeManagerView {
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(WorktreeManagerEvent::Open(open_path.clone()))
                             }))
-                            .child(div().truncate().child(if main {
-                                "Main checkout".to_owned()
-                            } else {
-                                worktree.name.clone()
+                            .child(div().truncate().child(match &worktree.title {
+                                Some(title) => title.clone(),
+                                None if main => "Main checkout".to_owned(),
+                                None => worktree.name.clone(),
                             })),
                     )
                     .child(

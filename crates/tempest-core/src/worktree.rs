@@ -28,6 +28,7 @@ use crate::worktree_include::{
     CopyLimits, PinnedDir, WORKTREE_INCLUDE_FILE, WorktreeIncludeReport,
     copy_worktree_includes_pinned, open_pinned_dir,
 };
+use crate::worktree_titles::{self, TitleOutcome, TitleSource};
 
 /// A repository in the sidebar.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +50,16 @@ pub struct Worktree {
     pub name: String,
     pub path: String,
     pub repo_path: String,
+    /// What a person or an agent has called it, shown in place of its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+impl Worktree {
+    /// What to call it on screen: its title if it has one, or else its name.
+    pub fn label(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// What the sidebar shows beside a worktree.
@@ -182,6 +193,9 @@ pub struct RenamedWorktree {
     pub new_path: String,
     /// Updating `issue-links.json` failed. The worktree is renamed all the same.
     pub issue_link_error: Option<String>,
+    /// The title could not be moved with it. The worktree is renamed all
+    /// the same.
+    pub title_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -493,6 +507,7 @@ impl WorktreeManager {
         provider: &dyn VcsProvider,
     ) -> Result<Vec<Worktree>, VcsError> {
         let entries = provider.list_worktrees(&self.worktree_root(&repo.path))?;
+        let mut titles = worktree_titles::load(&self.paths);
         Ok(entries
             .into_iter()
             .filter(|entry| entry.path.exists())
@@ -501,6 +516,7 @@ impl WorktreeManager {
                 Worktree {
                     id: stable_id(&path),
                     name: entry.name,
+                    title: titles.remove(&path).map(|title| title.title),
                     path,
                     repo_path: repo.path.clone(),
                 }
@@ -652,11 +668,16 @@ impl WorktreeManager {
         options: CreateWorktreeOptions,
     ) -> CreatedWorktree {
         let path = root.to_string_lossy().into_owned();
+        // A worktree once at this path, removed without Tempest, may have
+        // left its title behind; it is not this one's. Should that fail the
+        // old title shows, which is not worth failing the worktree over.
+        let _ = worktree_titles::remove(&self.paths, &path);
         let worktree = Worktree {
             id: stable_id(&path),
             name: name.to_owned(),
             path,
             repo_path: repo_path.to_owned(),
+            title: None,
         };
         if let Some(entry) = self.entry_mut(repo_id) {
             entry.worktrees.push(worktree.clone());
@@ -803,6 +824,24 @@ impl WorktreeManager {
         Ok(created)
     }
 
+    /// Give a worktree a title to be shown by in place of its name, or with
+    /// `None` take it away. Nothing about the worktree itself changes. An
+    /// agent's title does not replace one a person chose.
+    pub fn set_worktree_title(
+        &mut self,
+        worktree_id: &str,
+        title: Option<&str>,
+        by: TitleSource,
+    ) -> Result<TitleOutcome, VcsError> {
+        let (repo_index, index) =
+            self.locate(worktree_id).ok_or_else(|| VcsError::new("Worktree not found"))?;
+        let worktree = &mut self.repos[repo_index].worktrees[index];
+        let outcome = worktree_titles::set(&self.paths, &worktree.path, title, by)
+            .map_err(|error| VcsError::new(format!("Could not save the title: {error}")))?;
+        worktree.title = outcome.title().map(str::to_owned);
+        Ok(outcome)
+    }
+
     /// Rename a worktree and move its directory. The worktree gets a new
     /// id, because ids derive from paths.
     pub fn rename_worktree(
@@ -838,7 +877,12 @@ impl WorktreeManager {
             name: new_name.to_owned(),
             path: new_path.clone(),
             repo_path: worktree.repo_path.clone(),
+            title: worktree.title.clone(),
         };
+        let title_error = worktree_titles::move_path(&self.paths, &worktree.path, &new_path)
+            .err()
+            .filter(|_| worktree.title.is_some())
+            .map(|error| format!("Renamed {new_name}, but could not keep its title: {error}"));
         // Page previews are filed under the worktree id.
         let previews = self.paths.webpage_previews_dir();
         let _ = std::fs::rename(previews.join(&worktree.id), previews.join(&renamed.id));
@@ -862,6 +906,7 @@ impl WorktreeManager {
             old_path: worktree.path,
             new_path,
             issue_link_error,
+            title_error,
         })
     }
 
@@ -958,6 +1003,9 @@ impl WorktreeManager {
                     worktree.name, worktree.path
                 )
             });
+        // Should this fail, the entry is cleared when a worktree is next
+        // made at this path.
+        let _ = worktree_titles::remove(&self.paths, &worktree.path);
         self.repos[repo_index].worktrees.remove(index);
 
         let branch_delete_error = match branch_to_delete {
@@ -986,10 +1034,12 @@ impl WorktreeManager {
     }
 
     /// Refresh every repository and return the ones whose set of worktrees
-    /// changed, to pick up worktrees added or removed outside Tempest.
+    /// changed, to pick up worktrees added, removed or given a title outside
+    /// Tempest.
     pub fn check_for_worktree_changes(&mut self) -> Vec<(String, Vec<Worktree>)> {
         let ids = |worktrees: &[Worktree]| {
-            let mut ids: Vec<String> = worktrees.iter().map(|ws| ws.id.clone()).collect();
+            let mut ids: Vec<(String, Option<String>)> =
+                worktrees.iter().map(|ws| (ws.id.clone(), ws.title.clone())).collect();
             ids.sort();
             ids
         };
@@ -1290,7 +1340,36 @@ mod tests {
         let previews = fixture.paths.webpage_previews_dir();
         std::fs::create_dir_all(previews.join(&worktree.id)).unwrap();
 
+        // A title changes what it is called and nothing else, and one given
+        // from outside (an agent's tool) is noticed on the next check.
+        let titled = |manager: &WorktreeManager| -> Vec<Option<String>> {
+            manager.worktrees(&repo.id).into_iter().map(|ws| ws.title).collect()
+        };
+        assert_eq!(
+            manager.set_worktree_title(&worktree.id, Some(" Login  bug "), TitleSource::Agent),
+            Ok(TitleOutcome::Set { title: Some("Login bug".into()), changed: true })
+        );
+        assert_eq!(titled(&manager), [None, Some("Login bug".into())]);
+        assert_eq!(manager.worktrees(&repo.id)[1].label(), "Login bug");
+        assert!(manager.check_for_worktree_changes().is_empty());
+        worktree_titles::set(&fixture.paths, &worktree.path, Some("Sign-in"), TitleSource::User)
+            .unwrap();
+        let changes = manager.check_for_worktree_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].1[1].title.as_deref(), Some("Sign-in"));
+        assert_eq!(
+            manager.set_worktree_title(&worktree.id, Some("Agent's idea"), TitleSource::Agent),
+            Ok(TitleOutcome::KeptUsers("Sign-in".into()))
+        );
+        assert!(manager.set_worktree_title("missing", None, TitleSource::User).is_err());
+
         let renamed = manager.rename_worktree(&worktree.id, "better").unwrap();
+        assert_eq!(renamed.worktree.title.as_deref(), Some("Sign-in"), "the title moves with it");
+        assert_eq!(renamed.title_error, None);
+        assert_eq!(
+            worktree_titles::load(&fixture.paths).keys().collect::<Vec<_>>(),
+            [&renamed.new_path]
+        );
         assert_eq!(renamed.old_path, worktree.path);
         assert_eq!(renamed.worktree.id, stable_id(&renamed.new_path));
         assert!(Path::new(&renamed.new_path).join("prepared.txt").exists());
@@ -1312,6 +1391,7 @@ mod tests {
         );
         assert!(!Path::new(&renamed.new_path).exists());
         assert!(!previews.join(&renamed.worktree.id).exists());
+        assert!(worktree_titles::load(&fixture.paths).is_empty(), "and goes with it");
         assert_eq!(names(&manager.worktrees(&repo.id)), ["default"]);
     }
 
@@ -1349,6 +1429,24 @@ mod tests {
         assert_eq!(changes[0].0, repo.id);
         assert_eq!(names(&changes[0].1), ["default", "elsewhere"]);
         assert!(manager.check_for_worktree_changes().is_empty());
+    }
+
+    #[test]
+    fn a_new_worktree_does_not_take_the_title_of_one_removed_outside_tempest() {
+        let fixture = Fixture::new();
+        let repo_path = git_repo(&fixture.root, "app");
+        let mut manager = fixture.manager();
+        let repo = manager.add_repo(repo_path.to_str().unwrap()).unwrap();
+        let created = manager.create_worktree(&repo.id, "review", None, false).unwrap().worktree;
+        manager.set_worktree_title(&created.id, Some("Old review"), TitleSource::User).unwrap();
+        sh(&repo_path, &format!("git worktree remove {}", created.path));
+        sh(&repo_path, "git branch -D review");
+        manager.check_for_worktree_changes();
+
+        let again = manager.create_worktree(&repo.id, "review", None, false).unwrap().worktree;
+        assert_eq!(again.path, created.path);
+        assert_eq!(again.title, None);
+        assert!(worktree_titles::load(&fixture.paths).is_empty());
     }
 
     #[test]

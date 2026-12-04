@@ -65,6 +65,8 @@ impl Paths {
 paths! {
     config_file => "config.json";
     repos_file => "repos.json";
+    /// The titles worktrees have been given, by path.
+    worktree_titles_file => "worktree-titles.json";
     repo_settings_file => "repo-settings.json";
     bookmarks_dir => "bookmarks";
     session_state_file => "session-state.json";

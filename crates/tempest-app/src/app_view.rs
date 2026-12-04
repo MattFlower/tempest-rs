@@ -435,6 +435,9 @@ pub struct AppView {
     repos: Vec<SourceRepo>,
     worktrees: HashMap<String, Vec<Worktree>>,
     sidebar_info: HashMap<String, SidebarInfo>,
+    /// The last `tempest.titled` seen on each terminal: a new one means an
+    /// agent has given a worktree a title, to be read now.
+    titles_read: HashMap<String, String>,
     selected: Option<String>,
     /// Pane trees by worktree path, built when a worktree is first opened.
     trees: HashMap<String, PaneNode>,
@@ -777,6 +780,7 @@ impl AppView {
             repos: Vec::new(),
             worktrees: HashMap::new(),
             sidebar_info: HashMap::new(),
+            titles_read: HashMap::new(),
             selected: None,
             trees: HashMap::new(),
             focused_panes: HashMap::new(),
@@ -4246,7 +4250,8 @@ impl AppView {
     }
 
     /// A worktree under its repository: a dot for how its agents are
-    /// doing, its name and what has changed, and under them its branch.
+    /// doing, its title (or failing one its name) and what has changed, and
+    /// under them its branch.
     fn render_worktree_row(&self, worktree: &Worktree, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected.as_deref() == Some(worktree.path.as_str());
         let info = self.sidebar_info.get(&worktree.path);
@@ -4267,7 +4272,14 @@ impl AppView {
                 },
             );
         let stats = info.and_then(|info| info.diff_stats).filter(|stats| stats.files_changed > 0);
-        let branch = info.and_then(|info| info.bookmark_name.clone());
+        // Under a title, a worktree with no branch to show still says which
+        // one it is, by its folder.
+        let branch = info
+            .and_then(|info| info.bookmark_name.clone())
+            .map(|branch| (IconName::GitBranch, branch))
+            .or_else(|| {
+                worktree.title.is_some().then(|| (IconName::Folder, worktree.name.clone()))
+            });
         let linked_issue = self.issue_links.get(&worktree.path).cloned();
 
         div()
@@ -4328,7 +4340,7 @@ impl AppView {
                             .gap_2()
                             .text_size(px(13.))
                             .text_color(if selected { theme::text() } else { theme::subtext1() })
-                            .child(div().flex_1().truncate().child(worktree.name.clone()))
+                            .child(div().flex_1().truncate().child(worktree.label().to_owned()))
                             .children(stats.map(|stats| {
                                 // In a box of their own, apart from the name.
                                 div()
@@ -4362,14 +4374,14 @@ impl AppView {
                                 .gap_1p5()
                                 .text_size(px(11.))
                                 .text_color(theme::overlay())
-                                .children(branch.map(|branch| {
+                                .children(branch.map(|(icon, branch)| {
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .child(Icon::new(IconName::GitBranch).with_size(px(10.)))
+                                        .child(Icon::new(icon).with_size(px(10.)))
                                         .child(div().truncate().child(branch))
                                 }))
                                 .children(linked_issue.map(|issue| {

@@ -24,6 +24,7 @@ use tempest_core::host_helpers::format_remote_show_label;
 use tempest_core::hosts;
 use tempest_core::secrets::MacKeychain;
 use tempest_core::worktree::{SourceRepo, Worktree, WorktreeManager};
+use tempest_core::worktree_titles::{TitleOutcome, TitleSource};
 use tempest_hc::{AttachSink, HcClient, HcError, HcTerminal, RunParams, labels};
 
 use crate::text::{
@@ -34,8 +35,8 @@ use crate::types::{
     ActivityCapabilities, ActivityLabel, AgentInfo, AgentKind, AgentMessagesResult, ControlError,
     CreateWorktreeParams, CreateWorktreeResult, Delivery, ExitCode, InboxMessage, InboxStatus,
     IncomingMessage, LaunchAgentParams, LaunchAgentResult, ReadOutputResult, RepoInfo,
-    SendMessageParams, SendMessageResult, WaitResult, WaitStatus, WaitTarget, WhoamiResult,
-    WorktreeInfo,
+    SendMessageParams, SendMessageResult, SetWorktreeTitleResult, WaitResult, WaitStatus,
+    WaitTarget, WhoamiResult, WorktreeInfo,
 };
 use crate::{inbox, resolve};
 
@@ -532,6 +533,9 @@ pub struct Control {
     /// Whether agents have Tempest's MCP tools, which changes how a
     /// message tells them to reply.
     pub mcp_hint: bool,
+    /// Serving `tempest mcp`, whose caller is always an agent, even one
+    /// (like Codex) that starts it without `TEMPEST_AGENT_ID`.
+    pub serving_agent: bool,
     /// How long one `terminal.wait` call may last.
     pub wait_slice: Duration,
     /// How often to look again when herdr-core has nothing to wait on.
@@ -563,6 +567,7 @@ impl Control {
             hook_binary: None,
             mcp_binary: None,
             mcp_hint: false,
+            serving_agent: false,
             wait_slice: Duration::from_secs(8),
             poll: Duration::from_millis(500),
             mcp_tools_override: None,
@@ -971,6 +976,7 @@ impl Control {
             repo_id: repo.id.clone(),
             repo_name: repo.name.clone(),
             repo_path: repo.path.clone(),
+            title: worktree.title.clone(),
             // tempest2's older field, which its callers may still read.
             status: match activity {
                 Some(ActivityLabel::NeedsInput) => "needsInput",
@@ -1071,12 +1077,11 @@ impl Control {
             .or(params.cwd_fallback.clone())
             .unwrap_or_else(|| self.caller.context_path().to_owned());
         let repo = resolve::repo(&repos, &all, params.repo.as_deref(), Some(&context))?.clone();
-
         let mut linked_issue = None;
         let mut pr_url = None;
         let mut default_issue_prompt = None;
 
-        let created = if let Some(pr_spec) = from_pr {
+        let mut created = if let Some(pr_spec) = from_pr {
             if !name.is_empty() && !tempest_core::worktree::is_valid_worktree_name(&name) {
                 return Err(ControlError::bad_request("Worktree name contains invalid characters"));
             }
@@ -1148,6 +1153,22 @@ impl Control {
                 .map_err(|error| ControlError::new(400, "workspace_create_failed", error.0))?
         };
 
+        // Titled before any agent starts in it, so the app reads the title
+        // when the agent's terminal makes it look. The worktree exists
+        // whether or not the title could be saved.
+        let mut title_note = None;
+        if let Some(title) = params.title.as_deref() {
+            let by = self.title_source();
+            match self.manager().set_worktree_title(&created.worktree.id, Some(title), by) {
+                Ok(outcome) => created.worktree.title = outcome.title().map(str::to_owned),
+                Err(error) => {
+                    title_note = Some(format!(
+                        "The worktree was created, but its title could not be saved: {error}"
+                    ))
+                }
+            }
+        }
+
         let prompt = params.prompt.filter(|p| !p.trim().is_empty()).or(default_issue_prompt);
         let agent = match params.agent {
             Some(agent) => Some(self.launch(LaunchAgentParams {
@@ -1173,7 +1194,75 @@ impl Control {
             warnings: created.warnings,
             issue: linked_issue,
             pr_url,
+            title_note,
             agent,
+        })
+    }
+
+    /// Whose title a caller's is: an agent's from an agent's tab, and
+    /// otherwise the user's own.
+    fn title_source(&self) -> TitleSource {
+        if self.serving_agent || self.caller.agent_id.is_some() {
+            TitleSource::Agent
+        } else {
+            TitleSource::User
+        }
+    }
+
+    /// Give a worktree (the caller's, unless one is named) a title to be
+    /// shown by in the sidebar, or with nothing take it away. An agent's
+    /// title does not replace one the user chose.
+    pub fn set_worktree_title(
+        &mut self,
+        worktree: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<SetWorktreeTitleResult, ControlError> {
+        if let Some(host) = &self.caller.host {
+            return Err(ControlError::new(
+                400,
+                "unsupported_on_host",
+                format!(
+                    "set_worktree_title is not supported on SSH host '{}': folders on this host are not managed Tempest worktrees.",
+                    host.machine
+                ),
+            ));
+        }
+        let (repos, all) = self.repos_and_worktrees();
+        let context = self.caller.context_path().to_owned();
+        let mut worktree = resolve::worktree(&repos, &all, worktree, Some(&context))?.clone();
+        let by = self.title_source();
+        let outcome = self
+            .manager()
+            .set_worktree_title(&worktree.id, title, by)
+            .map_err(|error| ControlError::new(500, "title_save_failed", error.0))?;
+        let (changed, note) = match outcome {
+            TitleOutcome::Set { title, changed } => {
+                worktree.title = title;
+                (changed, None)
+            }
+            TitleOutcome::KeptUsers(kept) => {
+                let note = format!(
+                    "The user named this worktree “{kept}” themselves, so that title was kept. There is no need to try again."
+                );
+                worktree.title = Some(kept);
+                (false, Some(note))
+            }
+        };
+        // The app reads the titles again when a terminal of its own says so;
+        // without one it notices at its next look at the worktrees.
+        if changed && let Some(terminal) = &self.caller.hc_terminal {
+            let labels = BTreeMap::from([(labels::TITLED.to_owned(), now_ms().to_string())]);
+            let _ = self.hc.label(terminal, &labels);
+        }
+        let agents = self.all_agents().unwrap_or_default();
+        let repo = repos
+            .iter()
+            .find(|repo| repo.path == worktree.repo_path)
+            .ok_or_else(|| ControlError::not_found("repo_not_found", "Repository not found"))?;
+        Ok(SetWorktreeTitleResult {
+            worktree: Self::worktree_info(repo, &worktree, &agents),
+            changed,
+            note,
         })
     }
 

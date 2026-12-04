@@ -17,7 +17,7 @@ use tempest_core::commands::{COMMANDS, Command, CommandCategory, Keymap, effecti
 use tempest_core::config::{
     AppConfig, DEFAULT_EVENT_LOOP_LAG_THRESHOLD_MS, DEFAULT_SLOW_TASK_THRESHOLD_MS,
     MAX_PERF_THRESHOLD_MS, McpToolConfig, NotificationsConfig, PerformanceLoggingConfig,
-    SessionsOnQuit,
+    PrDefaultsConfig, SessionsOnQuit,
 };
 use tempest_core::formatters::{self, FormatterOption, LspFormattingSupport};
 use tempest_core::keystroke::format_keystroke;
@@ -590,6 +590,22 @@ fn tool_on(config: &AppConfig, get: fn(&McpToolConfig) -> Option<bool>) -> bool 
     config.mcp_tools.as_ref().and_then(get) != Some(false)
 }
 
+fn pr_default_on(config: &AppConfig, get: fn(&PrDefaultsConfig) -> Option<bool>) -> bool {
+    config.pr_defaults.as_ref().and_then(get) == Some(true)
+}
+
+fn set_pr_default(
+    config: &mut AppConfig,
+    which: fn(&mut PrDefaultsConfig) -> &mut Option<bool>,
+    on: bool,
+) {
+    let defaults = config.pr_defaults.get_or_insert_with(Default::default);
+    defaults.set(which, on, tempest_core::time::iso8601(tempest_core::time::now_ms()));
+    if *defaults == PrDefaultsConfig::default() {
+        config.pr_defaults = None;
+    }
+}
+
 fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
     let kinds: Vec<(&str, &str)> =
         PANE_KINDS.iter().map(|(_, value, label)| (*value, *label)).collect();
@@ -997,6 +1013,48 @@ fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
                     .description(
                         "Off by default: browser_eval only runs on localhost/loopback origins unless enabled.",
                     ),
+                ),
+        )
+        .group(
+            SettingGroup::new()
+                .title("New pull requests")
+                .description(
+                    "What a pull request you open from now on is watched for from the start, as if chosen in its menu in the Session panel. Each one can still be changed there; pull requests already open are left as they are.",
+                )
+                .item(
+                    SettingItem::new(
+                        "Auto-fix",
+                        switch(
+                            view,
+                            |config| pr_default_on(config, |d| d.auto_fix),
+                            |config, on| set_pr_default(config, |d| &mut d.auto_fix, on),
+                        ),
+                    )
+                    .description(
+                        "Tell the agent that opened it about merge conflicts, failing checks and review feedback.",
+                    ),
+                )
+                .item(
+                    SettingItem::new(
+                        "Merge when ready",
+                        switch(
+                            view,
+                            |config| pr_default_on(config, |d| d.merge_when_ready),
+                            |config, on| set_pr_default(config, |d| &mut d.merge_when_ready, on),
+                        ),
+                    )
+                    .description("Merge once the checks pass and GitHub says it can be merged."),
+                )
+                .item(
+                    SettingItem::new(
+                        "Auto-archive on merge or close",
+                        switch(
+                            view,
+                            |config| pr_default_on(config, |d| d.auto_archive),
+                            |config, on| set_pr_default(config, |d| &mut d.auto_archive, on),
+                        ),
+                    )
+                    .description("Archive the worktree it was opened from once it is merged or closed."),
                 ),
         )
         .group(

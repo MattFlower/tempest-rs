@@ -71,7 +71,7 @@ impl AppView {
             return;
         }
         self.set_code_review_open(false, window, cx);
-        self.worktree_manager = None;
+        self.managing = None;
 
         let paths = self.paths.clone();
         let live = self.live;

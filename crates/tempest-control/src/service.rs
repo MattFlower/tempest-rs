@@ -657,43 +657,36 @@ impl Control {
         Ok(self.all_agents()?.iter().filter(|agent| agent.terminal.is_live()).count())
     }
 
-    /// True if any live coding-agent terminal in `worktree_path` is working,
-    /// waiting for input, or running without an `idle` hook state.
-    pub fn has_busy_or_unknown_agent_in_worktree(
+    /// True if any live **local** coding-agent terminal in `worktree_path` is
+    /// still running (working, needs_input, unknown, or idle). Queries
+    /// `hc.list_all` directly BEFORE agent-ID deduplication and ignores
+    /// federated remote terminals (`address.contains('/')`) so a remote machine
+    /// sharing the same filesystem path can never interfere with local cleanup
+    /// or shadow a local agent.
+    pub fn has_live_local_agent_in_worktree(
         &self,
         worktree_path: &str,
     ) -> Result<bool, ControlError> {
-        Ok(self.all_agents()?.into_iter().any(|agent| {
-            agent.terminal.is_live()
-                && agent.label(labels::WORKTREE).as_deref() == Some(worktree_path)
-                && agent.activity() != ActivityLabel::Idle
-        }))
-    }
-
-    /// Re-verify that every live coding-agent terminal in `worktree_path` is
-    /// strictly `Idle`, then stop them so no concurrent `send` can wake them
-    /// during final directory removal. Refuses without stopping anything if any
-    /// agent transitioned to working, needs_input, or unknown.
-    pub fn stop_idle_agents_in_worktree(&self, worktree_path: &str) -> Result<(), ControlError> {
-        let matching: Vec<Agent> = self
-            .all_agents()?
+        let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
+        let target_canonical = std::fs::canonicalize(worktree_path).ok();
+        Ok(self
+            .hc
+            .list_all(&ours)
+            .map_err(hc_error)?
             .into_iter()
-            .filter(|agent| {
-                agent.terminal.is_live()
-                    && agent.label(labels::WORKTREE).as_deref() == Some(worktree_path)
-            })
-            .collect();
-        if matching.iter().any(|agent| agent.activity() != ActivityLabel::Idle) {
-            return Err(ControlError::new(
-                409,
-                "agent_busy",
-                "Cannot delete this worktree: its agent became busy before removal.",
-            ));
-        }
-        for agent in matching {
-            let _ = self.hc.kill(&agent.terminal.address);
-        }
-        Ok(())
+            .filter(|terminal| !terminal.address.contains('/') && terminal.is_live())
+            .filter_map(Agent::of)
+            .any(|agent| {
+                agent.label(labels::WORKTREE).as_deref().is_some_and(|label_wt| {
+                    label_wt == worktree_path
+                        || target_canonical.as_ref().is_some_and(|canon| {
+                            std::fs::canonicalize(label_wt)
+                                .ok()
+                                .as_ref()
+                                .is_some_and(|l| l == canon)
+                        })
+                })
+            }))
     }
 
     /// Every agent terminal, live local ones first where an id appears twice.
@@ -1933,6 +1926,39 @@ impl Control {
         let worktree =
             resolve::worktree(&repos, &worktrees, params.worktree.as_deref(), Some(&context))?
                 .clone();
+        // Hold a shared per-worktree launch lock across `hc.run` so any
+        // concurrent Keep archive holding the exclusive archive lock refuses
+        // this launch cleanly, and any Keep archive starting after us waits
+        // until our terminal is registered in herdr-core.
+        let _launch_lock = tempest_core::fan_out::try_acquire_worktree_launch_lock(
+            &self.paths,
+            &worktree.path,
+        )
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                ControlError::new(
+                    409,
+                    "worktree_archiving",
+                    format!(
+                        "Cannot launch an agent in {}: this worktree is currently being deleted.",
+                        worktree.name
+                    ),
+                )
+            } else {
+                ControlError::new(
+                    500,
+                    "archive_lock_failed",
+                    format!("Could not verify archive lock for {}: {error}", worktree.name),
+                )
+            }
+        })?;
+        if !std::path::Path::new(&worktree.path).is_dir() {
+            return Err(ControlError::new(
+                404,
+                "worktree_not_found",
+                format!("Worktree directory no longer exists: {}", worktree.path),
+            ));
+        }
         let repo = repos.iter().find(|repo| repo.path == worktree.repo_path);
 
         let sender = self.sender(params.from_agent_id.as_deref())?;

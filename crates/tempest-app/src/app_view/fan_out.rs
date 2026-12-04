@@ -130,16 +130,17 @@ impl AppView {
         count
     }
 
-    /// True if any agent running in `worktree_path` is currently working,
-    /// awaiting input, or alive with unknown activity (e.g. Pi or hookless
-    /// agents — never safe to delete until stopped).
+    /// True if any live local coding agent in `worktree_path` is still running
+    /// (working, awaiting input, unknown/hookless, or idle). Keep fails closed
+    /// on live agents until the operator stops them, avoiding any list-to-kill
+    /// race with concurrent input.
     pub(super) fn is_worktree_agent_busy(&self, worktree_path: &str) -> bool {
-        let hosted_busy = self.hosted.values().any(|h| {
-            h.worktree == worktree_path
+        let hosted_live = self.hosted.values().any(|h| {
+            !h.address.contains('/')
+                && h.worktree == worktree_path
                 && matches!(h.kind.as_str(), "claude" | "codex" | "pi" | "antigravity")
-                && matches!(h.activity(), Some(Activity::Working | Activity::NeedsInput) | None)
         });
-        if hosted_busy {
+        if hosted_live {
             return true;
         }
         if self.attention.active().into_iter().any(|agent| {

@@ -2373,3 +2373,229 @@ while True:
     let _ = far1_client.stop_server();
     let _ = far2_client.stop_server();
 }
+
+#[test]
+fn keep_local_agent_scope_ignores_remote_same_path_and_archive_lock_blocks_launch() {
+    let Some(scratch) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let hc_bin = tempest_core::config::PathResolver::default().resolve("hc", None).unwrap();
+    let far_root = tempfile::Builder::new().prefix("tck").tempdir_in("/tmp").unwrap();
+    let far_name = format!("far-keep-{}", std::process::id());
+    let started_far = std::process::Command::new(&hc_bin)
+        .args(["server", "start"])
+        .env("HC_SESSION", &far_name)
+        .env("XDG_STATE_HOME", far_root.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("HC_SOCKET")
+        .output()
+        .unwrap();
+    assert!(started_far.status.success());
+    let far_socket =
+        far_root.path().join("herdr-core").join(&far_name).join(format!("{far_name}.sock"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let far_client = loop {
+        match HcClient::connect_socket(&far_socket) {
+            Ok(client) => break client,
+            Err(error) => assert!(Instant::now() < deadline, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let link = far_root.path().join("link.sh");
+    std::fs::write(
+        &link,
+        format!(
+            "unset XDG_RUNTIME_DIR HC_SOCKET HC_SESSION\nXDG_STATE_HOME={} exec sh -c \"$1\"\n",
+            far_root.path().display(),
+        ),
+    )
+    .unwrap();
+    let far_machine = "keepbox";
+    scratch
+        .client
+        .add_machine_via(&format!("sh {}", link.display()), far_machine, Some(&far_name))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if scratch
+            .client
+            .machines()
+            .is_ok_and(|ms| ms.iter().any(|m| m.name == far_machine && m.is_connected()))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Set up a real local repo + stand-in claude binary in scratch data.
+    let data = scratch.dir.path().join("data");
+    let repo = scratch.dir.path().join("repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "t@example.com"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let fake_claude = scratch.dir.path().join("fake-claude.sh");
+    std::fs::write(&fake_claude, "#!/bin/sh\nsleep 30\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let paths = Paths::new(&data);
+    let wt_path = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+    std::fs::write(
+        paths.config_file(),
+        serde_json::json!({
+            "agents": { "claude": { "binaryPath": fake_claude } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut mgr = tempest_core::worktree::WorktreeManager::load(
+        paths.clone(),
+        tempest_core::config::PathResolver::default(),
+        &|_| false,
+    );
+    mgr.add_repo(&wt_path).unwrap();
+
+    let shared_agent_id = "shared-keep-agent";
+    // 1. Start a federated REMOTE terminal carrying the EXACT same local worktree path.
+    let remote_term = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: Some("/tmp".into()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), shared_agent_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), wt_path.clone()),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+                (tempest_hc::labels::STATUS.to_owned(), "working".to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            on: Some(far_machine.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(remote_term.address.contains('/'));
+
+    let mut ctrl = Control::new(scratch.client.clone(), paths.clone(), Caller::default());
+    assert!(
+        !ctrl.has_live_local_agent_in_worktree(&wt_path).unwrap(),
+        "remote federated terminal sharing the same path must NOT match local cleanup scope"
+    );
+
+    // 2. Start a LOCAL live agent in the same worktree (even marked `idle` and
+    //    sharing the remote agent's terminal ID).
+    let local_term = scratch
+        .client
+        .run(tempest_hc::RunParams {
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: Some(wt_path.clone()),
+            labels: std::collections::BTreeMap::from([
+                (tempest_hc::labels::OWNER.to_owned(), "1".to_owned()),
+                (tempest_hc::labels::TERMINAL.to_owned(), shared_agent_id.to_owned()),
+                (tempest_hc::labels::WORKTREE.to_owned(), wt_path.clone()),
+                (tempest_hc::labels::KIND.to_owned(), "claude".to_owned()),
+                (tempest_hc::labels::STATUS.to_owned(), "idle".to_owned()),
+            ]),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        ctrl.has_live_local_agent_in_worktree(&wt_path).unwrap(),
+        "any live local coding agent (even idle) must fail closed for local cleanup"
+    );
+
+    // 3. Stop the local terminal; remote terminal stays alive and local check clears.
+    scratch.client.kill(&local_term.address).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ctrl.has_live_local_agent_in_worktree(&wt_path).unwrap() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!ctrl.has_live_local_agent_in_worktree(&wt_path).unwrap());
+    let remote_still_live = scratch
+        .client
+        .list_all(&std::collections::BTreeMap::from([(
+            tempest_hc::labels::OWNER.to_owned(),
+            "1".to_owned(),
+        )]))
+        .unwrap()
+        .into_iter()
+        .any(|t| t.address == remote_term.address && t.is_live());
+    assert!(remote_still_live, "remote terminal must remain untouched");
+
+    // 4. While Keep holds the exclusive per-worktree archive lock, `Control::launch`
+    //    into that worktree is refused with `worktree_archiving`.
+    let archive_lock =
+        tempest_core::fan_out::acquire_worktree_archive_lock(&paths, &wt_path).unwrap();
+    let blocked = ctrl
+        .launch(LaunchAgentParams {
+            agent: Some(AgentKind::Claude),
+            worktree: Some(wt_path.clone()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(code(blocked), "worktree_archiving");
+
+    // 5. Releasing the archive lock allows `Control::launch` to succeed, and
+    //    `has_live_local_agent_in_worktree` immediately observes the new agent.
+    drop(archive_lock);
+    let launched = ctrl
+        .launch(LaunchAgentParams {
+            agent: Some(AgentKind::Claude),
+            worktree: Some(wt_path.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(ctrl.has_live_local_agent_in_worktree(&wt_path).unwrap());
+
+    // Cleanup
+    for t in scratch
+        .client
+        .list_all(&std::collections::BTreeMap::from([(
+            tempest_hc::labels::TERMINAL.to_owned(),
+            launched.id,
+        )]))
+        .unwrap_or_default()
+    {
+        let _ = scratch.client.kill(&t.address);
+    }
+    let _ = scratch.client.kill(&remote_term.address);
+    let _ = scratch.client.remove_machine(far_machine);
+    let _ = far_client.stop_server();
+}

@@ -370,26 +370,48 @@ pub fn plan_run(
 // --- Private verified locking, bounded reads & 0600 atomic writes ---
 
 #[cfg(unix)]
+fn pinned_parent_and_leaf(dir: &Path) -> Option<(&Path, &std::ffi::OsStr)> {
+    let leaf = dir.file_name()?;
+    let parent = match dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Some((parent, leaf))
+}
+
+#[cfg(unix)]
 fn open_verified_private_dir(dir: &Path, create: bool) -> std::io::Result<File> {
+    open_verified_private_dir_in(libc::AT_FDCWD, dir, create)
+}
+
+#[cfg(unix)]
+fn open_verified_private_dir_in(
+    base_fd: libc::c_int,
+    dir: &Path,
+    create: bool,
+) -> std::io::Result<File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::MetadataExt;
 
     let raw = if create {
-        // Pin the parent directory and create the leaf with `mkdirat(..., 0o700)`
-        // + `openat(..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` so pathname
+        // Pin the parent directory (using `.` for a single-component relative
+        // path) and create the leaf with `mkdirat(..., 0o700)` +
+        // `openat(..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` so pathname
         // substitution can never redirect chmod to another directory.
-        if let (Some(parent), Some(leaf)) = (dir.parent(), dir.file_name())
-            && !parent.as_os_str().is_empty()
-        {
-            if !parent.exists() {
+        if let Some((parent, leaf)) = pinned_parent_and_leaf(dir) {
+            if base_fd == libc::AT_FDCWD && parent != Path::new(".") && !parent.exists() {
                 std::fs::create_dir_all(parent)?;
             }
             let c_parent = CString::new(parent.as_os_str().as_encoded_bytes()).map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "Parent path contains NUL")
             })?;
             let raw_parent = unsafe {
-                libc::open(c_parent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                libc::openat(
+                    base_fd,
+                    c_parent.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
             };
             if raw_parent < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -424,7 +446,8 @@ fn open_verified_private_dir(dir: &Path, create: bool) -> std::io::Result<File> 
                 )
             })?;
             let raw_dir = unsafe {
-                libc::open(
+                libc::openat(
+                    base_fd,
                     c_dir.as_ptr(),
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 )
@@ -439,7 +462,8 @@ fn open_verified_private_dir(dir: &Path, create: bool) -> std::io::Result<File> 
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "Config directory contains NUL")
         })?;
         let raw_dir = unsafe {
-            libc::open(
+            libc::openat(
+                base_fd,
                 c_dir.as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
@@ -475,10 +499,15 @@ fn open_verified_private_dir(dir: &Path, create: bool) -> std::io::Result<File> 
 }
 
 /// Ensure the Tempest data directory is verified owner-private and acquire an
-/// advisory lock on a verified regular, single-link, owner-owned `0600` lock
-/// file opened relative to that directory descriptor.
+/// advisory lock (exclusive or shared) on a verified regular, single-link,
+/// owner-owned `0600` lock file opened relative to that directory descriptor.
 #[cfg(unix)]
-fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File> {
+fn acquire_private_lock_mode(
+    paths: &Paths,
+    lock_name: &str,
+    shared: bool,
+    timeout: Duration,
+) -> std::io::Result<File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -488,9 +517,10 @@ fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File>
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid lock file name")
     })?;
     let euid = unsafe { libc::geteuid() };
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + timeout;
+    let mut inode_retries = 0u8;
 
-    while Instant::now() < deadline {
+    loop {
         let raw = unsafe {
             libc::openat(
                 dir_file.as_raw_fd(),
@@ -528,7 +558,8 @@ fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File>
         }
         lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
 
-        if lock_file.try_lock().is_ok() {
+        let locked = if shared { lock_file.try_lock_shared() } else { lock_file.try_lock() };
+        if locked.is_ok() {
             // Confirm the directory entry still points to this exact lock inode.
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             let rc = unsafe {
@@ -548,18 +579,33 @@ fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File>
             {
                 return Ok(lock_file);
             }
-            // Lock inode was replaced while waiting; release and retry.
+            // Lock inode was replaced while opening; release and retry briefly.
+            inode_retries += 1;
+            if inode_retries >= 5 && Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!("Could not acquire lock on {lock_name}"),
+                ));
+            }
+            continue;
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("Could not acquire lock on {lock_name}"),
+            ));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        format!("Could not acquire lock on {lock_name}"),
-    ))
 }
 
 #[cfg(not(unix))]
-fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File> {
+fn acquire_private_lock_mode(
+    paths: &Paths,
+    lock_name: &str,
+    shared: bool,
+    timeout: Duration,
+) -> std::io::Result<File> {
     let dir = paths.root();
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;
@@ -574,17 +620,60 @@ fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File>
             format!("Lock path is not a regular file: {}", lock_path.display()),
         ));
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if lock_file.try_lock().is_ok() {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let locked = if shared { lock_file.try_lock_shared() } else { lock_file.try_lock() };
+        if locked.is_ok() {
             return Ok(lock_file);
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("Could not acquire lock on {lock_name}"),
+            ));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        format!("Could not acquire lock on {lock_name}"),
-    ))
+}
+
+fn acquire_private_lock(paths: &Paths, lock_name: &str) -> std::io::Result<File> {
+    acquire_private_lock_mode(paths, lock_name, false, Duration::from_secs(2))
+}
+
+fn worktree_archive_lock_name(worktree_path: &str) -> String {
+    let canonical = std::fs::canonicalize(worktree_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| worktree_path.to_owned());
+    format!(".worktree-archive-{}.lock", crate::worktree::stable_id(&canonical))
+}
+
+/// Acquire an exclusive cross-process per-worktree archive lock for
+/// `worktree_path`. Held by Keep Phase 2 across final agent verification and
+/// directory removal so any in-flight `Control::launch` finishes first and no
+/// new launch can start while the worktree is being deleted.
+pub fn acquire_worktree_archive_lock(paths: &Paths, worktree_path: &str) -> std::io::Result<File> {
+    acquire_private_lock_mode(
+        paths,
+        &worktree_archive_lock_name(worktree_path),
+        false,
+        Duration::from_secs(2),
+    )
+}
+
+/// Non-blocking shared acquisition of the per-worktree archive lock, used by
+/// `Control::launch` so concurrent agent launches into the same worktree do not
+/// block one another, while any launch into a worktree being archived fails fast
+/// with `WouldBlock`.
+pub fn try_acquire_worktree_launch_lock(
+    paths: &Paths,
+    worktree_path: &str,
+) -> std::io::Result<File> {
+    acquire_private_lock_mode(
+        paths,
+        &worktree_archive_lock_name(worktree_path),
+        true,
+        Duration::ZERO,
+    )
 }
 
 /// Read up to `max_bytes` from a verified regular owner-owned file inside a
@@ -1082,22 +1171,32 @@ impl FanOutStore {
     /// Save atomically with `0600` permissions to `fan-out-runs.json`,
     /// enforcing the same `MAX_STORE_BYTES` budget that [`Self::load_strict`]
     /// requires so a write can never publish an unreadable file. Older runs are
-    /// trimmed under retention if needed; if even a single run exceeds the
-    /// budget, the write fails before replacing existing history.
-    pub fn save(&self, paths: &Paths) -> std::io::Result<()> {
-        self.save_with_budget(paths, MAX_STORE_BYTES)
+    /// trimmed under retention if needed (updating `self.runs` to match what
+    /// was persisted); if even a single run exceeds the budget, the write fails
+    /// before replacing existing history.
+    pub fn save(&mut self, paths: &Paths) -> std::io::Result<()> {
+        self.save_with_budget(paths, MAX_STORE_BYTES, None)
     }
 
-    fn save_with_budget(&self, paths: &Paths, max_bytes: usize) -> std::io::Result<()> {
+    fn save_with_budget(
+        &mut self,
+        paths: &Paths,
+        max_bytes: usize,
+        pinned_run_id: Option<&str>,
+    ) -> std::io::Result<()> {
         let mut candidate = self.clone();
         let bytes = loop {
             let encoded = serde_json::to_vec_pretty(&candidate).map_err(std::io::Error::other)?;
             if encoded.len() <= max_bytes {
                 break encoded;
             }
-            if candidate.runs.len() > 1 {
-                // Trim oldest run (at the back; runs are stored newest first).
-                candidate.runs.pop();
+            // Trim the oldest non-pinned run (runs are stored newest first).
+            let evict_idx =
+                candidate.runs.iter().rposition(|run| pinned_run_id != Some(run.id.as_str()));
+            if candidate.runs.len() > 1
+                && let Some(idx) = evict_idx
+            {
+                candidate.runs.remove(idx);
             } else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -1108,7 +1207,9 @@ impl FanOutStore {
                 ));
             }
         };
-        write_private_atomic(paths.root(), "fan-out-runs.json", &bytes)
+        write_private_atomic(paths.root(), "fan-out-runs.json", &bytes)?;
+        self.runs = candidate.runs;
+        Ok(())
     }
 
     /// Insert or update a run at the front (newest first), trimming to [`MAX_STORED_RUNS`].
@@ -1148,33 +1249,61 @@ impl FanOutStore {
 
     /// Acquire a verified private cross-process lock, strictly reload, apply
     /// `mutate`, and save atomically with `0600` permissions. Refuses to
-    /// overwrite a corrupt `fan-out-runs.json`.
+    /// overwrite a corrupt `fan-out-runs.json`. The returned store reflects the
+    /// exact persisted state (including any retention trimming).
     pub fn update_locked<F>(paths: &Paths, mutate: F) -> std::io::Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::update_locked_with_budget(paths, MAX_STORE_BYTES, None, mutate)
+    }
+
+    fn update_locked_with_budget<F>(
+        paths: &Paths,
+        max_bytes: usize,
+        pinned_run_id: Option<&str>,
+        mutate: F,
+    ) -> std::io::Result<Self>
     where
         F: FnOnce(&mut Self),
     {
         let _lock = acquire_private_lock(paths, RUNS_LOCK)?;
         let mut store = Self::load_strict(paths)?;
         mutate(&mut store);
-        store.save(paths)?;
+        store.save_with_budget(paths, max_bytes, pinned_run_id)?;
         Ok(store)
     }
 
-    /// Insert or update a run safely across processes.
+    /// Insert or update a run safely across processes, pinning the inserted run
+    /// against budget trimming.
     pub fn append_run(paths: &Paths, run: FanOutRun) -> std::io::Result<Self> {
-        Self::update_locked(paths, |store| store.add_run(run))
+        let pinned_id = run.id.clone();
+        Self::update_locked_with_budget(paths, MAX_STORE_BYTES, Some(&pinned_id), |store| {
+            store.add_run(run);
+        })
     }
 
     /// Checkpoint an in-progress run under lock: merges new contestants into
     /// the existing record while preserving any concurrent `kept_worktree_path`
-    /// selection, and does not resurrect a run that the user removed after the
-    /// initial checkpoint (`is_initial = false`).
+    /// selection, does not resurrect a run that the user removed after the
+    /// initial checkpoint (`is_initial = false`), and pins the checkpointed run
+    /// so retention trimming never silently drops an active run.
     pub fn checkpoint_run(
         paths: &Paths,
         run: FanOutRun,
         is_initial: bool,
     ) -> std::io::Result<Self> {
-        Self::update_locked(paths, |store| {
+        Self::checkpoint_run_with_budget(paths, run, is_initial, MAX_STORE_BYTES)
+    }
+
+    fn checkpoint_run_with_budget(
+        paths: &Paths,
+        run: FanOutRun,
+        is_initial: bool,
+        max_bytes: usize,
+    ) -> std::io::Result<Self> {
+        let pinned_id = run.id.clone();
+        Self::update_locked_with_budget(paths, max_bytes, Some(&pinned_id), |store| {
             if let Some(existing) = store.runs.iter_mut().find(|r| r.id == run.id) {
                 for contestant in run.contestants {
                     if let Some(slot) =
@@ -1939,31 +2068,94 @@ mod tests {
             FanOutStore::append_run(&fresh_paths, run.clone()).unwrap();
             let dir_mode = std::fs::metadata(&fresh_root).unwrap().permissions().mode() & 0o777;
             assert_eq!(dir_mode, 0o700, "newly initialized config root must be mode 0700");
+
+            // Missing single-component relative config root uses `.` as its pinned parent.
+            assert_eq!(
+                pinned_parent_and_leaf(Path::new("rel-cfg")),
+                Some((Path::new("."), std::ffi::OsStr::new("rel-cfg")))
+            );
+            let rel_base = tempfile::tempdir().unwrap();
+            let rel_base_file = File::open(rel_base.path()).unwrap();
+            let created_rel = open_verified_private_dir_in(
+                std::os::fd::AsRawFd::as_raw_fd(&rel_base_file),
+                Path::new("rel-cfg"),
+                true,
+            )
+            .unwrap();
+            let rel_mode = created_rel.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(rel_mode, 0o700, "single-component relative root must be created 0700");
+            assert!(rel_base.path().join("rel-cfg").is_dir());
         }
 
-        // Write budget: trimming older runs keeps the store readable under load_strict,
-        // and a single oversized run fails without overwriting the existing valid store.
+        // Write budget: trimming older runs updates the returned store to match
+        // `load_strict`, pins an older in-progress run during `checkpoint_run`
+        // against competing newer runs, and fails without overwriting existing
+        // history when a single pinned run cannot fit.
         let budget_dir = tempfile::tempdir().unwrap();
         let budget_paths = Paths::new(budget_dir.path());
         let mut old_run = run.clone();
         old_run.id = "old-run".into();
         let mut new_run = run.clone();
         new_run.id = "new-run".into();
-        let mut store_two = FanOutStore { runs: vec![new_run.clone(), old_run] };
+        let mut store_two = FanOutStore { runs: vec![new_run.clone(), old_run.clone()] };
         let one_len =
             serde_json::to_vec_pretty(&FanOutStore { runs: vec![new_run.clone()] }).unwrap().len();
-        store_two.save_with_budget(&budget_paths, one_len + 16).unwrap();
+        store_two.save_with_budget(&budget_paths, one_len + 16, None).unwrap();
         let reloaded = FanOutStore::load_strict(&budget_paths).unwrap();
+        assert_eq!(store_two, reloaded, "in-memory store must match trimmed persisted state");
         assert_eq!(reloaded.runs.len(), 1);
         assert_eq!(reloaded.runs[0].id, "new-run");
+
+        // Competing runs: older in-progress run at the back grows during
+        // checkpoint_run; pinning preserves the active run and returns the exact
+        // persisted store matching `load_strict`.
+        let compete_dir = tempfile::tempdir().unwrap();
+        let compete_paths = Paths::new(compete_dir.path());
+        FanOutStore::append_run(&compete_paths, old_run.clone()).unwrap();
+        FanOutStore::append_run(&compete_paths, new_run.clone()).unwrap();
+        let mut grown_old = old_run;
+        let mut extra = run.contestants[0].clone();
+        extra.id = "c2".into();
+        grown_old.contestants.push(extra);
+        let grown_len = serde_json::to_vec_pretty(&FanOutStore { runs: vec![grown_old.clone()] })
+            .unwrap()
+            .len();
+        let returned = FanOutStore::checkpoint_run_with_budget(
+            &compete_paths,
+            grown_old.clone(),
+            false,
+            grown_len + 16,
+        )
+        .unwrap();
+        let on_disk = FanOutStore::load_strict(&compete_paths).unwrap();
+        assert_eq!(returned, on_disk, "checkpoint_run return must match load_strict");
+        assert_eq!(on_disk.runs.len(), 1);
+        assert_eq!(on_disk.runs[0].id, "old-run", "pinned active run must survive trimming");
+        assert_eq!(on_disk.runs[0].contestants.len(), 2);
+
         let mut huge = new_run;
         huge.id = "huge-run".into();
         huge.prompt = "x".repeat(one_len + 500);
         store_two.runs = vec![huge];
-        assert!(store_two.save_with_budget(&budget_paths, one_len + 16).is_err());
+        assert!(store_two.save_with_budget(&budget_paths, one_len + 16, None).is_err());
         let preserved = FanOutStore::load_strict(&budget_paths).unwrap();
         assert_eq!(preserved.runs.len(), 1);
         assert_eq!(preserved.runs[0].id, "new-run");
+
+        // Per-worktree archive lock: shared launch locks coexist, exclusive
+        // archive lock blocks shared launch lock with WouldBlock.
+        let lock_dir = tempfile::tempdir().unwrap();
+        let lock_paths = Paths::new(lock_dir.path());
+        let wt_dir = tempfile::tempdir().unwrap();
+        let wt_str = wt_dir.path().to_string_lossy().into_owned();
+        let s1 = try_acquire_worktree_launch_lock(&lock_paths, &wt_str).unwrap();
+        let s2 = try_acquire_worktree_launch_lock(&lock_paths, &wt_str).unwrap();
+        drop((s1, s2));
+        let excl = acquire_worktree_archive_lock(&lock_paths, &wt_str).unwrap();
+        let conflict = try_acquire_worktree_launch_lock(&lock_paths, &wt_str).unwrap_err();
+        assert_eq!(conflict.kind(), std::io::ErrorKind::WouldBlock);
+        drop(excl);
+        let _reacquired = try_acquire_worktree_launch_lock(&lock_paths, &wt_str).unwrap();
     }
 
     #[test]

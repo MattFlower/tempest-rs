@@ -1428,9 +1428,10 @@ impl AppView {
                                     paths,
                                     caller,
                                 );
-                                // Fail closed if herdr-core cannot establish quiescence.
+                                // Fail closed on any live local agent or if herdr-core
+                                // cannot establish quiescence.
                                 control
-                                    .has_busy_or_unknown_agent_in_worktree(&worktree.path)
+                                    .has_live_local_agent_in_worktree(&worktree.path)
                                     .unwrap_or(true)
                             } else {
                                 false
@@ -1484,7 +1485,7 @@ impl AppView {
                         }
                         if hc_busy || this.is_worktree_agent_busy(&worktree.path) {
                             this.fail_dialog(
-                                "Cannot delete this worktree: its agent became busy while preparing deletion.",
+                                "Cannot delete this worktree: it still has a running or busy agent. Stop the agent first.",
                                 cx,
                             );
                             return false;
@@ -1515,16 +1516,32 @@ impl AppView {
                     return;
                 }
 
-                // Phase 2 (off main thread): acquire `manager.lock()` FIRST,
-                // then re-verify winner identity, sibling identity, clean status,
-                // and authoritative herdr-core agent state (stopping idle agents
-                // right before committing removal so no CLI send can wake them).
+                // Phase 2 (off main thread): acquire `manager.lock()` AND the
+                // exclusive per-worktree archive lock FIRST, then re-verify
+                // winner identity, sibling identity, authoritative local
+                // herdr-core agent quiescence (failing closed on ANY live local
+                // coding agent or herdr-core error), and clean status before
+                // committing removal. Because the exclusive archive lock is
+                // held across verification and removal, no concurrent
+                // `tempest agent launch` can start a new agent into this
+                // worktree during teardown.
                 let archived = {
                     let worktree = worktree.clone();
                     let keep_context = keep_context.clone();
                     cx.background_executor()
                         .spawn(async move {
                             let mut manager = manager.lock();
+                            let _archive_lock =
+                                tempest_core::fan_out::acquire_worktree_archive_lock(
+                                    &paths,
+                                    &worktree.path,
+                                )
+                                .map_err(|err| {
+                                    VcsError::new(format!(
+                                        "Could not lock {} for deletion: {err}",
+                                        worktree.name
+                                    ))
+                                })?;
                             if !keep_context
                                 .winner_identity
                                 .matches(std::path::Path::new(&keep_context.winner_path))
@@ -1545,13 +1562,8 @@ impl AppView {
                                 && probe(&worktree.path)
                             {
                                 return Err(VcsError::new(
-                                    "Cannot delete this worktree: its agent became busy before removal.",
+                                    "Cannot delete this worktree: its agent is still running or busy.",
                                 ));
-                            }
-                            if !allow_dirty
-                                && manager.worktree_has_uncommitted_changes(&worktree.id)?
-                            {
-                                return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
                             }
                             if let Some(session_host) = &host {
                                 let caller = tempest_control::service::Caller {
@@ -1566,11 +1578,25 @@ impl AppView {
                                     paths,
                                     caller,
                                 );
-                                // Atomically verify no agent is busy/unknown AND stop
-                                // idle agent terminals before removing the directory.
-                                control
-                                    .stop_idle_agents_in_worktree(&worktree.path)
-                                    .map_err(|err| VcsError::new(err.message))?;
+                                match control.has_live_local_agent_in_worktree(&worktree.path) {
+                                    Ok(true) => {
+                                        return Err(VcsError::new(
+                                            "Cannot delete this worktree: it still has a running or busy agent. Stop the agent first.",
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        return Err(VcsError::new(format!(
+                                            "Cannot delete this worktree: could not verify agent status ({}).",
+                                            err.message
+                                        )));
+                                    }
+                                    Ok(false) => {}
+                                }
+                            }
+                            if !allow_dirty
+                                && manager.worktree_has_uncommitted_changes(&worktree.id)?
+                            {
+                                return Err(VcsError::new(DIRTY_WORKTREE_ERROR));
                             }
                             let archived = manager.commit_archive_worktree_checked(
                                 &worktree.id,

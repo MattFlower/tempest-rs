@@ -95,14 +95,14 @@ impl AppView {
     pub(super) fn toggle_worktree_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.worktree_manager_view().is_some() {
             self.close_managing(window, cx);
-        } else if !self.repos.is_empty() {
+        } else if !self.core.read(cx).repos.is_empty() {
             self.open_worktree_manager(window, cx);
         }
     }
 
     /// Show the manager in place of what the window showed before.
     pub(super) fn open_worktree_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(manager) = self.manager.clone() else {
+        let Some(manager) = self.core.read(cx).manager.clone() else {
             return;
         };
         if self.worktree_manager_view().is_some() {
@@ -110,9 +110,12 @@ impl AppView {
         }
         self.fan_out_view = None;
         self.scheduled_work = None;
-        let tools = self.pr_tools();
-        let (repos, worktrees) = (&self.repos, &self.worktrees);
-        let view = cx.new(|cx| WorktreeManagerView::new(repos, worktrees, manager, tools, cx));
+        let tools = self.pr_tools(cx);
+        let (repos, worktrees) = {
+            let core = self.core.read(cx);
+            (core.repos.clone(), core.worktrees.clone())
+        };
+        let view = cx.new(|cx| WorktreeManagerView::new(&repos, &worktrees, manager, tools, cx));
         cx.subscribe_in(&view, window, |this, _, event: &WorktreeManagerEvent, window, cx| {
             match event {
                 WorktreeManagerEvent::Delete(worktree) => {
@@ -135,7 +138,11 @@ impl AppView {
     /// repository added or removed.
     pub(super) fn sync_worktree_manager(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = self.worktree_manager_view() {
-            view.update(cx, |view, cx| view.set_repos(&self.repos, &self.worktrees, cx));
+            let (repos, worktrees) = {
+                let core = self.core.read(cx);
+                (core.repos.clone(), core.worktrees.clone())
+            };
+            view.update(cx, |view, cx| view.set_repos(&repos, &worktrees, cx));
         }
         self.sync_session_manager(cx);
     }
@@ -155,11 +162,13 @@ mod tests {
         let extra = repo.with_file_name("extra-wt");
         git(&repo, &["worktree", "add", "-b", "extra", extra.to_str().unwrap()]);
         std::fs::write(extra.join("big.bin"), vec![b'x'; 300_000]).unwrap();
-        let repo_id = view.read_with(cx, |app, _| app.repos[0].id.clone());
-        let manager = view.read_with(cx, |app, _| app.manager.clone().unwrap());
+        let repo_id = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].id.clone());
+        let manager = view.read_with(cx, |app, cx| app.core.read(cx).manager.clone().unwrap());
         let worktrees = manager.lock().refresh_worktrees(&repo_id);
-        view.update(cx, |app, _| {
-            app.worktrees.insert(repo_id.clone(), worktrees);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.worktrees.insert(repo_id.clone(), worktrees);
+            });
         });
 
         view.update_in(cx, |app, window, cx| app.run_command("worktree-manager", window, cx));
@@ -193,8 +202,12 @@ mod tests {
         assert!(recent(committed), "{committed:?} vs {now}");
 
         // Delete asks first, then removes the worktree from git and Tempest.
-        let target = view.read_with(cx, |app, _| {
-            app.worktrees[&repo_id].iter().find(|ws| ws.name != "default").cloned().unwrap()
+        let target = view.read_with(cx, |app, cx| {
+            app.core.read(cx).worktrees[&repo_id]
+                .iter()
+                .find(|ws| ws.name != "default")
+                .cloned()
+                .unwrap()
         });
         view.update_in(cx, |app, window, cx| app.open_delete_worktree(target, window, cx));
         eventually(cx, "the branch is looked up", |cx| {
@@ -215,7 +228,7 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.submit_dialog(window, cx));
         eventually(cx, "the worktree is gone", |cx| {
             view.read_with(cx, |app, cx| {
-                app.worktrees[&repo_id].len() == 1
+                app.core.read(cx).worktrees[&repo_id].len() == 1
                     && app.worktree_manager_view().unwrap().read(cx).row_count() == 1
             })
         });
@@ -229,8 +242,8 @@ mod tests {
     fn the_panes_behind_the_manager_are_left_alone(cx: &mut TestAppContext) {
         let (scratch, view, cx) = app_on_repo(cx);
         let tabs = |cx: &mut gpui_kit::VisualTestContext| {
-            view.read_with(cx, |app, _| {
-                app.current_tree().map_or(0, |(_, tree)| {
+            view.read_with(cx, |app, cx| {
+                app.current_tree(cx).map_or(0, |(_, tree)| {
                     tree.all_panes().iter().map(|pane| pane.tabs.len()).sum::<usize>()
                 })
             })
@@ -259,12 +272,14 @@ mod tests {
         git(&repo, &["worktree", "add", "-b", "outer", outer.to_str().unwrap()]);
         let inner = outer.join(".claude/worktrees/inner");
         git(&repo, &["worktree", "add", "-b", "inner", inner.to_str().unwrap()]);
-        let repo_id = view.read_with(cx, |app, _| app.repos[0].id.clone());
-        let manager = view.read_with(cx, |app, _| app.manager.clone().unwrap());
+        let repo_id = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].id.clone());
+        let manager = view.read_with(cx, |app, cx| app.core.read(cx).manager.clone().unwrap());
         let worktrees = manager.lock().refresh_worktrees(&repo_id);
         let target = worktrees.iter().find(|ws| ws.path == outer.to_str().unwrap()).cloned();
-        view.update(cx, |app, _| {
-            app.worktrees.insert(repo_id.clone(), worktrees);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.worktrees.insert(repo_id.clone(), worktrees);
+            });
         });
 
         view.update_in(cx, |app, window, cx| {
@@ -301,12 +316,14 @@ mod tests {
                 "first",
             ],
         );
-        let manager = view.read_with(cx, |app, _| app.manager.clone().unwrap());
+        let manager = view.read_with(cx, |app, cx| app.core.read(cx).manager.clone().unwrap());
         let added = manager.lock().add_repo(other.to_str().unwrap()).unwrap();
         let worktrees = manager.lock().worktrees(&added.id);
-        view.update(cx, |app, _| {
-            app.repos.push(added.clone());
-            app.worktrees.insert(added.id.clone(), worktrees);
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.repos.push(added.clone());
+                core.worktrees.insert(added.id.clone(), worktrees);
+            });
         });
 
         view.update_in(cx, |app, window, cx| app.run_command("worktree-manager", window, cx));
@@ -319,8 +336,10 @@ mod tests {
 
         // A repository removed while it is open goes from it.
         view.update(cx, |app, cx| {
-            app.repos.retain(|repo| repo.id != added.id);
-            cx.notify();
+            app.core.update(cx, |core, cx| {
+                core.repos.retain(|repo| repo.id != added.id);
+                cx.notify();
+            });
         });
         cx.run_until_parked();
         view.read_with(cx, |app, cx| {
@@ -347,8 +366,8 @@ mod tests {
         run("run-pane.toggle", cx);
         run("session-panel.toggle", cx);
         run("sidebar.attention", cx);
-        view.read_with(cx, |app, _| {
-            assert!(app.run_pane_visible(&worktree) && app.session_panel_visible);
+        view.read_with(cx, |app, cx| {
+            assert!(app.core.read(cx).run_pane_visible(&worktree) && app.session_panel_visible);
             assert!(
                 app.sidebar_visible && app.sidebar_mode == super::super::SidebarMode::Attention
             );
@@ -361,9 +380,9 @@ mod tests {
         {
             manager(cx);
             run(command, cx);
-            view.read_with(cx, |app, _| {
+            view.read_with(cx, |app, cx| {
                 assert!(app.managing.is_none(), "{command}");
-                assert!(app.run_pane_visible(&worktree), "{command}");
+                assert!(app.core.read(cx).run_pane_visible(&worktree), "{command}");
                 assert!(app.session_panel_visible, "{command}");
                 assert!(app.sidebar_visible, "{command}");
                 assert!(app.sidebar_mode == super::super::SidebarMode::Attention, "{command}");
@@ -372,6 +391,6 @@ mod tests {
 
         // Behind the manager the Run pane's terminal is not on screen.
         manager(cx);
-        assert!(view.read_with(cx, |app, _| app.visible_run_terminal().is_none()));
+        assert!(view.read_with(cx, |app, cx| app.visible_run_terminal(cx).is_none()));
     }
 }

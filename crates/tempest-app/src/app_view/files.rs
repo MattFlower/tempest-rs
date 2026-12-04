@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Pixels, Point, SharedString, Window, anchored, deferred, div, px,
+    AnyElement, App, Context, Pixels, Point, SharedString, Window, anchored, deferred, div, px,
 };
 use tempest_core::config::PathResolver;
 use tempest_core::file_tree::{self, DirEntry, FsError, TreeWatcher};
@@ -23,6 +23,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable as _};
 
 use super::AppView;
+use super::core::AppCore;
 use crate::host_fs::{HostFs, RemoteGit};
 use crate::theme;
 
@@ -69,13 +70,10 @@ pub(super) struct FileMenu {
     pub entry: DirEntry,
 }
 
-impl AppView {
-    /// Show the files of the current worktree in the sidebar, starting to
-    /// watch it if this is the first time.
-    pub(super) fn show_files(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.selected.clone() else {
-            return;
-        };
+impl AppCore {
+    /// Ensure a worktree's file tree is loaded and watched (once per worktree
+    /// across all open windows).
+    pub(super) fn show_files_for(&mut self, root: String, cx: &mut Context<Self>) {
         if let Some((machine, _)) = hosts::parse_host_path(&root) {
             let machine = machine.to_owned();
             if !self.file_trees.contains_key(&root) {
@@ -108,10 +106,16 @@ impl AppView {
                             if !this.file_trees.contains_key(&worktree) {
                                 return false;
                             }
-                            let visible = this.sidebar_visible
-                                && !this.is_window_covered()
-                                && this.sidebar_mode == super::SidebarMode::Files
-                                && this.selected.as_deref() == Some(worktree.as_str());
+                            let visible = this.windows.iter().any(|w| {
+                                w.worktree.as_deref() == Some(worktree.as_str())
+                                    && w.view
+                                        .read_with(cx, |app, _| {
+                                            app.sidebar_visible
+                                                && !app.is_window_covered()
+                                                && app.sidebar_mode == super::SidebarMode::Files
+                                        })
+                                        .unwrap_or(false)
+                            });
                             let connected =
                                 this.machines.iter().any(|m| m.name == machine && m.is_connected());
                             if visible && connected {
@@ -141,7 +145,6 @@ impl AppView {
             self.file_trees.insert(
                 root.clone(),
                 FileTree {
-                    // As it was left the last time, where that still exists.
                     expanded: remembered.iter().cloned().collect(),
                     children: HashMap::new(),
                     _watcher: watcher,
@@ -158,7 +161,6 @@ impl AppView {
                 while let Some(dir) = heard.next().await {
                     let dir = dir.to_string_lossy().into_owned();
                     let alive = this.update(cx, |this, cx| {
-                        // Only what is on show needs listing again.
                         let listed = this
                             .file_trees
                             .get(&worktree)
@@ -166,7 +168,6 @@ impl AppView {
                         if listed {
                             this.list_directory(&worktree, &dir, cx);
                         }
-                        // A change on disk is how an edit is noticed.
                         this.read_file_badges(&worktree, cx);
                     });
                     if alive.is_err() {
@@ -176,8 +177,6 @@ impl AppView {
             })
             .detach();
             self.list_directory(&root, &root, cx);
-            // And what was open in it. One that has gone since is
-            // dropped when it cannot be listed.
             for dir in &remembered {
                 self.list_directory(&root, dir, cx);
             }
@@ -388,7 +387,7 @@ impl AppView {
     }
 
     /// Put a file back as it was last committed, once the user has agreed.
-    fn revert_entry(
+    pub(super) fn revert_entry(
         &mut self,
         worktree: &str,
         entry: DirEntry,
@@ -406,8 +405,7 @@ impl AppView {
             return;
         };
         let vcs = self.worktree_vcs(&root);
-        let tools = Tools::new(&self.config, &PathResolver::default());
-        let host = self.host.clone();
+        let (tools, host) = (Tools::new(&self.config, &PathResolver::default()), self.host.clone());
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
             &format!("Revert “{}”?", entry.name),
@@ -462,7 +460,7 @@ impl AppView {
     }
 
     /// Read a directory's children in the background and show them.
-    fn list_directory(&mut self, worktree: &str, dir: &str, cx: &mut Context<Self>) {
+    pub(super) fn list_directory(&mut self, worktree: &str, dir: &str, cx: &mut Context<Self>) {
         let host_target = if let Some((machine, remote_root)) = hosts::parse_host_path(worktree) {
             let valid = hosts::parse_host_path(dir).filter(|(dir_machine, _)| {
                 *dir_machine == machine
@@ -554,6 +552,29 @@ impl AppView {
         }
         all
     }
+}
+
+impl AppView {
+    /// Show the files of the current worktree in the sidebar, starting to
+    /// watch it if this is the first time.
+    pub(super) fn show_files(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.selected.clone() else {
+            return;
+        };
+        self.core.update(cx, |core, cx| core.show_files_for(root, cx));
+    }
+
+    pub(super) fn toggle_directory(&mut self, worktree: &str, dir: &str, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.toggle_directory(worktree, dir, cx));
+    }
+
+    pub(super) fn refresh_host_tree(&mut self, worktree: &str, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.refresh_host_tree(worktree, cx));
+    }
+
+    pub(super) fn refresh_directory(&mut self, worktree: &str, dir: &str, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.refresh_directory(worktree, dir, cx));
+    }
 
     /// Move a file or folder to the Trash, once the user has agreed.
     /// Ask for the name of a new file or folder: inside the directory
@@ -607,7 +628,7 @@ impl AppView {
             }
             let (machine, remote_path, remote_root) =
                 (machine.to_owned(), remote_path.to_owned(), remote_root.to_owned());
-            let host = self.host.clone();
+            let host = self.core.read(cx).host.clone();
             let answer = window.prompt(
                 gpui_kit::PromptLevel::Warning,
                 &format!("Delete “{}” permanently?", entry.name),
@@ -680,39 +701,42 @@ impl AppView {
         rows: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
-        let Some(tree) = self.file_trees.get(worktree) else {
-            return;
-        };
         let indent = px(8. + depth as f32 * 14.);
-        let entries = match tree.children.get(dir) {
-            Some(Ok(entries)) => entries,
-            Some(Err(error)) => {
-                rows.push(
-                    div()
-                        .pl(indent)
-                        .py_1()
-                        .text_color(theme::red())
-                        .child(error.clone())
-                        .into_any_element(),
-                );
+        let (entries, expanded_set, badges) = {
+            let core = self.core.read(cx);
+            let Some(tree) = core.file_trees.get(worktree) else {
                 return;
-            }
-            None => {
-                rows.push(
-                    div()
-                        .pl(indent)
-                        .py_1()
-                        .text_color(theme::overlay())
-                        .child("…")
-                        .into_any_element(),
-                );
-                return;
+            };
+            match tree.children.get(dir) {
+                Some(Ok(entries)) => (entries.clone(), tree.expanded.clone(), tree.badges.clone()),
+                Some(Err(error)) => {
+                    rows.push(
+                        div()
+                            .pl(indent)
+                            .py_1()
+                            .text_color(theme::red())
+                            .child(error.clone())
+                            .into_any_element(),
+                    );
+                    return;
+                }
+                None => {
+                    rows.push(
+                        div()
+                            .pl(indent)
+                            .py_1()
+                            .text_color(theme::overlay())
+                            .child("…")
+                            .into_any_element(),
+                    );
+                    return;
+                }
             }
         };
-        let active = self.active_file();
+        let active = self.active_file(cx).map(str::to_owned);
         let under_keys = self.tree_cursor.as_deref();
-        for entry in entries {
-            let expanded = entry.is_directory && tree.expanded.contains(&entry.full_path);
+        for entry in &entries {
+            let expanded = entry.is_directory && expanded_set.contains(&entry.full_path);
             let marker = match (entry.is_directory, expanded) {
                 (true, true) => Some(IconName::ChevronDown),
                 (true, false) => Some(IconName::ChevronRight),
@@ -738,7 +762,9 @@ impl AppView {
                         theme::text()
                     })
                     // The file in the tab in front is marked.
-                    .when(active == Some(entry.full_path.as_str()), |row| row.bg(theme::surface0()))
+                    .when(active.as_deref() == Some(entry.full_path.as_str()), |row| {
+                        row.bg(theme::surface0())
+                    })
                     // Where the keys are, while the tree has them.
                     .when(under_keys == Some(entry.full_path.as_str()), |row| {
                         row.bg(theme::surface1())
@@ -796,7 +822,7 @@ impl AppView {
                         .text_color(theme::overlay()),
                     )
                     .child(div().flex_1().truncate().child(entry.name.clone()))
-                    .children(tree.badges.get(&entry.full_path).map(|badge| {
+                    .children(badges.get(&entry.full_path).map(|badge| {
                         let colour = match badge {
                             'A' | 'U' => theme::green(),
                             'D' => theme::red(),
@@ -818,8 +844,8 @@ impl AppView {
     }
 
     /// The file the tab in front shows, if it shows one.
-    fn active_file(&self) -> Option<&str> {
-        let tab = self.current_pane()?.selected_tab()?;
+    fn active_file<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
+        let tab = self.current_pane(cx)?.selected_tab()?;
         tab.editor_file_path
             .as_deref()
             .or(tab.markdown_file_path.as_deref())
@@ -829,7 +855,7 @@ impl AppView {
     /// Open the tree down to the file in the tab in front.
     pub(super) fn reveal_active_file(&mut self, cx: &mut Context<Self>) {
         let (Some(root), Some(file)) =
-            (self.selected.clone(), self.active_file().map(str::to_owned))
+            (self.selected.clone(), self.active_file(cx).map(str::to_owned))
         else {
             return;
         };
@@ -858,25 +884,28 @@ impl AppView {
             dir = if is_host { hosts::join_host_path(&dir, part) } else { format!("{dir}/{part}") };
             ancestors.push(dir.clone());
         }
-        let mut unlisted = Vec::new();
-        if let Some(tree) = self.file_trees.get_mut(&root) {
-            for dir in ancestors {
-                tree.expanded.insert(dir.clone());
-                if !tree.children.contains_key(&dir) {
-                    unlisted.push(dir);
+        self.core.update(cx, |core, cx| {
+            let mut unlisted = Vec::new();
+            if let Some(tree) = core.file_trees.get_mut(&root) {
+                for dir in ancestors {
+                    tree.expanded.insert(dir.clone());
+                    if !tree.children.contains_key(&dir) {
+                        unlisted.push(dir);
+                    }
                 }
             }
-        }
-        for dir in unlisted {
-            self.list_directory(&root, &dir, cx);
-        }
+            for dir in unlisted {
+                core.list_directory(&root, &dir, cx);
+            }
+            cx.notify();
+        });
         self.save_layout(cx);
         cx.notify();
     }
 
     /// The entries the tree shows, top to bottom, each with the directory
     /// it is in.
-    fn visible_entries(&self, worktree: &str) -> Vec<(String, DirEntry)> {
+    fn visible_entries(&self, worktree: &str, cx: &App) -> Vec<(String, DirEntry)> {
         fn walk(tree: &FileTree, dir: &str, into: &mut Vec<(String, DirEntry)>) {
             let Some(Ok(entries)) = tree.children.get(dir) else {
                 return;
@@ -889,7 +918,7 @@ impl AppView {
             }
         }
         let mut shown = Vec::new();
-        if let Some(tree) = self.file_trees.get(worktree) {
+        if let Some(tree) = self.core.read(cx).file_trees.get(worktree) {
             walk(tree, worktree, &mut shown);
         }
         shown
@@ -910,7 +939,7 @@ impl AppView {
         let Some(worktree) = self.selected.clone() else {
             return;
         };
-        let shown = self.visible_entries(&worktree);
+        let shown = self.visible_entries(&worktree, cx);
         let at = self
             .tree_cursor
             .as_ref()
@@ -928,6 +957,8 @@ impl AppView {
         let (parent, entry) = shown[at].clone();
         let expanded = entry.is_directory
             && self
+                .core
+                .read(cx)
                 .file_trees
                 .get(&worktree)
                 .is_some_and(|t| t.expanded.contains(&entry.full_path));
@@ -1094,6 +1125,8 @@ impl AppView {
         let is_host = hosts::is_host_path(&menu.entry.full_path);
         // Only a file version control sees a change in can be reverted.
         let changed = self
+            .core
+            .read(cx)
             .file_trees
             .get(&menu.worktree)
             .is_some_and(|tree| tree.badges.contains_key(&menu.entry.full_path));
@@ -1146,7 +1179,9 @@ impl AppView {
                 list.child(item("file-revert", "Revert…", true).on_click(cx.listener(
                     move |this, _, window, cx| {
                         this.file_menu = None;
-                        this.revert_entry(&revert_worktree, revert.clone(), window, cx);
+                        this.core.update(cx, |core, cx| {
+                            core.revert_entry(&revert_worktree, revert.clone(), window, cx);
+                        });
                     },
                 )))
             })
@@ -1187,24 +1222,28 @@ mod tests {
             (format!("{root}/src"), format!("{root}/src/deep"), format!("{root}/gone"));
         // As a layout read from disk would have it.
         view.update_in(cx, |app, window, cx| {
-            app.remembered_directories =
-                [(root.clone(), vec![src.clone(), deep.clone(), gone.clone()])].into();
+            app.core.update(cx, |core, _| {
+                core.remembered_directories =
+                    [(root.clone(), vec![src.clone(), deep.clone(), gone.clone()])].into();
+            });
             app.run_command("sidebar.files", window, cx);
         });
         eventually(cx, "what was open is listed again", |cx| {
-            view.read_with(cx, |app, _| {
-                let tree = &app.file_trees[&root];
+            view.read_with(cx, |app, cx| {
+                let tree = &app.core.read(cx).file_trees[&root];
                 [&src, &deep].iter().all(|dir| tree.children.contains_key(*dir))
                     && tree.expanded.contains(&deep)
                     && !tree.expanded.contains(&gone)
             })
         });
         // What is remembered next is what is open, less what was not there.
-        view.read_with(cx, |app, _| {
-            assert_eq!(app.open_directories()[&root], [src.clone(), deep.clone()]);
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.core.read(cx).open_directories()[&root], [src.clone(), deep.clone()]);
         });
         view.update(cx, |app, cx| app.toggle_directory(&root, &deep, cx));
-        view.read_with(cx, |app, _| assert_eq!(app.open_directories()[&root], [src]));
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.core.read(cx).open_directories()[&root], [src])
+        });
     }
 
     #[gpui_kit::test]
@@ -1219,15 +1258,19 @@ mod tests {
         });
         let listed = |dir: String, cx: &mut gpui_kit::VisualTestContext| {
             eventually(cx, "the directory is listed", |cx| {
-                view.read_with(cx, |app, _| {
-                    app.file_trees.get(&root).is_some_and(|tree| tree.children.contains_key(&dir))
+                view.read_with(cx, |app, cx| {
+                    app.core
+                        .read(cx)
+                        .file_trees
+                        .get(&root)
+                        .is_some_and(|tree| tree.children.contains_key(&dir))
                 })
             });
         };
         listed(root.clone(), cx);
         let src = format!("{root}/src");
         // Down from nothing starts at the top; on to the directory.
-        let names = view.read_with(cx, |app, _| app.visible_entries(&root));
+        let names = view.read_with(cx, |app, cx| app.visible_entries(&root, cx));
         let steps = names.iter().position(|(_, entry)| entry.full_path == src).unwrap() + 1;
         for _ in 0..steps {
             cx.simulate_keystrokes("down");
@@ -1241,12 +1284,14 @@ mod tests {
         view.read_with(cx, |app, _| assert_eq!(app.tree_cursor.as_deref(), Some(inner.as_str())));
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        view.read_with(cx, |app, _| assert_eq!(app.active_file(), Some(inner.as_str())));
+        view.read_with(cx, |app, cx| assert_eq!(app.active_file(cx), Some(inner.as_str())));
         view.update_in(cx, |app, window, cx| app.tree_focus.focus(window, cx));
         cx.simulate_keystrokes("left");
         view.read_with(cx, |app, _| assert_eq!(app.tree_cursor.as_deref(), Some(src.as_str())));
         cx.simulate_keystrokes("left");
-        view.read_with(cx, |app, _| assert!(!app.file_trees[&root].expanded.contains(&src)));
+        view.read_with(cx, |app, cx| {
+            assert!(!app.core.read(cx).file_trees[&root].expanded.contains(&src))
+        });
     }
 
     #[gpui_kit::test]
@@ -1261,15 +1306,15 @@ mod tests {
             app.open_file(&file, None, None, window, cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            assert_eq!(app.active_file(), Some(file.as_str()));
-            assert!(app.file_trees[&root].expanded.is_empty());
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.active_file(cx), Some(file.as_str()));
+            assert!(app.core.read(cx).file_trees[&root].expanded.is_empty());
         });
         view.update(cx, |app, cx| app.reveal_active_file(cx));
         // Both directories are opened, and read so that the file shows.
         eventually(cx, "the file's directory is listed", |cx| {
-            view.read_with(cx, |app, _| {
-                let tree = &app.file_trees[&root];
+            view.read_with(cx, |app, cx| {
+                let tree = &app.core.read(cx).file_trees[&root];
                 let (outer, inner) = (format!("{root}/src"), format!("{root}/src/deep"));
                 tree.expanded.contains(&outer)
                     && tree.expanded.contains(&inner)
@@ -1292,14 +1337,16 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.run_command("sidebar.files", window, cx));
         let badge = |file: &str, cx: &mut gpui_kit::VisualTestContext| {
             let path = format!("{root}/{file}");
-            view.read_with(cx, |app, _| app.file_trees[&root].badges.get(&path).copied())
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).file_trees[&root].badges.get(&path).copied()
+            })
         };
         eventually(cx, "the changes are marked", |cx| {
             badge("notes.txt", cx) == Some('M') && badge("extra.txt", cx) == Some('U')
         });
         let entry = |name: &str, cx: &mut gpui_kit::VisualTestContext| {
-            view.read_with(cx, |app, _| {
-                let listed = app.file_trees[&root].children[&root].as_ref().unwrap();
+            view.read_with(cx, |app, cx| {
+                let listed = app.core.read(cx).file_trees[&root].children[&root].as_ref().unwrap();
                 listed.iter().find(|entry| entry.name == name).cloned().unwrap()
             })
         };
@@ -1311,12 +1358,15 @@ mod tests {
         cx.simulate_input("made.txt");
         cx.simulate_keystrokes("enter");
         eventually(cx, "the new file is open", |cx| {
-            view.read_with(cx, |app, _| {
+            view.read_with(cx, |app, cx| {
                 app.dialog.is_none()
-                    && app.current_pane().and_then(|pane| pane.selected_tab()).is_some_and(|tab| {
-                        tab.kind == PaneTabKind::Editor
-                            && tab.editor_file_path.as_deref() == Some(&format!("{root}/made.txt"))
-                    })
+                    && app.current_pane(cx).and_then(|pane| pane.selected_tab()).is_some_and(
+                        |tab| {
+                            tab.kind == PaneTabKind::Editor
+                                && tab.editor_file_path.as_deref()
+                                    == Some(&format!("{root}/made.txt"))
+                        },
+                    )
             })
         });
         assert!(scratch.repo.join("made.txt").exists());
@@ -1335,7 +1385,9 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.close_dialog(window, cx));
 
         // Revert puts a changed file back, once agreed to.
-        view.update_in(cx, |app, window, cx| app.revert_entry(&root, beside.clone(), window, cx));
+        view.update_in(cx, |app, window, cx| {
+            app.core.update(cx, |core, cx| core.revert_entry(&root, beside.clone(), window, cx));
+        });
         cx.run_until_parked();
         assert!(cx.has_pending_prompt());
         cx.simulate_prompt_answer("Revert");

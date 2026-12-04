@@ -11,12 +11,13 @@ use tempest_core::types::VcsType;
 use tempest_core::vcs::Tool;
 
 use super::AppView;
+use super::core::AppCore;
 use crate::diff_comments_ui::SessionScopeSource;
 use crate::host_fs::RemoteGit;
 use crate::jj_view::{JjView, JjViewEvent};
 use crate::vcs_view::{GitView, GitViewEvent};
 
-impl AppView {
+impl AppCore {
     /// Which tool keeps a worktree's history.
     pub(super) fn worktree_vcs(&self, worktree_path: &str) -> VcsType {
         self.worktrees
@@ -26,14 +27,21 @@ impl AppView {
             .and_then(|worktree| self.repos.iter().find(|repo| repo.path == worktree.repo_path))
             .map_or(VcsType::Git, |repo| repo.vcs_type)
     }
+}
+
+impl AppView {
+    /// Which tool keeps a worktree's history.
+    pub(super) fn worktree_vcs(&self, worktree_path: &str, cx: &gpui_kit::App) -> VcsType {
+        self.core.read(cx).worktree_vcs(worktree_path)
+    }
 
     pub(super) fn toggle_vcs_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.selected.clone() else {
             return;
         };
         if self.vcs_mode.remove(&path) {
-            if self.file_trees.contains_key(&path) {
-                self.read_file_badges(&path, cx);
+            if self.core.read(cx).file_trees.contains_key(&path) {
+                self.core.update(cx, |core, cx| core.read_file_badges(&path, cx));
             }
             self.focus_current_tab(window, cx);
             cx.notify();
@@ -57,7 +65,11 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if let Some((machine, remote_path)) = hosts::parse_host_path(path) {
-            let Some(host) = self.host.clone() else {
+            let (host, width) = {
+                let core = self.core.read(cx);
+                (core.host.clone(), core.git_list_width)
+            };
+            let Some(host) = host else {
                 self.notice = Some(
                     "Git on another machine needs herdr-core (hc), which is not running here."
                         .to_owned(),
@@ -69,7 +81,6 @@ impl AppView {
             match self.git_views.get(path) {
                 Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
                 None => {
-                    let width = self.git_list_width;
                     let remote_git = Arc::new(RemoteGit::new(
                         host.client().clone(),
                         machine.to_owned(),
@@ -90,12 +101,18 @@ impl AppView {
                         move |this, _, event: &GitViewEvent, window, cx| match event {
                             GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
                             GitViewEvent::ListWidth(width) => {
-                                this.git_list_width = Some(*width);
-                                this.save_layout(cx);
+                                let w = *width;
+                                this.core.update(cx, |core, cx| {
+                                    core.git_list_width = Some(w);
+                                    core.save_layout(cx);
+                                });
                             }
                             GitViewEvent::AiPanelRatio(ratio) => {
-                                this.ai_panel_ratio = Some(*ratio);
-                                this.save_layout(cx);
+                                let r = *ratio;
+                                this.core.update(cx, |core, cx| {
+                                    core.ai_panel_ratio = Some(r);
+                                    core.save_layout(cx);
+                                });
                             }
                             GitViewEvent::Comment(action) => this.handle_diff_comment_action(
                                 wt_for_events.clone(),
@@ -116,25 +133,35 @@ impl AppView {
         self.vcs_mode.insert(path.to_owned());
         let worktree = PathBuf::from(path);
         let resolver = PathResolver::default();
-        let history = self.history.clone();
-        let ratio = self.ai_panel_ratio;
+        let (history, ratio, config, git_list_width, jj_list_width, insights_service, vcs_type) = {
+            let core = self.core.read(cx);
+            (
+                core.history.clone(),
+                core.ai_panel_ratio,
+                core.config.clone(),
+                core.git_list_width,
+                core.jj_list_width,
+                core.insights_service.clone(),
+                core.worktree_vcs(path),
+            )
+        };
         // A directory that changed hands between git and jj keeps no view
         // of what it was.
-        match self.worktree_vcs(path) {
+        match vcs_type {
             VcsType::Git => self.jj_views.remove(path).map(drop),
             VcsType::Jj => self.git_views.remove(path).map(drop),
         };
         // Coming back to a view, what it shows may be stale.
-        match self.worktree_vcs(path) {
+        match vcs_type {
             VcsType::Git => match self.git_views.get(path) {
                 Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
                 None => {
-                    let tool = Tool::new("git", self.config.git_path.clone(), resolver);
-                    let width = self.git_list_width;
+                    let tool = Tool::new("git", config.git_path.clone(), resolver);
+                    let width = git_list_width;
                     let session_source = SessionScopeSource {
                         history: history.clone(),
-                        service: self.insights_service.clone(),
-                        config: self.config.clone(),
+                        service: insights_service,
+                        config,
                     };
                     let view = cx.new(|cx| {
                         let mut view = GitView::new(worktree, tool, Some(history), window, cx);
@@ -154,12 +181,18 @@ impl AppView {
                         move |this, _, event: &GitViewEvent, window, cx| match event {
                             GitViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
                             GitViewEvent::ListWidth(width) => {
-                                this.git_list_width = Some(*width);
-                                this.save_layout(cx);
+                                let w = *width;
+                                this.core.update(cx, |core, cx| {
+                                    core.git_list_width = Some(w);
+                                    core.save_layout(cx);
+                                });
                             }
                             GitViewEvent::AiPanelRatio(ratio) => {
-                                this.ai_panel_ratio = Some(*ratio);
-                                this.save_layout(cx);
+                                let r = *ratio;
+                                this.core.update(cx, |core, cx| {
+                                    core.ai_panel_ratio = Some(r);
+                                    core.save_layout(cx);
+                                });
                             }
                             GitViewEvent::Comment(action) => this.handle_diff_comment_action(
                                 wt_for_events.clone(),
@@ -176,12 +209,12 @@ impl AppView {
             VcsType::Jj => match self.jj_views.get(path) {
                 Some(view) => view.update(cx, |view, cx| view.refresh(cx)),
                 None => {
-                    let tool = Tool::new("jj", self.config.jj_path.clone(), resolver);
-                    let width = self.jj_list_width;
+                    let tool = Tool::new("jj", config.jj_path.clone(), resolver);
+                    let width = jj_list_width;
                     let session_source = SessionScopeSource {
                         history: history.clone(),
-                        service: self.insights_service.clone(),
-                        config: self.config.clone(),
+                        service: insights_service,
+                        config,
                     };
                     let view = cx.new(|cx| {
                         let mut view = JjView::new(worktree, tool, Some(history), window, cx);
@@ -201,12 +234,18 @@ impl AppView {
                         move |this, _, event: &JjViewEvent, window, cx| match event {
                             JjViewEvent::OpenFile(file) => this.open_from_vcs(file, window, cx),
                             JjViewEvent::ListWidth(width) => {
-                                this.jj_list_width = Some(*width);
-                                this.save_layout(cx);
+                                let w = *width;
+                                this.core.update(cx, |core, cx| {
+                                    core.jj_list_width = Some(w);
+                                    core.save_layout(cx);
+                                });
                             }
                             JjViewEvent::AiPanelRatio(ratio) => {
-                                this.ai_panel_ratio = Some(*ratio);
-                                this.save_layout(cx);
+                                let r = *ratio;
+                                this.core.update(cx, |core, cx| {
+                                    core.ai_panel_ratio = Some(r);
+                                    core.save_layout(cx);
+                                });
                             }
                             JjViewEvent::Comment(action) => this.handle_diff_comment_action(
                                 wt_for_events.clone(),
@@ -253,8 +292,8 @@ impl AppView {
         }
     }
 
-    pub(super) fn render_vcs_view(&self, path: &str) -> AnyElement {
-        match self.worktree_vcs(path) {
+    pub(super) fn render_vcs_view(&self, path: &str, cx: &gpui_kit::App) -> AnyElement {
+        match self.worktree_vcs(path, cx) {
             VcsType::Git => self.git_views.get(path).cloned().map(IntoElement::into_any_element),
             VcsType::Jj => self.jj_views.get(path).cloned().map(IntoElement::into_any_element),
         }

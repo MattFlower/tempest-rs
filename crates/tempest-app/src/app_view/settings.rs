@@ -25,6 +25,7 @@ use tempest_core::secrets::{MacKeychain, SecretStore};
 use tempest_core::types::PaneTabKind;
 
 use super::AppView;
+use super::core::AppCore;
 use crate::theme;
 
 type Get<T> = fn(&AppConfig) -> T;
@@ -43,7 +44,7 @@ const PANE_KINDS: [(PaneTabKind, &str, &str); 8] = [
     (PaneTabKind::KeymapHelp, "shortcuts", "Keyboard Shortcuts"),
 ];
 
-impl AppView {
+impl AppCore {
     /// Change the settings: at once here, and on disk soon after.
     pub(super) fn change_config(
         &mut self,
@@ -176,16 +177,58 @@ impl AppView {
         );
     }
 
+    pub(super) fn env_keychain(&self) -> Result<MacKeychain, tempest_core::secrets::SecretError> {
+        #[cfg(test)]
+        if let Some(service) = &self.keychain_service {
+            return Ok(MacKeychain::new(service.clone()));
+        }
+        MacKeychain::from_env()
+    }
+}
+
+impl AppView {
+    /// Change the settings: at once here, and on disk soon after.
+    pub(super) fn change_config(
+        &mut self,
+        change: impl FnOnce(&mut AppConfig),
+        cx: &mut Context<Self>,
+    ) {
+        self.core.update(cx, |core, cx| core.change_config(change, cx));
+    }
+
+    /// Give a command a shortcut (`Some(Some(keys))`), take its shortcut
+    /// away (`Some(None)`), or put back the one it comes with (`None`).
+    pub(super) fn set_keybinding(
+        &mut self,
+        command: &'static str,
+        binding: Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.core.update(cx, |core, cx| core.set_keybinding(command, binding, cx));
+    }
+
+    /// Close Settings in this window and release the singleton Settings slot.
+    pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            return;
+        }
+        self.settings_open = false;
+        let handle = self.window_handle;
+        self.core.update(cx, |core, _| {
+            if core.settings_window == Some(handle) {
+                core.settings_window = None;
+            }
+        });
+        cx.notify();
+    }
+
     /// The settings, over the rest of the window, while they are open.
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.settings_open {
             return None;
         }
         let view = cx.entity().downgrade();
-        let close = cx.listener(|this, _, _, cx| {
-            this.settings_open = false;
-            cx.notify();
-        });
+        let close = cx.listener(|this, _, _, cx| this.close_settings(cx));
         let header = div()
             .h(px(40.))
             .flex_none()
@@ -209,6 +252,8 @@ impl AppView {
                     .tooltip("Close")
                     .on_click(close),
             );
+        let core = self.core.read(cx);
+        let built_pages = pages(&view, core);
         let card = div()
             .w(px(880.))
             .max_w(gpui_kit::relative(0.92))
@@ -231,7 +276,7 @@ impl AppView {
                 let mut settings = Settings::new("tempest-settings")
                     .small()
                     .sidebar_width(px(210.))
-                    .pages(pages(&view, self));
+                    .pages(built_pages);
                 if let Some(state) = &self.settings_state {
                     settings = settings.state(state);
                 }
@@ -249,10 +294,7 @@ impl AppView {
                 .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.settings_open = false;
-                        cx.notify();
-                    }),
+                    cx.listener(|this, _, _, cx| this.close_settings(cx)),
                 )
                 .child(card)
                 .into_any_element(),
@@ -261,7 +303,7 @@ impl AppView {
 }
 
 fn read<T: Default>(view: &WeakEntity<AppView>, cx: &App, get: Get<T>) -> T {
-    view.upgrade().map(|view| get(&view.read(cx).config)).unwrap_or_default()
+    view.upgrade().map(|view| get(&view.read(cx).core.read(cx).config)).unwrap_or_default()
 }
 
 fn write<T: 'static>(view: &WeakEntity<AppView>, cx: &mut App, set: Set<T>, value: T) {
@@ -428,7 +470,7 @@ impl ArgumentInputs {
                     cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
                         if matches!(event, InputEvent::Change) {
                             let arguments = split_arguments(&input.read(cx).value());
-                            if arguments != arguments_of(&this.config, program) {
+                            if arguments != arguments_of(&this.core.read(cx).config, program) {
                                 this.change_config(
                                     |config| set_arguments(config, program, arguments),
                                     cx,
@@ -548,7 +590,7 @@ fn tool_on(config: &AppConfig, get: fn(&McpToolConfig) -> Option<bool>) -> bool 
     config.mcp_tools.as_ref().and_then(get) != Some(false)
 }
 
-fn pages(view: &WeakEntity<AppView>, app: &AppView) -> Vec<SettingPage> {
+fn pages(view: &WeakEntity<AppView>, app: &AppCore) -> Vec<SettingPage> {
     let kinds: Vec<(&str, &str)> =
         PANE_KINDS.iter().map(|(_, value, label)| (*value, *label)).collect();
     let general = SettingPage::new("General")
@@ -1070,7 +1112,7 @@ pub(super) fn page_index_for(wanted: &str) -> Option<usize> {
 /// Derive LSP formatting support for `language` from the UI's cached server
 /// states (populated via `LspNotice::State`), avoiding any lock on the LSP
 /// registry during paint.
-fn lsp_formatting_support(app: &AppView, language: &str) -> LspFormattingSupport {
+fn lsp_formatting_support(app: &AppCore, language: &str) -> LspFormattingSupport {
     let mut saw_any = false;
     for state in app.lsp_states.values() {
         let Some(advertises) = state.advertises_formatting else {
@@ -1093,7 +1135,7 @@ fn lsp_formatting_support(app: &AppView, language: &str) -> LspFormattingSupport
     if saw_any { LspFormattingSupport::No } else { LspFormattingSupport::Unknown }
 }
 
-fn default_formatter_group(view: &WeakEntity<AppView>, app: &AppView) -> SettingGroup {
+fn default_formatter_group(view: &WeakEntity<AppView>, app: &AppCore) -> SettingGroup {
     let eligible = formatters::global_default_options(|lang| lsp_formatting_support(app, lang));
     let current = app.config.formatting.as_ref().and_then(|f| f.default_formatter.as_deref());
     let options = formatter_picker_options(&eligible, current);
@@ -1119,6 +1161,8 @@ fn default_formatter_group(view: &WeakEntity<AppView>, app: &AppView) -> Setting
                             .upgrade()
                             .and_then(|app| {
                                 app.read(cx)
+                                    .core
+                                    .read(cx)
                                     .config
                                     .formatting
                                     .as_ref()
@@ -1146,7 +1190,7 @@ fn default_formatter_group(view: &WeakEntity<AppView>, app: &AppView) -> Setting
         )
 }
 
-fn per_language_formatters_group(view: &WeakEntity<AppView>, app: &AppView) -> SettingGroup {
+fn per_language_formatters_group(view: &WeakEntity<AppView>, app: &AppCore) -> SettingGroup {
     let mut languages: Vec<String> =
         formatters::COMMON_LANGUAGES.iter().map(|&id| id.to_owned()).collect();
     if let Some(configured) = app.config.formatting.as_ref().and_then(|f| f.languages.as_ref()) {
@@ -1192,6 +1236,8 @@ fn per_language_formatters_group(view: &WeakEntity<AppView>, app: &AppView) -> S
                     .upgrade()
                     .and_then(|app| {
                         app.read(cx)
+                            .core
+                            .read(cx)
                             .config
                             .formatting
                             .as_ref()
@@ -1279,6 +1325,8 @@ fn per_language_formatters_group(view: &WeakEntity<AppView>, app: &AppView) -> S
                         .upgrade()
                         .and_then(|app| {
                             app.read(cx)
+                                .core
+                                .read(cx)
                                 .config
                                 .formatting
                                 .as_ref()
@@ -1320,7 +1368,7 @@ fn per_language_formatters_group(view: &WeakEntity<AppView>, app: &AppView) -> S
 }
 
 /// Performance diagnostics: background logging toggle, thresholds, reset, and log path.
-fn diagnostics_page(view: &WeakEntity<AppView>, app: &AppView) -> SettingPage {
+fn diagnostics_page(view: &WeakEntity<AppView>, app: &AppCore) -> SettingPage {
     let perf_log_path = app.paths.perf_log_file().to_string_lossy().into_owned();
     let threshold_options =
         NumberFieldOptions { min: 0.0, max: MAX_PERF_THRESHOLD_MS as f64, step: 50.0 };
@@ -1409,7 +1457,7 @@ fn diagnostics_page(view: &WeakEntity<AppView>, app: &AppView) -> SettingPage {
                     SettingItem::render(move |_, _, cx| {
                         let is_default = reset_view.upgrade().is_none_or(|app| {
                             PerformanceLoggingConfig::resolve(
-                                app.read(cx).config.performance_logging.as_ref(),
+                                app.read(cx).core.read(cx).config.performance_logging.as_ref(),
                             )
                             .thresholds_are_default()
                         });
@@ -1562,48 +1610,58 @@ impl AppView {
         let name = name_input.read(cx).value().trim().to_owned();
         let value = value_input.read(cx).value().to_string();
         if !tempest_core::secrets::is_valid_env_var_name(&name) {
-            self.notice = Some(format!("“{name}” is not a name an environment variable can have."));
-            return cx.notify();
+            self.core.update(cx, |core, cx| {
+                core.notice =
+                    Some(format!("“{name}” is not a name an environment variable can have."));
+                cx.notify();
+            });
+            return;
         }
         if value.is_empty() {
-            self.notice = Some(format!("{name} needs a value."));
-            return cx.notify();
+            self.core.update(cx, |core, cx| {
+                core.notice = Some(format!("{name} needs a value."));
+                cx.notify();
+            });
+            return;
         }
         name_input.update(cx, |input, cx| input.set_value("", window, cx));
         value_input.update(cx, |input, cx| input.set_value("", window, cx));
         // Named in the settings at once, so that nothing done meanwhile
         // (taking the same name from another agent, say) can take the
         // value for unused; taken out again if the Keychain will not keep it.
-        let already = agent.names(&self.config).iter().flatten().any(|known| *known == name);
-        // Which asking this is, of all those for this name: only the
-        // latest may take the name out again if the Keychain refuses.
-        self.env_asked += 1;
-        let asked = self.env_asked;
-        self.env_latest.insert(name.clone(), asked);
-        let added = name.clone();
-        self.change_config(
-            |config| {
-                let names = agent.names_mut(config).get_or_insert_with(Vec::new);
-                if !names.contains(&added) {
-                    names.push(added);
-                }
-            },
-            cx,
-        );
-        let keychain = self.env_keychain();
-        cx.spawn(async move |this, cx| {
+        let (already, asked, keychain) = self.core.update(cx, |core, cx| {
+            let already = agent.names(&core.config).iter().flatten().any(|known| *known == name);
+            // Which asking this is, of all those for this name: only the
+            // latest may take the name out again if the Keychain refuses.
+            core.env_asked += 1;
+            let asked = core.env_asked;
+            core.env_latest.insert(name.clone(), asked);
+            let added = name.clone();
+            core.change_config(
+                |config| {
+                    let names = agent.names_mut(config).get_or_insert_with(Vec::new);
+                    if !names.contains(&added) {
+                        names.push(added);
+                    }
+                },
+                cx,
+            );
+            (already, asked, core.env_keychain())
+        });
+        let core = self.core.clone();
+        cx.spawn(async move |_this, cx| {
             let stored = name.clone();
             let kept = in_keychain_order(keychain, move |keychain| keychain.set(&stored, &value))
                 .await
                 .unwrap_or(Err(tempest_core::secrets::SecretError::Unsupported));
-            let _ = this.update(cx, |this, cx| {
+            core.update(cx, |core, cx| {
                 let Err(error) = kept else {
                     return;
                 };
-                this.notice = Some(format!("Could not keep {name} in the Keychain: {error}"));
-                if !already && this.env_latest.get(&name) == Some(&asked) {
+                core.notice = Some(format!("Could not keep {name} in the Keychain: {error}"));
+                if !already && core.env_latest.get(&name) == Some(&asked) {
                     let failed = name.clone();
-                    this.change_config(
+                    core.change_config(
                         |config| {
                             let names = agent.names_mut(config);
                             if let Some(list) = names {
@@ -1626,42 +1684,37 @@ impl AppView {
     /// too, unless another agent is still given the same name.
     fn remove_env_var(&mut self, agent: EnvAgent, name: String, cx: &mut Context<Self>) {
         let removed = name.clone();
-        self.change_config(
-            |config| {
-                let names = agent.names_mut(config);
-                if let Some(list) = names {
-                    list.retain(|kept| *kept != removed);
-                    if list.is_empty() {
-                        *names = None;
+        let (still_used, keychain) = self.core.update(cx, |core, cx| {
+            core.change_config(
+                |config| {
+                    let names = agent.names_mut(config);
+                    if let Some(list) = names {
+                        list.retain(|kept| *kept != removed);
+                        if list.is_empty() {
+                            *names = None;
+                        }
                     }
-                }
-            },
-            cx,
-        );
-        let still_used = EnvAgent::ALL
-            .iter()
-            .any(|agent| agent.names(&self.config).iter().flatten().any(|n| *n == name));
+                },
+                cx,
+            );
+            let still_used = EnvAgent::ALL
+                .iter()
+                .any(|agent| agent.names(&core.config).iter().flatten().any(|n| *n == name));
+            (still_used, core.env_keychain())
+        });
         if !still_used {
-            let keychain = self.env_keychain();
             let forgotten = in_keychain_order(keychain, move |keychain| keychain.delete(&name));
-            cx.spawn(async move |this, cx| {
+            let core = self.core.clone();
+            cx.spawn(async move |_this, cx| {
                 if let Ok(Err(error)) = forgotten.await {
-                    let _ = this.update(cx, |this, cx| {
-                        this.notice = Some(format!("The Keychain kept the value: {error}"));
+                    core.update(cx, |core, cx| {
+                        core.notice = Some(format!("The Keychain kept the value: {error}"));
                         cx.notify();
                     });
                 }
             })
             .detach();
         }
-    }
-
-    fn env_keychain(&self) -> Result<MacKeychain, tempest_core::secrets::SecretError> {
-        #[cfg(test)]
-        if let Some(service) = &self.keychain_service {
-            return Ok(MacKeychain::new(service.clone()));
-        }
-        MacKeychain::from_env()
     }
 }
 
@@ -1714,7 +1767,7 @@ fn environment_field(agent: EnvAgent, view: &WeakEntity<AppView>, cx: &App) -> A
         return div().into_any_element();
     };
     let app = app.read(cx);
-    let names: Vec<String> = agent.names(&app.config).clone().unwrap_or_default();
+    let names: Vec<String> = agent.names(&app.core.read(cx).config).clone().unwrap_or_default();
     let mut body = div().w_full().flex().flex_col().gap_1p5();
     if names.is_empty() {
         body = body.child(div().text_size(px(12.)).text_color(theme::overlay()).child("None."));
@@ -1805,7 +1858,7 @@ fn shortcut_field(command: &'static Command, view: &WeakEntity<AppView>, cx: &Ap
         return div().into_any_element();
     };
     let app = app.read(cx);
-    let overrides = app.config.keybindings.as_ref();
+    let overrides = app.core.read(cx).config.keybindings.as_ref();
     let keys = effective_keystroke_for(command.id, overrides).map(str::to_owned);
     let recording = app.recording_key == Some(command.id);
     let changed = overrides.is_some_and(|overrides| overrides.contains_key(command.id));
@@ -1918,15 +1971,18 @@ mod tests {
             cx.run_until_parked();
         };
         typed("--model \"gpt five\" ", cx);
-        view.read_with(cx, |app, _| {
-            assert_eq!(app.config.codex_args.as_deref().unwrap(), ["--model", "gpt five"]);
+        view.read_with(cx, |app, cx| {
+            assert_eq!(
+                app.core.read(cx).config.codex_args.as_deref().unwrap(),
+                ["--model", "gpt five"]
+            );
         });
         assert_eq!(
             input.read_with(cx, |input, _| input.value().to_string()),
             "--model \"gpt five\" "
         );
         typed("", cx);
-        view.read_with(cx, |app, _| assert_eq!(app.config.codex_args, None));
+        view.read_with(cx, |app, cx| assert_eq!(app.core.read(cx).config.codex_args, None));
     }
 
     #[gpui_kit::test]
@@ -1941,9 +1997,9 @@ mod tests {
         });
         // Escape leaves the shortcut alone and the settings open.
         cx.simulate_keystrokes("escape");
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert!(app.recording_key.is_none() && app.settings_open);
-            assert!(app.config.keybindings.is_none());
+            assert!(app.core.read(cx).config.keybindings.is_none());
         });
 
         view.update(cx, |app, cx| {
@@ -1951,9 +2007,15 @@ mod tests {
             cx.notify();
         });
         cx.simulate_keystrokes("cmd-alt-r");
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert!(app.recording_key.is_none());
-            let keys = app.config.keybindings.as_ref().and_then(|keys| keys.get("run-pane.toggle"));
+            let keys = app
+                .core
+                .read(cx)
+                .config
+                .keybindings
+                .as_ref()
+                .and_then(|keys| keys.get("run-pane.toggle"));
             assert_eq!(keys, Some(&Some("cmd+alt+r".to_owned())));
         });
         eventually(cx, "the shortcut is saved", |_| saved().contains("cmd+alt+r"));
@@ -1962,14 +2024,14 @@ mod tests {
         cx.simulate_keystrokes("escape");
         let worktree = scratch.worktree.clone();
         cx.simulate_keystrokes("cmd-alt-r");
-        view.read_with(cx, |app, _| assert!(app.run_pane_visible(&worktree)));
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).run_pane_visible(&worktree)));
 
         // Removed, they do nothing; put back, the command has none again.
         view.update(cx, |app, cx| app.set_keybinding("run-pane.toggle", Some(None), cx));
         cx.simulate_keystrokes("cmd-alt-r");
-        view.read_with(cx, |app, _| assert!(app.run_pane_visible(&worktree)));
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).run_pane_visible(&worktree)));
         view.update(cx, |app, cx| app.set_keybinding("run-pane.toggle", None, cx));
-        view.read_with(cx, |app, _| assert!(app.config.keybindings.is_none()));
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).config.keybindings.is_none()));
         eventually(cx, "the shortcut is gone from the file", |_| !saved().contains("keybindings"));
     }
 
@@ -2122,10 +2184,12 @@ mod tests {
                     })
             })
         });
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert!(
-                PerformanceLoggingConfig::resolve(app.config.performance_logging.as_ref())
-                    .thresholds_are_default()
+                PerformanceLoggingConfig::resolve(
+                    app.core.read(cx).config.performance_logging.as_ref()
+                )
+                .thresholds_are_default()
             );
         });
     }
@@ -2159,7 +2223,7 @@ mod tests {
         let (scratch, view, cx) = app_on_repo(cx);
         let config_path = scratch.config.join("config.json");
         view.update_in(cx, |app, window, cx| {
-            app.keychain_service = Some(service.clone());
+            app.core.update(cx, |core, _| core.keychain_service = Some(service.clone()));
             app.run_command("open-settings", window, cx);
         });
         let (name_input, value_input) = view

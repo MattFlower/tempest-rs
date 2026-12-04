@@ -60,7 +60,7 @@ impl AppView {
     /// install it, once. Declined, the offer is not made again; "Install
     /// herdr-core…" in the command palette makes it at any time.
     pub(super) fn offer_core_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.core_install_declined {
+        if self.core.read(cx).core_install_declined {
             self.notice = Some(
                 "herdr-core (hc) is not installed, so terminals and agents end when Tempest quits and SSH hosts are not available. “Install herdr-core…” in the command palette installs it."
                     .to_owned(),
@@ -72,7 +72,7 @@ impl AppView {
 
     /// Ask, then install. Also what the palette's command does.
     pub(super) fn ask_core_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.host.is_some() {
+        if self.core.read(cx).host.is_some() {
             self.notice = Some("herdr-core is installed and running.".to_owned());
             cx.notify();
             return;
@@ -91,8 +91,10 @@ impl AppView {
         cx.spawn_in(window, async move |this, cx| {
             if answer.await != Ok(0) {
                 let _ = this.update(cx, |this, cx| {
-                    this.core_install_declined = true;
-                    this.save_layout(cx);
+                    this.core.update(cx, |core, cx| {
+                        core.core_install_declined = true;
+                        core.save_layout(cx);
+                    });
                 });
                 return;
             }
@@ -106,8 +108,10 @@ impl AppView {
                     // Terminals already open live in this process; the
                     // next launch starts them all in herdr-core.
                     Ok(()) => {
-                        this.core_install_declined = false;
-                        this.save_layout(cx);
+                        this.core.update(cx, |core, cx| {
+                            core.core_install_declined = false;
+                            core.save_layout(cx);
+                        });
                         "herdr-core is installed. Quit and reopen Tempest to use it: terminals opened from then on keep running when Tempest quits."
                             .to_owned()
                     }

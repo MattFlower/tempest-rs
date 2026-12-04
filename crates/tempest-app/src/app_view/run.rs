@@ -14,6 +14,7 @@ use tempest_core::usage;
 use tempest_term::{SpawnOptions, TermSize, Terminal};
 
 use super::AppView;
+use super::core::AppCore;
 use super::dialogs::Dialog;
 use super::layout::RunPaneLayout;
 use crate::palette::{FileList, ScriptChoice};
@@ -113,9 +114,9 @@ pub(super) fn gather_scripts(settings: &RepoSettings, dir: &std::path::Path) -> 
     choices
 }
 
-impl AppView {
+impl AppCore {
     /// A worktree's repository settings, as they stand.
-    fn worktree_repo_settings(&self, worktree_path: &str) -> RepoSettings {
+    pub(super) fn worktree_repo_settings(&self, worktree_path: &str) -> RepoSettings {
         self.worktrees
             .values()
             .flatten()
@@ -124,12 +125,9 @@ impl AppView {
             .unwrap_or_default()
     }
 
-    /// Find the scripts of the worktree in front again, for the toolbar's
-    /// menu. One search at a time for each worktree.
-    pub(super) fn refresh_scripts(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.selected.clone() else {
-            return;
-        };
+    /// Find the scripts of a worktree again, for the toolbar's menu. One search
+    /// at a time for each worktree.
+    pub(super) fn refresh_scripts_for(&mut self, root: String, cx: &mut Context<Self>) {
         // A folder on another machine has no build files here.
         if tempest_core::hosts::is_host_path(&root) {
             return;
@@ -153,47 +151,6 @@ impl AppView {
         .detach();
     }
 
-    /// Look for the scripts of a worktree seen for the first time.
-    pub(super) fn ensure_scripts(&mut self, cx: &mut Context<Self>) {
-        if self.selected.as_ref().is_some_and(|path| !self.scripts.contains_key(path)) {
-            self.refresh_scripts(cx);
-        }
-    }
-
-    /// Show or hide the Run pane of the worktree in front.
-    pub(super) fn toggle_run_pane(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.selected.clone() {
-            let pane = self.run_panes.entry(path).or_default();
-            pane.visible = !pane.visible;
-            cx.notify();
-            self.save_layout(cx);
-        }
-    }
-
-    /// Follow the pointer while the Run pane's top edge is being dragged.
-    /// Returns whether it is.
-    pub(super) fn drag_run_pane(
-        &mut self,
-        event: &gpui_kit::MouseMoveEvent,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(last) = self.run_pane_drag else {
-            return false;
-        };
-        if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
-            self.run_pane_drag = None;
-            return false;
-        }
-        if let Some(pane) = self.selected.clone().and_then(|path| self.run_panes.get_mut(&path)) {
-            // Dragging up makes the pane taller.
-            let height = pane.height.unwrap_or(HEIGHT) - f32::from(event.position.y - last);
-            pane.height = Some(height.clamp(MIN_HEIGHT, MAX_HEIGHT));
-            self.run_pane_drag = Some(event.position.y);
-            cx.notify();
-        }
-        true
-    }
-
     fn run_generation(&self, worktree: &str) -> u64 {
         self.run_generations.get(worktree).copied().unwrap_or(0)
     }
@@ -204,8 +161,16 @@ impl AppView {
         *self.run_generations.entry(worktree.to_owned()).or_default() += 1;
         // Its Git or jj view too: a worktree made later at the same place
         // starts afresh.
-        self.git_views.remove(worktree);
-        self.jj_views.remove(worktree);
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        let wt = worktree.to_owned();
+        cx.defer(move |cx| {
+            for view in views {
+                let _ = view.update(cx, |v, _| {
+                    v.git_views.remove(&wt);
+                    v.jj_views.remove(&wt);
+                });
+            }
+        });
         let closed: Vec<String> = self
             .run_panes
             .remove(worktree)
@@ -220,20 +185,6 @@ impl AppView {
         self.run_panes
             .values()
             .flat_map(|pane| pane.tabs.iter().map(|tab| tab.terminal_id.as_str()))
-    }
-
-    /// The Run pane terminal currently visible on screen, if any.
-    pub(super) fn visible_run_terminal(&self) -> Option<&str> {
-        // Code Review and the Worktree Manager cover the Run pane.
-        if self.is_window_covered() || self.has_blocking_overlay() {
-            return None;
-        }
-        let path = self.selected.as_deref()?;
-        let pane = self.run_panes.get(path).filter(|pane| pane.visible)?;
-        pane.tabs
-            .iter()
-            .find(|tab| Some(&tab.id) == pane.active.as_ref())
-            .map(|tab| tab.terminal_id.as_str())
     }
 
     /// Every Run pane terminal: `(worktree_path, terminal_id, label)`.
@@ -269,35 +220,6 @@ impl AppView {
             kind: "run".to_owned(),
             label: Some(tab.label.clone()),
         })
-    }
-
-    /// Bring a Run pane tab forward in its worktree (e.g. after clicking its
-    /// OSC 9/99 notification banner).
-    pub(super) fn reveal_run_tab(
-        &mut self,
-        worktree: &str,
-        tab_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_code_review_open(false, window, cx);
-        self.select_worktree(worktree, window, cx);
-        let mut visibility_changed = false;
-        let mut focus_view = None;
-        if let Some(pane) = self.run_panes.get_mut(worktree) {
-            visibility_changed = !pane.visible;
-            pane.visible = true;
-            pane.active = Some(tab_id.to_owned());
-            focus_view = pane.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| tab.view.clone());
-        }
-        if let Some(view) = focus_view {
-            view.read(cx).focus_handle().focus(window, cx);
-            self.refocus = false;
-        }
-        if visibility_changed {
-            self.save_layout(cx);
-        }
-        cx.notify();
     }
 
     /// How tall a worktree's Run pane is.
@@ -349,78 +271,6 @@ impl AppView {
         self.run_panes.get(worktree).is_some_and(|pane| pane.visible)
     }
 
-    /// "Run Script": the palette, choosing among the worktree's scripts,
-    /// the repository's own and those its build files declare.
-    pub(super) fn open_script_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.selected.clone() else {
-            return;
-        };
-        let settings = self.worktree_repo_settings(&root);
-        let list = FileList {
-            root: root.clone(),
-            editor: None,
-            loading: true,
-            files: Arc::default(),
-            scripts: Some(Arc::default()),
-            recent: false,
-        };
-        self.palette = None;
-        self.open_palette(Some(list), window, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let dir = PathBuf::from(&root);
-            let choices = cx
-                .background_executor()
-                .spawn(async move { gather_scripts(&settings, &dir) })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                // For smoke runs: TEMPEST_RUN_SCRIPT=name runs that script
-                // rather than offering the list.
-                let wanted = std::env::var("TEMPEST_RUN_SCRIPT").ok();
-                if let Some(choice) =
-                    choices.iter().find(|choice| Some(&choice.name) == wanted.as_ref())
-                {
-                    this.palette = None;
-                    return this.run_script(root.clone(), choice.clone(), window, cx);
-                }
-                if let Some(list) = this.palette.as_mut().and_then(|palette| palette.files.as_mut())
-                    && list.root == root
-                    && list.scripts.is_some()
-                {
-                    list.files = Arc::new(choices.iter().map(ScriptChoice::shown).collect());
-                    list.scripts = Some(Arc::new(choices));
-                    list.loading = false;
-                    this.refresh_file_matches(window, cx);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Run a script in the worktree, asking for its parameters first if
-    /// it has any.
-    pub(super) fn run_script(
-        &mut self,
-        worktree: String,
-        choice: ScriptChoice,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if choice.parameters.is_empty() {
-            self.start_script(worktree, choice, BTreeMap::new(), cx);
-            return;
-        }
-        let values = choice
-            .parameters
-            .iter()
-            .map(|parameter| {
-                let name = parameter.name.clone();
-                cx.new(|cx| InputState::new(window, cx).placeholder(name))
-            })
-            .collect();
-        self.open_dialog(Dialog::ScriptParameters { worktree, choice, values }, window, cx);
-    }
-
     /// Start a script in a new tab of the worktree's Run pane. Returns the
     /// new tab's id so callers (such as Test Run) can follow its status.
     pub(super) fn start_script(
@@ -465,7 +315,7 @@ impl AppView {
                         .any(|w| w.path == worktree.path && w.repo_path == worktree.repo_path);
                 if !still_exists {
                     let message = format!("Worktree {} is no longer available", worktree.name);
-                    this.on_test_run_failed(&id, &message, cx);
+                    this.notify_test_run_failed(&id, &message, cx);
                     this.notice = Some(message);
                     return cx.notify();
                 }
@@ -481,7 +331,7 @@ impl AppView {
                 .map(|launch| launch.with_default_path(&resolved_path));
                 let Some(launch) = launch else {
                     let message = format!("{} has nothing to run", choice.name);
-                    this.on_test_run_failed(&id, &message, cx);
+                    this.notify_test_run_failed(&id, &message, cx);
                     this.notice = Some(message);
                     return cx.notify();
                 };
@@ -498,13 +348,43 @@ impl AppView {
                 });
                 pane.active = Some(id.clone());
                 pane.visible = true;
-                this.on_test_run_started(&worktree.path, &id);
+                this.notify_test_run_started(&worktree.path, &id, cx);
                 this.save_layout(cx);
                 cx.notify();
             });
         })
         .detach();
         Some(tab_id)
+    }
+
+    fn notify_test_run_started(&self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        let (worktree, tab_id) = (worktree.to_owned(), tab_id.to_owned());
+        cx.defer(move |cx| {
+            for view in views {
+                let _ = view.update(cx, |v, _| v.on_test_run_started(&worktree, &tab_id));
+            }
+        });
+    }
+
+    fn notify_test_run_exited(&self, tab_id: &str, code: Option<u32>, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        let tab_id = tab_id.to_owned();
+        cx.defer(move |cx| {
+            for view in views {
+                let _ = view.update(cx, |v, cx| v.on_test_run_exited(&tab_id, code, cx));
+            }
+        });
+    }
+
+    fn notify_test_run_failed(&self, tab_id: &str, message: &str, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.windows.iter().map(|w| w.view.clone()).collect();
+        let (tab_id, message) = (tab_id.to_owned(), message.to_owned());
+        cx.defer(move |cx| {
+            for view in views {
+                let _ = view.update(cx, |v, cx| v.on_test_run_failed(&tab_id, &message, cx));
+            }
+        });
     }
 
     /// Cancel a pending script launch before its Run tab is created.
@@ -563,11 +443,11 @@ impl AppView {
                     this.terminal_notification(&terminal_id, title, body.as_deref(), cx);
                 }
                 TerminalViewEvent::SpawnFailed(message) => {
-                    this.on_test_run_failed(&tab_id, message, cx);
+                    this.notify_test_run_failed(&tab_id, message, cx);
                     cx.notify();
                 }
                 TerminalViewEvent::Exited(code) => {
-                    this.on_test_run_exited(&tab_id, *code, cx);
+                    this.notify_test_run_exited(&tab_id, *code, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -577,12 +457,12 @@ impl AppView {
         view
     }
 
-    fn run_tab(&self, worktree: &str, tab_id: &str) -> Option<&RunTab> {
+    pub(super) fn run_tab(&self, worktree: &str, tab_id: &str) -> Option<&RunTab> {
         self.run_panes.get(worktree)?.tabs.iter().find(|tab| tab.id == tab_id)
     }
 
     /// Close a tab of the Run pane, ending its script.
-    fn close_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn close_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
         let Some(pane) = self.run_panes.get_mut(worktree) else {
             return;
         };
@@ -608,7 +488,7 @@ impl AppView {
     }
 
     /// Run a tab's script again, from the start.
-    fn restart_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn restart_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
         if !self.worktrees.values().flatten().any(|w| w.path == worktree) {
             self.notice = Some("Worktree is no longer available".to_owned());
             cx.notify();
@@ -639,184 +519,12 @@ impl AppView {
         cx.notify();
     }
 
-    /// The Run pane of a worktree, when it is showing.
-    pub(super) fn render_run_pane(
-        &self,
-        worktree: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let pane = self.run_panes.get(worktree).filter(|pane| pane.visible)?;
-        let active = pane.tabs.iter().find(|tab| Some(&tab.id) == pane.active.as_ref());
-        let running = |tab: &RunTab| tab.view.read(cx).exit_code().is_none();
-        let path = worktree.to_owned();
-
-        let tool = |id: &'static str, icon: IconName, tip: &'static str| {
-            Button::new(id).ghost().xsmall().icon(icon).tooltip(tip)
-        };
-        let mut toolbar = div()
-            .h(px(30.))
-            .flex_none()
-            .px_2()
-            .flex()
-            .items_center()
-            .gap_1()
-            .border_b_1()
-            .border_color(theme::surface0())
-            .child(
-                div()
-                    .mr_1()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(px(11.))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme::subtext())
-                    .child(Icon::new(IconName::Terminal).with_size(px(13.)))
-                    .child("RUN"),
-            )
-            .child(
-                Button::new("run-new")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::Play).text_color(theme::green()))
-                    .label("Run Script…")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_script_palette(window, cx)),
-                    ),
-            );
-        if let Some(tab) = active {
-            let (worktree, id) = (path.clone(), tab.id.clone());
-            toolbar = toolbar.child(tool("run-restart", IconName::RotateCw, "Restart").on_click(
-                cx.listener(move |this, _, _, cx| this.restart_run_tab(&worktree, &id, cx)),
-            ));
-            if running(tab) {
-                let (worktree, id) = (path.clone(), tab.id.clone());
-                toolbar = toolbar.child(tool("run-stop", IconName::Square, "Stop").on_click(
-                    cx.listener(move |this, _, _, cx| this.stop_run_tab(&worktree, &id, cx)),
-                ));
-            }
-        }
-        let toolbar = toolbar.child(div().flex_1()).child(
-            tool("run-hide", IconName::ChevronDown, "Hide Run Pane")
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_run_pane(cx))),
-        );
-
-        let mut tabs = div()
-            .h(px(26.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .overflow_hidden()
-            .border_b_1()
-            .border_color(theme::surface0());
-        for tab in &pane.tabs {
-            let selected = Some(&tab.id) == pane.active.as_ref();
-            let exit = tab.view.read(cx).exit_code();
-            // Running, ended well, or ended badly.
-            let dot = match exit {
-                None => theme::green(),
-                Some(Some(0)) => theme::overlay(),
-                Some(_) => theme::red(),
-            };
-            let (select_in, select_id) = (path.clone(), tab.id.clone());
-            let (close_in, close_id) = (path.clone(), tab.id.clone());
-            tabs = tabs.child(
-                div()
-                    .id(SharedString::from(format!("run-tab-{}", tab.id)))
-                    .h_full()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .text_color(if selected { theme::text() } else { theme::overlay() })
-                    .when(selected, |tab| tab.bg(theme::surface0()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let target = this.run_panes.get_mut(&select_in).and_then(|pane| {
-                            pane.active = Some(select_id.clone());
-                            pane.tabs
-                                .iter()
-                                .find(|tab| tab.id == select_id)
-                                .map(|tab| (tab.view.clone(), tab.terminal_id.clone()))
-                        });
-                        if let Some((view, terminal_id)) = target {
-                            view.read(cx).focus_handle().focus(window, cx);
-                            if window.is_window_active() {
-                                this.mark_terminal_seen(&terminal_id, cx);
-                            }
-                            cx.notify();
-                        }
-                    }))
-                    .child(div().size(px(6.)).rounded_full().bg(dot))
-                    .child(tab.label.clone())
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("run-tab-close-{}", tab.id)))
-                            .text_color(theme::overlay())
-                            .hover(|style| style.text_color(theme::text()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_run_tab(&close_in, &close_id, cx);
-                            }))
-                            .child("×"),
-                    ),
-            );
-        }
-
-        let body: AnyElement = match active {
-            Some(tab) => tab.view.clone().into_any_element(),
-            None => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.))
-                .text_color(theme::overlay())
-                .child("No scripts running.")
-                .into_any_element(),
-        };
-        Some(
-            div()
-                .h(px(pane.height.unwrap_or(HEIGHT)))
-                .w_full()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .bg(theme::base())
-                // The top edge, to drag.
-                .child(
-                    div()
-                        .id("run-pane-edge")
-                        .debug_selector(|| "run-pane-edge".to_owned())
-                        .h(px(4.))
-                        .w_full()
-                        .flex_none()
-                        .cursor_row_resize()
-                        .border_t_1()
-                        .border_color(theme::surface0())
-                        .hover(|style| style.bg(theme::surface1()))
-                        .on_mouse_down(
-                            gpui_kit::MouseButton::Left,
-                            cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
-                                this.run_pane_drag = Some(event.position.y);
-                                cx.stop_propagation();
-                            }),
-                        ),
-                )
-                .child(toolbar)
-                .child(tabs)
-                .child(div().flex_1().min_h_0().px_2().pt_1().overflow_hidden().child(body))
-                .into_any_element(),
-        )
-    }
-
     /// Keep today's usage up to date: look once a minute, and fetch when
     /// what is known is five minutes old or from another day.
     pub(super) fn watch_usage(&mut self, cx: &mut Context<Self>) {
         let state_file = self.paths.ccusage_state_file();
         let perf_trace = self.perf_trace.clone();
-        cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let service = Arc::new(parking_lot::Mutex::new(None::<usage::Service>));
             let show = |this: &gpui_kit::WeakEntity<Self>, shown, cx: &mut gpui_kit::AsyncApp| {
                 this.update(cx, |this, cx| {
@@ -887,8 +595,421 @@ impl AppView {
                 }
                 cx.background_executor().timer(std::time::Duration::from_secs(60)).await;
             }
+        });
+        self._tasks.push(task);
+    }
+}
+
+impl AppView {
+    /// Whether this window owns painting the Run pane for `worktree`.
+    /// Delegates to `AppCore::window_for_worktree` (primary window if open,
+    /// else one elected detached window) so rendering, visibility, and click-through
+    /// agree on a single owner and a `TerminalView` is never painted in two windows.
+    pub(super) fn owns_run_pane(&self, worktree: &str, cx: &gpui_kit::App) -> bool {
+        self.core.read(cx).window_for_worktree(worktree).is_some_and(|w| w.id == self.window_id)
+    }
+
+    /// Find the scripts of the worktree in front again, for the toolbar's
+    /// menu. One search at a time for each worktree.
+    pub(super) fn refresh_scripts(&mut self, cx: &mut Context<Self>) {
+        if let Some(root) = self.selected.clone() {
+            self.core.update(cx, |core, cx| core.refresh_scripts_for(root, cx));
+        }
+    }
+
+    /// Look for the scripts of a worktree seen for the first time.
+    pub(super) fn ensure_scripts(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.selected.clone()
+            && !self.core.read(cx).scripts.contains_key(&path)
+        {
+            self.core.update(cx, |core, cx| core.refresh_scripts_for(path, cx));
+        }
+    }
+
+    /// Show or hide the Run pane of the worktree in front.
+    pub(super) fn toggle_run_pane(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.selected.clone() {
+            self.core.update(cx, |core, cx| {
+                let pane = core.run_panes.entry(path).or_default();
+                pane.visible = !pane.visible;
+                cx.notify();
+            });
+            self.save_layout(cx);
+        }
+    }
+
+    /// Follow the pointer while the Run pane's top edge is being dragged.
+    /// Returns whether it is.
+    pub(super) fn drag_run_pane(
+        &mut self,
+        event: &gpui_kit::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(last) = self.run_pane_drag else {
+            return false;
+        };
+        if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+            self.run_pane_drag = None;
+            return false;
+        }
+        if let Some(path) = self.selected.clone() {
+            let delta = f32::from(event.position.y - last);
+            let moved = self.core.update(cx, |core, cx| {
+                if let Some(pane) = core.run_panes.get_mut(&path) {
+                    // Dragging up makes the pane taller.
+                    let height = pane.height.unwrap_or(HEIGHT) - delta;
+                    pane.height = Some(height.clamp(MIN_HEIGHT, MAX_HEIGHT));
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            });
+            if moved {
+                self.run_pane_drag = Some(event.position.y);
+            }
+        }
+        true
+    }
+
+    /// The Run pane terminal currently visible on screen in this window, if any.
+    pub(super) fn visible_run_terminal(&self, cx: &gpui_kit::App) -> Option<String> {
+        // Code Review and the Worktree Manager cover the Run pane.
+        if self.is_window_covered() || self.has_blocking_overlay() {
+            return None;
+        }
+        let path = self.selected.as_deref()?;
+        if !self.owns_run_pane(path, cx) {
+            return None;
+        }
+        let core = self.core.read(cx);
+        let pane = core.run_panes.get(path).filter(|pane| pane.visible)?;
+        pane.tabs
+            .iter()
+            .find(|tab| Some(&tab.id) == pane.active.as_ref())
+            .map(|tab| tab.terminal_id.clone())
+    }
+
+    /// Bring a Run pane tab forward in its worktree (e.g. after clicking its
+    /// OSC 9/99 notification banner).
+    pub(super) fn reveal_run_tab(
+        &mut self,
+        worktree: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_code_review_open(false, window, cx);
+        // Always dismiss covering overlays (Worktree Manager / Compare Agent Runs / Scheduled Work / menus)
+        // even when we skip `select_worktree` to keep an elected detached window detached.
+        self.managing = None;
+        self.fan_out_view = None;
+        self.scheduled_work = None;
+        self.file_menu = None;
+        self.tab_menu = None;
+        if self.selected.as_deref() != Some(worktree) {
+            self.select_worktree(worktree, window, cx);
+        }
+        let (visibility_changed, focus_view) = self.core.update(cx, |core, cx| {
+            let mut visibility_changed = false;
+            let mut focus_view = None;
+            if let Some(pane) = core.run_panes.get_mut(worktree) {
+                visibility_changed = !pane.visible;
+                pane.visible = true;
+                pane.active = Some(tab_id.to_owned());
+                focus_view =
+                    pane.tabs.iter().find(|tab| tab.id == tab_id).map(|tab| tab.view.clone());
+                cx.notify();
+            }
+            (visibility_changed, focus_view)
+        });
+        if let Some(view) = focus_view {
+            view.read(cx).focus_handle().focus(window, cx);
+            self.refocus = false;
+        }
+        if visibility_changed {
+            self.save_layout(cx);
+        }
+        cx.notify();
+    }
+
+    /// "Run Script": the palette, choosing among the worktree's scripts,
+    /// the repository's own and those its build files declare.
+    pub(super) fn open_script_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.selected.clone() else {
+            return;
+        };
+        let settings = self.core.read(cx).worktree_repo_settings(&root);
+        let list = FileList {
+            root: root.clone(),
+            editor: None,
+            loading: true,
+            files: Arc::default(),
+            scripts: Some(Arc::default()),
+            recent: false,
+        };
+        self.palette = None;
+        self.open_palette(Some(list), window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let dir = PathBuf::from(&root);
+            let choices = cx
+                .background_executor()
+                .spawn(async move { gather_scripts(&settings, &dir) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // For smoke runs: TEMPEST_RUN_SCRIPT=name runs that script
+                // rather than offering the list.
+                let wanted = std::env::var("TEMPEST_RUN_SCRIPT").ok();
+                if let Some(choice) =
+                    choices.iter().find(|choice| Some(&choice.name) == wanted.as_ref())
+                {
+                    this.palette = None;
+                    return this.run_script(root.clone(), choice.clone(), window, cx);
+                }
+                if let Some(list) = this.palette.as_mut().and_then(|palette| palette.files.as_mut())
+                    && list.root == root
+                    && list.scripts.is_some()
+                {
+                    list.files = Arc::new(choices.iter().map(ScriptChoice::shown).collect());
+                    list.scripts = Some(Arc::new(choices));
+                    list.loading = false;
+                    this.refresh_file_matches(window, cx);
+                    cx.notify();
+                }
+            });
         })
         .detach();
+    }
+
+    /// Run a script in the worktree, asking for its parameters first if
+    /// it has any.
+    pub(super) fn run_script(
+        &mut self,
+        worktree: String,
+        choice: ScriptChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if choice.parameters.is_empty() {
+            self.start_script(worktree, choice, BTreeMap::new(), cx);
+            return;
+        }
+        let values = choice
+            .parameters
+            .iter()
+            .map(|parameter| {
+                let name = parameter.name.clone();
+                cx.new(|cx| InputState::new(window, cx).placeholder(name))
+            })
+            .collect();
+        self.open_dialog(Dialog::ScriptParameters { worktree, choice, values }, window, cx);
+    }
+
+    pub(super) fn start_script(
+        &mut self,
+        worktree_path: String,
+        choice: ScriptChoice,
+        parameters: BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.core.update(cx, |core, cx| core.start_script(worktree_path, choice, parameters, cx))
+    }
+
+    pub(super) fn stop_run_tab(&mut self, worktree: &str, tab_id: &str, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| core.stop_run_tab(worktree, tab_id, cx));
+    }
+
+    /// The Run pane of a worktree, when it is showing.
+    pub(super) fn render_run_pane(
+        &self,
+        worktree: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.owns_run_pane(worktree, cx) {
+            return None;
+        }
+        let (height, active_id, tab_snapshots) = {
+            let core = self.core.read(cx);
+            let pane = core.run_panes.get(worktree).filter(|pane| pane.visible)?;
+            let tabs: Vec<(String, String, Entity<TerminalView>)> = pane
+                .tabs
+                .iter()
+                .map(|tab| (tab.id.clone(), tab.label.clone(), tab.view.clone()))
+                .collect();
+            (pane.height.unwrap_or(HEIGHT), pane.active.clone(), tabs)
+        };
+        let active = tab_snapshots.iter().find(|(id, _, _)| Some(id) == active_id.as_ref());
+        let path = worktree.to_owned();
+
+        let tool = |id: &'static str, icon: IconName, tip: &'static str| {
+            Button::new(id).ghost().xsmall().icon(icon).tooltip(tip)
+        };
+        let mut toolbar = div()
+            .h(px(30.))
+            .flex_none()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .border_b_1()
+            .border_color(theme::surface0())
+            .child(
+                div()
+                    .mr_1()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(11.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(theme::subtext())
+                    .child(Icon::new(IconName::Terminal).with_size(px(13.)))
+                    .child("RUN"),
+            )
+            .child(
+                Button::new("run-new")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Play).text_color(theme::green()))
+                    .label("Run Script…")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_script_palette(window, cx)),
+                    ),
+            );
+        if let Some((tab_id, _, tab_view)) = active {
+            let (worktree, id) = (path.clone(), tab_id.clone());
+            toolbar = toolbar.child(tool("run-restart", IconName::RotateCw, "Restart").on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.core.update(cx, |core, cx| core.restart_run_tab(&worktree, &id, cx));
+                }),
+            ));
+            if tab_view.read(cx).exit_code().is_none() {
+                let (worktree, id) = (path.clone(), tab_id.clone());
+                toolbar = toolbar.child(tool("run-stop", IconName::Square, "Stop").on_click(
+                    cx.listener(move |this, _, _, cx| this.stop_run_tab(&worktree, &id, cx)),
+                ));
+            }
+        }
+        let toolbar = toolbar.child(div().flex_1()).child(
+            tool("run-hide", IconName::ChevronDown, "Hide Run Pane")
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_run_pane(cx))),
+        );
+
+        let mut tabs = div()
+            .h(px(26.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(theme::surface0());
+        for (tab_id, tab_label, tab_view) in &tab_snapshots {
+            let selected = Some(tab_id) == active_id.as_ref();
+            let exit = tab_view.read(cx).exit_code();
+            // Running, ended well, or ended badly.
+            let dot = match exit {
+                None => theme::green(),
+                Some(Some(0)) => theme::overlay(),
+                Some(_) => theme::red(),
+            };
+            let (select_in, select_id) = (path.clone(), tab_id.clone());
+            let (close_in, close_id) = (path.clone(), tab_id.clone());
+            tabs = tabs.child(
+                div()
+                    .id(SharedString::from(format!("run-tab-{tab_id}")))
+                    .h_full()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .text_color(if selected { theme::text() } else { theme::overlay() })
+                    .when(selected, |tab| tab.bg(theme::surface0()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let target = this.core.update(cx, |core, cx| {
+                            let target = core.run_panes.get_mut(&select_in).and_then(|pane| {
+                                pane.active = Some(select_id.clone());
+                                pane.tabs
+                                    .iter()
+                                    .find(|tab| tab.id == select_id)
+                                    .map(|tab| (tab.view.clone(), tab.terminal_id.clone()))
+                            });
+                            cx.notify();
+                            target
+                        });
+                        if let Some((view, terminal_id)) = target {
+                            view.read(cx).focus_handle().focus(window, cx);
+                            if window.is_window_active() {
+                                this.core.update(cx, |core, cx| {
+                                    core.mark_terminal_seen(&terminal_id, cx)
+                                });
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    .child(div().size(px(6.)).rounded_full().bg(dot))
+                    .child(tab_label.clone())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("run-tab-close-{tab_id}")))
+                            .text_color(theme::overlay())
+                            .hover(|style| style.text_color(theme::text()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.core.update(cx, |core, cx| {
+                                    core.close_run_tab(&close_in, &close_id, cx);
+                                });
+                            }))
+                            .child("×"),
+                    ),
+            );
+        }
+
+        let body: AnyElement = match active {
+            Some((_, _, view)) => view.clone().into_any_element(),
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .text_color(theme::overlay())
+                .child("No scripts running.")
+                .into_any_element(),
+        };
+        Some(
+            div()
+                .h(px(height))
+                .w_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .bg(theme::base())
+                // The top edge, to drag.
+                .child(
+                    div()
+                        .id("run-pane-edge")
+                        .debug_selector(|| "run-pane-edge".to_owned())
+                        .h(px(4.))
+                        .w_full()
+                        .flex_none()
+                        .cursor_row_resize()
+                        .border_t_1()
+                        .border_color(theme::surface0())
+                        .hover(|style| style.bg(theme::surface1()))
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Left,
+                            cx.listener(|this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                                this.run_pane_drag = Some(event.position.y);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+                .child(toolbar)
+                .child(tabs)
+                .child(div().flex_1().min_h_0().px_2().pt_1().overflow_hidden().child(body))
+                .into_any_element(),
+        )
     }
 }
 
@@ -900,7 +1021,8 @@ mod tests {
 
     fn output(view: &Entity<AppView>, worktree: &str, cx: &mut VisualTestContext) -> String {
         view.read_with(cx, |app, cx| {
-            let pane = &app.run_panes[worktree];
+            let core = app.core.read(cx);
+            let pane = &core.run_panes[worktree];
             let tab = pane.tabs.iter().find(|tab| Some(&tab.id) == pane.active.as_ref()).unwrap();
             let snapshot = tab.view.read(cx).terminal().snapshot();
             snapshot.runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>().join(" ")
@@ -926,7 +1048,7 @@ mod tests {
         view.update_in(cx, |app, window, cx| app.run_script(worktree.clone(), choice, window, cx));
         // zsh given `-n` alone would read it as "do not run commands".
         eventually(cx, "the file is run", |cx| {
-            view.read_with(cx, |app, _| app.run_pane_visible(&worktree))
+            view.read_with(cx, |app, cx| app.core.read(cx).run_pane_visible(&worktree))
                 && output(&view, &worktree, cx).contains("ran the /")
         });
     }
@@ -951,11 +1073,11 @@ mod tests {
         cx.simulate_input("tester");
         cx.simulate_keystrokes("enter");
         eventually(cx, "the script prints", |cx| {
-            view.read_with(cx, |app, _| app.run_pane_visible(&worktree))
+            view.read_with(cx, |app, cx| app.core.read(cx).run_pane_visible(&worktree))
                 && output(&view, &worktree, cx).contains("hello tester from default")
         });
         let tab = view.read_with(cx, |app, cx| {
-            let tab = &app.run_panes[&worktree].tabs[0];
+            let tab = &app.core.read(cx).run_panes[&worktree].tabs[0];
             assert_eq!(tab.label, "greet");
             assert_eq!(tab.view.read(cx).exit_code(), None);
             tab.id.clone()
@@ -965,24 +1087,30 @@ mod tests {
         view.update_in(cx, |app, _, cx| app.stop_run_tab(&worktree, &tab, cx));
         eventually(cx, "the script has ended", |cx| {
             view.read_with(cx, |app, cx| {
-                app.run_panes[&worktree].tabs[0].view.read(cx).exit_code().is_some()
+                app.core.read(cx).run_panes[&worktree].tabs[0].view.read(cx).exit_code().is_some()
             })
         });
         assert!(output(&view, &worktree, cx).contains("hello tester"));
 
         // Restart runs it again, in the same tab, with the same parameter.
-        view.update_in(cx, |app, _, cx| app.restart_run_tab(&worktree, &tab, cx));
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| core.restart_run_tab(&worktree, &tab, cx));
+        });
         eventually(cx, "the script prints again", |cx| {
             view.read_with(cx, |app, cx| {
-                app.run_panes[&worktree].tabs[0].view.read(cx).exit_code().is_none()
+                app.core.read(cx).run_panes[&worktree].tabs[0].view.read(cx).exit_code().is_none()
             }) && output(&view, &worktree, cx).contains("hello tester from default")
         });
-        view.read_with(cx, |app, _| assert_eq!(app.run_panes[&worktree].tabs.len(), 1));
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.core.read(cx).run_panes[&worktree].tabs.len(), 1)
+        });
 
         // Closing the tab leaves the pane open and empty.
-        view.update_in(cx, |app, _, cx| app.close_run_tab(&worktree, &tab, cx));
-        view.read_with(cx, |app, _| {
-            let pane = &app.run_panes[&worktree];
+        view.update_in(cx, |app, _, cx| {
+            app.core.update(cx, |core, cx| core.close_run_tab(&worktree, &tab, cx));
+        });
+        view.read_with(cx, |app, cx| {
+            let pane = &app.core.read(cx).run_panes[&worktree];
             assert!(pane.tabs.is_empty() && pane.active.is_none() && pane.visible);
         });
     }
@@ -1006,13 +1134,15 @@ mod tests {
             parameters: Vec::new(),
         };
         view.update_in(cx, |app, window, cx| {
-            app.performed_effects.clear();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
             app.run_script(worktree.clone(), choice, window, cx);
         });
 
         eventually(cx, "both OSC 9 and OSC 99 notifications arrive from the Run pane", |cx| {
-            view.read_with(cx, |app, _| {
-                app.performed_effects
+            view.read_with(cx, |app, cx| {
+                app.core
+                    .read(cx)
+                    .performed_effects
                     .iter()
                     .filter(|effect| matches!(effect, Effect::Notify(_)))
                     .count()
@@ -1020,9 +1150,10 @@ mod tests {
             })
         });
 
-        let (terminal_id, banners) = view.read_with(cx, |app, _| {
-            let tab = &app.run_panes[&worktree].tabs[0];
-            let posted: Vec<_> = app
+        let (terminal_id, banners) = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            let tab = &core.run_panes[&worktree].tabs[0];
+            let posted: Vec<_> = core
                 .performed_effects
                 .iter()
                 .filter_map(|effect| match effect {
@@ -1046,47 +1177,52 @@ mod tests {
 
         // Agent status syncs must not evict live Run pane OSC banners.
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.sync_attention(cx);
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.sync_attention(cx);
+            });
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let effects = &app.core.read(cx).performed_effects;
             assert!(
-                !app.performed_effects.iter().any(|e| matches!(e, Effect::Withdraw(_))),
+                !effects.iter().any(|e| matches!(e, Effect::Withdraw(_))),
                 "sync_attention must keep Run pane banners alive: {:?}",
-                app.performed_effects
+                effects
             );
         });
 
         // Hide the Run pane before activating the window: hidden Run tab banners stay up.
         view.update_in(cx, |app, window, cx| {
-            app.performed_effects.clear();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
             app.toggle_run_pane(cx);
             window.activate_window();
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            assert!(!app.run_pane_visible(&worktree));
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(!core.run_pane_visible(&worktree));
             assert!(
-                !app.performed_effects.iter().any(|e| matches!(e, Effect::Withdraw(_))),
+                !core.performed_effects.iter().any(|e| matches!(e, Effect::Withdraw(_))),
                 "hidden Run pane banners must stay until shown: {:?}",
-                app.performed_effects
+                core.performed_effects
             );
         });
 
         // Showing the Run pane again withdraws both OSC banners.
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
             app.toggle_run_pane(cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let effects = &app.core.read(cx).performed_effects;
             for banner in &banners {
                 assert!(
-                    app.performed_effects.contains(&Effect::Withdraw(banner.identifier.clone())),
+                    effects.contains(&Effect::Withdraw(banner.identifier.clone())),
                     "expected {} to be withdrawn when Run pane became visible, got {:?}",
                     banner.identifier,
-                    app.performed_effects
+                    effects
                 );
             }
         });
@@ -1114,8 +1250,8 @@ mod tests {
             app.run_script(worktree.clone(), make_script("alpha"), window, cx);
         });
         eventually(cx, "first run tab is open", |cx| {
-            view.read_with(cx, |app, _| {
-                app.run_panes.get(&worktree).is_some_and(|pane| pane.tabs.len() == 1)
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).run_panes.get(&worktree).is_some_and(|pane| pane.tabs.len() == 1)
             })
         });
 
@@ -1123,13 +1259,13 @@ mod tests {
             app.run_script(worktree.clone(), make_script("beta"), window, cx);
         });
         eventually(cx, "second run tab is open", |cx| {
-            view.read_with(cx, |app, _| {
-                app.run_panes.get(&worktree).is_some_and(|pane| pane.tabs.len() == 2)
+            view.read_with(cx, |app, cx| {
+                app.core.read(cx).run_panes.get(&worktree).is_some_and(|pane| pane.tabs.len() == 2)
             })
         });
 
-        let (alpha_id, alpha_term, beta_id, beta_term) = view.read_with(cx, |app, _| {
-            let tabs = &app.run_panes[&worktree].tabs;
+        let (alpha_id, alpha_term, beta_id, beta_term) = view.read_with(cx, |app, cx| {
+            let tabs = &app.core.read(cx).run_panes[&worktree].tabs;
             (
                 tabs[0].id.clone(),
                 tabs[0].terminal_id.clone(),
@@ -1140,63 +1276,73 @@ mod tests {
 
         // Global silence suppresses Run pane OSC notifications.
         view.update(cx, |app, cx| {
-            app.config.notifications =
-                Some(NotificationsConfig { silenced: Some(true), ..Default::default() });
-            app.performed_effects.clear();
-            app.terminal_notification(&alpha_term, "Silenced", None, cx);
+            app.core.update(cx, |core, cx| {
+                core.config.notifications =
+                    Some(NotificationsConfig { silenced: Some(true), ..Default::default() });
+                core.performed_effects.clear();
+                core.terminal_notification(&alpha_term, "Silenced", None, cx);
+            });
         });
-        view.read_with(cx, |app, _| assert!(app.performed_effects.is_empty()));
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).performed_effects.is_empty()));
 
         // Worktree mute suppresses Run pane OSC notifications for that worktree.
         view.update(cx, |app, cx| {
-            app.config.notifications = Some(NotificationsConfig {
-                muted_worktree_paths: Some(vec![worktree.clone()]),
-                ..Default::default()
+            app.core.update(cx, |core, cx| {
+                core.config.notifications = Some(NotificationsConfig {
+                    muted_worktree_paths: Some(vec![worktree.clone()]),
+                    ..Default::default()
+                });
+                core.performed_effects.clear();
+                core.terminal_notification(&alpha_term, "Muted worktree", None, cx);
             });
-            app.performed_effects.clear();
-            app.terminal_notification(&alpha_term, "Muted worktree", None, cx);
         });
-        view.read_with(cx, |app, _| assert!(app.performed_effects.is_empty()));
+        view.read_with(cx, |app, cx| assert!(app.core.read(cx).performed_effects.is_empty()));
 
         // Re-enable notifications; avoid touching real `gh` when Code Review opens.
         // With the Run pane logically visible under Code Review, Code Review alone
         // must keep an active Run tab's banner from being withdrawn until clicked.
         let beta_under_review = view.update_in(cx, |app, window, cx| {
-            app.config.notifications = None;
-            app.config.gh_path = Some("/usr/bin/false".into());
+            app.core.update(cx, |core, _| {
+                core.config.notifications = None;
+                core.config.gh_path = Some("/usr/bin/false".into());
+            });
             app.set_code_review_open(true, window, cx);
-            app.performed_effects.clear();
-            app.terminal_notification(&beta_term, "Beta under review", Some("done"), cx);
-            app.performed_effects
-                .iter()
-                .find_map(|effect| match effect {
-                    Effect::Notify(n) => Some(n.identifier.clone()),
-                    _ => None,
-                })
-                .expect("posted beta under review banner")
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.terminal_notification(&beta_term, "Beta under review", Some("done"), cx);
+                core.performed_effects
+                    .iter()
+                    .find_map(|effect| match effect {
+                        Effect::Notify(n) => Some(n.identifier.clone()),
+                        _ => None,
+                    })
+                    .expect("posted beta under review banner")
+            })
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            assert!(app.run_pane_visible(&worktree));
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.run_pane_visible(&worktree));
             assert!(
-                !app.performed_effects.contains(&Effect::Withdraw(beta_under_review.clone())),
+                !core.performed_effects.contains(&Effect::Withdraw(beta_under_review.clone())),
                 "Code Review must keep covered Run pane banner alive: {:?}",
-                app.performed_effects
+                core.performed_effects
             );
         });
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
             app.focus_terminal(beta_term.clone(), cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
             assert!(!app.code_review_open, "clicking Run banner must leave Code Review");
-            assert!(app.run_pane_visible(&worktree));
-            assert_eq!(app.run_panes[&worktree].active.as_deref(), Some(beta_id.as_str()));
+            assert!(core.run_pane_visible(&worktree));
+            assert_eq!(core.run_panes[&worktree].active.as_deref(), Some(beta_id.as_str()));
             assert!(
-                app.performed_effects.contains(&Effect::Withdraw(beta_under_review.clone())),
+                core.performed_effects.contains(&Effect::Withdraw(beta_under_review.clone())),
                 "expected {beta_under_review} to be withdrawn on click, got {:?}",
-                app.performed_effects
+                core.performed_effects
             );
         });
 
@@ -1204,106 +1350,124 @@ mod tests {
         // tab and withdraws its banner.
         let alpha_banner = view.update(cx, |app, cx| {
             app.toggle_run_pane(cx);
-            app.performed_effects.clear();
-            app.terminal_notification(&alpha_term, "Alpha ready", Some("done"), cx);
-            app.performed_effects
-                .iter()
-                .find_map(|effect| match effect {
-                    Effect::Notify(n) => Some(n.identifier.clone()),
-                    _ => None,
-                })
-                .expect("posted alpha banner")
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.terminal_notification(&alpha_term, "Alpha ready", Some("done"), cx);
+                core.performed_effects
+                    .iter()
+                    .find_map(|effect| match effect {
+                        Effect::Notify(n) => Some(n.identifier.clone()),
+                        _ => None,
+                    })
+                    .expect("posted alpha banner")
+            })
         });
         cx.run_until_parked();
 
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
             app.focus_terminal(alpha_term.clone(), cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
-            assert!(app.run_pane_visible(&worktree), "clicking Run banner must show Run pane");
-            assert_eq!(app.run_panes[&worktree].active.as_deref(), Some(alpha_id.as_str()));
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(core.run_pane_visible(&worktree), "clicking Run banner must show Run pane");
+            assert_eq!(core.run_panes[&worktree].active.as_deref(), Some(alpha_id.as_str()));
             assert!(
-                app.performed_effects.contains(&Effect::Withdraw(alpha_banner.clone())),
+                core.performed_effects.contains(&Effect::Withdraw(alpha_banner.clone())),
                 "expected {alpha_banner} to be withdrawn on click, got {:?}",
-                app.performed_effects
+                core.performed_effects
             );
         });
 
         // Restarting a background Run tab withdraws the old run's banner and rotates its terminal id.
         let beta_banner_1 = view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.terminal_notification(&beta_term, "Beta v1", None, cx);
-            app.performed_effects
-                .iter()
-                .find_map(|effect| match effect {
-                    Effect::Notify(n) => Some(n.identifier.clone()),
-                    _ => None,
-                })
-                .expect("posted beta banner")
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.terminal_notification(&beta_term, "Beta v1", None, cx);
+                core.performed_effects
+                    .iter()
+                    .find_map(|effect| match effect {
+                        Effect::Notify(n) => Some(n.identifier.clone()),
+                        _ => None,
+                    })
+                    .expect("posted beta banner")
+            })
         });
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.restart_run_tab(&worktree, &beta_id, cx);
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.restart_run_tab(&worktree, &beta_id, cx);
+            });
         });
-        let beta_term_2 = view.read_with(cx, |app, _| {
+        let beta_term_2 = view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
             assert!(
-                app.performed_effects.contains(&Effect::Withdraw(beta_banner_1.clone())),
+                core.performed_effects.contains(&Effect::Withdraw(beta_banner_1.clone())),
                 "restarting must withdraw old run's banner, got {:?}",
-                app.performed_effects
+                core.performed_effects
             );
-            let new_term = app.run_tab(&worktree, &beta_id).unwrap().terminal_id.clone();
+            let new_term = core.run_tab(&worktree, &beta_id).unwrap().terminal_id.clone();
             assert_ne!(new_term, beta_term);
             new_term
         });
 
         // Closing a Run tab withdraws its OSC banner.
         let beta_banner_2 = view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.terminal_notification(&beta_term_2, "Beta v2", None, cx);
-            app.performed_effects
-                .iter()
-                .find_map(|effect| match effect {
-                    Effect::Notify(n) => Some(n.identifier.clone()),
-                    _ => None,
-                })
-                .expect("posted beta v2 banner")
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.terminal_notification(&beta_term_2, "Beta v2", None, cx);
+                core.performed_effects
+                    .iter()
+                    .find_map(|effect| match effect {
+                        Effect::Notify(n) => Some(n.identifier.clone()),
+                        _ => None,
+                    })
+                    .expect("posted beta v2 banner")
+            })
         });
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.close_run_tab(&worktree, &beta_id, cx);
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.close_run_tab(&worktree, &beta_id, cx);
+            });
         });
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
             assert!(
-                app.performed_effects.contains(&Effect::Withdraw(beta_banner_2.clone())),
+                core.performed_effects.contains(&Effect::Withdraw(beta_banner_2.clone())),
                 "closing Run tab must withdraw its banner, got {:?}",
-                app.performed_effects
+                core.performed_effects
             );
         });
 
         // Forgetting a worktree's Run pane withdraws its remaining tabs' banners.
         let alpha_banner_2 = view.update(cx, |app, cx| {
             app.toggle_run_pane(cx);
-            app.performed_effects.clear();
-            app.terminal_notification(&alpha_term, "Alpha final", None, cx);
-            app.performed_effects
-                .iter()
-                .find_map(|effect| match effect {
-                    Effect::Notify(n) => Some(n.identifier.clone()),
-                    _ => None,
-                })
-                .expect("posted second alpha banner")
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.terminal_notification(&alpha_term, "Alpha final", None, cx);
+                core.performed_effects
+                    .iter()
+                    .find_map(|effect| match effect {
+                        Effect::Notify(n) => Some(n.identifier.clone()),
+                        _ => None,
+                    })
+                    .expect("posted second alpha banner")
+            })
         });
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.forget_run_pane(&worktree, cx);
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.forget_run_pane(&worktree, cx);
+            });
         });
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
             assert!(
-                app.performed_effects.contains(&Effect::Withdraw(alpha_banner_2.clone())),
+                core.performed_effects.contains(&Effect::Withdraw(alpha_banner_2.clone())),
                 "forgetting Run pane must withdraw remaining banners, got {:?}",
-                app.performed_effects
+                core.performed_effects
             );
         });
     }
@@ -1327,10 +1491,11 @@ mod tests {
             app.run_script(worktree.clone(), choice, window, cx);
         });
         eventually(cx, "run tab is open", |cx| {
-            view.read_with(cx, |app, _| app.run_terminal_ids().next().is_some())
+            view.read_with(cx, |app, cx| app.core.read(cx).run_terminal_ids().next().is_some())
         });
-        let run_term =
-            view.read_with(cx, |app, _| app.run_terminal_ids().next().unwrap().to_owned());
+        let run_term = view.read_with(cx, |app, cx| {
+            app.core.read(cx).run_terminal_ids().next().unwrap().to_owned()
+        });
 
         // Open Settings over the visible Run pane, then activate the window and post
         // an OSC banner: the overlay covers the Run pane, so activation must not mark
@@ -1338,37 +1503,41 @@ mod tests {
         let banner = view.update_in(cx, |app, window, cx| {
             app.settings_open = true;
             window.activate_window();
-            app.performed_effects.clear();
-            app.terminal_notification(&run_term, "Covered notice", None, cx);
-            app.performed_effects
-                .iter()
-                .find_map(|effect| match effect {
-                    Effect::Notify(n) => Some(n.identifier.clone()),
-                    _ => None,
-                })
-                .expect("posted banner")
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.terminal_notification(&run_term, "Covered notice", None, cx);
+                core.performed_effects
+                    .iter()
+                    .find_map(|effect| match effect {
+                        Effect::Notify(n) => Some(n.identifier.clone()),
+                        _ => None,
+                    })
+                    .expect("posted banner")
+            })
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let effects = &app.core.read(cx).performed_effects;
             assert!(
-                !app.performed_effects.contains(&Effect::Withdraw(banner.clone())),
+                !effects.contains(&Effect::Withdraw(banner.clone())),
                 "banner must not withdraw while Settings covers the Run pane: {:?}",
-                app.performed_effects
+                effects
             );
         });
 
         // Clicking the banner while Settings is open defers reveal and keeps the banner.
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
+            app.core.update(cx, |core, _| core.performed_effects.clear());
             app.focus_terminal(run_term.clone(), cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let effects = &app.core.read(cx).performed_effects;
             assert_eq!(app.focus_request.as_deref(), Some(run_term.as_str()));
             assert!(
-                !app.performed_effects.contains(&Effect::Withdraw(banner.clone())),
+                !effects.contains(&Effect::Withdraw(banner.clone())),
                 "click-through must wait for blocking overlay to close: {:?}",
-                app.performed_effects
+                effects
             );
         });
 
@@ -1378,12 +1547,13 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
+            let effects = &app.core.read(cx).performed_effects;
             assert!(app.focus_request.is_none());
             assert!(
-                app.performed_effects.contains(&Effect::Withdraw(banner.clone())),
+                effects.contains(&Effect::Withdraw(banner.clone())),
                 "expected {banner} to withdraw once Settings closed, got {:?}",
-                app.performed_effects
+                effects
             );
         });
     }
@@ -1396,7 +1566,7 @@ mod tests {
 
         let (scratch, view, cx) = app_on_repo(cx);
         let worktree = scratch.worktree.clone();
-        let repo_id = view.read_with(cx, |app, _| app.repos[0].id.clone());
+        let repo_id = view.read_with(cx, |app, cx| app.core.read(cx).repos[0].id.clone());
         let choice = |name: &str| ScriptChoice {
             source: "Custom",
             name: name.to_owned(),
@@ -1410,73 +1580,91 @@ mod tests {
             app.run_script(worktree.clone(), choice("external-gone"), window, cx);
         });
         eventually(cx, "run tab opened", |cx| {
-            view.read_with(cx, |app, _| app.run_terminal_ids().next().is_some())
+            view.read_with(cx, |app, cx| app.core.read(cx).run_terminal_ids().next().is_some())
         });
-        let term = view.read_with(cx, |app, _| app.run_terminal_ids().next().unwrap().to_owned());
+        let term = view.read_with(cx, |app, cx| {
+            app.core.read(cx).run_terminal_ids().next().unwrap().to_owned()
+        });
         let banner = view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.terminal_notification(&term, "Gone worktree", None, cx);
-            app.performed_effects
-                .iter()
-                .find_map(|effect| match effect {
-                    Effect::Notify(n) => Some(n.identifier.clone()),
-                    _ => None,
-                })
-                .expect("posted banner")
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.terminal_notification(&term, "Gone worktree", None, cx);
+                core.performed_effects
+                    .iter()
+                    .find_map(|effect| match effect {
+                        Effect::Notify(n) => Some(n.identifier.clone()),
+                        _ => None,
+                    })
+                    .expect("posted banner")
+            })
         });
-        let saved_worktrees = view.read_with(cx, |app, _| app.worktrees[&repo_id].clone());
+        let saved_worktrees =
+            view.read_with(cx, |app, cx| app.core.read(cx).worktrees[&repo_id].clone());
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.apply_worktree_changes(vec![(repo_id.clone(), Vec::new())], cx);
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.apply_worktree_changes(vec![(repo_id.clone(), Vec::new())], cx);
+            });
         });
-        view.read_with(cx, |app, _| {
-            assert!(!app.run_panes.contains_key(&worktree));
-            assert!(app.performed_effects.contains(&Effect::Withdraw(banner.clone())));
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(!core.run_panes.contains_key(&worktree));
+            assert!(core.performed_effects.contains(&Effect::Withdraw(banner.clone())));
         });
 
         // 2. Renaming a worktree (`worktree_moved`) ends its Run pane and withdraws its banners.
-        view.update(cx, |app, _| {
-            app.worktrees.insert(repo_id.clone(), saved_worktrees.clone());
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| {
+                core.worktrees.insert(repo_id.clone(), saved_worktrees.clone());
+            });
         });
         view.update_in(cx, |app, window, cx| {
             app.run_script(worktree.clone(), choice("before-rename"), window, cx);
         });
         eventually(cx, "run tab before rename", |cx| {
-            view.read_with(cx, |app, _| app.run_terminal_ids().next().is_some())
+            view.read_with(cx, |app, cx| app.core.read(cx).run_terminal_ids().next().is_some())
         });
-        let rename_term =
-            view.read_with(cx, |app, _| app.run_terminal_ids().next().unwrap().to_owned());
+        let rename_term = view.read_with(cx, |app, cx| {
+            app.core.read(cx).run_terminal_ids().next().unwrap().to_owned()
+        });
         let rename_banner = view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.terminal_notification(&rename_term, "Renamed worktree", None, cx);
-            app.performed_effects
-                .iter()
-                .find_map(|effect| match effect {
-                    Effect::Notify(n) => Some(n.identifier.clone()),
-                    _ => None,
-                })
-                .expect("posted rename banner")
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.terminal_notification(&rename_term, "Renamed worktree", None, cx);
+                core.performed_effects
+                    .iter()
+                    .find_map(|effect| match effect {
+                        Effect::Notify(n) => Some(n.identifier.clone()),
+                        _ => None,
+                    })
+                    .expect("posted rename banner")
+            })
         });
         view.update(cx, |app, cx| {
-            app.performed_effects.clear();
-            app.worktree_moved(&worktree, &format!("{worktree}-renamed"), cx);
+            app.core.update(cx, |core, cx| {
+                core.performed_effects.clear();
+                core.worktree_moved(&worktree, &format!("{worktree}-renamed"), cx);
+            });
         });
-        view.read_with(cx, |app, _| {
-            assert!(!app.run_panes.contains_key(&worktree));
-            assert!(app.performed_effects.contains(&Effect::Withdraw(rename_banner.clone())));
+        view.read_with(cx, |app, cx| {
+            let core = app.core.read(cx);
+            assert!(!core.run_panes.contains_key(&worktree));
+            assert!(core.performed_effects.contains(&Effect::Withdraw(rename_banner.clone())));
         });
 
         // 3. Forgetting a worktree while a launch is still pending must prevent its
         // continuation from recreating a Run pane even if the path is re-registered.
         view.update(cx, |app, cx| {
-            app.worktrees.insert(repo_id.clone(), saved_worktrees);
-            app.start_script(worktree.clone(), choice("in-flight"), BTreeMap::new(), cx);
-            app.forget_run_pane(&worktree, cx);
+            app.core.update(cx, |core, cx| {
+                core.worktrees.insert(repo_id.clone(), saved_worktrees);
+                core.start_script(worktree.clone(), choice("in-flight"), BTreeMap::new(), cx);
+                core.forget_run_pane(&worktree, cx);
+            });
         });
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert!(
-                !app.run_panes.contains_key(&worktree),
+                !app.core.read(cx).run_panes.contains_key(&worktree),
                 "stale in-flight launch must not recreate a forgotten Run pane"
             );
         });
@@ -1490,7 +1678,9 @@ mod tests {
         std::fs::create_dir_all(&zdotdir).unwrap();
         std::fs::write(zdotdir.join(".zprofile"), "export TEMPEST_ZPROFILE_MARKER=from-zprofile\n")
             .unwrap();
-        view.update(cx, |app, _| app.test_zdotdir = Some(zdotdir));
+        view.update(cx, |app, cx| {
+            app.core.update(cx, |core, _| core.test_zdotdir = Some(zdotdir));
+        });
 
         let choice = ScriptChoice {
             source: "Custom",
@@ -1501,7 +1691,7 @@ mod tests {
         };
         view.update_in(cx, |app, window, cx| app.run_script(worktree.clone(), choice, window, cx));
         eventually(cx, "real zsh -l login shell sourced .zprofile", |cx| {
-            view.read_with(cx, |app, _| app.run_pane_visible(&worktree))
+            view.read_with(cx, |app, cx| app.core.read(cx).run_pane_visible(&worktree))
                 && output(&view, &worktree, cx).contains("marker=from-zprofile")
         });
     }

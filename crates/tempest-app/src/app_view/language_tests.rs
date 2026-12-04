@@ -11,9 +11,9 @@ use crate::editor_view::EditorView;
 
 /// The editor of the tab in front.
 fn front(view: &Entity<AppView>, cx: &mut VisualTestContext) -> Option<Entity<EditorView>> {
-    view.read_with(cx, |app, _| {
-        let tab = app.current_pane()?.selected_tab()?;
-        app.editors.get(&tab.id).cloned()
+    view.read_with(cx, |app, cx| {
+        let tab = app.current_pane(cx)?.selected_tab()?;
+        app.core.read(cx).editors.get(&tab.id).cloned()
     })
 }
 
@@ -34,7 +34,9 @@ fn references_and_rename_work_across_tabs(cx: &mut TestAppContext) {
         eprintln!("skipped: python3 is not installed");
         return;
     };
-    view.update(cx, |app, _| app.lsp = Some(registry.clone()));
+    view.update(cx, |app, cx| {
+        app.core.update(cx, |core, _| core.lsp = Some(registry.clone()));
+    });
     let (first, second) =
         (format!("{}/first.txt", scratch.worktree), format!("{}/second.txt", scratch.worktree));
     std::fs::write(&first, "alpha - beta\n").unwrap();
@@ -91,7 +93,9 @@ fn editor_language_and_formatting_keys_use_keymap_and_rebind(cx: &mut TestAppCon
         eprintln!("skipped: python3 is not installed");
         return;
     };
-    view.update(cx, |app, _| app.lsp = Some(registry.clone()));
+    view.update(cx, |app, cx| {
+        app.core.update(cx, |core, _| core.lsp = Some(registry.clone()));
+    });
 
     // All editor commands are registered under Editor and available.
     for id in [
@@ -140,12 +144,14 @@ fn editor_language_and_formatting_keys_use_keymap_and_rebind(cx: &mut TestAppCon
     });
 
     // Rebinding Rename to cmd+alt+r and unbinding Find References takes effect.
-    view.update(cx, |app, _| {
-        let mut overrides = std::collections::BTreeMap::new();
-        overrides.insert("editor.rename".to_owned(), Some("cmd+alt+r".to_owned()));
-        overrides.insert("editor.find-references".to_owned(), None);
-        app.keybinding_overrides = Some(overrides);
-        app.keymap = Keymap::new(app.keybinding_overrides.as_ref());
+    view.update(cx, |app, cx| {
+        app.core.update(cx, |core, _| {
+            let mut overrides = std::collections::BTreeMap::new();
+            overrides.insert("editor.rename".to_owned(), Some("cmd+alt+r".to_owned()));
+            overrides.insert("editor.find-references".to_owned(), None);
+            core.keybinding_overrides = Some(overrides);
+            core.keymap = Keymap::new(core.keybinding_overrides.as_ref());
+        });
     });
     editor.update(cx, |editor, cx| editor.set_cursor(5, cx));
     // Old F2 no longer opens rename.
@@ -177,7 +183,9 @@ fn editor_shortcuts_yield_to_find_bar_and_modals(cx: &mut TestAppContext) {
         eprintln!("skipped: python3 is not installed");
         return;
     };
-    view.update(cx, |app, _| app.lsp = Some(registry.clone()));
+    view.update(cx, |app, cx| {
+        app.core.update(cx, |core, _| core.lsp = Some(registry.clone()));
+    });
 
     let file = format!("{}/sample.txt", scratch.worktree);
     std::fs::write(&file, "def alpha\n").unwrap();

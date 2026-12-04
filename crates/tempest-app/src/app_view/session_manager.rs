@@ -29,8 +29,8 @@ impl AppView {
         // Other full-window overlays cover the same place: one at a time.
         self.fan_out_view = None;
         self.scheduled_work = None;
-        let own = self.host.as_ref().map(|host| host.client().clone());
-        let links = self.session_links();
+        let own = self.core.read(cx).host.as_ref().map(|host| host.client().clone());
+        let links = self.session_links(cx);
         let name = tempest_hc::session_name();
         let view = cx.new(|cx| SessionManagerView::new(own, name, links, cx));
         cx.subscribe_in(&view, window, |this, _, event: &SessionManagerEvent, window, cx| {
@@ -53,21 +53,22 @@ impl AppView {
     /// Keep the Session Manager on the app's tabs and worktrees.
     pub(super) fn sync_session_manager(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = self.session_manager_view() {
-            let links = self.session_links();
+            let links = self.session_links(cx);
             view.update(cx, |view, cx| view.set_links(links, cx));
         }
     }
 
     /// Which terminals the app's tabs show, which terminal it follows for
     /// each tab id, and the worktrees it has.
-    fn session_links(&self) -> Links {
+    fn session_links(&self, cx: &gpui_kit::App) -> Links {
+        let core = self.core.read(cx);
         let mut tabs = HashMap::new();
-        for (path, tree) in &self.trees {
+        for (path, tree) in core.all_trees() {
             for pane in tree.all_panes() {
                 for tab in &pane.tabs {
                     if let Some(id) = &tab.terminal_id {
                         let place = TabPlace {
-                            worktree: path.clone(),
+                            worktree: path.to_owned(),
                             tab: tab.label.clone(),
                             run_pane: false,
                         };
@@ -76,16 +77,16 @@ impl AppView {
                 }
             }
         }
-        for (path, id, label) in self.run_terminals() {
+        for (path, id, label) in core.run_terminals() {
             let place =
                 TabPlace { worktree: path.to_owned(), tab: label.to_owned(), run_pane: true };
             tabs.insert(id.to_owned(), place);
         }
         let followed =
-            self.hosted.iter().map(|(id, hosted)| (id.clone(), hosted.address.clone())).collect();
+            core.hosted.iter().map(|(id, hosted)| (id.clone(), hosted.address.clone())).collect();
         let repo_names: HashMap<&str, &str> =
-            self.repos.iter().map(|repo| (repo.id.as_str(), repo.name.as_str())).collect();
-        let worktrees = self
+            core.repos.iter().map(|repo| (repo.id.as_str(), repo.name.as_str())).collect();
+        let worktrees = core
             .worktrees
             .iter()
             .flat_map(|(repo_id, worktrees)| {
@@ -122,8 +123,8 @@ mod tests {
         let (scratch, view, cx) = app_on_repo(cx);
         let worktree = scratch.worktree.clone();
         // The worktree's first tab, then a second in front of it.
-        let (pane_id, first) = view.read_with(cx, |app, _| {
-            let pane = app.current_pane().unwrap();
+        let (pane_id, first) = view.read_with(cx, |app, cx| {
+            let pane = app.current_pane(cx).unwrap();
             (pane.id.clone(), pane.tabs[0].clone())
         });
         view.update_in(cx, |app, window, cx| {
@@ -132,7 +133,7 @@ mod tests {
         cx.run_until_parked();
         let id = first.terminal_id.clone().expect("a shell has a terminal");
         assert_ne!(
-            view.read_with(cx, |app, _| app.current_pane().unwrap().selected_tab_id.clone()),
+            view.read_with(cx, |app, cx| app.current_pane(cx).unwrap().selected_tab_id.clone()),
             Some(first.id.clone())
         );
 
@@ -179,10 +180,10 @@ mod tests {
 
         manager.update(cx, |_, cx| cx.emit(SessionManagerEvent::Go(id.clone())));
         cx.run_until_parked();
-        view.read_with(cx, |app, _| {
+        view.read_with(cx, |app, cx| {
             assert!(app.managing.is_none(), "going to a tab puts the manager away");
             assert_eq!(app.selected.as_deref(), Some(worktree.as_str()));
-            let pane = app.current_pane().unwrap();
+            let pane = app.current_pane(cx).unwrap();
             assert_eq!(pane.selected_tab_id.as_deref(), Some(first.id.as_str()));
         });
 

@@ -2,11 +2,12 @@
 //! small changes. Reading and writing the file happen off the main thread.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{
@@ -267,7 +268,7 @@ impl FileStore {
 
     fn canonical(&self) -> Option<PathBuf> {
         match self {
-            FileStore::Local(path) => std::fs::canonicalize(path).ok(),
+            FileStore::Local(path) => canonicalize_or_ancestor(path),
             FileStore::Remote { .. } => None,
         }
     }
@@ -297,6 +298,162 @@ impl FileStore {
     }
 }
 
+/// Canonicalize `path` on a background thread, falling back to canonicalizing
+/// the nearest existing ancestor and re-attaching remaining components (for
+/// new/unsaved files under symlinked paths like `/var` vs `/private/var`).
+/// Never call this on the main UI thread.
+pub(crate) fn canonicalize_or_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return Some(c);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for comp in tail.into_iter().rev() {
+                canon.push(comp);
+            }
+            return Some(canon);
+        }
+        cur = parent;
+    }
+    None
+}
+
+pub(crate) type WorktreeGuard = (Arc<AtomicU64>, (tempest_core::config::Paths, String));
+
+/// Shared registry mapping local worktree paths to monotonic edit/save epochs
+/// and off-thread-cached canonical roots. All UI-thread lookups are pure
+/// in-memory prefix checks; filesystem canonicalization happens strictly on
+/// background executors.
+#[derive(Debug)]
+pub(crate) struct WorktreeGuardRegistry {
+    paths: tempest_core::config::Paths,
+    epochs: HashMap<String, Arc<AtomicU64>>,
+    canon_roots: HashMap<String, PathBuf>,
+    deleting_worktrees: HashSet<String>,
+}
+
+impl WorktreeGuardRegistry {
+    pub(crate) fn new(paths: tempest_core::config::Paths) -> Self {
+        Self {
+            paths,
+            epochs: HashMap::new(),
+            canon_roots: HashMap::new(),
+            deleting_worktrees: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn ensure_epoch(&mut self, wt_path: &str) -> Arc<AtomicU64> {
+        self.epochs.entry(wt_path.to_owned()).or_insert_with(|| Arc::new(AtomicU64::new(0))).clone()
+    }
+
+    pub(crate) fn register_local_worktree(&mut self, wt_path: &str) {
+        if !tempest_core::hosts::is_host_path(wt_path) {
+            self.epochs.entry(wt_path.to_owned()).or_insert_with(|| Arc::new(AtomicU64::new(0)));
+        }
+    }
+
+    pub(crate) fn insert_canon_root(&mut self, wt_path: String, canon: PathBuf) {
+        self.canon_roots.insert(wt_path, canon);
+    }
+
+    pub(crate) fn remove_canon_root(&mut self, wt_path: &str) {
+        self.canon_roots.remove(wt_path);
+    }
+
+    pub(crate) fn mark_deleting(&mut self, wt_path: String) {
+        self.register_local_worktree(&wt_path);
+        self.deleting_worktrees.insert(wt_path);
+    }
+
+    pub(crate) fn unmark_deleting(&mut self, wt_path: &str) {
+        self.deleting_worktrees.remove(wt_path);
+    }
+
+    /// Pure in-memory match against known local worktrees and cached canonical
+    /// roots. Safe to call on the main UI thread (zero filesystem I/O).
+    pub(crate) fn guards_in_memory(
+        &mut self,
+        owner_worktree: Option<&str>,
+        target_path: &Path,
+        canon_target: Option<&Path>,
+    ) -> Vec<WorktreeGuard> {
+        let mut targets: Vec<String> = Vec::new();
+        if let Some(wt) = owner_worktree
+            && !tempest_core::hosts::is_host_path(wt)
+        {
+            targets.push(wt.to_owned());
+        }
+        let matching: Vec<String> = self
+            .epochs
+            .keys()
+            .filter(|wt| {
+                if tempest_core::hosts::is_host_path(wt) {
+                    return false;
+                }
+                if target_path.starts_with(Path::new(wt.as_str())) {
+                    return true;
+                }
+                if let Some(canon_file) = canon_target
+                    && let Some(canon_wt) = self.canon_roots.get(wt.as_str())
+                {
+                    return canon_file.starts_with(canon_wt);
+                }
+                false
+            })
+            .cloned()
+            .collect();
+        targets.extend(matching);
+        targets.sort();
+        targets.dedup();
+        let paths = self.paths.clone();
+        targets
+            .into_iter()
+            .map(|wt| {
+                let epoch = self.ensure_epoch(&wt);
+                (epoch, (paths.clone(), wt))
+            })
+            .collect()
+    }
+
+    /// Background-thread guard resolution: canonicalizes `target_path` (the
+    /// file itself) and any actively-deleting local worktrees missing from the
+    /// cache, without touching unrelated worktree volumes.
+    pub(crate) fn resolve_guards_on_background(
+        registry: &Arc<Mutex<Self>>,
+        owner_worktree: Option<&str>,
+        target_path: &Path,
+    ) -> (Option<PathBuf>, Vec<WorktreeGuard>) {
+        let canon_target = canonicalize_or_ancestor(target_path);
+        let uncached_deleting: Vec<String> = {
+            let guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .deleting_worktrees
+                .iter()
+                .filter(|wt| {
+                    !tempest_core::hosts::is_host_path(wt)
+                        && !guard.canon_roots.contains_key(wt.as_str())
+                })
+                .cloned()
+                .collect()
+        };
+        let resolved_deleting: Vec<(String, PathBuf)> = uncached_deleting
+            .into_iter()
+            .filter_map(|wt| std::fs::canonicalize(&wt).ok().map(|c| (wt, c)))
+            .collect();
+        let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+        for (wt, canon) in resolved_deleting {
+            guard.canon_roots.insert(wt, canon);
+        }
+        let guards = guard.guards_in_memory(owner_worktree, target_path, canon_target.as_deref());
+        (canon_target, guards)
+    }
+}
+
 enum Content {
     Loading,
     Failed(String),
@@ -308,6 +465,23 @@ pub struct EditorView {
     store: FileStore,
     content: Content,
     dirty: bool,
+    /// Cross-thread mirror of `dirty` so background Keep Phase-2 checks can
+    /// detect edits made in another window before committing worktree removal.
+    dirty_atom: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic cross-thread counter bumped on every buffer change and save so
+    /// Keep Phase-2 and teardown detect an edit+save sequence that cleared `dirty`.
+    change_epoch: Arc<AtomicU64>,
+    /// Shared registry of local worktree epochs and cached canonical roots.
+    worktree_guard_registry: Option<Arc<Mutex<WorktreeGuardRegistry>>>,
+    /// Local worktree owning the tab hosting this editor (if any).
+    worktree_guard_owner: Option<String>,
+    /// Worktree-level `(epoch, (paths, worktree_path))` guards for BOTH the
+    /// tab's owning worktree and any known local worktree containing this file,
+    /// sorted by worktree path. Every edit bumps every guard's epoch, and
+    /// `save()` resolves guards off-thread and holds the shared per-worktree
+    /// locks around the local disk write + epoch bump, strictly interlocking
+    /// with Keep Phase 2's exclusive lock.
+    worktree_guards: Vec<WorktreeGuard>,
     /// Why the last save or format failed, shown until the next one works.
     notice: Option<String>,
     /// The settings that decide how the file is formatted.
@@ -401,6 +575,13 @@ pub struct EditorView {
     /// slow resolution never overrides a newer click.
     import_click_gen: u64,
     focus: FocusHandle,
+    attached_window: Option<gpui_kit::AnyWindowHandle>,
+    /// Result of initial file load if the original window closed before it landed.
+    pending_initial_load: Option<PendingInitialLoad>,
+    /// Formatted text saved while windowless, waiting to sync into the buffer on rebind.
+    pending_saved_text: Option<(u64, String)>,
+    /// Line jump requested while the editor was still loading.
+    pending_go_to_line: Option<u32>,
     _changes: Option<Subscription>,
     _edits: Option<Subscription>,
     _moves: Option<Subscription>,
@@ -443,6 +624,16 @@ const DISK_CHECK: Duration = Duration::from_secs(1);
 const REMOTE_DISK_CHECK: Duration = Duration::from_secs(3);
 
 /// Why a save did not happen.
+#[derive(Clone)]
+struct PendingInitialLoad {
+    text: Result<String, String>,
+    written: Option<FileStamp>,
+    canonical: Option<PathBuf>,
+    line: Option<u32>,
+    restored: Option<EditorViewState>,
+}
+
+#[derive(Clone)]
 enum SaveError {
     /// The file is not as we last saw it; it was changed at this stamp.
     ChangedOnDisk(Option<FileStamp>),
@@ -618,6 +809,11 @@ impl EditorView {
             path,
             content: Content::Failed(error),
             dirty: false,
+            dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            change_epoch: Arc::new(AtomicU64::new(0)),
+            worktree_guard_registry: None,
+            worktree_guard_owner: None,
+            worktree_guards: Vec::new(),
             notice: None,
             vim: None,
             format: None,
@@ -661,9 +857,42 @@ impl EditorView {
             last_view_state: None,
             import_click_gen: 0,
             focus: cx.focus_handle(),
+            attached_window: None,
+            pending_initial_load: None,
+            pending_saved_text: None,
+            pending_go_to_line: None,
             _changes: None,
             _edits: None,
             _moves: None,
+        }
+    }
+
+    /// Rebind window-scoped subscriptions and background tasks after this
+    /// editor tab moves to another window, preserving buffer and dirty state.
+    pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        let changed = self.attached_window != Some(handle);
+        self.attached_window = Some(handle);
+        if let Some(pending) = self.pending_initial_load.take() {
+            self.disk = pending.written;
+            self.canonical = pending.canonical;
+            self.refresh_worktree_guards_in_memory();
+            self.loaded(pending.text, pending.line, pending.restored, window, cx);
+        }
+        if let Some((rev, text)) = self.pending_saved_text.take()
+            && self.current_revision() == rev
+        {
+            self.replace_text(&text, window, cx);
+        }
+        if changed && let Content::Ready(state) = &self.content {
+            let state = state.clone();
+            self._edits = Some(cx.subscribe_in(
+                &state,
+                window,
+                |this, _, event: &InputEditsEvent, window, cx| {
+                    this.after_edits(event, window, cx);
+                },
+            ));
         }
     }
 
@@ -689,31 +918,70 @@ impl EditorView {
             if reveal_first { None } else { view_state.map(EditorViewState::sanitized) };
         let restored = initial_view_state.clone();
         let backing = store.clone();
-        cx.spawn_in(window, async move |this, cx| {
+        let initial_window = window.window_handle();
+        cx.spawn(async move |this, cx| {
             let reading = backing.clone();
             let ((text, written), canonical) = cx
                 .background_executor()
                 .spawn(async move { (reading.read_with_stamp(), reading.canonical()) })
                 .await;
-            let opened = this.update_in(cx, |this, window, cx| {
-                this.disk = written;
-                this.canonical = canonical;
-                this.loaded(text, line, restored, window, cx)
+            let target = this
+                .read_with(cx, |this, _| this.attached_window)
+                .ok()
+                .flatten()
+                .unwrap_or(initial_window);
+            let opened = target.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    this.disk = written.clone();
+                    this.canonical = canonical.clone();
+                    this.refresh_worktree_guards_in_memory();
+                    this.loaded(text.clone(), line, restored.clone(), window, cx)
+                })
             });
-            if opened.is_err() {
-                return;
+            match opened {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return,
+                // Original window closed while the initial read was in flight:
+                // stash the result so `rebind_window` hydrates it on reopen,
+                // and keep the disk watcher alive.
+                Err(_) => {
+                    let stored = this.update(cx, |this, cx| {
+                        this.pending_initial_load =
+                            Some(PendingInitialLoad { text, written, canonical, line, restored });
+                        cx.notify();
+                    });
+                    if stored.is_err() {
+                        return;
+                    }
+                }
             }
             let interval = backing.poll_interval();
             // Then watch for changes made elsewhere, for as long as the tab lives.
+            // Keep polling even while the editor's worktree is parked (its last
+            // window closed); once rebound to a new window it resumes checking.
             loop {
                 cx.background_executor().timer(interval).await;
                 let checking = backing.clone();
                 let written =
                     cx.background_executor().spawn(async move { checking.poll_stamp() }).await;
-                let alive =
-                    this.update_in(cx, |this, window, cx| this.disk_checked(written, window, cx));
-                if alive.is_err() {
+                let Ok(target) = this.read_with(cx, |this, _| this.attached_window) else {
                     return;
+                };
+                let Some(target) = target else {
+                    continue;
+                };
+                match target.update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| this.disk_checked(written, window, cx))
+                }) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return,
+                    // The previous window closed while this editor is parked; stay
+                    // alive until `rebind_window` attaches a new window.
+                    Err(_) => {
+                        if this.upgrade().is_none() {
+                            return;
+                        }
+                    }
                 }
             }
         })
@@ -723,6 +991,11 @@ impl EditorView {
             store,
             content: Content::Loading,
             dirty: false,
+            dirty_atom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            change_epoch: Arc::new(AtomicU64::new(0)),
+            worktree_guard_registry: None,
+            worktree_guard_owner: None,
+            worktree_guards: Vec::new(),
             notice: None,
             vim: format
                 .as_ref()
@@ -769,6 +1042,10 @@ impl EditorView {
             last_view_state: if line.is_some_and(|l| l > 0) { None } else { initial_view_state },
             import_click_gen: 0,
             focus: cx.focus_handle(),
+            attached_window: Some(initial_window),
+            pending_initial_load: None,
+            pending_saved_text: None,
+            pending_go_to_line: None,
             _changes: None,
             _edits: None,
             _moves: None,
@@ -783,6 +1060,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pending_line = self.pending_go_to_line.take();
+        let view_state = if pending_line.is_some() { None } else { view_state };
+        let line = pending_line.or(line);
         let text = match text {
             Ok(text) => text,
             Err(error) => {
@@ -819,6 +1099,11 @@ impl EditorView {
                 return;
             }
             this.text_revision = this.text_revision.wrapping_add(1);
+            this.change_epoch.fetch_add(1, Ordering::AcqRel);
+            this.refresh_worktree_guards_in_memory();
+            for (wt_epoch, _) in &this.worktree_guards {
+                wt_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             this.said = None;
             this.revealed_first = true;
             this.clear_gutter_hover(cx);
@@ -827,6 +1112,7 @@ impl EditorView {
             this.schedule_marks(cx);
             if !this.dirty {
                 this.dirty = true;
+                this.dirty_atom.store(true, Ordering::Release);
                 cx.emit(EditorViewEvent::DirtyChanged);
                 cx.notify();
             }
@@ -1260,14 +1546,94 @@ impl EditorView {
     /// in the text.
     pub fn go_to_line(&mut self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
         if let (Content::Ready(state), Some(row)) = (&self.content, line.checked_sub(1)) {
+            self.pending_go_to_line = None;
             state.update(cx, |state, cx| {
                 state.set_cursor_position(Position::new(row, 0), window, cx)
             });
+        } else if matches!(self.content, Content::Loading) {
+            self.pending_go_to_line = Some(line);
         }
     }
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Cross-thread handle reflecting whether this editor currently has
+    /// unsaved changes or has been edited/saved since the snapshot epoch.
+    pub fn change_watch(&self) -> (Arc<std::sync::atomic::AtomicBool>, Arc<AtomicU64>, u64) {
+        let epoch = self.change_epoch.load(Ordering::Acquire);
+        (self.dirty_atom.clone(), self.change_epoch.clone(), epoch)
+    }
+
+    /// Attach the shared worktree guard registry, owning local worktree, and
+    /// initial in-memory guards (computed with zero filesystem I/O on the main
+    /// thread). Canonical resolution completes off-thread in `open()` and
+    /// `save()`, ensuring edits and saves interlock strictly with Keep Phase 2.
+    pub(crate) fn set_worktree_guard_context(
+        &mut self,
+        registry: Arc<Mutex<WorktreeGuardRegistry>>,
+        owner_worktree: Option<String>,
+        initial_guards: Vec<WorktreeGuard>,
+    ) {
+        self.worktree_guard_registry = Some(registry);
+        self.worktree_guard_owner = owner_worktree;
+        self.worktree_guards = initial_guards;
+        self.refresh_worktree_guards_in_memory();
+    }
+
+    /// Pure in-memory refresh of `self.worktree_guards` from the shared
+    /// registry using `self.path` and the already-resolved off-thread
+    /// `self.canonical`. If the editor was already modified before a newly
+    /// matched guard was added, bumps that new guard's epoch immediately.
+    fn refresh_worktree_guards_in_memory(&mut self) {
+        let Some(registry) = &self.worktree_guard_registry else {
+            return;
+        };
+        if self.store.is_remote() {
+            return;
+        }
+        let resolved = {
+            let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+            guard.guards_in_memory(
+                self.worktree_guard_owner.as_deref(),
+                &self.path,
+                self.canonical.as_deref(),
+            )
+        };
+        let already_edited = self.change_epoch.load(Ordering::Acquire) > 0;
+        let existing: HashSet<String> =
+            self.worktree_guards.iter().map(|(_, (_, wt))| wt.clone()).collect();
+        for (wt_epoch, (paths, wt)) in resolved {
+            if !existing.contains(&wt) {
+                if already_edited {
+                    wt_epoch.fetch_add(1, Ordering::AcqRel);
+                }
+                self.worktree_guards.push((wt_epoch, (paths, wt)));
+            }
+        }
+        self.worktree_guards.sort_by(|a, b| a.1.1.cmp(&b.1.1));
+    }
+
+    /// Off-thread canonicalized path for this local file, once resolved.
+    pub fn canonical_path(&self) -> Option<&Path> {
+        self.canonical.as_deref()
+    }
+
+    /// True if this editor edits a file on an SSH host rather than locally.
+    pub fn is_remote(&self) -> bool {
+        self.store.is_remote()
+    }
+
+    /// Current monotonic change/save epoch for this editor.
+    pub fn change_epoch(&self) -> u64 {
+        self.change_epoch.load(Ordering::Acquire)
+    }
+
+    /// Current edit revision if the editor has unsaved changes (used to detect
+    /// edits made while an async close/quit confirmation sheet is open).
+    pub fn dirty_revision(&self) -> Option<u64> {
+        self.dirty.then(|| self.current_revision())
     }
 
     /// The path of the file shown in this editor.
@@ -1307,6 +1673,12 @@ impl EditorView {
         if let Content::Ready(state) = &self.content {
             state.update(cx, |state, cx| state.set_value(text.to_owned(), window, cx));
             self.dirty = true;
+            self.dirty_atom.store(true, Ordering::Release);
+            self.change_epoch.fetch_add(1, Ordering::AcqRel);
+            self.refresh_worktree_guards_in_memory();
+            for (wt_epoch, _) in &self.worktree_guards {
+                wt_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             cx.notify();
         }
     }
@@ -1559,7 +1931,11 @@ impl EditorView {
         let lsp = self.sync.as_ref().map(|sync| sync.format_handle(None));
         let saving = self.saving.clone();
         let conflicts = self.conflicts;
-        cx.spawn_in(window, async move |this, cx| {
+        let initial_window = window.window_handle();
+        let worktree_guard_registry = self.worktree_guard_registry.clone();
+        let worktree_guard_owner = self.worktree_guard_owner.clone();
+        let initial_worktree_guards = self.worktree_guards.clone();
+        cx.spawn(async move |this, cx| {
             // One save of a file at a time, in the order they were asked
             // for: a slow one must not land on top of a later one.
             let _turn = saving.lock().await;
@@ -1596,62 +1972,139 @@ impl EditorView {
                             Self::prepared(original, &path, settings.as_ref(), lsp.as_ref(), true);
                         (text, note)
                     };
+                    // Resolve local worktree guards off-thread (canonicalizing
+                    // `path` and any actively-deleting local worktree roots)
+                    // so saves always wait for full guard resolution and hold
+                    // every matching shared lock in canonical order across the
+                    // disk write + epoch increment.
+                    let mut worktree_guards = initial_worktree_guards;
+                    if !store.is_remote()
+                        && let Some(registry) = &worktree_guard_registry
+                    {
+                        let (_, resolved) = WorktreeGuardRegistry::resolve_guards_on_background(
+                            registry,
+                            worktree_guard_owner.as_deref(),
+                            &path,
+                        );
+                        let mut seen: HashSet<String> =
+                            worktree_guards.iter().map(|(_, (_, wt))| wt.clone()).collect();
+                        for guard in resolved {
+                            if seen.insert(guard.1.1.clone()) {
+                                worktree_guards.push(guard);
+                            }
+                        }
+                        worktree_guards.sort_by(|a, b| a.1.1.cmp(&b.1.1));
+                    }
+                    let mut _save_locks = Vec::with_capacity(worktree_guards.len());
+                    for (_, (paths, wt)) in &worktree_guards {
+                        match tempest_core::fan_out::try_acquire_worktree_launch_lock(paths, wt) {
+                            Ok(guard) => _save_locks.push(guard),
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                return (
+                                    text,
+                                    note,
+                                    Err(SaveError::Write(
+                                        "Cannot save: this worktree is currently being deleted."
+                                            .to_owned(),
+                                    )),
+                                );
+                            }
+                            Err(err) => {
+                                return (
+                                    text,
+                                    note,
+                                    Err(SaveError::Write(format!(
+                                        "Could not verify worktree archive lock: {err}"
+                                    ))),
+                                );
+                            }
+                        }
+                    }
                     let written = store.save_bytes(text.as_bytes(), known.as_ref());
+                    if written.is_ok() {
+                        for (wt_epoch, _) in &worktree_guards {
+                            wt_epoch.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
                     (text, note, written)
                 })
                 .await;
-            this.update_in(cx, |this, window, cx| {
-                let saved = match written {
-                    Ok(written) => {
-                        this.notice = note;
-                        // The write is ours, not a change made elsewhere.
-                        this.disk = written;
-                        this.changed_on_disk = false;
-                        // What was typed while the save ran stays, and stays unsaved.
-                        if this.current_revision() == revision {
-                            this.replace_text(&text, window, cx);
-                            this.dirty = false;
-                        } else {
-                            // Save-time formatting may have sent a temporary snapshot
-                            // to the server; restore the authoritative live buffer.
-                            this.schedule_sync(cx);
+            // Complete against the editor's current attached window (which may have
+            // changed if the tab moved mid-save), falling back to a windowless
+            // update so a completed disk write never leaves the editor stuck dirty.
+            let target = this
+                .read_with(cx, |this, _| this.attached_window)
+                .ok()
+                .flatten()
+                .unwrap_or(initial_window);
+            let apply_result =
+                |this: &mut Self, window: Option<&mut Window>, cx: &mut Context<Self>| {
+                    let saved = match written.clone() {
+                        Ok(written) => {
+                            this.notice = note.clone();
+                            // The write is ours, not a change made elsewhere.
+                            this.disk = written;
+                            this.changed_on_disk = false;
+                            // What was typed while the save ran stays, and stays unsaved.
+                            if this.current_revision() == revision {
+                                if let Some(window) = window {
+                                    this.replace_text(&text, window, cx);
+                                    this.pending_saved_text = None;
+                                } else {
+                                    // Window closed mid-save (editor parked): defer syncing
+                                    // formatted text into the buffer until `rebind_window`.
+                                    this.pending_saved_text = Some((revision, text.clone()));
+                                }
+                                this.dirty = false;
+                                this.dirty_atom.store(false, Ordering::Release);
+                                this.change_epoch.fetch_add(1, Ordering::AcqRel);
+                            } else {
+                                // Save-time formatting may have sent a temporary snapshot
+                                // to the server; restore the authoritative live buffer.
+                                this.schedule_sync(cx);
+                            }
+                            this.refresh_baseline(cx);
+                            cx.emit(EditorViewEvent::DirtyChanged);
+                            cx.emit(EditorViewEvent::Saved);
+                            true
                         }
-                        this.refresh_baseline(cx);
-                        cx.emit(EditorViewEvent::DirtyChanged);
-                        cx.emit(EditorViewEvent::Saved);
-                        true
-                    }
-                    Err(SaveError::ChangedOnDisk(now)) => {
-                        this.conflicts += 1;
-                        this.disk = now;
-                        this.changed_on_disk = true;
-                        this.notice = Some(
+                        Err(SaveError::ChangedOnDisk(now)) => {
+                            this.conflicts += 1;
+                            this.disk = now;
+                            this.changed_on_disk = true;
+                            this.notice = Some(
                             "Not saved: the file was changed on disk. Save again to keep yours."
                                 .to_owned(),
                         );
-                        this.schedule_sync(cx);
-                        false
-                    }
-                    Err(SaveError::MissingOnDisk) => {
-                        this.conflicts += 1;
-                        this.disk = None;
-                        this.changed_on_disk = true;
-                        this.notice = Some(
+                            this.schedule_sync(cx);
+                            false
+                        }
+                        Err(SaveError::MissingOnDisk) => {
+                            this.conflicts += 1;
+                            this.disk = None;
+                            this.changed_on_disk = true;
+                            this.notice = Some(
                             "Not saved: the file was removed on disk. Save again to recreate it."
                                 .to_owned(),
                         );
-                        false
-                    }
-                    Err(SaveError::Write(error)) => {
-                        this.notice = Some(format!("Could not save: {error}"));
-                        this.schedule_sync(cx);
-                        false
-                    }
+                            false
+                        }
+                        Err(SaveError::Write(error)) => {
+                            this.notice = Some(format!("Could not save: {error}"));
+                            this.schedule_sync(cx);
+                            false
+                        }
+                    };
+                    cx.notify();
+                    saved
                 };
-                cx.notify();
-                saved
-            })
-            .unwrap_or(false)
+            match target.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| apply_result(this, Some(window), cx))
+            }) {
+                Ok(Ok(saved)) => saved,
+                Err(_) => this.update(cx, |this, cx| apply_result(this, None, cx)).unwrap_or(false),
+                Ok(Err(_)) => false,
+            }
         })
     }
 
@@ -2252,7 +2705,10 @@ impl EditorView {
 }
 
 impl Render for EditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.attached_window != Some(window.window_handle()) {
+            self.rebind_window(window, cx);
+        }
         let message = |text: String| {
             div()
                 .size_full()

@@ -102,6 +102,13 @@ fn applescript_escape(text: &str) -> String {
     out
 }
 
+/// Connects to a specific `herdr-core` session by optional name (`None` = the
+/// channel/config-dir default session). When `start_if_stopped` is `false`,
+/// returns `Ok(None)` if that peer session is not currently running instead of
+/// spawning a new server.
+pub type SessionConnector<'a> =
+    &'a dyn Fn(Option<&str>, bool) -> Result<Option<Control>, ControlError>;
+
 /// Runtime environment for schedule commands.
 pub struct ScheduleEnv<'a> {
     pub paths: &'a Paths,
@@ -111,10 +118,38 @@ pub struct ScheduleEnv<'a> {
     pub tempest_binary: Option<&'a Path>,
     /// Explicit `TEMPEST_HC_SESSION` to pass through the plist, if overridden.
     pub hc_session_override: Option<&'a str>,
+    /// Optional session-aware `herdr-core` connector so `tempest schedule run`
+    /// honors each schedule's persisted `hc_session_override` (even when
+    /// invoked manually from a different caller session) and enforces the
+    /// store-wide concurrency cap across peer cores sharing this store.
+    pub connect_session: Option<SessionConnector<'a>>,
     pub notifier: &'a dyn FailureNotifier,
     /// True when running inside an SSH host terminal (`TEMPEST_HOST_MACHINE`).
     pub on_host: bool,
     pub cwd: &'a str,
+}
+
+fn connect_peer_session_default(
+    paths: &Paths,
+    session_override: Option<&str>,
+) -> Result<Option<Control>, ControlError> {
+    let session = session_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(tempest_hc::session_name);
+    let socket = tempest_hc::socket_path(&session);
+    if !socket.exists() {
+        return Ok(None);
+    }
+    let client = tempest_hc::HcClient::connect_socket(&socket).map_err(|err| {
+        ControlError::new(
+            503,
+            "tempest_not_running",
+            format!("Could not reach peer herdr-core session '{session}': {err}"),
+        )
+    })?;
+    Ok(Some(Control::new(client, paths.clone(), crate::service::Caller::default())))
 }
 
 impl ScheduleEnv<'_> {
@@ -753,6 +788,21 @@ pub fn run_schedule_with_hooks(
         return Ok(RunScheduleResult { record, agent: None, prepare_script_error: None });
     };
 
+    let mut connect_target = || -> Result<Control, ControlError> {
+        if let Some(target_session) = schedule.hc_session_override.as_deref()
+            && let Some(conn) = env.connect_session
+        {
+            return conn(Some(target_session), true)?.ok_or_else(|| {
+                ControlError::new(
+                    503,
+                    "tempest_not_running",
+                    format!("Could not reach herdr-core session '{target_session}'."),
+                )
+            });
+        }
+        connect()
+    };
+
     // 2. Catch-up decision & interrupted-claim reconciliation for scheduled triggers.
     let (trigger, scheduled_slot_ms, scheduled_for) = if opts.scheduled {
         // Read durable per-schedule slot state strictly (fail closed on I/O or corruption).
@@ -782,14 +832,14 @@ pub fn run_schedule_with_hooks(
 
         let prev_slot = schedule.cadence.prev_run_ms(now);
         // If a prior attempt crashed after claiming `prev_slot` right before launch,
-        // reconcile against herdr-core (promoting the slot if the run label is present)
-        // and refuse a duplicate launch for that slot (at-most-once semantics).
+        // reconcile against herdr-core (including finished terminals via `all_sessions`,
+        // promoting the slot if the run label is present) and refuse a duplicate launch.
         if let Some(claim) = state.pending_claim.as_ref()
             && prev_slot == Some(claim.slot_ms)
         {
             let mut reconciled_agent = None;
-            if let Ok(ctrl) = connect()
-                && let Ok(sessions) = ctrl.sessions()
+            if let Ok(ctrl) = connect_target()
+                && let Ok(sessions) = ctrl.all_sessions()
                 && let Some(found) = sessions.iter().find(|t| {
                     t.labels.get(labels::SCHEDULE_RUN).map(String::as_str)
                         == Some(claim.run_id.as_str())
@@ -875,8 +925,9 @@ pub fn run_schedule_with_hooks(
         Err(error)
     };
 
-    // 3. Connect to herdr-core (records failure + notifies if missing or unreachable).
-    let mut control = match connect() {
+    // 3. Connect to this schedule's target herdr-core session (honoring persisted
+    //    `hc_session_override` so manual CLI, GUI, and launchd always agree).
+    let mut control = match connect_target() {
         Ok(control) => control,
         Err(error) => return fail(None, error),
     };
@@ -957,7 +1008,7 @@ pub fn run_schedule_with_hooks(
         }
 
         if !opts.force {
-            let active_terminal_runs: Vec<(Option<String>, String)> = sessions
+            let mut active_terminal_runs: Vec<(Option<String>, String)> = sessions
                 .iter()
                 .filter(|terminal| {
                     terminal.labels.contains_key(labels::SCHEDULE)
@@ -974,6 +1025,51 @@ pub fn run_schedule_with_hooks(
                     )
                 })
                 .collect();
+
+            // Reconcile store-wide concurrency across any peer `herdr-core` sessions
+            // referenced by other schedules sharing this same `schedules.json`.
+            let current_session = schedule.hc_session_override.as_deref();
+            let mut peer_sessions: Vec<Option<String>> = Vec::new();
+            for other in &file.schedules {
+                if other.hc_session_override.as_deref() != current_session
+                    && !peer_sessions.contains(&other.hc_session_override)
+                {
+                    peer_sessions.push(other.hc_session_override.clone());
+                }
+            }
+            for peer_opt in peer_sessions {
+                let peer_ctrl = match env.connect_session {
+                    Some(conn) => conn(peer_opt.as_deref(), false),
+                    None => connect_peer_session_default(env.paths, peer_opt.as_deref()),
+                };
+                match peer_ctrl {
+                    Ok(Some(ctrl)) => match ctrl.sessions() {
+                        Ok(peer_list) => {
+                            for terminal in peer_list {
+                                if terminal.labels.contains_key(labels::SCHEDULE)
+                                    && terminal_counts_as_active(
+                                        terminal.is_live(),
+                                        terminal.reported_state(),
+                                    )
+                                {
+                                    active_terminal_runs.push((
+                                        terminal.labels.get(labels::SCHEDULE_RUN).cloned(),
+                                        terminal
+                                            .labels
+                                            .get(labels::TERMINAL)
+                                            .cloned()
+                                            .unwrap_or_else(|| terminal.address.clone()),
+                                    ));
+                                }
+                            }
+                        }
+                        Err(err) => return fail(None, err),
+                    },
+                    Ok(None) => {}
+                    Err(err) => return fail(None, err),
+                }
+            }
+
             let total_active = count_unique_active_runs(&reserved_run_ids, &active_terminal_runs);
             if concurrency_cap_reached(total_active, max_concurrent) {
                 let mut record = make_record(
@@ -1129,8 +1225,9 @@ pub fn run_schedule_with_hooks(
             agent
         }
         Err(error) => {
-            // Reconcile ambiguous launch result using the `SCHEDULE_RUN` label.
-            match control.sessions() {
+            // Reconcile ambiguous launch result using `all_sessions()` (which
+            // includes already-finished terminals) and the `SCHEDULE_RUN` label.
+            match control.all_sessions() {
                 Ok(sessions) => {
                     if let Some(found) = sessions.iter().find(|t| {
                         t.labels.get(labels::SCHEDULE_RUN).map(String::as_str)
@@ -1158,8 +1255,9 @@ pub fn run_schedule_with_hooks(
                             activity_capabilities: ActivityCapabilities::of(kind, None, None),
                             header_attached: false,
                         }
-                    } else {
-                        // Confirmed absent in herdr-core: safe to clear the pre-launch claim.
+                    } else if error.status < 500 {
+                        // Authoritative pre-submission or client-side rejection (4xx)
+                        // AND confirmed absent in `all_sessions()`: safe to clear claim.
                         if scheduled_slot_ms.is_some()
                             && let Err(clear_err) =
                                 history.clear_pending_claim(&schedule.id, &run_id)
@@ -1176,6 +1274,11 @@ pub fn run_schedule_with_hooks(
                                 ),
                             );
                         }
+                        return fail(Some(worktree_path), error);
+                    } else {
+                        // 5xx / transport error is ambiguous (e.g. reply lost and
+                        // terminal pruned or core restarted): retain `pending_claim`
+                        // to prevent a duplicate unattended run of the same slot.
                         return fail(Some(worktree_path), error);
                     }
                 }

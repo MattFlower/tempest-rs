@@ -1622,12 +1622,26 @@ impl Control {
 
     // --- Background sessions ---
 
-    /// Every terminal Tempest has running in herdr-core, agents and shells.
+    /// Every live terminal Tempest has running in herdr-core, agents and shells.
     pub fn sessions(&self) -> Result<Vec<HcTerminal>, ControlError> {
         let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
         Ok(self
             .hc
             .list(&ours)
+            .map_err(hc_error)?
+            .into_iter()
+            .filter(|terminal| self.visible_in_this_core(terminal))
+            .collect())
+    }
+
+    /// Every terminal Tempest owns in herdr-core, INCLUDING finished terminals
+    /// (used for post-launch run-ID reconciliation when an agent exits before a
+    /// timed-out launch reply is reconciled).
+    pub fn all_sessions(&self) -> Result<Vec<HcTerminal>, ControlError> {
+        let ours = BTreeMap::from([(labels::OWNER.to_owned(), "1".to_owned())]);
+        Ok(self
+            .hc
+            .list_all(&ours)
             .map_err(hc_error)?
             .into_iter()
             .filter(|terminal| self.visible_in_this_core(terminal))

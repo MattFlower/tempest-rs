@@ -179,11 +179,57 @@ impl AppView {
                         exe_dir.as_ref().map(|d| d.join("tempest")).filter(|p| p.is_file());
                     let hook_bin =
                         exe_dir.as_ref().map(|d| d.join("tempest-hook")).filter(|p| p.is_file());
+                    let connect_session =
+                        |session_override: Option<&str>,
+                         start_if_stopped: bool|
+                         -> Result<Option<Control>, ControlError> {
+                            let target_session = session_override
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(tempest_hc::session_name);
+                            let client = if start_if_stopped {
+                                let hc =
+                                    PathResolver::default().resolve("hc", None).map_err(|_| {
+                                        ControlError::new(
+                                            503,
+                                            "tempest_not_running",
+                                            "herdr-core (`hc`) is not installed.",
+                                        )
+                                    })?;
+                                HcClient::connect(&target_session, &hc).map_err(|err| {
+                                    ControlError::new(
+                                        503,
+                                        "tempest_not_running",
+                                        format!("Could not reach herdr-core: {err}"),
+                                    )
+                                })?
+                            } else {
+                                let socket = tempest_hc::socket_path(&target_session);
+                                if !socket.exists() {
+                                    return Ok(None);
+                                }
+                                HcClient::connect_socket(&socket).map_err(|err| {
+                                    ControlError::new(
+                                        503,
+                                        "tempest_not_running",
+                                        format!("Could not reach herdr-core: {err}"),
+                                    )
+                                })?
+                            };
+                            let mut control =
+                                Control::new(client, paths.clone(), Caller::default());
+                            control.hook_binary = hook_bin.clone();
+                            control.mcp_binary = tempest_bin.clone();
+                            control.mcp_hint = tempest_bin.is_some();
+                            Ok(Some(control))
+                        };
                     let env = ScheduleEnv {
                         paths: &paths,
                         backend: backend.as_ref(),
                         tempest_binary: tempest_bin.as_deref(),
                         hc_session_override: hc_override.as_deref(),
+                        connect_session: Some(&connect_session),
                         notifier: &notifier,
                         on_host: false,
                         cwd: "",
@@ -472,6 +518,7 @@ mod tests {
             backend: backend.as_ref(),
             tempest_binary: Some(std::path::Path::new("/usr/local/bin/tempest")),
             hc_session_override: None,
+            connect_session: None,
             notifier: &notifier,
             on_host: false,
             cwd: "",

@@ -122,7 +122,7 @@ pub fn build_job_spec(
 pub trait LaunchctlOps: Send + Sync {
     fn bootstrap(&self, plist_path: &Path) -> Result<(), String>;
     fn bootout(&self, label: &str, plist_path: Option<&Path>) -> Result<(), String>;
-    fn job(&self, label: &str) -> Option<LaunchdJob>;
+    fn job(&self, label: &str) -> Result<Option<LaunchdJob>, String>;
 
     fn read_plist(&self, plist_path: &Path) -> std::io::Result<Vec<u8>> {
         std::fs::read(plist_path)
@@ -148,8 +148,8 @@ impl LaunchctlOps for RealLaunchctl {
         launchd::bootout(label, plist_path)
     }
 
-    fn job(&self, label: &str) -> Option<LaunchdJob> {
-        launchd::job(label)
+    fn job(&self, label: &str) -> Result<Option<LaunchdJob>, String> {
+        launchd::inspect_job(label)
     }
 }
 
@@ -277,7 +277,12 @@ impl SchedulerBackend for LaunchdScheduler {
                 ));
             }
         };
-        let was_loaded = self.ops.as_ref().is_some_and(|ops| ops.job(&spec.label).is_some());
+        // Strictly inspect prior launchd registration BEFORE bootout: abort
+        // without touching the existing service or plist if state is unknown.
+        let was_loaded = match &self.ops {
+            Some(ops) => ops.job(&spec.label)?.is_some(),
+            None => false,
+        };
 
         // Boot out any existing job first, propagating real errors (not-loaded is Ok).
         if let Some(ops) = &self.ops {
@@ -353,7 +358,12 @@ impl SchedulerBackend for LaunchdScheduler {
                 ));
             }
         };
-        let was_loaded = self.ops.as_ref().is_some_and(|ops| ops.job(&label).is_some());
+        // Strictly inspect prior launchd registration BEFORE bootout: abort
+        // without touching the existing service or plist if state is unknown.
+        let was_loaded = match &self.ops {
+            Some(ops) => ops.job(&label)?.is_some(),
+            None => false,
+        };
 
         if let Some(ops) = &self.ops {
             ops.bootout(&label, Some(&plist_path))?;
@@ -392,7 +402,7 @@ impl SchedulerBackend for LaunchdScheduler {
                 ..Default::default()
             });
         };
-        let job = ops.job(&label)?;
+        let job = ops.job(&label).ok().flatten()?;
         Some(ScheduledJobStatus {
             loaded: true,
             state: job.state,
@@ -477,9 +487,11 @@ mod tests {
         fail_bootout: Mutex<bool>,
         /// Number of upcoming `bootstrap` calls to fail (`0` = succeed).
         fail_bootstrap_remaining: Mutex<usize>,
+        fail_job_query: Mutex<bool>,
         fail_read: Mutex<bool>,
         fail_remove: Mutex<bool>,
         bootstrap_calls: Mutex<usize>,
+        bootout_calls: Mutex<usize>,
     }
 
     impl FakeOps {
@@ -488,9 +500,11 @@ mod tests {
                 loaded: Mutex::new(false),
                 fail_bootout: Mutex::new(false),
                 fail_bootstrap_remaining: Mutex::new(0),
+                fail_job_query: Mutex::new(false),
                 fail_read: Mutex::new(false),
                 fail_remove: Mutex::new(false),
                 bootstrap_calls: Mutex::new(0),
+                bootout_calls: Mutex::new(0),
             })
         }
     }
@@ -508,6 +522,7 @@ mod tests {
         }
 
         fn bootout(&self, _label: &str, _plist_path: Option<&Path>) -> Result<(), String> {
+            *self.bootout_calls.lock().unwrap() += 1;
             if *self.fail_bootout.lock().unwrap() {
                 return Err("injected bootout error".into());
             }
@@ -515,9 +530,12 @@ mod tests {
             Ok(())
         }
 
-        fn job(&self, _label: &str) -> Option<LaunchdJob> {
-            (*self.loaded.lock().unwrap())
-                .then(|| LaunchdJob { state: Some("running".into()), ..Default::default() })
+        fn job(&self, _label: &str) -> Result<Option<LaunchdJob>, String> {
+            if *self.fail_job_query.lock().unwrap() {
+                return Err("injected launchctl print error".into());
+            }
+            Ok((*self.loaded.lock().unwrap())
+                .then(|| LaunchdJob { state: Some("running".into()), ..Default::default() }))
         }
 
         fn read_plist(&self, plist_path: &Path) -> std::io::Result<Vec<u8>> {
@@ -681,6 +699,23 @@ mod tests {
         let unlink_and_rb = backend.uninstall("s-rollback").unwrap_err();
         assert!(unlink_and_rb.contains("injected unlink error"), "{unlink_and_rb}");
         assert!(unlink_and_rb.contains("rollback bootstrap also failed"), "{unlink_and_rb}");
-        *ops.fail_remove.lock().unwrap() = false;
+        // 9. Status-read (`launchctl print`) failure aborts BEFORE bootout on both
+        //    install and uninstall, leaving the existing service and plist untouched.
+        backend.install(&spec1).unwrap();
+        assert!(*ops.loaded.lock().unwrap());
+        let bootouts_before = *ops.bootout_calls.lock().unwrap();
+        *ops.fail_job_query.lock().unwrap() = true;
+        let q_install_err = backend.install(&spec2).unwrap_err();
+        assert!(q_install_err.contains("injected launchctl print error"), "{q_install_err}");
+        let q_uninstall_err = backend.uninstall("s-rollback").unwrap_err();
+        assert!(q_uninstall_err.contains("injected launchctl print error"), "{q_uninstall_err}");
+        assert_eq!(
+            *ops.bootout_calls.lock().unwrap(),
+            bootouts_before,
+            "unknown launchd state must abort before calling bootout"
+        );
+        assert!(*ops.loaded.lock().unwrap(), "existing service must remain untouched");
+        assert_eq!(std::fs::read_to_string(&plist_path).unwrap(), original_xml);
+        *ops.fail_job_query.lock().unwrap() = false;
     }
 }

@@ -455,6 +455,7 @@ pub fn run(
         backend: backend.as_ref(),
         tempest_binary: None,
         hc_session_override: None,
+        connect_session: None,
         notifier: &notifier,
         on_host: false,
         cwd: &cwd,

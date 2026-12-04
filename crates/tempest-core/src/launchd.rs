@@ -48,16 +48,31 @@ pub struct LaunchdJob {
     pub parent_bundle: Option<String>,
 }
 
-/// The job launchd knows by `label` in this user's GUI domain, if any.
-pub fn job(label: &str) -> Option<LaunchdJob> {
+/// Query `launchctl print gui/<uid>/<label>`, distinguishing "not loaded"
+/// (`Ok(None)`) from a real query failure (`Err(...)`) so callers mutating
+/// launchd state can abort before `bootout` when prior registration is unknown.
+pub fn inspect_job(label: &str) -> Result<Option<LaunchdJob>, String> {
     let output = Command::new("/bin/launchctl")
         .arg("print")
         .arg(format!("{}/{label}", gui_domain()))
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()
-        .ok()?;
-    output.status.success().then(|| parse_launchctl_print(&String::from_utf8_lossy(&output.stdout)))
+        .map_err(|error| format!("Could not run launchctl print for {label}: {error}"))?;
+    if output.status.success() {
+        return Ok(Some(parse_launchctl_print(&String::from_utf8_lossy(&output.stdout))));
+    }
+    if is_not_loaded_error(&output) {
+        return Ok(None);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    Err(format!("launchctl print failed for {label}: {detail}"))
+}
+
+/// The job launchd knows by `label` in this user's GUI domain, if any.
+pub fn job(label: &str) -> Option<LaunchdJob> {
+    inspect_job(label).ok().flatten()
 }
 
 /// Parse top-level fields of `launchctl print gui/<uid>/<label>`.

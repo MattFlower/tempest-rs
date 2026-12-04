@@ -335,33 +335,14 @@ pub struct ScheduleStore {
     paths: Paths,
 }
 
-fn ensure_private_parent_dir(parent: &Path) -> std::io::Result<()> {
+/// Ensure `parent` exists without mutating the permissions of an already
+/// existing caller-owned root directory; newly created directories use `0700`.
+fn ensure_parent_dir_exists(parent: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        use std::os::unix::fs::DirBuilderExt;
         if !parent.exists() {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
-        }
-        let meta = std::fs::symlink_metadata(parent)?;
-        if !meta.file_type().is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Parent path {} must be a real directory (not a symlink)",
-                    parent.display()
-                ),
-            ));
-        }
-        // SAFETY: `geteuid` has no preconditions.
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("Parent directory {} is not owned by the current user", parent.display()),
-            ));
-        }
-        if meta.permissions().mode() & 0o077 != 0 {
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         }
         Ok(())
     }
@@ -371,33 +352,196 @@ fn ensure_private_parent_dir(parent: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Atomically publish a private (`0600`) file using a specific exclusive temp
-/// path inside a verified private (`0700`) parent directory.
+/// Atomically publish a private (`0600`) file inside a verified directory
+/// descriptor (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW` + `fstat` ownership and
+/// non-world-writable checks) using `openat(..., O_CREAT | O_EXCL | O_NOFOLLOW,
+/// 0o600)` + `sync_all` + `renameat`. Never modifies the permissions of an
+/// existing caller-owned parent directory.
 pub(crate) fn write_private_atomic_via_temp(
     target: &Path,
     temp: &Path,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    if let Some(parent) = target.parent() {
-        ensure_private_parent_dir(parent)?;
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "target path has no parent directory")
+    })?;
+    if temp.parent() != Some(parent) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "temporary file must be in the same directory as target",
+        ));
     }
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
+    ensure_parent_dir_exists(parent)?;
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(temp)?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let target_name = target.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "target path has no filename")
+        })?;
+        let temp_name = temp.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "temp path has no filename")
+        })?;
+        let c_parent = CString::new(parent.as_os_str().as_encoded_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "parent path contains NUL")
+        })?;
+        let c_target = CString::new(target_name.as_encoded_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "target name contains NUL")
+        })?;
+        let c_temp = CString::new(temp_name.as_encoded_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "temp name contains NUL")
+        })?;
+
+        // SAFETY: `c_parent` is NUL-terminated; returned fd is immediately wrapped in `OwnedFd`.
+        let raw_dir = unsafe {
+            libc::open(c_parent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        };
+        if raw_dir < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
+
+        // Verify ownership & non-world-writable mode on the open descriptor itself (no TOCTOU).
+        // SAFETY: `st` is POD initialized by `fstat` on a valid open directory fd; `geteuid` has no preconditions.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let euid = unsafe { libc::geteuid() };
+        if st.st_uid != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Parent directory {} is not owned by the current user", parent.display()),
+            ));
+        }
+        if (st.st_mode & 0o002) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to write private schedule data into world-writable directory {}",
+                    parent.display()
+                ),
+            ));
+        }
+
+        // Open temp file exclusively relative to the verified directory descriptor (`0600`).
+        // SAFETY: `dir_fd` is valid, `c_temp` is NUL-terminated; `O_CREAT|O_EXCL|O_NOFOLLOW`
+        // refuses pre-existing files or symlinks and creates with owner-only `0600` mode.
+        let raw_file = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_temp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+                0o600 as libc::c_uint,
+            )
+        };
+        if raw_file < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut file = unsafe { std::fs::File::from_raw_fd(raw_file) };
+        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), c_temp.as_ptr(), 0);
+            }
+            return Err(err);
+        }
         drop(file);
-        let _ = std::fs::remove_file(temp);
-        return Err(err);
+
+        // Publish atomically relative to the exact same verified directory descriptor.
+        // SAFETY: `dir_fd` is valid and both C strings are NUL-terminated basenames.
+        if unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                c_temp.as_ptr(),
+                dir_fd.as_raw_fd(),
+                c_target.as_ptr(),
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), c_temp.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+        Ok(())
     }
-    drop(file);
-    std::fs::rename(temp, target).inspect_err(|_| {
-        let _ = std::fs::remove_file(temp);
-    })
+
+    #[cfg(not(unix))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        let mut file = opts.open(temp)?;
+        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(temp);
+            return Err(err);
+        }
+        drop(file);
+        std::fs::rename(temp, target).inspect_err(|_| {
+            let _ = std::fs::remove_file(temp);
+        })
+    }
+}
+
+/// Preserve unknown extension keys from `old_val` when `new_val` is an object of
+/// the same tagged variant (`"type"`), without resurrecting intentionally
+/// cleared known optional fields (such as `baseBranch`).
+fn preserve_unknown_variant_keys(new_val: &mut Value, old_val: &Value, known_keys: &[&str]) {
+    let (Some(new_obj), Some(old_obj)) = (new_val.as_object_mut(), old_val.as_object()) else {
+        return;
+    };
+    if new_obj.get("type") != old_obj.get("type") {
+        return;
+    }
+    for (k, v) in old_obj {
+        if !known_keys.contains(&k.as_str()) && !new_obj.contains_key(k) {
+            new_obj.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+fn merge_target_extensions(new_target: &mut Value, old_target: &Value) {
+    let known: &[&str] = match new_target.get("type").and_then(Value::as_str) {
+        Some("existingWorktree") => &["type", "worktreePath"],
+        Some("newWorktree") => &["type", "namePattern", "baseBranch"],
+        _ => return,
+    };
+    preserve_unknown_variant_keys(new_target, old_target, known);
+}
+
+fn merge_cadence_extensions(new_cadence: &mut Value, old_cadence: &Value) {
+    let known: &[&str] = match new_cadence.get("type").and_then(Value::as_str) {
+        Some("hourly") => &["type", "minute"],
+        Some("daily" | "weekdays") => &["type", "hour", "minute"],
+        Some("weekly") => &["type", "weekday", "hour", "minute"],
+        Some("custom") => &["type", "intervals"],
+        _ => return,
+    };
+    preserve_unknown_variant_keys(new_cadence, old_cadence, known);
+    // If both are `custom` with matching interval counts, preserve unknown keys per interval.
+    if new_cadence.get("type").and_then(Value::as_str) == Some("custom")
+        && old_cadence.get("type").and_then(Value::as_str) == Some("custom")
+        && let (Some(new_arr), Some(old_arr)) = (
+            new_cadence.get_mut("intervals").and_then(Value::as_array_mut),
+            old_cadence.get("intervals").and_then(Value::as_array),
+        )
+        && new_arr.len() == old_arr.len()
+    {
+        const INTERVAL_KEYS: &[&str] = &["month", "day", "weekday", "hour", "minute"];
+        for (n, o) in new_arr.iter_mut().zip(old_arr.iter()) {
+            if let (Some(no), Some(oo)) = (n.as_object_mut(), o.as_object()) {
+                for (k, v) in oo {
+                    if !INTERVAL_KEYS.contains(&k.as_str()) && !no.contains_key(k) {
+                        no.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Atomically write a private (`0600`) schedule file via a fresh unique
@@ -553,15 +697,19 @@ impl ScheduleStore {
                             if let (Some(new_obj), Some(old_obj)) =
                                 (val.as_object_mut(), raw.as_object())
                             {
-                                if updated.target == old.target
-                                    && let Some(old_target) = old_obj.get("target")
-                                {
-                                    new_obj.insert("target".into(), old_target.clone());
+                                if let Some(old_target) = old_obj.get("target") {
+                                    if updated.target == old.target {
+                                        new_obj.insert("target".into(), old_target.clone());
+                                    } else if let Some(new_target) = new_obj.get_mut("target") {
+                                        merge_target_extensions(new_target, old_target);
+                                    }
                                 }
-                                if updated.cadence == old.cadence
-                                    && let Some(old_cadence) = old_obj.get("cadence")
-                                {
-                                    new_obj.insert("cadence".into(), old_cadence.clone());
+                                if let Some(old_cadence) = old_obj.get("cadence") {
+                                    if updated.cadence == old.cadence {
+                                        new_obj.insert("cadence".into(), old_cadence.clone());
+                                    } else if let Some(new_cadence) = new_obj.get_mut("cadence") {
+                                        merge_cadence_extensions(new_cadence, old_cadence);
+                                    }
                                 }
                             }
                             serialized_items.push(val);
@@ -606,7 +754,7 @@ impl ScheduleStore {
     ) -> Result<T, E> {
         let lock_path = self.paths.schedule_locks_dir().join("store.lock");
         if let Some(parent) = lock_path.parent() {
-            ensure_private_parent_dir(parent)
+            ensure_parent_dir_exists(parent)
                 .map_err(|e| map_store_err(format!("Could not create lock dir: {e}")))?;
         }
         let mut opts = OpenOptions::new();
@@ -964,6 +1112,36 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "schedules.json must be written 0600");
+            // Existing caller-owned 0750 config root MUST retain its 0750 mode across saves!
+            let shared_root = dir.path().join("shared-root");
+            std::fs::create_dir(&shared_root).unwrap();
+            std::fs::set_permissions(&shared_root, std::fs::Permissions::from_mode(0o750)).unwrap();
+            let shared_store = ScheduleStore::of(&Paths::new(&shared_root));
+            shared_store
+                .mutate(|f| {
+                    f.schedules.push(sample_schedule());
+                    Ok(())
+                })
+                .unwrap();
+            let root_mode = std::fs::metadata(&shared_root).unwrap().permissions().mode() & 0o777;
+            let file_mode =
+                std::fs::metadata(shared_store.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(root_mode, 0o750, "caller-owned root directory mode must be preserved");
+            assert_eq!(file_mode, 0o600, "schedules.json inside 0750 root must still be 0600");
+
+            // World-writable directory (0777) is refused WITHOUT changing its permissions!
+            let world_dir = dir.path().join("world-dir");
+            std::fs::create_dir(&world_dir).unwrap();
+            std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let world_target = world_dir.join("schedules.json");
+            let err = write_private_atomic(&world_target, b"{}").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                std::fs::metadata(&world_dir).unwrap().permissions().mode() & 0o777,
+                0o777,
+                "unsuitable root must fail without modifying its permissions"
+            );
+
             // Replacement write keeps 0600 (never downgrades to 0644).
             store
                 .mutate(|file| {
@@ -974,6 +1152,61 @@ mod tests {
             let mode2 = std::fs::metadata(store.path()).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode2, 0o600, "replacement write must keep 0600");
         }
+
+        // Same-variant edit (e.g. changing baseBranch on newWorktree or hour on daily)
+        // preserves unknown nested extension keys without dropping them.
+        let ext_dir = tempfile::tempdir().unwrap();
+        let ext_store = ScheduleStore::of(&Paths::new(ext_dir.path()));
+        let ext_doc = serde_json::json!({
+            "version": 1,
+            "maxConcurrentRuns": 2,
+            "schedules": [{
+                "id": "s-ext1",
+                "name": "Ext Test",
+                "repoPath": "/tmp/repo",
+                "target": {
+                    "type": "newWorktree",
+                    "namePattern": "nightly-{date}",
+                    "baseBranch": "main",
+                    "futureWorktreeHint": "shallow"
+                },
+                "agent": "claude",
+                "permissionMode": "default",
+                "prompt": "check",
+                "cadence": {
+                    "type": "daily",
+                    "hour": 9,
+                    "minute": 0,
+                    "futureCadenceJitter": 120
+                },
+                "enabled": true,
+                "createdAt": "2026-12-03T00:00:00.000Z",
+                "updatedAt": "2026-12-03T00:00:00.000Z"
+            }]
+        });
+        std::fs::write(ext_store.path(), serde_json::to_string_pretty(&ext_doc).unwrap()).unwrap();
+        ext_store
+            .mutate(|f| {
+                f.schedules[0].target = ScheduleTarget::NewWorktree {
+                    name_pattern: "nightly-{date}".into(),
+                    base_branch: Some("release".into()),
+                };
+                f.schedules[0].cadence = ScheduleCadence::Daily { hour: 10, minute: 0 };
+                Ok(())
+            })
+            .unwrap();
+        let ext_after: Value =
+            serde_json::from_str(&std::fs::read_to_string(ext_store.path()).unwrap()).unwrap();
+        assert_eq!(ext_after["schedules"][0]["target"]["baseBranch"], serde_json::json!("release"));
+        assert_eq!(
+            ext_after["schedules"][0]["target"]["futureWorktreeHint"],
+            serde_json::json!("shallow")
+        );
+        assert_eq!(ext_after["schedules"][0]["cadence"]["hour"], serde_json::json!(10));
+        assert_eq!(
+            ext_after["schedules"][0]["cadence"]["futureCadenceJitter"],
+            serde_json::json!(120)
+        );
 
         // Pre-existing temp path is refused with AlreadyExists without clobbering either file.
         let existing_temp = dir.path().join(".preexisting.tmp");

@@ -257,6 +257,7 @@ fn offline_cli_crud_json_and_ssh_refusal_work_without_herdr_core() {
         backend: &backend,
         tempest_binary: Some(&fake_bin),
         hc_session_override: None,
+        connect_session: None,
         notifier: &notifier,
         on_host: false,
         cwd: &cwd,
@@ -396,6 +397,7 @@ fn unreachable_herdr_core_records_failure_and_notifies() {
         backend: &backend,
         tempest_binary: Some(&fake_bin),
         hc_session_override: None,
+        connect_session: None,
         notifier: &notifier,
         on_host: false,
         cwd: &cwd,
@@ -449,6 +451,7 @@ fn schedule_run_launches_agent_enforces_overlap_cap_catchup_and_new_worktree() {
         backend: &backend,
         tempest_binary: Some(&fake_bin),
         hc_session_override: None,
+        connect_session: None,
         notifier: &notifier,
         on_host: false,
         cwd: &cwd,
@@ -696,6 +699,7 @@ fn concurrent_pause_vs_rename_and_remove_vs_edit_and_base_branch_edit_and_bad_id
         backend: &backend,
         tempest_binary: Some(&fake_bin),
         hc_session_override: None,
+        connect_session: None,
         notifier: &notifier,
         on_host: false,
         cwd: &cwd,
@@ -745,6 +749,7 @@ fn concurrent_pause_vs_rename_and_remove_vs_edit_and_base_branch_edit_and_bad_id
             backend: &backend,
             tempest_binary: Some(&b1),
             hc_session_override: None,
+            connect_session: None,
             notifier: &notifier,
             on_host: false,
             cwd: &c1,
@@ -768,6 +773,7 @@ fn concurrent_pause_vs_rename_and_remove_vs_edit_and_base_branch_edit_and_bad_id
             backend: &backend,
             tempest_binary: Some(&b2),
             hc_session_override: None,
+            connect_session: None,
             notifier: &notifier,
             on_host: false,
             cwd: &c2,
@@ -841,6 +847,7 @@ fn concurrent_pause_vs_rename_and_remove_vs_edit_and_base_branch_edit_and_bad_id
             backend: &backend,
             tempest_binary: Some(&rb),
             hc_session_override: None,
+            connect_session: None,
             notifier: &notifier,
             on_host: false,
             cwd: &rc,
@@ -856,6 +863,7 @@ fn concurrent_pause_vs_rename_and_remove_vs_edit_and_base_branch_edit_and_bad_id
             backend: &backend,
             tempest_binary: Some(&eb),
             hc_session_override: None,
+            connect_session: None,
             notifier: &notifier,
             on_host: false,
             cwd: &ec,
@@ -920,6 +928,7 @@ fn slow_prepare_script_does_not_block_second_schedule_under_cap_of_two() {
         backend: &backend,
         tempest_binary: Some(&fake_bin),
         hc_session_override: None,
+        connect_session: None,
         notifier: &notifier,
         on_host: false,
         cwd: &cwd,
@@ -1023,6 +1032,7 @@ fn slow_prepare_script_does_not_block_second_schedule_under_cap_of_two() {
             backend: &backend,
             tempest_binary: Some(&s1_bin),
             hc_session_override: None,
+            connect_session: None,
             notifier: &notifier,
             on_host: false,
             cwd: &s1_cwd,
@@ -1075,6 +1085,7 @@ fn handoff_deduplicates_both_sides_of_publication_and_propagates_reservation_err
         backend: &backend,
         tempest_binary: Some(&fake_bin),
         hc_session_override: None,
+        connect_session: None,
         notifier: &notifier,
         on_host: false,
         cwd: &cwd,
@@ -1205,6 +1216,7 @@ fn prelaunch_claim_prevents_duplicate_on_crash_reconciles_ambiguous_launch_and_f
         backend: &backend,
         tempest_binary: Some(&fake_bin),
         hc_session_override: None,
+        connect_session: None,
         notifier: &notifier,
         on_host: false,
         cwd: &cwd,
@@ -1314,10 +1326,37 @@ fn prelaunch_claim_prevents_duplicate_on_crash_reconciles_ambiguous_launch_and_f
         .collect();
     assert_eq!(crash_sessions.len(), 1, "replay after crash must not launch a second agent");
 
-    // 2. Ambiguous launch error reconciliation: hc accepted launch, client returns error ->
-    //    runner reconciles by SCHEDULE_RUN label and reports Launched with a warning!
-    let ambig_hook = |_agent: &tempest_control::types::LaunchAgentResult| {
-        Some(ControlError::new(503, "client_timeout", "simulated broken pipe after launch"))
+    // 2. Ambiguous launch error reconciliation WITH ALREADY-FINISHED TERMINAL:
+    //    hc accepted launch, agent exits immediately (disappearing from live `sessions()`
+    //    while remaining in `all_sessions()`), and client returns a 503 timeout ->
+    //    runner MUST reconcile via `all_sessions()`, report Launched, confirm slot,
+    //    and skip any replay of the same slot!
+    let ambig_socket = scratch.socket.clone();
+    let ambig_paths = paths.clone();
+    let ambig_cwd = cwd.clone();
+    let ambig_hook = move |agent: &tempest_control::types::LaunchAgentResult| {
+        let client = HcClient::connect_socket(&ambig_socket).unwrap();
+        let mut ctrl = Control::new(
+            client,
+            ambig_paths.clone(),
+            Caller { cwd: ambig_cwd.clone(), ..Default::default() },
+        );
+        ctrl.send(SendMessageParams {
+            target_id: agent.id.clone(),
+            message: "quit".into(),
+            raw: true,
+            now: true,
+            enter: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        // Wait until the terminal has exited (no longer returned by live `sessions()`!).
+        assert!(wait_until(Duration::from_secs(5), || {
+            !ctrl.sessions().unwrap().iter().any(|t| {
+                t.labels.get(labels::TERMINAL).map(String::as_str) == Some(agent.id.as_str())
+            })
+        }));
+        Some(ControlError::new(503, "client_timeout", "simulated lost reply after exit"))
     };
     let ambig_hooks =
         RunHooks { simulate_ambiguous_launch_err: Some(&ambig_hook), ..Default::default() };
@@ -1332,10 +1371,23 @@ fn prelaunch_claim_prevents_duplicate_on_crash_reconciles_ambiguous_launch_and_f
     assert_eq!(reconciled.record.outcome, RunOutcome::Launched);
     assert!(reconciled.agent.is_some());
     assert!(
-        reconciled.record.warning.as_deref().is_some_and(|w| w.contains("simulated broken pipe")),
+        reconciled
+            .record
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("simulated lost reply after exit")),
         "{:?}",
         reconciled.record.warning
     );
+    // Replay of the exact same slot MUST skip (slot confirmed, never double-launched).
+    let replay_ambig = run_schedule(
+        &env,
+        &s_ambig.id,
+        RunScheduleOptions { scheduled: true, force: false, now_ms: Some(fire_at + 5_000) },
+        &mut connect,
+    )
+    .unwrap();
+    assert_eq!(replay_ambig.record.outcome, RunOutcome::SkippedDuplicate);
 
     // 3. Fail closed on claim-write error: replace `schedules/state` with a regular file
     //    so claim_scheduled_slot fails -> must NOT call herdr-core to launch an agent!
@@ -1415,6 +1467,7 @@ fn persisted_hc_session_override_survives_edits_from_different_environments() {
         backend: &backend,
         tempest_binary: Some(&fake_bin),
         hc_session_override: Some("creator-named-session"),
+        connect_session: None,
         notifier: &notifier,
         on_host: false,
         cwd: &cwd,
@@ -1445,6 +1498,7 @@ fn persisted_hc_session_override_survives_edits_from_different_environments() {
         backend: &backend,
         tempest_binary: Some(&fake_bin),
         hc_session_override: None,
+        connect_session: None,
         notifier: &notifier,
         on_host: false,
         cwd: &cwd,
@@ -1462,6 +1516,176 @@ fn persisted_hc_session_override_survives_edits_from_different_environments() {
     assert!(
         xml_after.contains("creator-named-session"),
         "editing/re-enabling from a different environment must preserve persisted session routing: {xml_after}"
+    );
+}
+
+#[test]
+fn two_cores_sharing_one_store_enforce_cap_and_use_persisted_routing() {
+    let Some(core_a) = Scratch::start() else {
+        eprintln!("skipped: hc is not installed");
+        return;
+    };
+    let Some(core_b) = Scratch::start() else {
+        return;
+    };
+
+    // Share ONE schedule store (`core_a.paths()`, `maxConcurrentRuns = 1`) between two
+    // independent herdr-core servers (`core_a` and `core_b`).
+    let paths = core_a.paths();
+    ScheduleStore::of(&paths)
+        .mutate(|file| {
+            file.max_concurrent_runs = 1;
+            Ok(())
+        })
+        .unwrap();
+
+    let backend = core_a.backend();
+    let notifier = NoopNotifier;
+    let fake_bin = core_a.dir.path().join("tempest");
+    let cwd = core_a.repo_str();
+
+    let sock_a = core_a.socket.clone();
+    let sock_b = core_b.socket.clone();
+    let conn_paths = paths.clone();
+    let conn_cwd = cwd.clone();
+    let connect_session =
+        move |session: Option<&str>, _start: bool| -> Result<Option<Control>, ControlError> {
+            let sock = match session {
+                Some("core-a") => &sock_a,
+                Some("core-b") => &sock_b,
+                _ => &sock_b,
+            };
+            let client = HcClient::connect_socket(sock).map_err(|err| {
+                ControlError::new(503, "tempest_not_running", format!("connect failed: {err}"))
+            })?;
+            Ok(Some(Control::new(
+                client,
+                conn_paths.clone(),
+                Caller { cwd: conn_cwd.clone(), ..Default::default() },
+            )))
+        };
+
+    // Create Schedule A persisted with `core-a` routing.
+    let env_a = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: Some("core-a"),
+        connect_session: Some(&connect_session),
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+    let sched_a = add_schedule(
+        &env_a,
+        AddScheduleParams {
+            name: "Core A Job".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "run in A".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap()
+    .schedule;
+
+    // Create Schedule B persisted with `core-b` routing in the SAME store.
+    let env_b = ScheduleEnv {
+        paths: &paths,
+        backend: &backend,
+        tempest_binary: Some(&fake_bin),
+        hc_session_override: Some("core-b"),
+        connect_session: Some(&connect_session),
+        notifier: &notifier,
+        on_host: false,
+        cwd: &cwd,
+    };
+    let sched_b = add_schedule(
+        &env_b,
+        AddScheduleParams {
+            name: "Core B Job".into(),
+            repo: Some(cwd.clone()),
+            target: TargetSpec::ExistingWorktree { worktree: None },
+            agent: ScheduledAgent::Claude,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            prompt: "run in B".into(),
+            cadence: ScheduleCadence::Daily { hour: 9, minute: 0 },
+            enabled: true,
+        },
+    )
+    .unwrap()
+    .schedule;
+
+    // 1. Manual CLI invocation of Schedule A from a caller whose default `connect` points
+    //    at `core-b` MUST still route to Schedule A's persisted `core-a` session!
+    let mut caller_on_b = || Ok(core_b.control());
+    let ra =
+        run_schedule(&env_b, &sched_a.id, RunScheduleOptions::default(), &mut caller_on_b).unwrap();
+    assert_eq!(ra.record.outcome, RunOutcome::Launched);
+    let agent_a = ra.agent.unwrap().id;
+    assert!(
+        core_a.control().sessions().unwrap().iter().any(|t| t
+            .labels
+            .get(labels::TERMINAL)
+            .map(String::as_str)
+            == Some(agent_a.as_str())),
+        "manual invocation from a different caller session must launch in Schedule A's persisted core-a"
+    );
+    assert!(
+        core_b.control().sessions().unwrap().is_empty(),
+        "core-b must not receive Schedule A's launch"
+    );
+
+    // 2. Now Schedule A's reservation is gone and its live terminal is only in `core-a`.
+    //    With store-wide cap = 1, running Schedule B (routed to `core-b`) MUST count `core-a`'s
+    //    active terminal and skip with SkippedConcurrencyCap!
+    let rb_capped =
+        run_schedule(&env_b, &sched_b.id, RunScheduleOptions::default(), &mut caller_on_b).unwrap();
+    assert_eq!(
+        rb_capped.record.outcome,
+        RunOutcome::SkippedConcurrencyCap,
+        "store-wide concurrency cap must count active terminals across peer cores"
+    );
+
+    // 3. Finish Schedule A in `core-a` -> now Schedule B runs and launches in `core-b`.
+    core_a
+        .control()
+        .send(SendMessageParams {
+            target_id: agent_a.clone(),
+            message: "done".into(),
+            raw: true,
+            now: true,
+            enter: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        core_a
+            .control()
+            .sessions()
+            .unwrap()
+            .iter()
+            .find(|t| t.labels.get(labels::TERMINAL).map(String::as_str) == Some(agent_a.as_str()))
+            .is_some_and(|t| t.reported_state() == Some("idle"))
+    }));
+
+    let rb_ok =
+        run_schedule(&env_b, &sched_b.id, RunScheduleOptions::default(), &mut caller_on_b).unwrap();
+    assert_eq!(rb_ok.record.outcome, RunOutcome::Launched);
+    let agent_b = rb_ok.agent.unwrap().id;
+    assert!(
+        core_b.control().sessions().unwrap().iter().any(|t| t
+            .labels
+            .get(labels::TERMINAL)
+            .map(String::as_str)
+            == Some(agent_b.as_str()))
     );
 }
 

@@ -304,6 +304,75 @@ impl Tool {
         })
     }
 
+    /// Run and capture stdout up to `max_bytes` (plus stderr up to 64 KiB).
+    /// Kills the child process and returns an error if stdout exceeds `max_bytes`.
+    pub fn output_bounded(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        max_bytes: u64,
+    ) -> Result<Output, VcsError> {
+        use std::io::Read as _;
+        const MAX_STDERR_BYTES: u64 = 64 * 1024;
+
+        let binary = self
+            .resolver
+            .resolve(&self.binary, self.configured.as_deref())
+            .map_err(|error| VcsError::new(error.to_string()))?;
+        let mut command = Command::new(&binary);
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env("PATH", self.resolver.search_path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|error| {
+            VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+        })?;
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+            let err_reader = scope.spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                if let Some(pipe) = stderr_pipe.take() {
+                    pipe.take(MAX_STDERR_BYTES).read_to_end(&mut buf)?;
+                }
+                Ok(buf)
+            });
+            let mut out_buf = Vec::new();
+            let out_res = match stdout_pipe.take() {
+                Some(pipe) => pipe.take(max_bytes + 1).read_to_end(&mut out_buf),
+                None => Ok(0),
+            };
+            if out_buf.len() as u64 > max_bytes {
+                let _ = child.kill();
+            }
+            let err_res = err_reader
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader thread panicked")));
+            (out_res.map(|_| out_buf), err_res)
+        });
+        let status = child.wait().map_err(|error| {
+            VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+        })?;
+        let stdout_bytes = stdout_res.map_err(|error| {
+            VcsError::new(format!("{} {}: {error}", self.binary, args.join(" ")))
+        })?;
+        if stdout_bytes.len() as u64 > max_bytes {
+            return Err(VcsError::new(format!(
+                "Output is too large to diff (exceeds {} MB).",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        let stderr_bytes = stderr_res.unwrap_or_default();
+        Ok(Output {
+            code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        })
+    }
+
     /// Run and return stdout; a non-zero exit is an error carrying stderr.
     pub(crate) fn run(&self, args: &[&str], cwd: &Path) -> Result<String, VcsError> {
         let output = self.output(args, cwd)?;
@@ -358,6 +427,66 @@ pub fn committed_content(
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = tool.output(&args, dir).ok()?;
     parse_committed_output(output.code, output.stdout, &output.stderr)
+}
+
+/// Bounded variant of [`committed_content`] that caps VCS stdout at `max_bytes`
+/// at the source so huge committed blobs cannot exhaust memory.
+pub fn committed_content_bounded(
+    file: &Path,
+    config: &AppConfig,
+    resolver: &PathResolver,
+    max_bytes: u64,
+) -> Result<Option<String>, String> {
+    let Some(dir) = file.parent() else {
+        return Ok(None);
+    };
+    let Some(name) = file.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return Ok(None);
+    };
+    let Some(vcs) = dir.ancestors().find_map(|dir| detect_vcs_type(dir).ok()) else {
+        return Ok(None);
+    };
+    let (tool, run_dir, args): (Tool, PathBuf, Vec<String>) = match vcs {
+        VcsType::Jj => {
+            let jj = Tool::new("jj", config.jj_path.clone(), resolver.clone());
+            let Ok(root_out) = jj.output_bounded(&["workspace", "root"], dir, 4096) else {
+                return Ok(None);
+            };
+            if root_out.code != 0 {
+                return Ok(None);
+            }
+            let raw_root = PathBuf::from(root_out.stdout.trim());
+            let canonical_root =
+                std::fs::canonicalize(&raw_root).unwrap_or_else(|_| raw_root.clone());
+            let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            let full_canonical = canonical_dir.join(&name);
+            let Ok(rel) = full_canonical.strip_prefix(&canonical_root) else {
+                return Ok(None);
+            };
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            let operand = jj_changes::exact_file(&rel_str);
+            (
+                jj,
+                canonical_root,
+                vec!["file".into(), "show".into(), "-r".into(), "@-".into(), "--".into(), operand],
+            )
+        }
+        VcsType::Git => (
+            Tool::new("git", config.git_path.clone(), resolver.clone()),
+            dir.to_path_buf(),
+            vec!["show".into(), format!("HEAD:./{name}")],
+        ),
+    };
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match tool.output_bounded(&args, &run_dir, max_bytes) {
+        Ok(output) => Ok(parse_committed_output(output.code, output.stdout, &output.stderr)),
+        Err(err) if err.0.contains("too large") => Err(err.0),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Read the totals from the last line of `diff --stat` output, e.g.

@@ -136,6 +136,9 @@ pub const COMMANDS: &[Command] = &[
     command("dashboard-view", "Toggle Code Review View", View, Some("cmd+4"), false),
     command("vcs-view", "Toggle VCS View", View, Some("cmd+5"), false),
     command("vcs.refresh", "Refresh VCS View", View, Some("cmd+r"), false),
+    command("vcs.add-comment", "Add Diff Comment", View, Some("cmd+alt+c"), false),
+    command("vcs.comments-tray", "Toggle Diff Comments Tray", View, Some("cmd+alt+l"), false),
+    command("vcs.send-comments", "Send Diff Comments to Agent", View, Some("cmd+alt+enter"), false),
     command("terminal-view", "Terminal View", View, None, false),
     // Not in tempest2: every worktree of a repository, its size and pull request.
     command("worktree-manager", "Worktree Manager", View, None, false),

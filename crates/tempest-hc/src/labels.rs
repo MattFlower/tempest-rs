@@ -38,6 +38,10 @@ pub const SEEN: &str = "tempest.seen";
 /// A page the terminal's agent wants shown: a counter, a colon, and the
 /// file's path. The counter makes showing the same page again a change.
 pub const SHOW: &str = "tempest.show";
+/// Per-terminal random instance nonce stamped when Tempest creates a hosted
+/// terminal, so reconnects and exact-target sends can distinguish the original
+/// terminal from a replacement reusing the same short address and labels.
+pub const INSTANCE: &str = "tempest.instance";
 /// The schedule id that launched this terminal, when started by Scheduled Work.
 pub const SCHEDULE: &str = "tempest.schedule";
 /// The run id of the Scheduled Work invocation that launched this terminal.

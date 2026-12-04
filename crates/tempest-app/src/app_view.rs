@@ -14,6 +14,7 @@ mod chrome;
 mod core_install;
 mod cutover;
 mod dialogs;
+pub(crate) mod diff_comments;
 pub(crate) use dialogs::about_key_bindings;
 mod files;
 mod find;
@@ -81,6 +82,9 @@ const SCROLLBACK_LINES: usize = 200;
 /// Commands that act on what Code Review covers, and so put it away first.
 const COVERED_COMMANDS: &[&str] = &[
     "vcs-view",
+    "vcs.add-comment",
+    "vcs.comments-tray",
+    "vcs.send-comments",
     "worktree-manager",
     "scheduled-work",
     "help.keymap",
@@ -131,6 +135,9 @@ pub(crate) const AVAILABLE_COMMANDS: &[&str] = &[
     "find-in-files",
     "vcs-view",
     "vcs.refresh",
+    "vcs.add-comment",
+    "vcs.comments-tray",
+    "vcs.send-comments",
     "worktree-manager",
     "scheduled-work",
     "open-with-neovim",
@@ -236,6 +243,8 @@ struct Loaded {
     running: Option<BTreeMap<String, HcTerminal>>,
     layout: layout::Layout,
     host_folders: tempest_core::hosts::HostFolders,
+    diff_comments: tempest_core::diff_comments::DiffCommentStore,
+    diff_comments_warning: Option<String>,
     /// Sessions an earlier Tempest's daemon still keeps.
     previous: Vec<tempest_core::previous_sessions::PreviousDaemon>,
     /// herdr-core is not on this machine.
@@ -295,6 +304,10 @@ fn load(paths: Paths, live: bool) -> Loaded {
     }
     let layout = layout::Layout::load(&load_paths);
     let host_folders = tempest_core::hosts::HostFolders::load(&load_paths);
+    let (diff_comments, diff_comments_warning) =
+        tempest_core::diff_comments::DiffCommentStore::load_checked(
+            tempest_core::diff_comments::DiffCommentStore::file(&load_paths),
+        );
     let previous = if live {
         tempest_core::previous_sessions::find(&load_paths, std::time::Duration::from_secs(2))
     } else {
@@ -309,6 +322,8 @@ fn load(paths: Paths, live: bool) -> Loaded {
         running,
         layout,
         host_folders,
+        diff_comments,
+        diff_comments_warning,
         previous,
         core_missing,
     }
@@ -633,6 +648,20 @@ pub struct AppView {
     usage: Option<tempest_core::usage::UsageResponse>,
     /// The agent tab the panel was last about, by worktree.
     session_panel_tabs: HashMap<String, String>,
+    /// Local diff review comments (`diff-comments.json`), keyed by worktree.
+    diff_comments: tempest_core::diff_comments::DiffCommentStore,
+    diff_comments_loaded: bool,
+    diff_comments_dirty: bool,
+    diff_comments_writing: bool,
+    diff_comments_snapshot: u64,
+    diff_comments_written: Arc<parking_lot::Mutex<u64>>,
+    diff_comments_unwritten: Option<(u64, Arc<tempest_core::diff_comments::DiffCommentStore>)>,
+    diff_comments_sending: HashSet<String>,
+    /// Comment IDs currently in flight per worktree; edits/deletes are blocked
+    /// until delivery succeeds or fails.
+    diff_comments_in_flight: HashMap<String, HashSet<String>>,
+    /// Comment batches waiting for a newly launched agent tab to start.
+    pending_launch_comments: HashMap<String, diff_comments::PendingLaunchComments>,
     /// What GitHub last said about each worktree's pull request, and when it was asked.
     pr_details: HashMap<String, (Instant, Option<tempest_core::pr::detail::PrDetail>)>,
     /// What each pull request is watched for (`pr-watch.json`).
@@ -709,6 +738,7 @@ impl AppView {
             let _ = this.update_in(cx, |this, window, cx| this.finish_loading(loaded, window, cx));
         });
 
+        let diff_comments_path = tempest_core::diff_comments::DiffCommentStore::file(&paths);
         let perf_log_file = paths.perf_log_file();
         Self {
             focus,
@@ -854,6 +884,16 @@ impl AppView {
             usage: None,
             first_prompts: HashMap::new(),
             session_panel_tabs: HashMap::new(),
+            diff_comments: tempest_core::diff_comments::DiffCommentStore::empty(diff_comments_path),
+            diff_comments_loaded: false,
+            diff_comments_dirty: false,
+            diff_comments_writing: false,
+            diff_comments_snapshot: 0,
+            diff_comments_written: Arc::new(parking_lot::Mutex::new(0)),
+            diff_comments_unwritten: None,
+            diff_comments_sending: HashSet::new(),
+            diff_comments_in_flight: HashMap::new(),
+            pending_launch_comments: HashMap::new(),
             pr_details: HashMap::new(),
             pr_watch: Default::default(),
             pr_work: Default::default(),
@@ -880,10 +920,25 @@ impl AppView {
             running,
             layout,
             host_folders,
+            diff_comments,
+            diff_comments_warning,
             previous,
             core_missing,
         } = loaded;
         self.host_folders = host_folders;
+        self.diff_comments.merge_from_disk(diff_comments);
+        self.diff_comments_loaded = true;
+        if let Some(warning) = diff_comments_warning {
+            self.notice = Some(warning);
+        }
+        if std::mem::take(&mut self.diff_comments_dirty) {
+            self.save_diff_comments(cx);
+        }
+        for worktree in
+            self.git_views.keys().chain(self.jj_views.keys()).cloned().collect::<Vec<_>>()
+        {
+            self.sync_vcs_comments(&worktree, cx);
+        }
         self.apply_layout(layout);
         self.host = host;
         // Known before anything is drawn, so a tab whose terminal is still
@@ -1069,6 +1124,7 @@ impl AppView {
             };
             let scrollback = this.scrollback_job(cx);
             let layout_save = this.layout_for_quit(cx);
+            let comments_save = this.diff_comments_for_quit();
             // With "keep", hosted terminals simply run on in herdr-core.
             let stop = (this.sessions_on_quit == SessionsOnQuit::Stop).then(|| this.host.clone());
             // An update agreed to is put in place once this process has
@@ -1093,6 +1149,9 @@ impl AppView {
                     let _ = write();
                 }
                 if let Some(write) = layout_save {
+                    let _ = write();
+                }
+                if let Some(write) = comments_save {
                     let _ = write();
                 }
                 if let Some(job) = scrollback {
@@ -1487,6 +1546,16 @@ impl AppView {
         self.tab_terminals = open;
         if closed_entries.is_empty() {
             return;
+        }
+        for entry @ (worktree, id) in &closed_entries {
+            self.first_prompts.remove(entry);
+            if self.pending_launch_comments.get(id).is_some_and(|p| p.worktree == *worktree) {
+                self.fail_pending_launch_comments(
+                    id,
+                    "Agent tab was closed before starting.".to_owned(),
+                    cx,
+                );
+            }
         }
         // Only forget attention / scrollback for terminal ids that no remaining
         // tab on any other worktree still holds.
@@ -1967,7 +2036,27 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            TerminalViewEvent::SpawnFailed(_) | TerminalViewEvent::Exited(_) => {}
+            TerminalViewEvent::Started => {
+                self.on_launch_terminal_started(worktree_path, terminal_id, cx);
+            }
+            TerminalViewEvent::SpawnFailed(message) => {
+                if self
+                    .pending_launch_comments
+                    .get(terminal_id)
+                    .is_some_and(|p| p.worktree == worktree_path)
+                {
+                    self.fail_pending_launch_comments(terminal_id, message.clone(), cx);
+                }
+            }
+            TerminalViewEvent::Exited(code) => {
+                if self
+                    .pending_launch_comments
+                    .get(terminal_id)
+                    .is_some_and(|p| p.worktree == worktree_path)
+                {
+                    self.on_launch_terminal_exited(terminal_id, *code, cx);
+                }
+            }
             TerminalViewEvent::CloseRequested => {
                 let Some((pane_id, tab_id)) = self.locate_terminal_in(worktree_path, terminal_id)
                 else {
@@ -2012,7 +2101,9 @@ impl AppView {
             TerminalViewEvent::Notification { title, body } => {
                 self.terminal_notification(terminal_id, title, body.as_deref(), cx);
             }
-            TerminalViewEvent::PromptAnswered => self.prompt_answered(terminal_id, cx),
+            TerminalViewEvent::PromptAnswered => {
+                self.prompt_answered(terminal_id, cx);
+            }
             TerminalViewEvent::OpenUrl { url, in_pane: false } => cx.open_url(url),
             TerminalViewEvent::OpenUrl { url, in_pane: true } => {
                 // Beside the terminal, as a page an agent shows is.
@@ -2468,6 +2559,9 @@ impl AppView {
             }
             "vcs-view" => self.toggle_vcs_view(window, cx),
             "vcs.refresh" => self.refresh_vcs_view(cx),
+            "vcs.add-comment" => self.command_add_diff_comment(window, cx),
+            "vcs.comments-tray" => self.command_toggle_comments_tray(window, cx),
+            "vcs.send-comments" => self.command_send_diff_comments(window, cx),
             "worktree-manager" => self.toggle_worktree_manager(window, cx),
             "scheduled-work" => self.toggle_scheduled_work(window, cx),
             "open-with-neovim" => self.open_file_palette(Some(EditorType::Neovim), window, cx),

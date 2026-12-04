@@ -6,7 +6,7 @@
 //! what came back.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -20,15 +20,25 @@ use gpui_kit::{
     Window, div, px, uniform_list,
 };
 use tempest_core::diff::{self, Row, RowKind};
+use tempest_core::diff_comments::DiffComment;
 use tempest_core::hosts;
 use tempest_core::pane::DiffScope;
+use tempest_core::pr::review::DiffSide;
+use tempest_core::types::PaneTabKind;
 use tempest_core::vcs::Tool;
 use tempest_core::vcs::git_changes::{
     BranchList, ChangeType, CommitEntry, FileDiff, GitChanges, GitHost, LocalGit, ScopedFile,
     Status,
 };
+use tempest_history::insights::service::Request as InsightsRequest;
 
 use crate::ai_context_view::{self, AiContext, History};
+use crate::browser_view::PickAgent;
+use crate::diff_comments_ui::{
+    DiffCommentAction, LocalDiffComments, PrecomputedComments, SessionScopeSource,
+    load_session_file_diff, load_session_files, parse_session_scope_key, precompute_diff_comments,
+    session_scope_key,
+};
 use crate::host_fs::RemoteGit;
 use crate::theme;
 
@@ -48,6 +58,8 @@ pub enum GitViewEvent {
     ListWidth(f32),
     /// The AI Context panel was dragged to this share of the height.
     AiPanelRatio(f32),
+    /// A local diff comment action for `AppView` to persist or send.
+    Comment(DiffCommentAction),
 }
 
 /// A branch operation that needs a branch chosen first.
@@ -96,15 +108,21 @@ impl From<PreparedParts> for PreparedDiff {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ShownDiff {
     pub path: String,
+    /// The diff scope key that produced this diff (never inferred from a later
+    /// pending selection).
+    pub scope: String,
     pub added: usize,
     pub removed: usize,
     /// Neither side could be read as text, or both are empty.
-    empty: bool,
-    prepared: PreparedDiff,
+    pub(crate) empty: bool,
+    pub(crate) raw_rows: Arc<Vec<Row>>,
+    pub(crate) pair_lines: Arc<Vec<(Option<usize>, Option<usize>)>>,
+    pub(crate) prepared: PreparedDiff,
     /// Horizontal scroll state, shared with the diff viewer across paints.
-    scroll: DiffScroll,
+    pub(crate) scroll: DiffScroll,
 }
 
 #[cfg(test)]
@@ -120,6 +138,8 @@ pub(crate) struct DiffParts {
     added: usize,
     removed: usize,
     empty: bool,
+    raw_rows: Vec<Row>,
+    pair_lines: Vec<(Option<usize>, Option<usize>)>,
     prepared: PreparedParts,
 }
 
@@ -491,25 +511,67 @@ pub(crate) fn lay_out(sides: FileDiff) -> DiffParts {
         )),
     };
     let prepared = prepare_rows_and_pairs(&rows, &pairs, &colours, is_light);
-    DiffParts { path: sides.file_path, added, removed, empty, prepared }
+    let pair_lines: Vec<(Option<usize>, Option<usize>)> = prepared
+        .pairs
+        .iter()
+        .map(|(left, right)| {
+            (
+                left.as_ref().filter(|r| r.kind != RowKind::Gap).and_then(|r| r.old_line),
+                right.as_ref().filter(|r| r.kind != RowKind::Gap).and_then(|r| r.new_line),
+            )
+        })
+        .collect();
+    DiffParts { path: sides.file_path, added, removed, empty, raw_rows: rows, pair_lines, prepared }
 }
 
-impl From<DiffParts> for ShownDiff {
-    fn from(parts: DiffParts) -> Self {
+impl DiffParts {
+    /// Precompute comment reconciliation, draft revalidation, and unified/split
+    /// placements off the main thread using the diff's prepared rows and pairs.
+    pub(crate) fn precompute_comments(
+        &self,
+        comments: &[DiffComment],
+        comments_gen: u64,
+        scope: &str,
+        draft_probe: Option<(u64, &DiffComment)>,
+    ) -> PrecomputedComments {
+        precompute_diff_comments(
+            comments,
+            comments_gen,
+            &self.path,
+            &self.raw_rows,
+            &self.pair_lines,
+            scope,
+            draft_probe,
+        )
+    }
+}
+
+impl ShownDiff {
+    pub(crate) fn from_parts(parts: DiffParts, scope: String) -> Self {
         Self {
             path: parts.path,
+            scope,
             added: parts.added,
             removed: parts.removed,
             empty: parts.empty,
+            raw_rows: Arc::new(parts.raw_rows),
+            pair_lines: Arc::new(parts.pair_lines),
             prepared: parts.prepared.into(),
             scroll: DiffScroll::default(),
         }
     }
 }
 
+impl From<DiffParts> for ShownDiff {
+    fn from(parts: DiffParts) -> Self {
+        Self::from_parts(parts, String::new())
+    }
+}
+
 pub struct GitView {
     worktree: String,
     git: Arc<dyn GitHost>,
+    local_tool: Option<Tool>,
     remote_git: Option<Arc<RemoteGit>>,
     scope: DiffScope,
     status: Option<Status>,
@@ -523,6 +585,8 @@ pub struct GitView {
     summary: String,
     scoped_selected: Option<String>,
     diff: Option<ShownDiff>,
+    diff_error: Option<String>,
+    baseline_note: Option<String>,
     side_by_side: bool,
     message: Entity<TextareaState>,
     amend: bool,
@@ -533,6 +597,9 @@ pub struct GitView {
     picker: Option<(BranchOp, BranchList)>,
     /// Counts diff requests, so an answer to an older one is ignored.
     diff_request: u64,
+    /// Counts scoped file-list requests (including "This Session"), so an older
+    /// response never overwrites a newer scope/session.
+    scoped_request: u64,
     /// How wide the lists are, and where a drag of their edge last was.
     left_width: f32,
     width_drag: Option<gpui_kit::Pixels>,
@@ -540,6 +607,17 @@ pub struct GitView {
     /// The menu of a changed file: where, which file, and whether staged.
     file_menu: Option<(gpui_kit::Point<gpui_kit::Pixels>, String, bool)>,
     ai: AiContext,
+    /// Local diff comments, inline cards, range selection and pending-comments tray.
+    comments: LocalDiffComments,
+    /// Handles for the "This Session" scope (local worktrees only).
+    session_source: Option<SessionScopeSource>,
+    /// Active agent session in the worktree (followed unless pinned).
+    active_session_request: Option<InsightsRequest>,
+    /// Historical session explicitly pinned via a tray jump; cleared when the
+    /// user returns to the "This Session" toolbar scope.
+    pinned_session_request: Option<InsightsRequest>,
+    /// Generation counter for background comment placement recomputations.
+    placement_request: u64,
     /// The theme in which `diff` was prepared; a mismatch triggers a refresh.
     theme_light: bool,
 }
@@ -579,8 +657,17 @@ impl GitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let local_tool = Some(tool.clone());
         let git: Arc<dyn GitHost> = Arc::new(LocalGit::new(tool, worktree.clone()));
-        Self::with_host(worktree.to_string_lossy().into_owned(), git, None, history, window, cx)
+        Self::with_host(
+            worktree.to_string_lossy().into_owned(),
+            git,
+            local_tool,
+            None,
+            history,
+            window,
+            cx,
+        )
     }
 
     /// A Git view for a folder on an SSH host, backed by a [`RemoteGit`].
@@ -591,7 +678,7 @@ impl GitView {
         cx: &mut Context<Self>,
     ) -> Self {
         let git: Arc<dyn GitHost> = remote.clone();
-        Self::with_host(worktree, git, Some(remote), None, window, cx)
+        Self::with_host(worktree, git, None, Some(remote), None, window, cx)
     }
 
     /// Rebind this view's remote Git backend after local herdr-core reconnects.
@@ -605,6 +692,7 @@ impl GitView {
     fn with_host(
         worktree: String,
         git: Arc<dyn GitHost>,
+        local_tool: Option<Tool>,
         remote_git: Option<Arc<RemoteGit>>,
         history: Option<History>,
         window: &mut Window,
@@ -614,6 +702,7 @@ impl GitView {
         let mut view = Self {
             worktree,
             git,
+            local_tool,
             remote_git,
             scope: DiffScope::CurrentChange,
             status: None,
@@ -626,6 +715,8 @@ impl GitView {
             summary: String::new(),
             scoped_selected: None,
             diff: None,
+            diff_error: None,
+            baseline_note: None,
             side_by_side: false,
             message,
             amend: false,
@@ -634,11 +725,17 @@ impl GitView {
             toast_count: 0,
             picker: None,
             diff_request: 0,
+            scoped_request: 0,
             left_width: LEFT_WIDTH,
             width_drag: None,
             status_request: 0,
             file_menu: None,
             ai: AiContext::new(history),
+            comments: LocalDiffComments::new(window, cx),
+            session_source: None,
+            active_session_request: None,
+            pinned_session_request: None,
+            placement_request: 0,
             theme_light: theme::is_light(),
         };
         // Development aids, for screenshots: TEMPEST_VCS_SELECT=path chooses
@@ -705,6 +802,367 @@ impl GitView {
     /// Take up the AI Context panel's share of the height from before.
     pub fn set_ai_panel_ratio(&mut self, ratio: f32) {
         self.ai.set_ratio(ratio);
+    }
+
+    pub(crate) fn set_session_source(&mut self, source: SessionScopeSource) {
+        self.session_source = Some(source);
+    }
+
+    fn effective_session_request(&self) -> Option<&InsightsRequest> {
+        self.pinned_session_request.as_ref().or(self.active_session_request.as_ref())
+    }
+
+    pub(crate) fn set_session_request(
+        &mut self,
+        request: Option<InsightsRequest>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_session_request == request {
+            return;
+        }
+        self.active_session_request = request;
+        // Do not overwrite an explicitly pinned historical session from a tray jump.
+        if self.scope == DiffScope::SessionChanges && self.pinned_session_request.is_none() {
+            self.scoped_request += 1;
+            self.diff_request += 1;
+            self.scoped_selected = None;
+            self.diff = None;
+            self.diff_error = None;
+            self.baseline_note = None;
+            self.load_scoped(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_comments(&mut self, comments: Vec<DiffComment>, cx: &mut Context<Self>) {
+        self.comments.set_comments(comments);
+        if let Some(shown) = &self.diff
+            && !self.comments.has_fresh_placement(shown, &shown.scope)
+        {
+            self.recompute_comments_async(cx);
+        }
+        cx.notify();
+    }
+
+    fn recompute_comments_async(&mut self, cx: &mut Context<Self>) {
+        let Some(shown) = self.diff.clone() else {
+            return;
+        };
+        self.placement_request += 1;
+        let req = self.placement_request;
+        let diff_req = self.diff_request;
+        let (comments_snap, comments_gen) = self.comments.snapshot_for_bg();
+        let path = shown.path.clone();
+        let scope = shown.scope.clone();
+        let raw_rows = Arc::clone(&shown.raw_rows);
+        let pair_lines = Arc::clone(&shown.pair_lines);
+        let draft_probe = self.comments.active_draft_probe(&path, &scope);
+        cx.spawn(async move |this, cx| {
+            let pre = cx
+                .background_executor()
+                .spawn(async move {
+                    precompute_diff_comments(
+                        &comments_snap,
+                        comments_gen,
+                        &path,
+                        &raw_rows,
+                        &pair_lines,
+                        &scope,
+                        draft_probe.as_ref().map(|(g, p)| (*g, p)),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.placement_request != req || this.diff_request != diff_req {
+                    return;
+                }
+                if let Some(current) = this.diff.clone() {
+                    let (updates, draft_notice) = this.comments.install_precomputed(&current, pre);
+                    if let Some(notice) = draft_notice {
+                        this.show_toast(notice, false, cx);
+                    }
+                    if !updates.is_empty() {
+                        cx.emit(GitViewEvent::Comment(DiffCommentAction::Reconciled(updates)));
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_in_flight(&mut self, ids: HashSet<String>, cx: &mut Context<Self>) {
+        self.comments.set_in_flight(ids);
+        cx.notify();
+    }
+
+    pub(crate) fn set_agents(
+        &mut self,
+        agents: Vec<PickAgent>,
+        default_id: Option<String>,
+        default_new_agent: PaneTabKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.comments.set_agents(agents, default_id, default_new_agent);
+        cx.notify();
+    }
+
+    pub(crate) fn set_sending(
+        &mut self,
+        sending: bool,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.comments.set_sending(sending, error);
+        cx.notify();
+    }
+
+    pub(crate) fn set_unconfirmed_launch(
+        &mut self,
+        launch: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.comments.set_unconfirmed_launch(launch);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_comments_tray(&mut self, cx: &mut Context<Self>) {
+        if self.comments.toggle_tray() {
+            cx.emit(GitViewEvent::Comment(DiffCommentAction::RequestAgents));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn add_comment_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shown) = self.diff.clone() else {
+            self.show_toast("Select a file first to add a comment.", false, cx);
+            return;
+        };
+        if !self.comments.open_composer_for_command(
+            &shown,
+            &shown.scope,
+            self.side_by_side,
+            window,
+            cx,
+        ) {
+            self.show_toast("No diff lines to comment on in this file.", false, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn send_comments_command(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.comments.pending_count() == 0 {
+            let msg = "No pending comments to send.";
+            self.show_toast(msg, false, cx);
+            return Err(msg);
+        }
+        let Some(recipient) = self.comments.effective_recipient() else {
+            let msg =
+                "Selected agent is no longer running. Choose another agent in the comments tray.";
+            self.show_toast(msg, true, cx);
+            return Err(msg);
+        };
+        cx.emit(GitViewEvent::Comment(DiffCommentAction::SendPending { recipient }));
+        cx.notify();
+        Ok(())
+    }
+
+    fn scope_key(&self) -> String {
+        match self.scope {
+            DiffScope::CurrentChange => {
+                if self.selected.as_ref().is_some_and(|(_, staged)| *staged) {
+                    "staged".to_owned()
+                } else {
+                    "working".to_owned()
+                }
+            }
+            DiffScope::SinceTrunk => "since-trunk".to_owned(),
+            DiffScope::SingleCommit => {
+                format!("commit:{}", self.commit.as_deref().unwrap_or_default())
+            }
+            DiffScope::SessionChanges => session_scope_key(self.effective_session_request()),
+        }
+    }
+
+    fn jump_to_comment(
+        &mut self,
+        file_path: String,
+        side: DiffSide,
+        line: usize,
+        saved_scope: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let current_scope =
+            self.diff.as_ref().map_or_else(|| self.scope_key(), |d| d.scope.clone());
+        let scope_matches = saved_scope.as_deref().is_none_or(|s| {
+            s == current_scope || (s == "session" && current_scope.starts_with("session:"))
+        });
+        if scope_matches && self.diff.as_ref().is_some_and(|shown| shown.path == file_path) {
+            if let Some(shown) = self.diff.clone() {
+                self.comments.scroll_to_line(&shown, self.side_by_side, side, line);
+            }
+            cx.notify();
+            return;
+        }
+        // Invalidate any in-flight diff immediately so an older load cannot
+        // install over the jumped target while file lists load.
+        self.diff_request += 1;
+        self.scoped_request += 1;
+        self.diff = None;
+        self.diff_error = None;
+        self.baseline_note = None;
+        self.comments.request_jump(file_path.clone(), side, line, saved_scope.clone());
+        match saved_scope.as_deref() {
+            Some("working") => {
+                self.scope = DiffScope::CurrentChange;
+                self.pinned_session_request = None;
+                self.commit = None;
+                self.selected = Some((file_path, false));
+                self.load_diff(cx);
+            }
+            Some("staged") => {
+                self.scope = DiffScope::CurrentChange;
+                self.pinned_session_request = None;
+                self.commit = None;
+                self.selected = Some((file_path, true));
+                self.load_diff(cx);
+            }
+            Some("since-trunk") => {
+                let changed = self.scope != DiffScope::SinceTrunk;
+                self.scope = DiffScope::SinceTrunk;
+                self.pinned_session_request = None;
+                self.commit = None;
+                self.selected = None;
+                self.scoped_selected = Some(file_path);
+                if changed || self.scoped.is_empty() {
+                    self.load_scoped(cx);
+                } else {
+                    self.load_diff(cx);
+                }
+            }
+            Some(s) if s.starts_with("commit:") => {
+                let hash = s.trim_start_matches("commit:").to_owned();
+                let changed = self.scope != DiffScope::SingleCommit
+                    || self.commit.as_deref() != Some(hash.as_str());
+                self.scope = DiffScope::SingleCommit;
+                self.pinned_session_request = None;
+                self.commit = (!hash.is_empty()).then_some(hash);
+                self.selected = None;
+                self.scoped_selected = Some(file_path);
+                if self.commits.is_empty() {
+                    self.load_commits(cx);
+                } else if changed || self.scoped.is_empty() {
+                    self.load_scoped(cx);
+                } else {
+                    self.load_diff(cx);
+                }
+            }
+            Some(s) if s == "session" || s.starts_with("session:") => {
+                self.pinned_session_request = parse_session_scope_key(&self.worktree, s);
+                self.scope = DiffScope::SessionChanges;
+                self.commit = None;
+                self.selected = None;
+                self.scoped_selected = Some(file_path);
+                // Load via `load_scoped` so session membership & containment are checked.
+                self.load_scoped(cx);
+            }
+            _ => match self.scope {
+                DiffScope::CurrentChange => {
+                    let staged = self
+                        .status
+                        .as_ref()
+                        .and_then(|status| {
+                            status
+                                .files
+                                .iter()
+                                .find(|f| f.path == file_path && !f.staged)
+                                .or_else(|| status.files.iter().find(|f| f.path == file_path))
+                        })
+                        .is_some_and(|f| f.staged);
+                    self.selected = Some((file_path, staged));
+                    self.load_diff(cx);
+                }
+                _ => {
+                    self.scoped_selected = Some(file_path);
+                    self.load_diff(cx);
+                }
+            },
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn comments_for_test(&self) -> &LocalDiffComments {
+        &self.comments
+    }
+
+    #[cfg(test)]
+    pub(crate) fn comments_mut_for_test(&mut self) -> &mut LocalDiffComments {
+        &mut self.comments
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_file_for_test(
+        &mut self,
+        path: &str,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = Some((path.to_owned(), staged));
+        self.diff = None;
+        self.diff_error = None;
+        self.baseline_note = None;
+        self.load_diff(cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_scope_for_test(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
+        self.set_scope(scope, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_side_by_side_for_test(&mut self, split: bool, cx: &mut Context<Self>) {
+        if self.side_by_side != split {
+            self.side_by_side = split;
+            let shown = self.diff.clone();
+            let scope = shown.as_ref().map_or_else(|| self.scope_key(), |d| d.scope.clone());
+            self.comments.on_layout_toggled(shown.as_ref(), &scope, self.side_by_side);
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diff_for_test(&self) -> Option<&ShownDiff> {
+        self.diff.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diff_scope_key_for_test(&self) -> String {
+        self.scope_key()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diff_error_for_test(&self) -> Option<&str> {
+        self.diff_error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn baseline_note_for_test(&self) -> Option<&str> {
+        self.baseline_note.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn diff_loaded_path_for_test(&self) -> Option<&str> {
+        self.diff.as_ref().map(|d| d.path.as_str())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scoped_files_for_test(&self) -> Vec<String> {
+        self.scoped.iter().map(|f| f.path.clone()).collect()
     }
 
     #[cfg(test)]
@@ -787,23 +1245,29 @@ impl GitView {
         );
         match self.scope {
             DiffScope::CurrentChange => {}
-            DiffScope::SinceTrunk => self.load_scoped(cx),
+            DiffScope::SinceTrunk | DiffScope::SessionChanges => self.load_scoped(cx),
             DiffScope::SingleCommit => self.load_commits(cx),
         }
         cx.notify();
     }
 
     fn set_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
-        if self.scope == scope {
+        if self.scope == scope
+            && !(scope == DiffScope::SessionChanges && self.pinned_session_request.is_some())
+        {
             return;
         }
         self.scope = scope;
+        self.pinned_session_request = None;
         self.selected = None;
         self.scoped_selected = None;
         self.scoped.clear();
         self.summary.clear();
         self.diff = None;
+        self.diff_error = None;
+        self.baseline_note = None;
         self.diff_request += 1;
+        self.scoped_request += 1;
         if scope != DiffScope::SingleCommit {
             self.commit = None;
         }
@@ -820,12 +1284,8 @@ impl GitView {
                     return;
                 }
                 this.commits = commits.map(|(commits, _)| commits).unwrap_or_default();
-                // Start on the newest commit.
-                let known = this
-                    .commit
-                    .as_ref()
-                    .is_some_and(|hash| this.commits.iter().any(|commit| &commit.hash == hash));
-                if !known {
+                // Start on the newest commit unless one was explicitly chosen (e.g. tray jump).
+                if this.commit.is_none() {
                     this.commit = this.commits.first().map(|commit| commit.hash.clone());
                 }
                 this.load_scoped(cx);
@@ -838,12 +1298,66 @@ impl GitView {
         if scope == DiffScope::SingleCommit && commit.is_none() {
             return;
         }
+        self.scoped_request += 1;
+        let scoped_request = self.scoped_request;
+        if scope == DiffScope::SessionChanges {
+            let scope_key = self.scope_key();
+            let Some(source) = self.session_source.clone() else {
+                self.scoped.clear();
+                self.summary = "Session changes are unavailable here".into();
+                self.diff = None;
+                self.diff_error = None;
+                self.baseline_note = None;
+                self.comments.on_diff_loaded(None, &scope_key, self.side_by_side, None);
+                cx.notify();
+                return;
+            };
+            let expected_session = self.effective_session_request().cloned();
+            let request = expected_session.clone().unwrap_or(InsightsRequest {
+                workspace_path: self.worktree.clone(),
+                agent_kind: None,
+                session_id: None,
+            });
+            let worktree = self.worktree.clone();
+            cx.spawn(async move |this, cx| {
+                let (files, summary) = cx
+                    .background_executor()
+                    .spawn(async move { load_session_files(&source, &request, &worktree) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.scoped_request != scoped_request
+                        || this.scope != DiffScope::SessionChanges
+                        || this.effective_session_request() != expected_session.as_ref()
+                    {
+                        return;
+                    }
+                    let still = this
+                        .scoped_selected
+                        .as_ref()
+                        .is_some_and(|path| files.iter().any(|file| &file.path == path));
+                    if !still {
+                        this.scoped_selected = files.first().map(|f| f.path.clone());
+                        this.diff = None;
+                        this.diff_error = None;
+                        this.baseline_note = None;
+                    }
+                    this.scoped = files;
+                    this.summary = summary;
+                    this.mark_files(cx);
+                    this.load_diff(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         self.run(
             cx,
             move |git| (git.scoped_files(scope, commit.as_deref()), commit),
             move |this, (files, commit), cx| {
                 // The scope or commit moved on while git ran.
-                if this.scope != scope
+                if this.scoped_request != scoped_request
+                    || this.scope != scope
                     || (scope == DiffScope::SingleCommit && this.commit != commit)
                 {
                     return;
@@ -857,6 +1371,8 @@ impl GitView {
                         if !still {
                             this.scoped_selected = None;
                             this.diff = None;
+                            this.diff_error = None;
+                            this.baseline_note = None;
                         }
                         this.scoped = files;
                         this.summary = summary;
@@ -876,7 +1392,11 @@ impl GitView {
     fn load_diff(&mut self, cx: &mut Context<Self>) {
         self.diff_request += 1;
         let request = self.diff_request;
-        let (scope, commit) = (self.scope, self.commit.clone());
+        let scope = self.scope;
+        let scope_key = self.scope_key();
+        let (comments_snap, comments_gen) = self.comments.snapshot_for_bg();
+        self.diff_error = None;
+        self.baseline_note = None;
         let target = match scope {
             DiffScope::CurrentChange => self.selected.clone(),
             _ => self.scoped_selected.clone().map(|path| (path, false)),
@@ -885,24 +1405,158 @@ impl GitView {
         let file = target.as_ref().map(|(path, _)| self.full_path(path));
         let worktree = self.worktree.clone();
         ai_context_view::load(self, cx, |view| &mut view.ai, file, worktree);
-        let Some((path, staged)) = target else {
+        let Some((path, _staged)) = target else {
             self.diff = None;
+            self.comments.on_diff_loaded(None, &scope_key, self.side_by_side, None);
             return;
         };
-        self.run(
-            cx,
-            move |git| {
-                lay_out(match scope {
-                    DiffScope::CurrentChange => git.file_diff(&path, staged),
-                    _ => git.scoped_file_diff(scope, &path, commit.as_deref()),
+        let draft_probe = self.comments.active_draft_probe(&path, &scope_key);
+        if scope == DiffScope::SessionChanges {
+            let Some(source) = self.session_source.clone() else {
+                self.diff = None;
+                self.comments.on_diff_loaded(None, &scope_key, self.side_by_side, None);
+                return;
+            };
+            let session_req =
+                self.effective_session_request().cloned().unwrap_or(InsightsRequest {
+                    workspace_path: self.worktree.clone(),
+                    agent_kind: None,
+                    session_id: None,
+                });
+            let worktree = self.worktree.clone();
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let sfd = load_session_file_diff(&source, &session_req, &worktree, &path)?;
+                        let parts = lay_out(sfd.diff);
+                        let pre = parts.precompute_comments(
+                            &comments_snap,
+                            comments_gen,
+                            &scope_key,
+                            draft_probe.as_ref().map(|(g, p)| (*g, p)),
+                        );
+                        Ok::<_, String>((parts, pre, sfd.baseline_note, scope_key))
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.diff_request != request {
+                        return;
+                    }
+                    match loaded {
+                        Ok((parts, pre, baseline_note, captured_scope)) => {
+                            let shown = ShownDiff::from_parts(parts, captured_scope.clone());
+                            let outcome = this.comments.on_diff_loaded(
+                                Some(&shown),
+                                &captured_scope,
+                                this.side_by_side,
+                                Some(pre),
+                            );
+                            this.diff = Some(shown);
+                            this.diff_error = None;
+                            this.baseline_note = baseline_note;
+                            if let Some(notice) = outcome.draft_notice {
+                                this.show_toast(notice, false, cx);
+                            }
+                            if !outcome.updates.is_empty() {
+                                cx.emit(GitViewEvent::Comment(DiffCommentAction::Reconciled(
+                                    outcome.updates,
+                                )));
+                            }
+                            if outcome.needs_async_recompute {
+                                this.recompute_comments_async(cx);
+                            }
+                        }
+                        Err(err) => {
+                            let active_scope = this.scope_key();
+                            this.diff = None;
+                            this.diff_error = Some(err);
+                            this.baseline_note = None;
+                            this.comments.on_diff_loaded(
+                                None,
+                                &active_scope,
+                                this.side_by_side,
+                                None,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let worktree = self.worktree.clone();
+        let local_tool = self.local_tool.clone();
+        let remote_git = self.remote_git.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let file_diff = if let Some(remote) = remote_git {
+                        crate::app_view::diff_comments::load_checked_git_file_diff_remote(
+                            &remote, &scope_key, &path,
+                        )?
+                    } else if let Some(tool) = local_tool {
+                        crate::app_view::diff_comments::load_checked_git_file_diff_local(
+                            &tool,
+                            Path::new(&worktree),
+                            &scope_key,
+                            &path,
+                        )?
+                    } else {
+                        return Err("Git backend is unavailable.".to_owned());
+                    };
+                    let parts = lay_out(file_diff);
+                    let pre = parts.precompute_comments(
+                        &comments_snap,
+                        comments_gen,
+                        &scope_key,
+                        draft_probe.as_ref().map(|(g, p)| (*g, p)),
+                    );
+                    Ok::<_, String>((parts, pre, scope_key))
                 })
-            },
-            move |this, parts, _| {
-                if this.diff_request == request {
-                    this.diff = Some(parts.into());
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.diff_request != request {
+                    return;
                 }
-            },
-        );
+                match loaded {
+                    Ok((parts, pre, captured_scope)) => {
+                        let shown = ShownDiff::from_parts(parts, captured_scope.clone());
+                        let outcome = this.comments.on_diff_loaded(
+                            Some(&shown),
+                            &captured_scope,
+                            this.side_by_side,
+                            Some(pre),
+                        );
+                        this.diff = Some(shown);
+                        this.diff_error = None;
+                        this.baseline_note = None;
+                        if let Some(notice) = outcome.draft_notice {
+                            this.show_toast(notice, false, cx);
+                        }
+                        if !outcome.updates.is_empty() {
+                            cx.emit(GitViewEvent::Comment(DiffCommentAction::Reconciled(
+                                outcome.updates,
+                            )));
+                        }
+                        if outcome.needs_async_recompute {
+                            this.recompute_comments_async(cx);
+                        }
+                    }
+                    Err(err) => {
+                        let active_scope = this.scope_key();
+                        this.diff = None;
+                        this.diff_error = Some(err);
+                        this.baseline_note = None;
+                        this.comments.on_diff_loaded(None, &active_scope, this.side_by_side, None);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -943,6 +1597,10 @@ impl GitView {
         // Follow the file to the other list.
         if self.selected.as_ref() == Some(&(path.clone(), staged)) {
             self.selected = Some((path.clone(), !staged));
+            self.diff = None;
+            self.diff_error = None;
+            self.baseline_note = None;
+            self.diff_request += 1;
         }
         self.index_op(
             cx,
@@ -1165,6 +1823,9 @@ impl GitView {
             .child(scope("scope-current", "Working Changes", DiffScope::CurrentChange))
             .child(scope("scope-trunk", "Since Trunk", DiffScope::SinceTrunk))
             .child(scope("scope-commit", "Commit", DiffScope::SingleCommit))
+            .when(self.session_source.is_some() && !hosts::is_host_path(&self.worktree), |bar| {
+                bar.child(scope("scope-session", "This Session", DiffScope::SessionChanges))
+            })
             .child(div().w(px(1.)).h(px(16.)).mx_1().bg(theme::surface1()))
             .children(branch.map(|branch| {
                 div().px_1().text_size(px(12.)).text_color(theme::text()).child(branch)
@@ -1191,10 +1852,17 @@ impl GitView {
                     .on_click(cx.listener(|this, _, _, cx| this.open_picker(BranchOp::Rebase, cx))),
             )
             .child(div().w(px(1.)).h(px(16.)).mx_1().bg(theme::surface1()))
+            .child(self.comments.render_tray_button("git-comments-tray", cx, |this, cx| {
+                this.toggle_comments_tray(cx);
+            }))
             .child(
                 button("diff-layout", if self.side_by_side { "Unified" } else { "Split" })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.side_by_side = !this.side_by_side;
+                        let shown = this.diff.clone();
+                        let scope =
+                            shown.as_ref().map_or_else(|| this.scope_key(), |d| d.scope.clone());
+                        this.comments.on_layout_toggled(shown.as_ref(), &scope, this.side_by_side);
                         cx.notify();
                     })),
             )
@@ -1243,6 +1911,7 @@ impl GitView {
                 let id = format!("{}-{}", if staged { "staged" } else { "change" }, file.path);
                 let (select, toggle, revert, open) =
                     (file.path.clone(), file.path.clone(), file.path.clone(), file.path.clone());
+                let comment_count = self.comments.file_pending_count(&file.path);
                 list = list.child(
                     file_row_marked(
                         id.clone(),
@@ -1251,6 +1920,18 @@ impl GitView {
                         selected,
                         self.agent_changed(&file.path),
                     )
+                    .when(comment_count > 0, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(theme::surface0())
+                                .text_size(px(10.))
+                                .text_color(theme::blue())
+                                .child(comment_count.to_string()),
+                        )
+                    })
                     .on_click(cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
                         if event.click_count() > 1 {
                             let full = this.full_path(&open);
@@ -1258,6 +1939,9 @@ impl GitView {
                             return;
                         }
                         this.selected = Some((select.clone(), staged));
+                        this.diff = None;
+                        this.diff_error = None;
+                        this.baseline_note = None;
                         this.load_diff(cx);
                         cx.notify();
                     }))
@@ -1392,6 +2076,10 @@ impl GitView {
                             this.commit = Some(hash.clone());
                             this.scoped_selected = None;
                             this.diff = None;
+                            this.diff_error = None;
+                            this.baseline_note = None;
+                            this.diff_request += 1;
+                            this.scoped_request += 1;
                             this.load_scoped(cx);
                             cx.notify();
                         }))
@@ -1415,6 +2103,7 @@ impl GitView {
         for file in &self.scoped {
             let path = file.path.clone();
             let selected = self.scoped_selected.as_ref() == Some(&file.path);
+            let comment_count = self.comments.file_pending_count(&file.path);
             files = files.child(
                 file_row_marked(
                     format!("scoped-{}", file.path),
@@ -1423,8 +2112,23 @@ impl GitView {
                     selected,
                     self.agent_changed(&file.path),
                 )
+                .when(comment_count > 0, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .rounded_sm()
+                            .bg(theme::surface0())
+                            .text_size(px(10.))
+                            .text_color(theme::blue())
+                            .child(comment_count.to_string()),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.scoped_selected = Some(path.clone());
+                    this.diff = None;
+                    this.diff_error = None;
+                    this.baseline_note = None;
                     this.load_diff(cx);
                     cx.notify();
                 })),
@@ -2097,6 +2801,29 @@ impl Render for GitView {
                     cx.stop_propagation();
                 }),
             );
+        let shown = self.diff.clone();
+        let scope_key = shown.as_ref().map_or_else(|| self.scope_key(), |d| d.scope.clone());
+        let diff_error = self.diff_error.clone();
+        let baseline_note = self.baseline_note.clone();
+        let diff_el = self.comments.render_commented_diff(
+            shown.as_ref(),
+            diff_error.as_deref(),
+            baseline_note.as_deref(),
+            scope_key,
+            self.side_by_side,
+            cx,
+            |view| &mut view.comments,
+            |view| view.diff.as_ref(),
+            |view| view.side_by_side,
+            |_, action, cx| cx.emit(GitViewEvent::Comment(action)),
+        );
+        let tray = self.comments.render_tray(
+            cx,
+            |view| &mut view.comments,
+            |view| view.side_by_side,
+            |_, action, cx| cx.emit(GitViewEvent::Comment(action)),
+            |view, path, side, line, scope, cx| view.jump_to_comment(path, side, line, scope, cx),
+        );
         div()
             .relative()
             .size_full()
@@ -2128,16 +2855,21 @@ impl Render for GitView {
             .child(self.render_toolbar(cx))
             .child(
                 // The diff and, when agents did anything to this file,
-                // what they did under it.
-                div().flex_1().flex().overflow_hidden().child(left).child(edge).child(
-                    ai_context_view::column(
-                        render_diff(self.diff.as_ref(), self.side_by_side),
+                // what they did under it, plus the optional comments tray on the right.
+                div()
+                    .flex_1()
+                    .flex()
+                    .overflow_hidden()
+                    .child(left)
+                    .child(edge)
+                    .child(ai_context_view::column(
+                        diff_el,
                         &self.ai,
                         cx,
                         |view| &mut view.ai,
                         |_, ratio, cx| cx.emit(GitViewEvent::AiPanelRatio(ratio)),
-                    ),
-                ),
+                    ))
+                    .children(tray),
             )
             .children(self.render_picker(cx))
             .children(self.render_file_menu(cx))

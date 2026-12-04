@@ -53,7 +53,7 @@ fn wait_until(
     what: &str,
     done: impl Fn(&HcTerminal) -> bool,
 ) -> HcTerminal {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let terminal = client.get(address).unwrap();
         if done(&terminal) {
@@ -234,18 +234,29 @@ fn hooks_on_a_remote_machine_forward_status_turns_and_session_labels() {
         client.call("terminal.keys", json!({ "terminal": address, "keys": ["enter"] })).unwrap();
     };
 
+    // The hook's status travels in the terminal's output and its labels by
+    // a direct call, so the core can announce them in either order. Events
+    // that are not the one being waited for are kept for the next wait.
+    let backlog = std::cell::RefCell::new(Vec::<tempest_hc::HcEvent>::new());
     let wait_event = |pred: &dyn Fn(&tempest_hc::HcEvent) -> bool, what: &str| {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let kept = backlog.borrow().iter().position(pred);
+        if let Some(at) = kept {
+            return backlog.borrow_mut().remove(at);
+        }
+        // Generous: the far core is reached through a script, and the whole
+        // workspace's tests start cores of their own at the same time.
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match events_rx
                 .recv_timeout(left)
                 .unwrap_or_else(|_| panic!("timed out waiting for event: {what}"))
             {
-                HcNotice::Event(ev)
-                    if ev.terminal.as_deref() == Some(address.as_str()) && pred(&ev) =>
-                {
-                    return ev;
+                HcNotice::Event(ev) if ev.terminal.as_deref() == Some(address.as_str()) => {
+                    if pred(&ev) {
+                        return ev;
+                    }
+                    backlog.borrow_mut().push(ev);
                 }
                 _ => {}
             }
